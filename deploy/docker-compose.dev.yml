@@ -1,0 +1,50 @@
+# Local development dependencies (PostgreSQL 19 + Redis 8)
+services:
+  postgres:
+    image: postgres:19-alpine
+    container_name: apicloud-dev-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5439:5432"
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_USER: apicloud
+      POSTGRES_PASSWORD: apicloud_dev_password
+      POSTGRES_DB: apicloud
+      TZ: Asia/Shanghai
+    volumes:
+      - apicloud_dev_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U apicloud -d apicloud && psql -U apicloud -d apicloud -Atqc 'SELECT 1' >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    container_name: apicloud-dev-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6389:6379"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --requirepass
+      - apicloud_dev_redis_pass
+    environment:
+      REDISCLI_AUTH: apicloud_dev_redis_pass
+      TZ: Asia/Shanghai
+    volumes:
+      - apicloud_dev_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  apicloud_dev_pgdata:
+  apicloud_dev_redisdata:

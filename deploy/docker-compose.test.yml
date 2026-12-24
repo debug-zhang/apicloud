@@ -1,0 +1,116 @@
+# =============================================================================
+# APICloud Isolated Server Test Stack (Total Hard Cap <= 512 MiB)
+# Zero overlap with production sub2api (8080/5432/6379) or Nginx.
+# =============================================================================
+services:
+  apicloud:
+    image: ${APICLOUD_IMAGE:-apicloud:test}
+    container_name: apicloud-test
+    restart: unless-stopped
+    mem_limit: 192m
+    cpus: 0.5
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:18080:8080"
+    environment:
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 8080
+      STATIC_DIR: /app/static
+      DATABASE_URL: postgres://${POSTGRES_USER:-apicloud}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-apicloud_test}
+      DATABASE_MAX_CONNECTIONS: 16
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is required}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:?ADMIN_EMAIL is required}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
+      AUTH_EMAIL_VERIFICATION_MODE: ${AUTH_EMAIL_VERIFICATION_MODE:-smtp}
+      TZ: ${TZ:-Asia/Shanghai}
+      BODY_MEMORY_BUDGET_MB: 48
+      MALLOC_CONF: dirty_decay_ms:1000,muzzy_decay_ms:1000
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/apicloud", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 25s
+    networks:
+      - apicloud-test-net
+
+  postgres:
+    image: postgres:19-alpine
+    container_name: apicloud-test-postgres
+    restart: unless-stopped
+    mem_limit: 224m
+    cpus: 0.5
+    ports:
+      - "127.0.0.1:15432:5432"
+    command: >
+      postgres
+      -c max_connections=40
+      -c shared_buffers=32MB
+      -c work_mem=4MB
+      -c effective_cache_size=128MB
+      -c maintenance_work_mem=32MB
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_USER: ${POSTGRES_USER:-apicloud}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-apicloud_test}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - postgres_test_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-apicloud} -d ${POSTGRES_DB:-apicloud_test} && psql -U ${POSTGRES_USER:-apicloud} -d ${POSTGRES_DB:-apicloud_test} -Atqc 'SELECT 1' >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 25s
+    networks:
+      - apicloud-test-net
+
+  redis:
+    image: redis:8-alpine
+    container_name: apicloud-test-redis
+    restart: unless-stopped
+    mem_limit: 96m
+    cpus: 0.25
+    ports:
+      - "127.0.0.1:16379:6379"
+    command:
+      - redis-server
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - noeviction
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - redis_test_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - apicloud-test-net
+
+volumes:
+  postgres_test_data:
+  redis_test_data:
+
+networks:
+  apicloud-test-net:
+    driver: bridge

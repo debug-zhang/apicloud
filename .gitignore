@@ -1,0 +1,36 @@
+# Rust
+target/
+backend/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Local env & secrets (NEVER commit)
+.env
+.env.local
+.env.*.local
+deploy/.env
+*.pem
+*.key
+*.dump
+*.sql.bak
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+.ethos/
+
+# Logs & temporary data
+*.log
+data/
+tmp/
+benchmarks/results/
