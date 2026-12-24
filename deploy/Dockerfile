@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.7
+
+# =============================================================================
+# Stage 1: Frontend (Node 24 + pnpm + Vite 7 + Pre-compressed .gz/.br)
+# =============================================================================
+FROM node:24-alpine AS frontend-builder
+WORKDIR /src/frontend
+RUN corepack enable && corepack prepare pnpm@10 --activate
+COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY frontend/ ./
+RUN pnpm run typecheck && pnpm run build
+# Pre-compress static assets so Axum ServeDir serves .br/.gz directly from page cache
+RUN apk add --no-cache brotli gzip && \
+    find dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' -o -name '*.json' \) \
+      -exec sh -c 'gzip -k -9 "$1" && brotli -k -9 "$1"' _ {} \;
+
+# =============================================================================
+# Stage 2: Rust Backend Builder (BoringSSL via wreq + jemalloc, zero openssl-sys)
+# =============================================================================
+FROM rust:1-bookworm AS backend-builder
+WORKDIR /src/backend
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      cmake clang libclang-dev build-essential perl pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+COPY LICENSE /src/LICENSE
+COPY backend/ ./
+RUN cargo build --release --locked --bin apicloud && \
+    strip /src/backend/target/release/apicloud
+
+# =============================================================================
+# Stage 3: Minimal Non-Root Runtime Image (debian:bookworm-slim)
+# =============================================================================
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 apicloud \
+    && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin apicloud
+
+WORKDIR /app
+COPY --from=backend-builder /src/backend/target/release/apicloud /app/apicloud
+COPY --from=frontend-builder /src/frontend/dist /app/static
+RUN chown -R apicloud:apicloud /app
+
+USER 1000:1000
+ENV SERVER_HOST=0.0.0.0 \
+    SERVER_PORT=8080 \
+    STATIC_DIR=/app/static \
+    RUST_LOG=info \
+    MALLOC_CONF=dirty_decay_ms:5000,muzzy_decay_ms:5000
+
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD ["/app/apicloud", "healthcheck"]
+
+ENTRYPOINT ["/app/apicloud"]
