@@ -1,0 +1,587 @@
+use apicloud_core::billing::evaluate_peak_multiplier;
+use apicloud_core::crypto::mask_api_key;
+use apicloud_core::error::AppError;
+use apicloud_redis::state::check_ip_rate_limit;
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use axum::Json;
+use chrono::{DateTime, Duration, Utc};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use serde::Deserialize;
+use serde_json::json;
+use sqlx::Row;
+use std::collections::HashMap;
+
+use crate::auth::{authenticate_api_key, extract_real_ip};
+use crate::http_error::ApiResult;
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct ChannelMonitorQuery {
+    #[serde(default = "default_range")]
+    pub range: String,
+}
+
+fn default_range() -> String {
+    "24h".to_string()
+}
+
+/// Public/Unified Channel Availability Pulse Matrix + 6 KPIs + 3-State Errors + Inline Base Pricing.
+/// Strictly allowlisted DTO: ZERO account emails, ZERO user info, ZERO proxy credentials!
+pub async fn get_channel_monitor(
+    State(state): State<AppState>,
+    Query(q): Query<ChannelMonitorQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let settings = state.settings.load();
+    let (window_secs, bucket_secs, bucket_count): (i64, i64, usize) = match q.range.as_str() {
+        "90m" => (90 * 60, 5 * 60, 18),
+        "7d" => (7 * 86400, 6 * 3600, 28),
+        "30d" => (30 * 86400, 86400, 30),
+        _ => (24 * 3600, 3600, 24),
+    };
+
+    let now = Utc::now();
+    let since = now - Duration::seconds(window_secs);
+    let curated = &settings.curated_monitor_models;
+
+    // Fetch aggregated stats per curated model & bucket
+    let rows = sqlx::query(
+        r#"
+        SELECT model,
+               floor(extract(epoch from created_at) / $2)::bigint AS bucket_idx,
+               COUNT(*) AS reqs,
+               COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0)::bigint AS total_tokens,
+               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+               COALESCE(SUM(input_tokens + cache_read_tokens), 0)::bigint AS total_in_tokens,
+               COALESCE(AVG(first_token_ms)::float8, 0) AS avg_ttft_ms,
+               COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY first_token_ms), 0)::float8 AS p50_ttft_ms,
+               COALESCE(percentile_cont(0.9) WITHIN GROUP (ORDER BY first_token_ms), 0)::float8 AS p90_ttft_ms
+        FROM usage_logs
+        WHERE created_at >= $1 AND model = ANY($3)
+        GROUP BY 1, 2
+        "#,
+    )
+    .bind(since)
+    .bind(bucket_secs as f64)
+    .bind(curated)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let err_rows = sqlx::query(
+        r#"
+        SELECT model,
+               floor(extract(epoch from created_at) / $2)::bigint AS bucket_idx,
+               COUNT(*) AS errs
+        FROM ops_error_logs
+        WHERE created_at >= $1 AND model = ANY($3)
+        GROUP BY 1, 2
+        "#,
+    )
+    .bind(since)
+    .bind(bucket_secs as f64)
+    .bind(curated)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let err_cat_rows = sqlx::query(
+        r#"
+        SELECT COALESCE(model, 'unknown') AS model, error_category, status_code,
+               COUNT(*) AS cnt, MAX(user_safe_message) AS sample_msg
+        FROM ops_error_logs
+        WHERE created_at >= $1 AND (model = ANY($2) OR model IS NULL)
+        GROUP BY 1, 2, 3
+        ORDER BY cnt DESC
+        LIMIT 100
+        "#,
+    )
+    .bind(since)
+    .bind(curated)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let now_bucket = now.timestamp() / bucket_secs;
+    let start_bucket = now_bucket - (bucket_count as i64) + 1;
+
+    type BucketStats = (i64, i64, i64, i64, f64, f64, f64);
+    // Index bucket data: (model, bucket_idx) -> stats
+    let mut succ_map: HashMap<(String, i64), BucketStats> = HashMap::new();
+    for r in rows {
+        succ_map.insert(
+            (r.get("model"), r.get("bucket_idx")),
+            (
+                r.get("reqs"),
+                r.get("total_tokens"),
+                r.get("cache_read_tokens"),
+                r.get("total_in_tokens"),
+                r.get("avg_ttft_ms"),
+                r.get("p50_ttft_ms"),
+                r.get("p90_ttft_ms"),
+            ),
+        );
+    }
+    let mut err_map: HashMap<(String, i64), i64> = HashMap::new();
+    for r in err_rows {
+        let m: Option<String> = r.get("model");
+        if let Some(model) = m {
+            err_map.insert((model, r.get("bucket_idx")), r.get("errs"));
+        }
+    }
+
+    let mut total_success = 0i64;
+    let mut total_errors = 0i64;
+    let mut total_tokens_all = 0i64;
+    let mut total_cache_read_all = 0i64;
+    let mut total_in_all = 0i64;
+    let mut ttft_sum_weighted = 0.0f64;
+
+    let mut model_rows_json = Vec::with_capacity(curated.len());
+    for model in curated {
+        let mut m_succ = 0i64;
+        let mut m_err = 0i64;
+        let mut m_tokens = 0i64;
+        let mut m_cache = 0i64;
+        let mut m_in = 0i64;
+        let mut m_ttft_p50_acc = 0.0f64;
+        let mut m_ttft_p90_acc = 0.0f64;
+        let mut m_ttft_buckets = 0i64;
+        let mut timeline = Vec::with_capacity(bucket_count);
+
+        for b in start_bucket..=now_bucket {
+            let (s_reqs, toks, cache_r, tot_in, _avg_t, p50_t, p90_t) = succ_map
+                .get(&(model.clone(), b))
+                .copied()
+                .unwrap_or((0, 0, 0, 0, 0.0, 0.0, 0.0));
+            let e_reqs = err_map.get(&(model.clone(), b)).copied().unwrap_or(0);
+            let b_total = s_reqs + e_reqs;
+
+            m_succ += s_reqs;
+            m_err += e_reqs;
+            m_tokens += toks;
+            m_cache += cache_r;
+            m_in += tot_in;
+            if s_reqs > 0 {
+                m_ttft_p50_acc += p50_t * (s_reqs as f64);
+                m_ttft_p90_acc += p90_t * (s_reqs as f64);
+                m_ttft_buckets += s_reqs;
+            }
+
+            let state_kind = if b_total == 0 { "empty" } else { "active" };
+            let success_rate = if b_total > 0 {
+                (s_reqs as f64) / (b_total as f64)
+            } else {
+                1.0
+            };
+            let score = if b_total == 0 {
+                None
+            } else {
+                Some(((success_rate * 100.0).round() as i32).clamp(0, 100))
+            };
+            let bucket_ts = DateTime::from_timestamp(b * bucket_secs, 0)
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default();
+
+            timeline.push(json!({
+                "ts": bucket_ts,
+                "state": state_kind,
+                "score": score,
+                "requests": b_total,
+                "errors": e_reqs,
+                "success_rate": success_rate,
+                "ttft_p50_ms": p50_t,
+            }));
+        }
+
+        total_success += m_succ;
+        total_errors += m_err;
+        total_tokens_all += m_tokens;
+        total_cache_read_all += m_cache;
+        total_in_all += m_in;
+        if m_ttft_buckets > 0 {
+            ttft_sum_weighted += m_ttft_p50_acc;
+        }
+
+        let m_total = m_succ + m_err;
+        let m_succ_rate = if m_total > 0 {
+            (m_succ as f64) / (m_total as f64)
+        } else {
+            1.0
+        };
+        let m_p50 = if m_ttft_buckets > 0 {
+            m_ttft_p50_acc / (m_ttft_buckets as f64)
+        } else {
+            0.0
+        };
+        let m_p90 = if m_ttft_buckets > 0 {
+            m_ttft_p90_acc / (m_ttft_buckets as f64)
+        } else {
+            0.0
+        };
+        let m_cache_rate = if m_in > 0 {
+            (m_cache as f64) / (m_in as f64)
+        } else {
+            0.0
+        };
+        let mins = (window_secs as f64) / 60.0;
+
+        model_rows_json.push(json!({
+            "model": model,
+            "requests": m_total,
+            "success_count": m_succ,
+            "error_count": m_err,
+            "success_rate": m_succ_rate,
+            "error_rate": 1.0 - m_succ_rate,
+            "ttft_p50_ms": m_p50,
+            "ttft_p90_ms": m_p90,
+            "tokens_per_sec": (m_tokens as f64) / (window_secs as f64),
+            "cache_rate": m_cache_rate,
+            "cache_read_tokens": m_cache,
+            "rpm": (m_total as f64) / mins,
+            "timeline": timeline,
+        }));
+    }
+
+    let grand_total = total_success + total_errors;
+    let grand_success_rate = if grand_total > 0 {
+        (total_success as f64) / (grand_total as f64)
+    } else {
+        1.0
+    };
+    let grand_p50 = if total_success > 0 {
+        ttft_sum_weighted / (total_success as f64)
+    } else {
+        0.0
+    };
+    let grand_cache_rate = if total_in_all > 0 {
+        (total_cache_read_all as f64) / (total_in_all as f64)
+    } else {
+        0.0
+    };
+    let mins = (window_secs as f64) / 60.0;
+
+    // Inline base pricing table (eliminates extra RTT!)
+    let million = Decimal::from(1_000_000);
+    let pricing_json: Vec<serde_json::Value> = state
+        .pricing
+        .list_for_models(curated)
+        .into_iter()
+        .map(|c| {
+            json!({
+                "model": c.model,
+                "input_per_1m": (c.input_cost_per_token * million).to_f64().unwrap_or(0.0),
+                "output_per_1m": (c.output_cost_per_token * million).to_f64().unwrap_or(0.0),
+                "cache_read_per_1m": (c.cache_read_cost_per_token * million).to_f64().unwrap_or(0.0),
+                "cache_write_per_1m": (c.cache_creation_cost_per_token * million).to_f64().unwrap_or(0.0),
+            })
+        })
+        .collect();
+
+    let errors_breakdown: Vec<serde_json::Value> = err_cat_rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "model": r.get::<String, _>("model"),
+                "category": r.get::<String, _>("error_category"),
+                "status_code": r.get::<i32, _>("status_code"),
+                "count": r.get::<i64, _>("cnt"),
+                "message": r.get::<String, _>("sample_msg"),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "range": q.range,
+        "observed_at": now.to_rfc3339(),
+        "kpis": {
+            "success_rate": grand_success_rate,
+            "error_rate": 1.0 - grand_success_rate,
+            "ttft_p50_ms": grand_p50,
+            "tokens_per_sec": (total_tokens_all as f64) / (window_secs as f64),
+            "tpm": (total_tokens_all as f64) / mins,
+            "cache_rate": grand_cache_rate,
+            "cache_read_tokens": total_cache_read_all,
+            "rpm": (grand_total as f64) / mins,
+            "request_count": grand_total,
+            "success_count": total_success,
+            "error_count": total_errors,
+        },
+        "models": model_rows_json,
+        "errors": errors_breakdown,
+        "pricing": pricing_json,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KeyLookupReq {
+    pub api_key: String,
+    #[serde(default = "default_days")]
+    pub days: i64,
+}
+
+fn default_days() -> i64 {
+    7
+}
+
+/// Unauthenticated AK Self-Lookup (POST body only — key NEVER in URL query!).
+/// Protected by strict per-IP rate limit (30 req/min) + L1 30s negative cache.
+pub async fn public_key_lookup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<KeyLookupReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    if !check_ip_rate_limit(&state.redis, "key_lookup", &client_ip, 30, 60).await? {
+        return Err(AppError::rate_limited(
+            "KEY_LOOKUP_RATE_LIMITED",
+            "Too many lookup requests, please slow down",
+            Some(30),
+        )
+        .into());
+    }
+
+    let snap = authenticate_api_key(&state, req.api_key.trim(), &client_ip, false).await?;
+    let days = req.days.clamp(1, 90);
+    let data = build_key_usage_payload(&state, &snap, days).await?;
+    Ok(Json(data))
+}
+
+pub async fn build_key_usage_payload(
+    state: &AppState,
+    snap: &apicloud_core::domain::ApiKeyAuthSnapshot,
+    days: i64,
+) -> Result<serde_json::Value, AppError> {
+    let u_row = sqlx::query(
+        r#"
+        SELECT quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total,
+               usage_5h, usage_1d, usage_7d, usage_total,
+               window_5h_start, window_1d_start, window_7d_start
+        FROM users WHERE id = $1
+        "#,
+    )
+    .bind(snap.user_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let k_row = sqlx::query(
+        r#"
+        SELECT quota_limit, quota_used, rate_limit_5h, rate_limit_1d, rate_limit_7d,
+               usage_5h, usage_1d, usage_7d, window_5h_start, window_1d_start, window_7d_start
+        FROM api_keys WHERE id = $1
+        "#,
+    )
+    .bind(snap.api_key_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let today_row = sqlx::query(
+        r#"
+        SELECT COUNT(*) AS requests,
+               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+               COALESCE(SUM(total_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost,
+               COALESCE(AVG(duration_ms)::float8, 0) AS avg_duration_ms
+        FROM usage_logs
+        WHERE api_key_id = $1 AND created_at >= date_trunc('day', now())
+        "#,
+    )
+    .bind(snap.api_key_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let total_row = sqlx::query(
+        r#"
+        SELECT COUNT(*) AS requests,
+               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+               COALESCE(SUM(total_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost
+        FROM usage_logs WHERE api_key_id = $1
+        "#,
+    )
+    .bind(snap.api_key_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let daily_rows = sqlx::query(
+        r#"
+        SELECT to_char(date_trunc('day', created_at), 'YYYY-MM-DD') AS day,
+               COUNT(*) AS requests,
+               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+               COALESCE(SUM(total_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost
+        FROM usage_logs
+        WHERE api_key_id = $1 AND created_at >= now() - ($2 || ' days')::interval
+        GROUP BY 1 ORDER BY 1 DESC
+        "#,
+    )
+    .bind(snap.api_key_id)
+    .bind(days)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let model_rows = sqlx::query(
+        r#"
+        SELECT model,
+               COUNT(*) AS requests,
+               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+               COALESCE(SUM(total_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost
+        FROM usage_logs
+        WHERE api_key_id = $1 AND created_at >= now() - ($2 || ' days')::interval
+        GROUP BY model ORDER BY total_tokens DESC
+        "#,
+    )
+    .bind(snap.api_key_id)
+    .bind(days)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let err_rows = sqlx::query(
+        r#"
+        SELECT id, request_id, model, endpoint, status_code,
+               user_safe_category, user_safe_message, duration_ms, created_at
+        FROM ops_error_logs
+        WHERE api_key_id = $1 AND created_at >= now() - ($2 || ' days')::interval
+        ORDER BY created_at DESC LIMIT 20
+        "#,
+    )
+    .bind(snap.api_key_id)
+    .bind(days)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let now = Utc::now();
+    let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone);
+    let eff_mult = (snap.group.rate_multiplier * peak).round_dp(4);
+
+    let daily: Vec<serde_json::Value> = daily_rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "date": r.get::<String, _>("day"),
+                "requests": r.get::<i64, _>("requests"),
+                "input_tokens": r.get::<i64, _>("input_tokens"),
+                "output_tokens": r.get::<i64, _>("output_tokens"),
+                "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
+                "total_tokens": r.get::<i64, _>("total_tokens"),
+                "cost": r.get::<Decimal, _>("cost"),
+                "actual_cost": r.get::<Decimal, _>("actual_cost"),
+            })
+        })
+        .collect();
+
+    let models: Vec<serde_json::Value> = model_rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "model": r.get::<String, _>("model"),
+                "requests": r.get::<i64, _>("requests"),
+                "input_tokens": r.get::<i64, _>("input_tokens"),
+                "output_tokens": r.get::<i64, _>("output_tokens"),
+                "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
+                "total_tokens": r.get::<i64, _>("total_tokens"),
+                "cost": r.get::<Decimal, _>("cost"),
+                "actual_cost": r.get::<Decimal, _>("actual_cost"),
+            })
+        })
+        .collect();
+
+    let errors: Vec<serde_json::Value> = err_rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<uuid::Uuid, _>("id"),
+                "request_id": r.get::<String, _>("request_id"),
+                "model": r.get::<Option<String>, _>("model"),
+                "endpoint": r.get::<String, _>("endpoint"),
+                "status_code": r.get::<i32, _>("status_code"),
+                "category": r.get::<String, _>("user_safe_category"),
+                "message": r.get::<String, _>("user_safe_message"),
+                "duration_ms": r.get::<i32, _>("duration_ms"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "mode": "quota_limited",
+        "isValid": snap.key_status == "active",
+        "status": snap.key_status,
+        "key_name": snap.key_name,
+        "masked_key": mask_api_key(&snap.key_prefix, &snap.key_last4),
+        "group_name": snap.group.name,
+        "unit": "USD",
+        "effective_rate_multiplier": eff_mult,
+        "user_quota": {
+            "limit_5h": u_row.get::<Option<Decimal>, _>("quota_limit_5h"),
+            "limit_1d": u_row.get::<Option<Decimal>, _>("quota_limit_1d"),
+            "limit_7d": u_row.get::<Option<Decimal>, _>("quota_limit_7d"),
+            "limit_total": u_row.get::<Option<Decimal>, _>("quota_limit_total"),
+            "usage_5h": u_row.get::<Decimal, _>("usage_5h"),
+            "usage_1d": u_row.get::<Decimal, _>("usage_1d"),
+            "usage_7d": u_row.get::<Decimal, _>("usage_7d"),
+            "usage_total": u_row.get::<Decimal, _>("usage_total"),
+            "window_5h_start": u_row.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+            "window_1d_start": u_row.get::<Option<DateTime<Utc>>, _>("window_1d_start"),
+            "window_7d_start": u_row.get::<Option<DateTime<Utc>>, _>("window_7d_start"),
+        },
+        "key_quota": {
+            "quota_limit": k_row.get::<Option<Decimal>, _>("quota_limit"),
+            "quota_used": k_row.get::<Decimal, _>("quota_used"),
+            "limit_5h": k_row.get::<Option<Decimal>, _>("rate_limit_5h"),
+            "limit_1d": k_row.get::<Option<Decimal>, _>("rate_limit_1d"),
+            "limit_7d": k_row.get::<Option<Decimal>, _>("rate_limit_7d"),
+            "usage_5h": k_row.get::<Decimal, _>("usage_5h"),
+            "usage_1d": k_row.get::<Decimal, _>("usage_1d"),
+            "usage_7d": k_row.get::<Decimal, _>("usage_7d"),
+            "window_5h_start": k_row.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+            "window_1d_start": k_row.get::<Option<DateTime<Utc>>, _>("window_1d_start"),
+            "window_7d_start": k_row.get::<Option<DateTime<Utc>>, _>("window_7d_start"),
+        },
+        "usage": {
+            "today": {
+                "requests": today_row.get::<i64, _>("requests"),
+                "input_tokens": today_row.get::<i64, _>("input_tokens"),
+                "output_tokens": today_row.get::<i64, _>("output_tokens"),
+                "cache_read_tokens": today_row.get::<i64, _>("cache_read_tokens"),
+                "total_tokens": today_row.get::<i64, _>("total_tokens"),
+                "cost": today_row.get::<Decimal, _>("cost"),
+                "actual_cost": today_row.get::<Decimal, _>("actual_cost"),
+            },
+            "total": {
+                "requests": total_row.get::<i64, _>("requests"),
+                "input_tokens": total_row.get::<i64, _>("input_tokens"),
+                "output_tokens": total_row.get::<i64, _>("output_tokens"),
+                "cache_read_tokens": total_row.get::<i64, _>("cache_read_tokens"),
+                "total_tokens": total_row.get::<i64, _>("total_tokens"),
+                "cost": total_row.get::<Decimal, _>("cost"),
+                "actual_cost": total_row.get::<Decimal, _>("actual_cost"),
+            },
+            "average_duration_ms": today_row.get::<f64, _>("avg_duration_ms"),
+        },
+        "daily_usage": daily,
+        "model_stats": models,
+        "recent_errors": errors,
+    }))
+}

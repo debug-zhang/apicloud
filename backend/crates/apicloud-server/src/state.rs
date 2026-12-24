@@ -1,0 +1,153 @@
+use apicloud_core::budget::BodyMemoryBudget;
+use apicloud_core::config::{BootstrapConfig, RuntimeSettings};
+use apicloud_core::pricing::PricingCatalog;
+use apicloud_db::batcher::SettlementBatcher;
+use apicloud_db::repos::{
+    load_api_key_quota_state, load_model_pricing_overrides, load_runtime_settings,
+    load_scheduler_pool_data, load_user_quota_state,
+};
+use apicloud_openai::pool::UpstreamClientPool;
+use apicloud_openai::ws::UpstreamWsPool;
+use apicloud_redis::cache::{GatewayCaches, QuotaEntityKey};
+use apicloud_redis::client::RedisPool;
+use apicloud_redis::lua::{
+    QuotaHydration, api_key_quota_key, hydrate_quota_cache, user_quota_key,
+};
+use apicloud_scheduler::ewma::EwmaTracker;
+use apicloud_scheduler::scheduler::AccountScheduler;
+use apicloud_scheduler::snapshot::{SchedulerPoolSnapshot, SnapshotStore};
+use arc_swap::ArcSwap;
+use dashmap::DashMap;
+use moka::sync::Cache;
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+
+pub type LogReloadFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<BootstrapConfig>,
+    pub db: PgPool,
+    pub redis: Arc<RedisPool>,
+    pub caches: Arc<GatewayCaches>,
+    pub batcher: SettlementBatcher,
+    pub pricing: Arc<PricingCatalog>,
+    pub snapshots: Arc<SnapshotStore>,
+    pub ewma: Arc<EwmaTracker>,
+    pub scheduler: Arc<AccountScheduler>,
+    pub http_pool: Arc<UpstreamClientPool>,
+    pub ws_pool: Arc<UpstreamWsPool>,
+    pub body_budget: BodyMemoryBudget,
+    pub settings: Arc<ArcSwap<RuntimeSettings>>,
+    pub aes_key: [u8; 32],
+    pub jwt_secret: String,
+    pub log_reloader: LogReloadFn,
+    /// L1 Codex models manifest cache: cache_key -> (etag, body_json_string)
+    pub models_l1: Cache<String, (String, String)>,
+    /// Singleflight locks for upstream Codex manifest fetches
+    pub models_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    /// OAuth PKCE transient state map: state -> (code_verifier, redirect_uri, expires_at)
+    pub oauth_states: Cache<String, (String, String)>,
+}
+
+impl AppState {
+    pub async fn reload_scheduler_snapshot(&self) {
+        match load_scheduler_pool_data(&self.db, &self.aes_key).await {
+            Ok((accounts, proxies)) => {
+                let count = accounts.len();
+                self.snapshots
+                    .swap(SchedulerPoolSnapshot::build(accounts, proxies));
+                info!(accounts = count, "Scheduler snapshot reloaded");
+            }
+            Err(e) => warn!("Failed to reload scheduler snapshot: {e}"),
+        }
+    }
+
+    pub async fn reload_runtime_settings(&self) {
+        match load_runtime_settings(&self.db).await {
+            Ok(s) => {
+                (self.log_reloader)(&s.log_level);
+                self.settings.store(Arc::new(s));
+                info!("Runtime settings reloaded from PostgreSQL");
+            }
+            Err(e) => warn!("Failed to reload runtime settings: {e}"),
+        }
+    }
+
+    pub async fn reload_pricing_overrides(&self) {
+        if let Ok(overrides) = load_model_pricing_overrides(&self.db).await {
+            self.pricing.apply_db_overrides(overrides);
+        }
+    }
+
+    /// Close the 200ms micro-batch lag & 1ms flush->hydrate race:
+    /// 1. Acquires per-entity async WRITE lock (normal settles hold READ lock!)
+    /// 2. Calls `batcher.flush_now().await` so PG reflects 100% of completed requests
+    /// 3. Reads authoritative PG usage + windows
+    /// 4. Atomically hydrates Redis via HSETNX (`hydrate_quota_cache.lua`)
+    pub async fn hydrate_missing_quota(
+        &self,
+        which: &str,
+        user_id: i64,
+        api_key_id: i64,
+    ) -> apicloud_core::error::AppResult<()> {
+        if which == "user" || which == "both" {
+            let lock = self.caches.quota_lock(QuotaEntityKey::User(user_id));
+            let _write_guard = lock.write().await;
+            self.batcher.flush_now().await;
+            let st = load_user_quota_state(&self.db, user_id).await?;
+            let h = QuotaHydration {
+                limit_5h: st.limit_5h,
+                limit_1d: st.limit_1d,
+                limit_7d: st.limit_7d,
+                limit_total: st.limit_total,
+                usage_5h: st.usage_5h,
+                usage_1d: st.usage_1d,
+                usage_7d: st.usage_7d,
+                usage_total: st.usage_total,
+                win_5h: st.win_5h,
+                win_1d: st.win_1d,
+                win_7d: st.win_7d,
+            };
+            hydrate_quota_cache(&self.redis, &user_quota_key(user_id), &h, 604_800).await?;
+        }
+        if which == "key" || which == "both" {
+            let lock = self.caches.quota_lock(QuotaEntityKey::ApiKey(api_key_id));
+            let _write_guard = lock.write().await;
+            self.batcher.flush_now().await;
+            let st = load_api_key_quota_state(&self.db, api_key_id).await?;
+            let h = QuotaHydration {
+                limit_5h: st.limit_5h,
+                limit_1d: st.limit_1d,
+                limit_7d: st.limit_7d,
+                limit_total: st.limit_total,
+                usage_5h: st.usage_5h,
+                usage_1d: st.usage_1d,
+                usage_7d: st.usage_7d,
+                usage_total: st.usage_total,
+                win_5h: st.win_5h,
+                win_1d: st.win_1d,
+                win_7d: st.win_7d,
+            };
+            hydrate_quota_cache(&self.redis, &api_key_quota_key(api_key_id), &h, 604_800).await?;
+        }
+        Ok(())
+    }
+
+    pub fn build_models_l1() -> Cache<String, (String, String)> {
+        Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(3600))
+            .build()
+    }
+
+    pub fn build_oauth_states() -> Cache<String, (String, String)> {
+        Cache::builder()
+            .max_capacity(1024)
+            .time_to_live(Duration::from_secs(600))
+            .build()
+    }
+}

@@ -1,0 +1,227 @@
+use chrono::{DateTime, NaiveTime, TimeZone, Utc};
+use chrono_tz::Tz;
+use regex::Regex;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use std::sync::LazyLock;
+
+use crate::error::{AppError, AppResult};
+
+/// Maximum allowed single quota limit in USD (10,000,000 USD = 10^15 micro-units < 2^53 - 1).
+/// Strictly protects Redis Lua 5.1 IEEE-754 double comparisons from precision loss or 1e+14 formatting.
+pub const MAX_QUOTA_LIMIT_USD: i64 = 10_000_000;
+pub const MICRO_SCALE: i64 = 100_000_000; // 10^8 micro-units = 1.00000000 USD
+
+static STRICT_ASCII_EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+    )
+    .expect("valid strict ASCII email regex")
+});
+
+static STRICT_DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+        .expect("valid domain regex")
+});
+
+/// Normalize and validate an email against the strict ASCII whitelist.
+/// Rejects uppercase variants (after lowercasing), `+` subaddressing aliases, `..`,
+/// Unicode zero-width characters, control characters, and malformed domains.
+pub fn normalize_and_validate_email(raw: &str) -> AppResult<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 254 {
+        return Err(AppError::bad_request(
+            "INVALID_EMAIL",
+            "Email address is empty or too long",
+        ));
+    }
+    // Reject any non-ASCII bytes immediately (blocks zero-width spaces, homoglyphs, etc.)
+    if !normalized.is_ascii() {
+        return Err(AppError::bad_request(
+            "INVALID_EMAIL",
+            "Email address must contain only ASCII characters",
+        ));
+    }
+    if normalized.contains("..") || normalized.contains('+') {
+        return Err(AppError::bad_request(
+            "INVALID_EMAIL",
+            "Email address format is not permitted",
+        ));
+    }
+    if !STRICT_ASCII_EMAIL_RE.is_match(&normalized) {
+        return Err(AppError::bad_request(
+            "INVALID_EMAIL",
+            "Invalid email address format",
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Normalize and validate a domain entry configured by Admin in DB settings.
+pub fn normalize_and_validate_domain(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || !trimmed.is_ascii()
+        || !STRICT_DOMAIN_RE.is_match(&trimmed)
+    {
+        return Err(AppError::bad_request(
+            "INVALID_DOMAIN",
+            format!("Invalid email domain: {raw}"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validate registration email against the ALWAYS-ENFORCED DB domain allowlist.
+/// Empty allowlist fails closed (denies all registrations until Admin configures domains in DB).
+/// Matches exact domain only — subdomains are strictly rejected.
+pub fn validate_registration_email(raw_email: &str, allowed_domains: &[String]) -> AppResult<String> {
+    if allowed_domains.is_empty() {
+        return Err(AppError::forbidden(
+            "REGISTRATION_DOMAIN_NOT_CONFIGURED",
+            "Registration is currently closed: no allowed email domains have been configured by the administrator",
+        ));
+    }
+    let email = normalize_and_validate_email(raw_email)?;
+    let (_, domain) = email
+        .split_once('@')
+        .ok_or_else(|| AppError::bad_request("INVALID_EMAIL", "Invalid email address"))?;
+
+    let matched = allowed_domains
+        .iter()
+        .any(|d| d.trim().trim_start_matches('@').eq_ignore_ascii_case(domain));
+    if !matched {
+        return Err(AppError::forbidden(
+            "EMAIL_DOMAIN_NOT_ALLOWED",
+            "This email domain is not allowed for registration",
+        ));
+    }
+    Ok(email)
+}
+
+/// Validate a quota limit field (`None` = unlimited, `Some(0)` = blocked, `Some(v)` <= 10,000,000 USD).
+pub fn validate_quota_limit(limit: Option<Decimal>) -> AppResult<Option<Decimal>> {
+    match limit {
+        None => Ok(None),
+        Some(v) => {
+            if v.is_sign_negative() {
+                return Err(AppError::bad_request(
+                    "INVALID_QUOTA_LIMIT",
+                    "Quota limit cannot be negative",
+                ));
+            }
+            let max = Decimal::from(MAX_QUOTA_LIMIT_USD);
+            if v > max {
+                return Err(AppError::bad_request(
+                    "QUOTA_LIMIT_TOO_LARGE",
+                    format!("Quota limit cannot exceed {MAX_QUOTA_LIMIT_USD} USD"),
+                ));
+            }
+            Ok(Some(v.round_dp(8)))
+        }
+    }
+}
+
+/// Convert a USD Decimal (quantized to 8 decimal places) into exact 10^-8 integer micro-units (`i64`).
+pub fn decimal_usd_to_micros(amount: Decimal) -> AppResult<i64> {
+    let scaled = (amount.round_dp(8) * Decimal::from(MICRO_SCALE)).trunc();
+    scaled.to_i64().ok_or_else(|| {
+        AppError::bad_request("AMOUNT_OVERFLOW", "Quota amount exceeds 64-bit micro-unit range")
+    })
+}
+
+/// Convert exact 10^-8 integer micro-units (`i64`) back into USD `Decimal`.
+pub fn micros_to_decimal_usd(micros: i64) -> Decimal {
+    Decimal::new(micros, 8)
+}
+
+/// Encode optional quota limit for Redis Lua: `None` (unlimited) -> `-1`, `Some(v)` -> `>= 0` micro-units.
+pub fn optional_limit_to_redis_micros(limit: Option<Decimal>) -> AppResult<i64> {
+    match limit {
+        None => Ok(-1),
+        Some(v) => decimal_usd_to_micros(v),
+    }
+}
+
+/// Compute business-timezone midnight (00:00:00) Unix timestamp for the day containing `now`.
+/// Used identically for both `1d` (+1 day) and `7d` (+7 days from activation day midnight) rolling windows.
+pub fn business_day_midnight_epoch(now: DateTime<Utc>, tz: Tz) -> i64 {
+    let local = now.with_timezone(&tz);
+    let naive_midnight = local
+        .date_naive()
+        .and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("00:00:00"));
+    tz.from_local_datetime(&naive_midnight)
+        .earliest()
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| now.timestamp() - (now.timestamp().rem_euclid(86_400)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn test_strict_email_validation() {
+        assert_eq!(
+            normalize_and_validate_email("  Alice.Zhang_01@Example.COM ").unwrap(),
+            "alice.zhang_01@example.com"
+        );
+        // Reject + alias
+        assert!(normalize_and_validate_email("alice+1@example.com").is_err());
+        // Reject consecutive dots
+        assert!(normalize_and_validate_email("alice..z@example.com").is_err());
+        // Reject zero-width space
+        assert!(normalize_and_validate_email("alice\u{200b}@example.com").is_err());
+        // Reject special chars
+        assert!(normalize_and_validate_email("alice<x>@example.com").is_err());
+    }
+
+    #[test]
+    fn test_registration_domain_allowlist_always_enforced() {
+        // Empty allowlist -> fail closed
+        assert!(validate_registration_email("alice@example.com", &[]).is_err());
+
+        let allowed = vec!["example.com".to_string()];
+        assert_eq!(
+            validate_registration_email("Alice@EXAMPLE.com", &allowed).unwrap(),
+            "alice@example.com"
+        );
+        // Reject subdomain bypass
+        assert!(validate_registration_email("alice@sub.example.com", &allowed).is_err());
+        // Reject other domain
+        assert!(validate_registration_email("alice@other.com", &allowed).is_err());
+    }
+
+    #[test]
+    fn test_quota_micros_and_ceiling() {
+        assert!(validate_quota_limit(None).unwrap().is_none());
+        assert_eq!(
+            validate_quota_limit(Some(Decimal::ZERO)).unwrap(),
+            Some(Decimal::ZERO)
+        );
+        assert!(validate_quota_limit(Some(Decimal::from(-1))).is_err());
+        assert!(validate_quota_limit(Some(Decimal::from(MAX_QUOTA_LIMIT_USD + 1))).is_err());
+
+        let d = Decimal::from_str("1234567.89012345").unwrap();
+        let micros = decimal_usd_to_micros(d).unwrap();
+        assert_eq!(micros, 123_456_789_012_345);
+        assert_eq!(micros_to_decimal_usd(micros), d);
+        assert_eq!(optional_limit_to_redis_micros(None).unwrap(), -1);
+    }
+
+    #[test]
+    fn test_business_day_midnight_shanghai() {
+        let tz: Tz = "Asia/Shanghai".parse().unwrap();
+        // 2026-12-24 14:30:00 UTC = 2026-12-24 22:30:00 CST -> midnight CST = 2026-12-23 16:00:00 UTC
+        let now = DateTime::parse_from_rfc3339("2026-12-24T14:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let midnight = business_day_midnight_epoch(now, tz);
+        let expected = DateTime::parse_from_rfc3339("2026-12-23T16:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(midnight, expected);
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "apicloud-db"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+apicloud-core.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

@@ -1,0 +1,393 @@
+use apicloud_core::crypto::mask_api_key;
+use apicloud_core::error::AppError;
+use apicloud_redis::state::get_account_concurrency_batch;
+use apicloud_scheduler::quota_pause::evaluate_account_runtime;
+use axum::extract::{Path, Query, State};
+use axum::Json;
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde_json::json;
+use sqlx::Row;
+
+use crate::auth::{AuthUser, require_team_lead_or_admin};
+use crate::http_error::ApiResult;
+use crate::routes::member_routes::PageQuery;
+use crate::state::AppState;
+
+// STRICTLY READ-ONLY Team Lead endpoints (`GET` only!).
+// Every endpoint enforces `require_team_lead_or_admin(team_id)`:
+// - Zero write endpoints for Team Lead
+// - Other members' API keys are strictly masked (`sk-xxxx…yyyy`)
+// - Pool health strictly anonymized (zero OAuth emails, zero proxy IPs/credentials, zero other teams' traffic)
+
+pub async fn team_overview(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(team_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_team_lead_or_admin(&state, &user, team_id).await?;
+
+    let team = sqlx::query("SELECT id, name, slug, description, join_policy FROM teams WHERE id = $1 AND deleted_at IS NULL")
+        .bind(team_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::not_found("TEAM_NOT_FOUND", "Team not found"))?;
+
+    let (member_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM team_members WHERE team_id = $1 AND join_status = 'active'",
+    )
+    .bind(team_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let stats_24h = sqlx::query(
+        r#"
+        SELECT COUNT(*) AS requests,
+               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+               COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost
+        FROM usage_logs
+        WHERE team_id = $1 AND created_at >= now() - interval '24 hours'
+        "#,
+    )
+    .bind(team_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let (errors_24h,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM ops_error_logs WHERE team_id = $1 AND created_at >= now() - interval '24 hours'",
+    )
+    .bind(team_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(Json(json!({
+        "team": {
+            "id": team.get::<i64, _>("id"),
+            "name": team.get::<String, _>("name"),
+            "slug": team.get::<String, _>("slug"),
+            "description": team.get::<String, _>("description"),
+            "join_policy": team.get::<String, _>("join_policy"),
+        },
+        "readonly": true,
+        "member_count": member_count,
+        "last_24h": {
+            "requests": stats_24h.get::<i64, _>("requests"),
+            "errors": errors_24h,
+            "total_tokens": stats_24h.get::<i64, _>("total_tokens"),
+            "real_tokens": stats_24h.get::<i64, _>("real_tokens"),
+            "actual_cost": stats_24h.get::<Decimal, _>("actual_cost"),
+        }
+    })))
+}
+
+pub async fn team_members(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(team_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_team_lead_or_admin(&state, &user, team_id).await?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT u.id, u.email, u.username, u.status, u.concurrency_limit, u.rpm_limit,
+               u.quota_limit_5h, u.quota_limit_1d, u.quota_limit_7d, u.quota_limit_total,
+               u.usage_5h, u.usage_1d, u.usage_7d, u.usage_total,
+               u.window_5h_start, u.window_1d_start, u.window_7d_start,
+               u.last_active_at, tm.team_role, tm.join_status, tm.joined_at,
+               (SELECT COUNT(*) FROM api_keys k WHERE k.user_id = u.id AND k.deleted_at IS NULL) AS key_count
+        FROM team_members tm
+        JOIN users u ON u.id = tm.user_id AND u.deleted_at IS NULL
+        WHERE tm.team_id = $1
+        ORDER BY tm.team_role DESC, u.usage_7d DESC, u.email ASC
+        "#,
+    )
+    .bind(team_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "user_id": r.get::<i64, _>("id"),
+                "email": r.get::<String, _>("email"),
+                "username": r.get::<String, _>("username"),
+                "status": r.get::<String, _>("status"),
+                "team_role": r.get::<String, _>("team_role"),
+                "join_status": r.get::<String, _>("join_status"),
+                "concurrency_limit": r.get::<i32, _>("concurrency_limit"),
+                "rpm_limit": r.get::<Option<i32>, _>("rpm_limit"),
+                "quota_limit_5h": r.get::<Option<Decimal>, _>("quota_limit_5h"),
+                "quota_limit_1d": r.get::<Option<Decimal>, _>("quota_limit_1d"),
+                "quota_limit_7d": r.get::<Option<Decimal>, _>("quota_limit_7d"),
+                "quota_limit_total": r.get::<Option<Decimal>, _>("quota_limit_total"),
+                "usage_5h": r.get::<Decimal, _>("usage_5h"),
+                "usage_1d": r.get::<Decimal, _>("usage_1d"),
+                "usage_7d": r.get::<Decimal, _>("usage_7d"),
+                "usage_total": r.get::<Decimal, _>("usage_total"),
+                "window_5h_start": r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+                "window_1d_start": r.get::<Option<DateTime<Utc>>, _>("window_1d_start"),
+                "window_7d_start": r.get::<Option<DateTime<Utc>>, _>("window_7d_start"),
+                "key_count": r.get::<i64, _>("key_count"),
+                "last_active_at": r.get::<Option<DateTime<Utc>>, _>("last_active_at"),
+                "joined_at": r.get::<DateTime<Utc>, _>("joined_at"),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "readonly": true, "members": items })))
+}
+
+/// All team members' API keys (strictly masked!) — replaces standalone `panel` AK table for Team TLs.
+pub async fn team_keys(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(team_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_team_lead_or_admin(&state, &user, team_id).await?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT k.id, k.name, k.key_prefix, k.key_last4, k.status,
+               u.id AS user_id, u.email AS user_email, u.username,
+               g.id AS group_id, g.name AS group_name,
+               k.quota_limit, k.quota_used,
+               k.rate_limit_5h, k.rate_limit_1d, k.rate_limit_7d,
+               k.usage_5h, k.usage_1d, k.usage_7d,
+               k.window_5h_start, k.window_1d_start, k.window_7d_start,
+               k.last_used_at, k.created_at
+        FROM api_keys k
+        JOIN team_members tm ON tm.user_id = k.user_id AND tm.team_id = $1
+        JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
+        JOIN groups g ON g.id = k.group_id
+        WHERE k.deleted_at IS NULL
+        ORDER BY k.usage_7d DESC, k.name ASC
+        "#,
+    )
+    .bind(team_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            let prefix: String = r.get("key_prefix");
+            let last4: String = r.get("key_last4");
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "masked_key": mask_api_key(&prefix, &last4),
+                "status": r.get::<String, _>("status"),
+                "user_id": r.get::<i64, _>("user_id"),
+                "user_email": r.get::<String, _>("user_email"),
+                "username": r.get::<String, _>("username"),
+                "group_id": r.get::<i64, _>("group_id"),
+                "group_name": r.get::<String, _>("group_name"),
+                "quota_limit": r.get::<Option<Decimal>, _>("quota_limit"),
+                "quota_used": r.get::<Decimal, _>("quota_used"),
+                "rate_limit_5h": r.get::<Option<Decimal>, _>("rate_limit_5h"),
+                "rate_limit_1d": r.get::<Option<Decimal>, _>("rate_limit_1d"),
+                "rate_limit_7d": r.get::<Option<Decimal>, _>("rate_limit_7d"),
+                "usage_5h": r.get::<Decimal, _>("usage_5h"),
+                "usage_1d": r.get::<Decimal, _>("usage_1d"),
+                "usage_7d": r.get::<Decimal, _>("usage_7d"),
+                "window_5h_start": r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+                "window_1d_start": r.get::<Option<DateTime<Utc>>, _>("window_1d_start"),
+                "window_7d_start": r.get::<Option<DateTime<Utc>>, _>("window_7d_start"),
+                "last_used_at": r.get::<Option<DateTime<Utc>>, _>("last_used_at"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "readonly": true, "keys": items })))
+}
+
+pub async fn team_usage_logs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(team_id): Path<i64>,
+    Query(q): Query<PageQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_team_lead_or_admin(&state, &user, team_id).await?;
+    let page = q.page.max(1);
+    let limit = q.page_size.clamp(1, 100);
+    let offset = (page - 1) * limit;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT l.id, l.request_id, l.user_id, u.email AS user_email, l.api_key_id,
+               l.model, l.inbound_endpoint, l.stream,
+               l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
+               l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
+        FROM usage_logs l
+        LEFT JOIN users u ON u.id = l.user_id
+        WHERE l.team_id = $1
+        ORDER BY l.created_at DESC
+        LIMIT $2 OFFSET $3
+        "#,
+    )
+    .bind(team_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<uuid::Uuid, _>("id"),
+                "request_id": r.get::<String, _>("request_id"),
+                "user_id": r.get::<i64, _>("user_id"),
+                "user_email": r.get::<Option<String>, _>("user_email"),
+                "api_key_id": r.get::<i64, _>("api_key_id"),
+                "model": r.get::<String, _>("model"),
+                "endpoint": r.get::<String, _>("inbound_endpoint"),
+                "stream": r.get::<bool, _>("stream"),
+                "input_tokens": r.get::<i64, _>("input_tokens"),
+                "output_tokens": r.get::<i64, _>("output_tokens"),
+                "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
+                "total_tokens": r.get::<i64, _>("total_tokens"),
+                "actual_cost": r.get::<Decimal, _>("actual_cost"),
+                "duration_ms": r.get::<i32, _>("duration_ms"),
+                "first_token_ms": r.get::<Option<i32>, _>("first_token_ms"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "readonly": true, "items": items, "page": page, "page_size": limit })))
+}
+
+pub async fn team_error_logs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(team_id): Path<i64>,
+    Query(q): Query<PageQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_team_lead_or_admin(&state, &user, team_id).await?;
+    let page = q.page.max(1);
+    let limit = q.page_size.clamp(1, 100);
+    let offset = (page - 1) * limit;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT e.id, e.request_id, e.user_id, u.email AS user_email, e.api_key_id,
+               e.model, e.endpoint, e.status_code, e.user_safe_category, e.user_safe_message,
+               e.duration_ms, e.created_at
+        FROM ops_error_logs e
+        LEFT JOIN users u ON u.id = e.user_id
+        WHERE e.team_id = $1
+        ORDER BY e.created_at DESC
+        LIMIT $2 OFFSET $3
+        "#,
+    )
+    .bind(team_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<uuid::Uuid, _>("id"),
+                "request_id": r.get::<String, _>("request_id"),
+                "user_id": r.get::<Option<i64>, _>("user_id"),
+                "user_email": r.get::<Option<String>, _>("user_email"),
+                "api_key_id": r.get::<Option<i64>, _>("api_key_id"),
+                "model": r.get::<Option<String>, _>("model"),
+                "endpoint": r.get::<String, _>("endpoint"),
+                "status_code": r.get::<i32, _>("status_code"),
+                "category": r.get::<String, _>("user_safe_category"),
+                "message": r.get::<String, _>("user_safe_message"),
+                "duration_ms": r.get::<i32, _>("duration_ms"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "readonly": true, "items": items, "page": page, "page_size": limit })))
+}
+
+/// Strictly anonymized pool health for Team TL:
+/// ZERO upstream OAuth emails, ZERO proxy IPs/credentials, ZERO other teams' usage!
+pub async fn team_pools_health(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(team_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_team_lead_or_admin(&state, &user, team_id).await?;
+
+    let group_rows = sqlx::query(
+        r#"
+        SELECT DISTINCT g.id, g.name, g.rate_multiplier
+        FROM teams t
+        LEFT JOIN team_groups tg ON tg.team_id = t.id
+        JOIN groups g ON (g.id = tg.group_id OR g.id = t.default_group_id) AND g.deleted_at IS NULL
+        WHERE t.id = $1
+        ORDER BY g.id ASC
+        "#,
+    )
+    .bind(team_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let snap = state.snapshots.load();
+    let settings = state.settings.load();
+    let now = Utc::now();
+
+    let mut all_ids = Vec::new();
+    for g in &group_rows {
+        let gid: i64 = g.get("id");
+        if let Some(accs) = snap.by_group.get(&gid) {
+            for a in accs {
+                all_ids.push(a.id);
+            }
+        }
+    }
+    let conc_map = get_account_concurrency_batch(&state.redis, &all_ids, now.timestamp())
+        .await
+        .unwrap_or_default();
+
+    let mut pools = Vec::new();
+    for g in group_rows {
+        let gid: i64 = g.get("id");
+        let mut nodes = Vec::new();
+        if let Some(accs) = snap.by_group.get(&gid) {
+            for (idx, a) in accs.iter().enumerate() {
+                let eval = evaluate_account_runtime(a, &settings.quota_auto_pause, now);
+                nodes.push(json!({
+                    "alias": format!("Node-{}", idx + 1),
+                    "runtime_status": eval.status,
+                    "sort_tier": eval.status.sort_tier(),
+                    "reason": eval.reason,
+                    "usage_5h_percent": eval.effective_5h_percent,
+                    "usage_7d_percent": eval.effective_7d_percent,
+                    "concurrency_active": conc_map.get(&a.id).copied().unwrap_or(0),
+                    "concurrency_limit": a.concurrency,
+                }));
+            }
+        }
+        pools.push(json!({
+            "group_id": gid,
+            "group_name": g.get::<String, _>("name"),
+            "rate_multiplier": g.get::<Decimal, _>("rate_multiplier"),
+            "nodes": nodes,
+        }));
+    }
+
+    Ok(Json(json!({ "readonly": true, "pools": pools })))
+}

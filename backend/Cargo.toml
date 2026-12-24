@@ -1,0 +1,85 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/apicloud-core",
+    "crates/apicloud-db",
+    "crates/apicloud-redis",
+    "crates/apicloud-openai",
+    "crates/apicloud-scheduler",
+    "crates/apicloud-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "../LICENSE"
+
+[workspace.dependencies]
+# Async runtime & web
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
+tower = { version = "0.5", features = ["util", "timeout"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "compression-br", "fs", "limit", "request-id", "set-header"] }
+futures-util = "0.3"
+tokio-stream = { version = "0.1", features = ["sync"] }
+bytes = "1"
+http = "1"
+memchr = "2"
+
+# Database & Redis (pure rustls/ring — zero openssl-sys / aws-lc-sys)
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "json", "rust_decimal", "macros", "migrate", "ipnetwork"] }
+redis = { version = "0.28", default-features = false, features = ["tokio-comp", "connection-manager", "script", "aio"] }
+
+# Unified BoringSSL Firefox fingerprint + standard HTTP/2 + WebSocket client
+wreq = { version = "0.16", default-features = false, features = ["tokio-rt", "gzip", "brotli", "deflate", "zstd", "json", "form", "multipart", "socks", "stream", "ws", "hickory-dns", "webpki-roots"] }
+wreq-util = { version = "0.2", default-features = false, features = ["tokio-rt", "emulation", "emulation-compression"] }
+
+# Concurrency & Caching
+moka = { version = "0.12", features = ["future", "sync"] }
+arc-swap = "1"
+dashmap = "6"
+
+# Serialization, Decimal, Time, Compression
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rust_decimal = { version = "1", features = ["serde-with-str", "maths"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+zstd = "0.13"
+
+# Security & Crypto
+argon2 = "0.5"
+jsonwebtoken = "9"
+aes-gcm = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.9"
+regex = "1"
+url = "2"
+
+# Email & Observability
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+
+# Allocator
+tikv-jemallocator = "0.6"
+
+# Internal crates
+apicloud-core = { path = "crates/apicloud-core" }
+apicloud-db = { path = "crates/apicloud-db" }
+apicloud-redis = { path = "crates/apicloud-redis" }
+apicloud-openai = { path = "crates/apicloud-openai" }
+apicloud-scheduler = { path = "crates/apicloud-scheduler" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
+panic = "abort"

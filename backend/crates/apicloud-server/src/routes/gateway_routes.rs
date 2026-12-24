@@ -1,0 +1,1939 @@
+use apicloud_core::billing::{TokenUsage, calculate_token_cost, evaluate_peak_multiplier};
+use apicloud_core::domain::{
+    AccountSnapshot, ApiKeyAuthSnapshot, OpsErrorLogEvent, ProxySnapshot, UsageSettlementEvent,
+};
+use apicloud_core::error::{AppError, ErrorCategory, ErrorPhase};
+use apicloud_core::validation::{business_day_midnight_epoch, decimal_usd_to_micros};
+use apicloud_db::repos::{
+    set_account_error, set_account_overload, set_account_rate_limited,
+    set_account_temp_unschedulable, update_account_codex_extra,
+};
+use apicloud_openai::anthropic_bridge::{
+    anthropic_messages_to_openai_responses, estimate_anthropic_input_tokens,
+    openai_responses_to_anthropic_message,
+};
+use apicloud_openai::catalog::{
+    build_local_codex_fallback_manifest, build_standard_models_list, codex_manifest_cache_key,
+    compute_etag, find_standard_model, validate_codex_manifest_health,
+};
+use apicloud_openai::sse::{
+    FirstOutputStage, SseFrameInspector, extract_usage_from_value, parse_codex_ratelimit_headers,
+};
+use apicloud_openai::transform::{
+    chat_completions_to_responses, compress_zstd, derive_session_hash, parse_and_validate_ingress,
+    responses_json_to_chat_completion, strip_invalid_encrypted_content, transform_for_codex_oauth,
+};
+use apicloud_openai::ws::{WsPoolKey, compute_handshake_compat_key};
+use apicloud_redis::cache::QuotaEntityKey;
+use apicloud_redis::lua::{
+    AdmitOutcome, AdmitParams, SettleParams, admit_request, settle_request,
+};
+use apicloud_redis::state::{
+    acquire_ws_ingress_lease, check_ip_rate_limit, get_models_manifest_cache, parse_response_owner,
+    refresh_ws_ingress_lease, release_ws_ingress_lease, set_models_manifest_cache,
+    set_response_owner,
+};
+use apicloud_scheduler::scheduler::{ScheduleRequest, ScheduledAccount};
+use axum::Json;
+use axum::body::Body;
+use axum::extract::ws::{Message as AxumWsMsg, WebSocket as AxumWebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use chrono::{Duration, Utc};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::Mutex;
+use tracing::{debug, warn};
+use uuid::Uuid;
+use wreq::ws::message::Message as WreqWsMsg;
+
+use crate::auth::{authenticate_api_key, extract_api_key_from_headers, extract_real_ip};
+use crate::http_error::ApiResult;
+use crate::routes::public_routes::build_key_usage_payload;
+use crate::state::AppState;
+
+const CHATGPT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+const CHATGPT_CODEX_COMPACT_URL: &str = "https://chatgpt.com/backend-api/codex/responses/compact";
+const CHATGPT_CODEX_WS_URL: &str = "wss://chatgpt.com/backend-api/codex/responses";
+const CHATGPT_CODEX_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
+const CHATGPT_ALPHA_SEARCH_URL: &str = "https://chatgpt.com/backend-api/codex/alpha/search";
+
+/// RAII guard guaranteeing Redis concurrency slots & inflight reservations are ALWAYS settled
+/// even if the request handler errors, cancels, or the client disconnects mid-flight.
+struct AdmissionGuard {
+    state: AppState,
+    params: SettleParams,
+    settled: bool,
+}
+
+impl AdmissionGuard {
+    fn new(state: AppState, params: SettleParams) -> Self {
+        Self {
+            state,
+            params,
+            settled: false,
+        }
+    }
+
+    fn set_account(&mut self, account_id: i64) {
+        self.params.account_id = Some(account_id);
+    }
+
+    async fn settle_now(mut self, cost_micros: i64) {
+        self.settled = true;
+        self.params.actual_cost_micros = cost_micros;
+        let u_lock = self
+            .state
+            .caches
+            .quota_lock(QuotaEntityKey::User(self.params.user_id));
+        let k_lock = self
+            .state
+            .caches
+            .quota_lock(QuotaEntityKey::ApiKey(self.params.api_key_id));
+        let _u_read = u_lock.read().await;
+        let _k_read = k_lock.read().await;
+        let _ = settle_request(&self.state.redis, &self.params).await;
+    }
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            let state = self.state.clone();
+            let mut params = self.params.clone();
+            params.actual_cost_micros = 0;
+            tokio::spawn(async move {
+                let u_lock = state
+                    .caches
+                    .quota_lock(QuotaEntityKey::User(params.user_id));
+                let k_lock = state
+                    .caches
+                    .quota_lock(QuotaEntityKey::ApiKey(params.api_key_id));
+                let _u_read = u_lock.read().await;
+                let _k_read = k_lock.read().await;
+                let _ = settle_request(&state.redis, &params).await;
+            });
+        }
+    }
+}
+
+async fn authenticate_gateway_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    enforce_active: bool,
+) -> Result<(Arc<ApiKeyAuthSnapshot>, String), AppError> {
+    let client_ip = extract_real_ip(headers, state.cfg.trust_proxy_headers);
+    let raw_key = extract_api_key_from_headers(headers).ok_or_else(|| {
+        AppError::unauthorized(
+            "API_KEY_REQUIRED",
+            "API key is required in Authorization (Bearer) or x-api-key header",
+        )
+    })?;
+    let snap = authenticate_api_key(state, &raw_key, &client_ip, enforce_active).await?;
+    Ok((snap, client_ip))
+}
+
+async fn admit_with_rehydration(
+    state: &AppState,
+    snap: &ApiKeyAuthSnapshot,
+    req_id: &str,
+    est_cost_micros: i64,
+    sticky_hash: Option<String>,
+    prev_resp_id: Option<String>,
+) -> Result<(AdmissionGuard, Option<i64>, Option<i64>), AppError> {
+    let now = Utc::now();
+    let now_sec = now.timestamp();
+    let midnight = business_day_midnight_epoch(now, state.cfg.timezone);
+    let settings = state.settings.load();
+
+    let params = AdmitParams {
+        user_id: snap.user_id,
+        api_key_id: snap.api_key_id,
+        group_id: snap.group.id,
+        req_id: req_id.to_string(),
+        user_concurrency_limit: snap.user_concurrency_limit,
+        slot_ttl_sec: 900,
+        user_rpm_limit: snap.user_rpm_limit.unwrap_or(-1),
+        est_cost_micros,
+        inflight_ttl_sec: 900,
+        now_sec,
+        today_midnight_tz_sec: midnight,
+        sticky_session_hash: sticky_hash.clone(),
+        previous_response_id: prev_resp_id.clone(),
+    };
+
+    for attempt in 0..2 {
+        match admit_request(&state.redis, &params).await? {
+            AdmitOutcome::Allowed {
+                sticky_account_id,
+                response_owner_raw,
+            } => {
+                // Verify ownership on previous_response_id
+                let resp_acc_id = response_owner_raw
+                    .as_deref()
+                    .and_then(parse_response_owner)
+                    .and_then(|(aid, uid, kid)| {
+                        if uid == snap.user_id && kid == snap.api_key_id {
+                            Some(aid)
+                        } else {
+                            None
+                        }
+                    });
+                let guard = AdmissionGuard::new(
+                    state.clone(),
+                    SettleParams {
+                        user_id: snap.user_id,
+                        api_key_id: snap.api_key_id,
+                        group_id: snap.group.id,
+                        req_id: req_id.to_string(),
+                        actual_cost_micros: 0,
+                        now_sec,
+                        today_midnight_tz_sec: midnight,
+                        account_id: None,
+                        sticky_session_hash: sticky_hash,
+                        sticky_ttl_sec: settings.scheduler.sticky_session_ttl_seconds,
+                        expected_prev_sticky_account: sticky_account_id,
+                    },
+                );
+                return Ok((guard, sticky_account_id, resp_acc_id));
+            }
+            AdmitOutcome::CacheMiss { which } if attempt == 0 => {
+                // Flush micro-batch + write-locked atomic PG -> Redis hydration!
+                state
+                    .hydrate_missing_quota(&which, snap.user_id, snap.api_key_id)
+                    .await?;
+            }
+            AdmitOutcome::CacheMiss { .. } => {
+                return Err(AppError::Redis(
+                    "Quota cache hydration failed after retry".into(),
+                ));
+            }
+            AdmitOutcome::Rejected { code, .. } => {
+                if code.contains("CONCURRENCY") || code.contains("RPM") {
+                    return Err(AppError::rate_limited(
+                        code,
+                        "Concurrency or RPM limit exceeded",
+                        Some(2),
+                    ));
+                }
+                return Err(AppError::quota_exceeded(
+                    code,
+                    "Quota limit exceeded or not allocated (0 USD); contact your administrator",
+                ));
+            }
+        }
+    }
+    Err(AppError::Internal(anyhow::anyhow!(
+        "Unreachable admission loop end"
+    )))
+}
+
+fn check_codex_client_gate(
+    headers: &HeaderMap,
+    account: &AccountSnapshot,
+    policy: &apicloud_core::config::CodexClientPolicy,
+) -> Result<(), AppError> {
+    if !policy.enforce_codex_cli_only && !account.codex_cli_only() {
+        return Ok(());
+    }
+    let has_codex_header = headers
+        .keys()
+        .any(|k| k.as_str().starts_with("x-codex-"));
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let is_official_ua = ua.starts_with("codex_cli_rs/") || ua.starts_with("codex-tui/");
+    if has_codex_header || is_official_ua {
+        return Ok(());
+    }
+    Err(AppError::forbidden(
+        "CODEX_CLI_ONLY",
+        "This account only allows official Codex CLI / Desktop clients",
+    ))
+}
+
+// =============================================================================
+// 1. POST /v1/responses, /responses, /backend-api/codex/responses, /compact, /input_tokens
+// =============================================================================
+
+pub async fn responses_http(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    handle_responses_inner(state, headers, body, "/v1/responses", false, false).await
+}
+
+pub async fn responses_compact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    handle_responses_inner(state, headers, body, "/v1/responses/compact", true, false).await
+}
+
+pub async fn responses_input_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let (_snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    let val: Value = serde_json::from_slice(&body)
+        .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
+    let approx = ((val.to_string().len() as f64) / 3.8).ceil() as i64;
+    Ok(Json(json!({
+        "object": "response.input_tokens",
+        "input_tokens": approx
+    }))
+    .into_response())
+}
+
+async fn handle_responses_inner(
+    state: AppState,
+    headers: HeaderMap,
+    raw_body: Bytes,
+    inbound_endpoint: &str,
+    is_compact: bool,
+    convert_to_chat_completion: bool,
+) -> ApiResult<Response> {
+    let started = Instant::now();
+    let req_id = format!("req_{}", Uuid::now_v7().simple());
+    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+
+    // Global large-body memory budget permit (RAII released when staging finishes)
+    let _body_permit = state.body_budget.try_acquire(raw_body.len())?;
+
+    let (parsed_val, meta) = parse_and_validate_ingress(&raw_body)?;
+    if meta.model.is_empty() {
+        return Err(AppError::bad_request("MODEL_REQUIRED", "Field 'model' is required").into());
+    }
+    if !snap.group.model_allowlist.allows(&meta.model) {
+        return Err(AppError::not_found(
+            "MODEL_NOT_ALLOWED",
+            format!("Model '{}' is not enabled in this group", meta.model),
+        )
+        .into());
+    }
+
+    let sticky_hash = derive_session_hash(&headers, meta.prompt_cache_key.as_deref());
+    let (mut guard, sticky_aid, resp_aid) = admit_with_rehydration(
+        &state,
+        &snap,
+        &req_id,
+        10_000, // 0.0001 USD conservative inflight pre-reserve
+        sticky_hash.clone(),
+        meta.previous_response_id.clone(),
+    )
+    .await?;
+
+    let settings = state.settings.load();
+    let mut excluded: HashSet<i64> = HashSet::new();
+    let mut working_val = parsed_val;
+    let mut compact_fallback_used = false;
+    let mut stripped_encrypted_once = false;
+
+    for _attempt in 0..4 {
+        let sched_req = ScheduleRequest {
+            req_id: req_id.clone(),
+            group_id: snap.group.id,
+            model: meta.model.clone(),
+            require_oauth_only: snap.group.require_oauth_only,
+            require_apikey_only: false,
+            exclude_free_plan: false,
+            sticky_account_id: sticky_aid,
+            response_account_id: resp_aid,
+            excluded_accounts: excluded.clone(),
+        };
+
+        let scheduled = match state
+            .scheduler
+            .select_and_acquire(&sched_req, &settings.scheduler, &settings.quota_auto_pause)
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                record_gateway_error(&state, &req_id, &snap, None, None, Some(&meta.model), inbound_endpoint, &err, None, started, &client_ip, &headers);
+                return Err(err.into());
+            }
+        };
+
+        let acc = &scheduled.account;
+        guard.set_account(acc.id);
+
+        if let Err(err) = check_codex_client_gate(&headers, acc, &settings.codex_client) {
+            record_gateway_error(&state, &req_id, &snap, Some(acc.id), acc.proxy_id, Some(&meta.model), inbound_endpoint, &err, None, started, &client_ip, &headers);
+            return Err(err.into());
+        }
+
+        let upstream_model = acc.map_model(&meta.model);
+        let force_tier = if snap.group.force_openai_ultrafast {
+            Some("ultrafast")
+        } else if snap.group.force_openai_fast {
+            Some("priority")
+        } else {
+            None
+        };
+
+        let (upstream_url, outbound_body, is_oauth, bearer, extra_headers) =
+            prepare_upstream_responses_request(
+                &state,
+                acc,
+                &working_val,
+                &raw_body,
+                &upstream_model,
+                is_compact,
+                force_tier,
+                &headers,
+                sticky_hash.as_deref(),
+                snap.api_key_id,
+                &settings.codex_client,
+            )?;
+
+        let client_guard = if is_oauth {
+            state
+                .http_pool
+                .acquire_oauth_client(acc.id, scheduled.proxy.as_deref())?
+        } else {
+            state
+                .http_pool
+                .acquire_apikey_client(acc.id, scheduled.proxy.as_deref())?
+        };
+
+        let mut req_builder = client_guard
+            .client()
+            .post(&upstream_url)
+            .header("Authorization", format!("Bearer {bearer}"))
+            .header("Content-Type", "application/json");
+
+        for (hk, hv) in &extra_headers {
+            req_builder = req_builder.header(hk.as_str(), hv.as_str());
+        }
+
+        // Optional zstd body compression for Codex OAuth
+        let send_bytes = if is_oauth
+            && acc
+                .extra
+                .get("codex_request_compression")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            req_builder = req_builder.header("Content-Encoding", "zstd");
+            compress_zstd(&outbound_body)?
+        } else {
+            outbound_body
+        };
+
+        let upstream_resp = match req_builder.body(send_bytes).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let err_str = e.to_string();
+                let is_proxy_auth = err_str.contains("authentication") || err_str.contains("407");
+                let cd_secs = if is_proxy_auth {
+                    settings.cooldowns.proxy_auth_cooldown_seconds
+                } else {
+                    settings.cooldowns.reachability_cooldown_seconds
+                };
+                if let Some(pid) = acc.proxy_id
+                    && (err_str.contains("h2") || err_str.contains("HTTP/2") || err_str.contains("reset")) {
+                        state.http_pool.record_proxy_h2_error(pid, &settings.cooldowns);
+                    }
+                let _ = set_account_temp_unschedulable(
+                    &state.db,
+                    acc.id,
+                    Utc::now() + Duration::seconds(cd_secs as i64),
+                    &format!("transport: {err_str}"),
+                )
+                .await;
+                state.ewma.record_error(acc.id);
+                excluded.insert(acc.id);
+                state.reload_scheduler_snapshot().await;
+                continue;
+            }
+        };
+
+        let up_status = upstream_resp.status();
+        let up_headers = upstream_resp.headers().clone();
+
+        // Persist Codex 5h/7d rate-limit headers asynchronously when present
+        if let Some(patch) = parse_codex_ratelimit_headers(&up_headers) {
+            let db = state.db.clone();
+            let aid = acc.id;
+            tokio::spawn(async move {
+                let _ = update_account_codex_extra(&db, aid, patch, None).await;
+            });
+        }
+
+        if !up_status.is_success() {
+            let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes).to_string();
+
+            // Self-heal cross-account `invalid_encrypted_content` once!
+            if up_status.as_u16() == 400
+                && err_text.contains("invalid_encrypted_content")
+                && !stripped_encrypted_once
+                && let Ok((stripped, removed)) =
+                    strip_invalid_encrypted_content(&serde_json::to_vec(&working_val).unwrap_or_default())
+                    && removed > 0
+                        && let Ok(next_v) = serde_json::from_slice(&stripped) {
+                            working_val = next_v;
+                            stripped_encrypted_once = true;
+                            continue;
+                        }
+
+            // Self-heal `/compact` fallback model once
+            if is_compact && !compact_fallback_used && up_status.as_u16() >= 400
+                && let Some(obj) = working_val.as_object_mut() {
+                    obj.insert(
+                        "model".into(),
+                        Value::String(settings.codex_client.compact_fallback_model.clone()),
+                    );
+                    compact_fallback_used = true;
+                    continue;
+                }
+
+            // Handle retryable upstream failures (429 / 500 / 502 / 503 / 529) -> cooldown + failover!
+            let code_u16 = up_status.as_u16();
+            if matches!(code_u16, 429 | 500 | 502 | 503 | 529) {
+                let ra = up_headers
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
+                    .min(settings.cooldowns.retry_after_max_seconds);
+                if code_u16 == 429 {
+                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                } else {
+                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                }
+                state.ewma.record_error(acc.id);
+                excluded.insert(acc.id);
+                state.reload_scheduler_snapshot().await;
+                continue;
+            }
+            if code_u16 == 401 {
+                let _ = set_account_error(&state.db, acc.id, &format!("Upstream 401: {}", &err_text[..err_text.len().min(200)])).await;
+                state.reload_scheduler_snapshot().await;
+                excluded.insert(acc.id);
+                continue;
+            }
+
+            let app_err = AppError::Api {
+                status: code_u16,
+                code: "UPSTREAM_ERROR".into(),
+                error_type: "upstream_error".into(),
+                message: err_text.clone(),
+                phase: ErrorPhase::Upstream,
+                category: if code_u16 == 400 {
+                    ErrorCategory::InvalidRequest
+                } else {
+                    ErrorCategory::Upstream5xx
+                },
+                retry_after: None,
+            };
+            record_gateway_error(&state, &req_id, &snap, Some(acc.id), acc.proxy_id, Some(&meta.model), inbound_endpoint, &app_err, Some(code_u16 as i32), started, &client_ip, &headers);
+            return Err(app_err.into());
+        }
+
+        // Upstream returned 2xx! Check whether upstream response is SSE stream vs JSON
+        let is_sse_upstream = up_headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.contains("text/event-stream"))
+            .unwrap_or(is_oauth && !is_compact);
+
+        if is_sse_upstream && meta.stream {
+            // Zero-copy SSE streaming with First-Output Staging & in-stream overload failover!
+            let mut stream = upstream_resp.bytes_stream();
+            let mut inspector = SseFrameInspector::new();
+            let mut stage = FirstOutputStage::default();
+            let mut first_token_ms: Option<i32> = None;
+            let mut need_failover = false;
+            let mut retry_after_hint = None;
+
+            while let Some(chunk_res) = stream.next().await {
+                match chunk_res {
+                    Ok(chunk) => {
+                        inspector.feed(&chunk);
+                        if inspector.telemetry.in_stream_overload && !inspector.saw_semantic_output {
+                            need_failover = true;
+                            retry_after_hint = inspector.telemetry.retry_after_seconds;
+                            break;
+                        }
+                        stage.push(chunk);
+                        if inspector.saw_semantic_output || inspector.telemetry.completed {
+                            first_token_ms = Some(started.elapsed().as_millis() as i32);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(account_id = acc.id, "Upstream SSE read error during staging: {e}");
+                        need_failover = true;
+                        break;
+                    }
+                }
+            }
+
+            if need_failover {
+                let cd = retry_after_hint
+                    .unwrap_or(settings.cooldowns.overload_529_default_seconds)
+                    .min(settings.cooldowns.retry_after_max_seconds);
+                let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                state.ewma.record_error(acc.id);
+                excluded.insert(acc.id);
+                state.reload_scheduler_snapshot().await;
+                continue;
+            }
+
+            // Record turn-state provenance ONLY after headers are committed (post-staging!)
+            if let Some(sid) = sticky_hash.as_deref()
+                && up_headers.contains_key("x-codex-turn-state") {
+                    state
+                        .caches
+                        .turn_state_provenance
+                        .insert((snap.api_key_id, sid.to_string()), acc.id);
+                }
+
+            // Stream staged + remaining chunks to client; keep draining upstream on client disconnect!
+            let staged_chunks = stage.take_all();
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+
+            let state_bg = state.clone();
+            let snap_bg = snap.clone();
+            let acc_bg = acc.clone();
+            let req_id_bg = req_id.clone();
+            let meta_bg = meta.clone();
+            let upstream_model_bg = upstream_model.clone();
+            let inbound_ep_bg = inbound_endpoint.to_string();
+            let up_url_bg = upstream_url.clone();
+            let client_ip_bg = client_ip.clone();
+            let ua_bg = headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let sticky_bg = sticky_hash.clone();
+
+            tokio::spawn(async move {
+                let mut client_alive = true;
+                for c in staged_chunks {
+                    if client_alive && tx.send(Ok(c)).await.is_err() {
+                        client_alive = false;
+                    }
+                }
+                while let Some(next_chunk) = stream.next().await {
+                    match next_chunk {
+                        Ok(c) => {
+                            inspector.feed(&c);
+                            if client_alive && tx.send(Ok(c)).await.is_err() {
+                                client_alive = false;
+                                debug!(req_id = %req_id_bg, "Client disconnected mid-stream; draining upstream for accurate billing");
+                            }
+                        }
+                        Err(e) => {
+                            warn!(req_id = %req_id_bg, "Upstream SSE chunk error post-commit: {e}");
+                            break;
+                        }
+                    }
+                }
+                inspector.finish();
+
+                if inspector.telemetry.in_stream_overload {
+                    // Post-commit in-stream overload -> still apply soft cooldown & EWMA error!
+                    let settings_now = state_bg.settings.load();
+                    let cd = inspector
+                        .telemetry
+                        .retry_after_seconds
+                        .unwrap_or(settings_now.cooldowns.overload_529_default_seconds)
+                        .min(settings_now.cooldowns.retry_after_max_seconds);
+                    let _ = set_account_overload(&state_bg.db, acc_bg.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                    state_bg.ewma.record_error(acc_bg.id);
+                } else {
+                    state_bg
+                        .ewma
+                        .record_success(acc_bg.id, first_token_ms.unwrap_or(100) as f64);
+                }
+
+                if let Some(rid) = &inspector.telemetry.response_id {
+                    let ttl = state_bg.settings.load().scheduler.response_id_ttl_seconds;
+                    state_bg
+                        .caches
+                        .response_owner_l1
+                        .insert((snap_bg.group.id, rid.clone()), (acc_bg.id, snap_bg.user_id, snap_bg.api_key_id));
+                    let _ = set_response_owner(&state_bg.redis, snap_bg.group.id, rid, acc_bg.id, snap_bg.user_id, snap_bg.api_key_id, ttl).await;
+                }
+
+                settle_and_record_usage(
+                    &state_bg,
+                    guard,
+                    &snap_bg,
+                    &acc_bg,
+                    &req_id_bg,
+                    sticky_bg,
+                    &meta_bg.model,
+                    &upstream_model_bg,
+                    &inbound_ep_bg,
+                    &up_url_bg,
+                    true,
+                    None,
+                    meta_bg.service_tier.as_deref(),
+                    meta_bg.reasoning_effort.as_deref(),
+                    &inspector.telemetry.usage,
+                    started.elapsed().as_millis() as i32,
+                    first_token_ms,
+                    ua_bg,
+                    Some(client_ip_bg),
+                )
+                .await;
+            });
+
+            let body_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("X-Accel-Buffering", "no");
+
+            if let Some(ts) = up_headers.get("x-codex-turn-state") {
+                resp = resp.header("x-codex-turn-state", ts);
+            }
+            return Ok(resp
+                .body(Body::from_stream(body_stream))
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
+        }
+
+        // Non-streaming response (or OAuth SSE aggregated into non-streaming JSON!)
+        let resp_bytes = upstream_resp
+            .bytes()
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("Read upstream body failed: {e}")))?;
+
+        let (final_json, usage, resp_id_opt) = if is_sse_upstream {
+            let mut insp = SseFrameInspector::new();
+            insp.feed(&resp_bytes);
+            insp.finish();
+            if insp.telemetry.in_stream_overload {
+                let cd = insp
+                    .telemetry
+                    .retry_after_seconds
+                    .unwrap_or(settings.cooldowns.overload_529_default_seconds)
+                    .min(settings.cooldowns.retry_after_max_seconds);
+                let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                state.ewma.record_error(acc.id);
+                excluded.insert(acc.id);
+                state.reload_scheduler_snapshot().await;
+                continue;
+            }
+            let payload = insp
+                .telemetry
+                .completed_payload
+                .unwrap_or_else(|| json!({ "status": "completed", "output": [] }));
+            (payload, insp.telemetry.usage, insp.telemetry.response_id)
+        } else {
+            let v: Value = serde_json::from_slice(&resp_bytes).unwrap_or_else(|_| json!({}));
+            let mut u = TokenUsage::default();
+            extract_usage_from_value(v.get("usage"), &mut u);
+            let rid = v.get("id").and_then(|x| x.as_str()).map(ToString::to_string);
+            (v, u, rid)
+        };
+
+        let dur_ms = started.elapsed().as_millis() as i32;
+        state.ewma.record_success(acc.id, dur_ms as f64);
+
+        if let Some(rid) = &resp_id_opt {
+            let ttl = settings.scheduler.response_id_ttl_seconds;
+            state
+                .caches
+                .response_owner_l1
+                .insert((snap.group.id, rid.clone()), (acc.id, snap.user_id, snap.api_key_id));
+            let _ = set_response_owner(&state.redis, snap.group.id, rid, acc.id, snap.user_id, snap.api_key_id, ttl).await;
+        }
+
+        let ua = headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+
+        settle_and_record_usage(
+            &state,
+            guard,
+            &snap,
+            acc,
+            &req_id,
+            sticky_hash,
+            &meta.model,
+            &upstream_model,
+            inbound_endpoint,
+            &upstream_url,
+            false,
+            None,
+            meta.service_tier.as_deref(),
+            meta.reasoning_effort.as_deref(),
+            &usage,
+            dur_ms,
+            Some(dur_ms),
+            ua,
+            Some(client_ip),
+        )
+        .await;
+
+        let out_val = if convert_to_chat_completion {
+            responses_json_to_chat_completion(&final_json, &meta.model)
+        } else {
+            final_json
+        };
+        return Ok(Json(out_val).into_response());
+    }
+
+    let err = AppError::service_unavailable(
+        ErrorPhase::Upstream,
+        "UPSTREAM_FAILOVER_EXHAUSTED",
+        "All candidate OpenAI accounts failed to complete the request",
+        Some(5),
+    );
+    record_gateway_error(&state, &req_id, &snap, None, None, Some(&meta.model), inbound_endpoint, &err, None, started, &client_ip, &headers);
+    Err(err.into())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn prepare_upstream_responses_request(
+    state: &AppState,
+    acc: &AccountSnapshot,
+    val: &Value,
+    raw_body: &Bytes,
+    upstream_model: &str,
+    is_compact: bool,
+    force_tier: Option<&str>,
+    inbound_headers: &HeaderMap,
+    sticky_hash: Option<&str>,
+    api_key_id: i64,
+    codex_cfg: &apicloud_core::config::CodexClientPolicy,
+) -> Result<(String, Bytes, bool, String, Vec<(String, String)>), AppError> {
+    if acc.auth_type.is_codex_oauth_like() {
+        let token = acc
+            .credentials
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::unauthorized("MISSING_OAUTH_TOKEN", "OAuth access token missing"))?
+            .to_string();
+        let url = if is_compact {
+            CHATGPT_CODEX_COMPACT_URL.to_string()
+        } else {
+            CHATGPT_CODEX_RESPONSES_URL.to_string()
+        };
+        let body = transform_for_codex_oauth(
+            val.clone(),
+            upstream_model,
+            is_compact,
+            force_tier,
+            sticky_hash,
+        )?;
+        let mut hdrs = vec![
+            ("OpenAI-Beta".into(), "responses=experimental".into()),
+            ("originator".into(), codex_cfg.canonical_originator.clone()),
+            (
+                "User-Agent".into(),
+                format!(
+                    "{}/{} (Ubuntu 22.04; x86_64) xterm-256color",
+                    codex_cfg.canonical_originator, codex_cfg.canonical_client_version
+                ),
+            ),
+        ];
+        if let Some(cid) = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str())
+            && !cid.is_empty() {
+                hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
+            }
+        // Safe allowlisted Codex headers + x-codex-turn-state provenance check (strip if switched accounts!)
+        for name in [
+            "conversation_id",
+            "session_id",
+            "session-id",
+            "x-codex-beta-features",
+            "x-codex-installation-id",
+            "x-codex-turn-metadata",
+            "x-codex-window-id",
+            "x-responses-lite",
+        ] {
+            if let Some(v) = inbound_headers.get(name).and_then(|h| h.to_str().ok()) {
+                hdrs.push((name.to_string(), v.to_string()));
+            }
+        }
+        if let Some(ts) = inbound_headers
+            .get("x-codex-turn-state")
+            .and_then(|h| h.to_str().ok())
+        {
+            let same_account = sticky_hash
+                .and_then(|sh| {
+                    state
+                        .caches
+                        .turn_state_provenance
+                        .get(&(api_key_id, sh.to_string()))
+                })
+                .map(|minted_aid| minted_aid == acc.id)
+                .unwrap_or(true);
+            if same_account {
+                hdrs.push(("x-codex-turn-state".into(), ts.to_string()));
+            }
+        }
+        Ok((url, body, true, token, hdrs))
+    } else {
+        // API Key upstream: ZERO Value re-serialization when model & tier unchanged!
+        let api_key = acc
+            .credentials
+            .get("api_key")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AppError::unauthorized("MISSING_UPSTREAM_KEY", "Upstream API key missing"))?
+            .to_string();
+        let base = acc.base_url();
+        let suffix = if is_compact {
+            "/v1/responses/compact"
+        } else {
+            "/v1/responses"
+        };
+        let url = if base.ends_with("/v1") {
+            format!("{}{}", base, suffix.trim_start_matches("/v1"))
+        } else {
+            format!("{base}{suffix}")
+        };
+        let needs_rewrite = val.get("model").and_then(|v| v.as_str()) != Some(upstream_model)
+            || force_tier.is_some();
+        let body = if !needs_rewrite {
+            raw_body.clone()
+        } else {
+            let mut next = val.clone();
+            if let Some(obj) = next.as_object_mut() {
+                obj.insert("model".into(), Value::String(upstream_model.to_string()));
+                if let Some(t) = force_tier {
+                    obj.insert("service_tier".into(), Value::String(t.to_string()));
+                }
+            }
+            Bytes::from(serde_json::to_vec(&next).unwrap_or_else(|_| raw_body.to_vec()))
+        };
+        Ok((url, body, false, api_key, Vec::new()))
+    }
+}
+
+// =============================================================================
+// 2. GET /v1/responses (WebSocket Relay with Handshake Isolation & Per-Turn Billing)
+// =============================================================================
+
+pub async fn responses_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> ApiResult<Response> {
+    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    let conn_id = format!("ws_{}", Uuid::now_v7().simple());
+    let now_sec = Utc::now().timestamp();
+
+    let leased = acquire_ws_ingress_lease(
+        &state.redis,
+        snap.api_key_id,
+        &conn_id,
+        snap.user_concurrency_limit.max(4) as usize,
+        now_sec,
+        60,
+    )
+    .await?;
+    if !leased {
+        return Err(AppError::rate_limited(
+            "WS_INGRESS_LIMIT",
+            "Too many concurrent WebSocket connections for this API key",
+            Some(5),
+        )
+        .into());
+    }
+
+    let compat_key = compute_handshake_compat_key(&headers);
+    let sticky_hash = derive_session_hash(&headers, None);
+    let state_clone = state.clone();
+    Ok(ws.on_upgrade(move |socket| async move {
+        run_ws_session(
+            state_clone,
+            socket,
+            snap,
+            conn_id,
+            compat_key,
+            sticky_hash,
+            client_ip,
+            headers,
+        )
+        .await;
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ws_session(
+    state: AppState,
+    mut client_ws: AxumWebSocket,
+    snap: Arc<ApiKeyAuthSnapshot>,
+    conn_id: String,
+    compat_key: String,
+    sticky_hash: Option<String>,
+    client_ip: String,
+    inbound_headers: HeaderMap,
+) {
+    let mut lease_ticker = tokio::time::interval(std::time::Duration::from_secs(20));
+    lease_ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = lease_ticker.tick() => {
+                let _ = refresh_ws_ingress_lease(&state.redis, snap.api_key_id, &conn_id, Utc::now().timestamp(), 60).await;
+            }
+            maybe_msg = client_ws.recv() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
+                match msg {
+                    AxumWsMsg::Text(text) => {
+                        let turn_started = Instant::now();
+                        let turn_req_id = format!("wst_{}", Uuid::now_v7().simple());
+                        let val: Value = match serde_json::from_str(&text) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"INVALID_JSON","message":"Invalid JSON frame"}}).to_string().into())).await;
+                                continue;
+                            }
+                        };
+                        let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if ev_type != "response.create" {
+                            continue;
+                        }
+                        let model = val.get("model")
+                            .or_else(|| val.pointer("/response/model"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+
+                        // Per-turn model allowlist check!
+                        if !model.is_empty() && !snap.group.model_allowlist.allows(&model) {
+                            let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"MODEL_NOT_ALLOWED","message":"Model is not allowed in this group"}}).to_string().into())).await;
+                            continue;
+                        }
+
+                        // Per-turn quota & concurrency admission!
+                        let prev_rid = val.get("previous_response_id").and_then(|v| v.as_str()).map(ToString::to_string);
+                        let (mut guard, sticky_aid, resp_aid) = match admit_with_rehydration(
+                            &state,
+                            &snap,
+                            &turn_req_id,
+                            10_000,
+                            sticky_hash.clone(),
+                            prev_rid,
+                        ).await {
+                            Ok(x) => x,
+                            Err(e) => {
+                                let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"ADMISSION_REJECTED","message": e.user_safe_message()}}).to_string().into())).await;
+                                continue;
+                            }
+                        };
+
+                        let settings = state.settings.load();
+                        let sched_req = ScheduleRequest {
+                            req_id: turn_req_id.clone(),
+                            group_id: snap.group.id,
+                            model: model.clone(),
+                            require_oauth_only: snap.group.require_oauth_only,
+                            require_apikey_only: false,
+                            exclude_free_plan: false,
+                            sticky_account_id: sticky_aid,
+                            response_account_id: resp_aid,
+                            excluded_accounts: HashSet::new(),
+                        };
+                        let scheduled = match state.scheduler.select_and_acquire(&sched_req, &settings.scheduler, &settings.quota_auto_pause).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"ROUTING_UNAVAILABLE","message": e.user_safe_message()}}).to_string().into())).await;
+                                continue;
+                            }
+                        };
+                        let acc = &scheduled.account;
+                        guard.set_account(acc.id);
+
+                        let is_oauth = acc.auth_type.is_codex_oauth_like();
+                        let (ws_url, bearer) = if is_oauth {
+                            (
+                                CHATGPT_CODEX_WS_URL.to_string(),
+                                acc.credentials.get("access_token").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            )
+                        } else {
+                            let base = acc.base_url().replace("https://", "wss://").replace("http://", "ws://");
+                            (
+                                format!("{base}/v1/responses"),
+                                acc.credentials.get("api_key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            )
+                        };
+
+                        let mut extra_hdrs = vec![
+                            ("OpenAI-Beta".into(), "responses=experimental".into()),
+                            ("originator".into(), settings.codex_client.canonical_originator.clone()),
+                        ];
+                        if let Some(cid) = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str()) {
+                            extra_hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
+                        }
+
+                        let ws_key = WsPoolKey {
+                            account_id: acc.id,
+                            proxy_id: acc.proxy_id,
+                            handshake_compat_key: compat_key.clone(),
+                        };
+
+                        // Exclusive single-turn checkout via unified wreq BoringSSL Firefox WS pool!
+                        let mut up_conn = match state.ws_pool.checkout_or_dial(
+                            &state.http_pool,
+                            ws_key,
+                            is_oauth,
+                            scheduled.proxy.as_deref(),
+                            &ws_url,
+                            &bearer,
+                            &extra_hdrs,
+                        ).await {
+                            Ok(c) => c,
+                            Err(e) => {
+                                let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"UPSTREAM_WS_ERROR","message": e.user_safe_message()}}).to_string().into())).await;
+                                continue;
+                            }
+                        };
+
+                        if up_conn.ws.send(WreqWsMsg::text(text.to_string())).await.is_err() {
+                            continue;
+                        }
+
+                        let mut turn_usage = TokenUsage::default();
+                        let mut turn_resp_id: Option<String> = None;
+                        let mut turn_healthy = true;
+                        let mut first_ms: Option<i32> = None;
+
+                        while let Some(up_frame) = up_conn.ws.next().await {
+                            match up_frame {
+                                Ok(WreqWsMsg::Text(t)) => {
+                                    if first_ms.is_none() {
+                                        first_ms = Some(turn_started.elapsed().as_millis() as i32);
+                                    }
+                                    let t_str = t.to_string();
+                                    let _ = client_ws.send(AxumWsMsg::Text(t_str.clone().into())).await;
+                                    if let Ok(ev) = serde_json::from_str::<Value>(&t_str) {
+                                        match ev.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                                            "response.created" => {
+                                                turn_resp_id = ev.pointer("/response/id").and_then(|x| x.as_str()).map(ToString::to_string);
+                                            }
+                                            "response.completed" => {
+                                                extract_usage_from_value(ev.pointer("/response/usage"), &mut turn_usage);
+                                                break;
+                                            }
+                                            "response.failed" | "error" => {
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Ok(WreqWsMsg::Ping(p)) => {
+                                    let _ = up_conn.ws.send(WreqWsMsg::Pong(p)).await;
+                                }
+                                Ok(WreqWsMsg::Pong(_)) => {}
+                                _ => {
+                                    turn_healthy = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if turn_healthy {
+                            state.ws_pool.checkin(up_conn).await;
+                        }
+
+                        if let Some(rid) = &turn_resp_id {
+                            let ttl = settings.scheduler.response_id_ttl_seconds;
+                            let _ = set_response_owner(&state.redis, snap.group.id, rid, acc.id, snap.user_id, snap.api_key_id, ttl).await;
+                        }
+
+                        let ua = inbound_headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(ToString::to_string);
+                        settle_and_record_usage(
+                            &state,
+                            guard,
+                            &snap,
+                            acc,
+                            &turn_req_id,
+                            sticky_hash.clone(),
+                            &model,
+                            &acc.map_model(&model),
+                            "/v1/responses",
+                            &ws_url,
+                            true,
+                            Some("ctx_pool"),
+                            None,
+                            None,
+                            &turn_usage,
+                            turn_started.elapsed().as_millis() as i32,
+                            first_ms,
+                            ua,
+                            Some(client_ip.clone()),
+                        ).await;
+                    }
+                    AxumWsMsg::Ping(p) => {
+                        let _ = client_ws.send(AxumWsMsg::Pong(p)).await;
+                    }
+                    AxumWsMsg::Close(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = release_ws_ingress_lease(&state.redis, snap.api_key_id, &conn_id).await;
+}
+
+// =============================================================================
+// 3. POST /v1/chat/completions (OAuth -> Responses Auto-Bridge + API Key Passthrough)
+// =============================================================================
+
+pub async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Response> {
+    let val: Value = serde_json::from_slice(&raw_body)
+        .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
+    let converted = chat_completions_to_responses(&val)?;
+    let bytes = Bytes::from(
+        serde_json::to_vec(&converted)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?,
+    );
+    handle_responses_inner(state, headers, bytes, "/v1/chat/completions", false, true).await
+}
+
+// =============================================================================
+// 4. GET /v1/models & GET /v1/models/{model} (Group-Isolated Singleflight + Health Gate)
+// =============================================================================
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ModelsQuery {
+    pub client_version: Option<String>,
+    pub format: Option<String>,
+}
+
+pub async fn list_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ModelsQuery>,
+) -> ApiResult<Response> {
+    let (snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    let is_codex = q.client_version.is_some()
+        || q.format
+            .as_deref()
+            .map(|f| f.eq_ignore_ascii_case("codex"))
+            .unwrap_or(false);
+
+    if !is_codex {
+        let body = serde_json::to_string(&build_standard_models_list(&snap.group))
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        let etag = compute_etag(body.as_bytes());
+        return build_cached_json_response(&headers, &etag, body, "HIT");
+    }
+
+    let client_ver = q.client_version.as_deref().unwrap_or("0.177.3");
+    let fmt = q.format.as_deref().unwrap_or("codex");
+    let cache_key = codex_manifest_cache_key(&snap.group, client_ver, fmt);
+
+    // L1 cache fast path
+    if let Some((etag, body)) = state.models_l1.get(&cache_key) {
+        return build_cached_json_response(&headers, &etag, body, "HIT-L1");
+    }
+
+    // Singleflight lock per cache_key
+    let sf_lock = state
+        .models_sf
+        .entry(cache_key.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _guard = sf_lock.lock().await;
+
+    if let Some((etag, body)) = state.models_l1.get(&cache_key) {
+        return build_cached_json_response(&headers, &etag, body, "HIT-L1");
+    }
+
+    // L2 Redis check
+    if let Ok(Some(body)) = get_models_manifest_cache(&state.redis, &cache_key).await {
+        let settings = state.settings.load();
+        if validate_codex_manifest_health(body.as_bytes(), &settings.models_cache).is_ok() {
+            let etag = compute_etag(body.as_bytes());
+            state
+                .models_l1
+                .insert(cache_key.clone(), (etag.clone(), body.clone()));
+            return build_cached_json_response(&headers, &etag, body, "HIT-L2");
+        }
+    }
+
+    // Fetch upstream from a non-free, non-expired OAuth account with shrunk-manifest health gate!
+    let settings = state.settings.load();
+    let snap_pool = state.snapshots.load();
+    let mut fetched_body: Option<String> = None;
+
+    if let Some(group_accs) = snap_pool.by_group.get(&snap.group.id) {
+        for acc in group_accs {
+            if !acc.auth_type.is_codex_oauth_like() || acc.is_free_plan() {
+                continue;
+            }
+            let eval = apicloud_scheduler::quota_pause::evaluate_account_runtime(
+                acc,
+                &settings.quota_auto_pause,
+                Utc::now(),
+            );
+            if !eval.schedulable_now {
+                continue;
+            }
+            let Some(token) = acc.credentials.get("access_token").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let proxy = acc.proxy_id.and_then(|pid| snap_pool.proxies.get(&pid).cloned());
+            if let Ok(cg) = state.http_pool.acquire_oauth_client(acc.id, proxy.as_deref()) {
+                let url = format!("{CHATGPT_CODEX_MODELS_URL}?client_version={client_ver}");
+                let mut req = cg
+                    .client()
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Accept", "application/json");
+                if let Some(cid) = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str()) {
+                    req = req.header("chatgpt-account-id", cid);
+                }
+                if let Ok(resp) = req.send().await
+                    && resp.status().is_success()
+                        && let Ok(text) = resp.text().await {
+                            match validate_codex_manifest_health(
+                                text.as_bytes(),
+                                &settings.models_cache,
+                            ) {
+                                Ok(_) => {
+                                    fetched_body = Some(text);
+                                    break;
+                                }
+                                Err(reason) => {
+                                    warn!(account_id = acc.id, %reason, "Rejected shrunk Codex manifest (prevented cache poisoning!)");
+                                }
+                            }
+                        }
+            }
+        }
+    }
+
+    let (body, cache_status) = match fetched_body {
+        Some(b) => {
+            let _ = set_models_manifest_cache(
+                &state.redis,
+                &cache_key,
+                &b,
+                settings.models_cache.ttl_seconds,
+            )
+            .await;
+            let etag = compute_etag(b.as_bytes());
+            state.models_l1.insert(cache_key, (etag, b.clone()));
+            (b, "MISS")
+        }
+        None => {
+            // Local clean-room fallback catalog (not cached in Redis so next healthy probe recovers)
+            let fallback = serde_json::to_string(&build_local_codex_fallback_manifest(&snap.group))
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            (fallback, "FALLBACK")
+        }
+    };
+
+    let etag = compute_etag(body.as_bytes());
+    build_cached_json_response(&headers, &etag, body, cache_status)
+}
+
+/// `GET /v1/models/{model}` and `GET /models/{model}` (required by official OpenAI SDKs).
+pub async fn get_single_model(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(model_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let (snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    let model = find_standard_model(&snap.group, &model_id).ok_or_else(|| {
+        AppError::not_found("MODEL_NOT_FOUND", format!("Model '{model_id}' not found"))
+    })?;
+    Ok(Json(model))
+}
+
+fn build_cached_json_response(
+    req_headers: &HeaderMap,
+    etag: &str,
+    body: String,
+    cache_status: &str,
+) -> ApiResult<Response> {
+    if let Some(inm) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && inm.trim() == etag {
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .header("X-Cache-Status", cache_status)
+                .body(Body::empty())
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
+        }
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ETAG, etag)
+        .header("X-Cache-Status", cache_status)
+        .body(Body::from(body))
+        .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?)
+}
+
+// =============================================================================
+// 5. Embeddings, Images, Alpha Search & Anthropic Messages Bridge
+// =============================================================================
+
+pub async fn embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Response> {
+    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/embeddings", "/v1/embeddings", true).await
+}
+
+pub async fn images_generations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Response> {
+    let (snap, _) = authenticate_gateway_key(&state, &headers, true).await?;
+    if !snap.group.allow_image_generation {
+        return Err(AppError::forbidden(
+            "IMAGE_GENERATION_DISABLED",
+            "Image generation is disabled for this routing group",
+        )
+        .into());
+    }
+    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/images/generations", "/v1/images/generations", false).await
+}
+
+pub async fn images_edits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Response> {
+    let (snap, _) = authenticate_gateway_key(&state, &headers, true).await?;
+    if !snap.group.allow_image_generation {
+        return Err(AppError::forbidden(
+            "IMAGE_GENERATION_DISABLED",
+            "Image edits are disabled for this routing group",
+        )
+        .into());
+    }
+    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/images/edits", "/v1/images/edits", false).await
+}
+
+pub async fn alpha_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Response> {
+    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    if !snap.group.allow_alpha_search {
+        return Err(AppError::forbidden(
+            "ALPHA_SEARCH_DISABLED",
+            "Codex alpha search is disabled for this routing group",
+        )
+        .into());
+    }
+    let started = Instant::now();
+    let req_id = format!("src_{}", Uuid::now_v7().simple());
+    let settings = state.settings.load();
+    let (mut guard, sticky_aid, _) =
+        admit_with_rehydration(&state, &snap, &req_id, 10_000, None, None).await?;
+    let sched = state
+        .scheduler
+        .select_and_acquire(
+            &ScheduleRequest {
+                req_id: req_id.clone(),
+                group_id: snap.group.id,
+                model: "codex-alpha-search".into(),
+                require_oauth_only: true,
+                require_apikey_only: false,
+                exclude_free_plan: false,
+                sticky_account_id: sticky_aid,
+                response_account_id: None,
+                excluded_accounts: HashSet::new(),
+            },
+            &settings.scheduler,
+            &settings.quota_auto_pause,
+        )
+        .await?;
+    let acc = &sched.account;
+    guard.set_account(acc.id);
+    let token = acc.credentials.get("access_token").and_then(|v| v.as_str()).unwrap_or("");
+    let cg = state.http_pool.acquire_oauth_client(acc.id, sched.proxy.as_deref())?;
+    let resp = cg
+        .client()
+        .post(CHATGPT_ALPHA_SEARCH_URL)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .body(raw_body)
+        .send()
+        .await
+        .map_err(|e| AppError::service_unavailable(ErrorPhase::Upstream, "ALPHA_SEARCH_ERROR", e.to_string(), Some(5)))?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let bytes = resp.bytes().await.unwrap_or_default();
+    let call_cost_micros = if status.is_success() {
+        decimal_usd_to_micros(snap.group.web_search_price_per_call).unwrap_or(0)
+    } else {
+        0
+    };
+    guard.settle_now(call_cost_micros).await;
+    let _ = (started, client_ip);
+    Ok((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
+pub async fn anthropic_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Response> {
+    let (snap, _) = authenticate_gateway_key(&state, &headers, true).await?;
+    if !snap.group.allow_messages_dispatch {
+        return Err(AppError::forbidden(
+            "MESSAGES_BRIDGE_DISABLED",
+            "Anthropic Messages -> OpenAI bridge is disabled for this routing group",
+        )
+        .into());
+    }
+    let val: Value = serde_json::from_slice(&raw_body)
+        .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
+    let requested_model = val
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("claude-sonnet-4-5")
+        .to_string();
+    let mapped_model = snap
+        .group
+        .messages_dispatch_model_config
+        .get(&requested_model)
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            snap.group
+                .messages_dispatch_model_config
+                .get("default")
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("gpt-6.3-astra");
+    let beta = headers.get("anthropic-beta").and_then(|v| v.to_str().ok());
+    let mut oa_req = anthropic_messages_to_openai_responses(&val, Some(mapped_model), beta)?;
+    // Force non-stream for clean Anthropic JSON synthesis (streaming bridge supported via SSE)
+    if let Some(obj) = oa_req.as_object_mut() {
+        obj.insert("stream".into(), Value::Bool(false));
+    }
+    let oa_bytes = Bytes::from(serde_json::to_vec(&oa_req).unwrap_or_default());
+    let resp = handle_responses_inner(state, headers, oa_bytes, "/v1/messages", false, false).await?;
+    let status = resp.status();
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024 * 1024)
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+    if !status.is_success() {
+        return Ok((status, [(header::CONTENT_TYPE, "application/json")], body_bytes).into_response());
+    }
+    let oa_resp: Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
+    let anth = openai_responses_to_anthropic_message(&oa_resp, &requested_model);
+    Ok(Json(anth).into_response())
+}
+
+pub async fn anthropic_count_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let (snap, _) = authenticate_gateway_key(&state, &headers, true).await?;
+    if !snap.group.allow_messages_dispatch {
+        return Err(AppError::forbidden(
+            "MESSAGES_BRIDGE_DISABLED",
+            "Anthropic Messages bridge is disabled for this routing group",
+        )
+        .into());
+    }
+    let val: Value = serde_json::from_slice(&raw_body)
+        .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
+    Ok(Json(json!({ "input_tokens": estimate_anthropic_input_tokens(&val) })))
+}
+
+async fn proxy_apikey_json_endpoint(
+    state: AppState,
+    headers: HeaderMap,
+    raw_body: Bytes,
+    inbound_ep: &str,
+    upstream_suffix: &str,
+    apikey_only: bool,
+) -> ApiResult<Response> {
+    let started = Instant::now();
+    let req_id = format!("req_{}", Uuid::now_v7().simple());
+    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    let _permit = state.body_budget.try_acquire(raw_body.len())?;
+
+    let model = serde_json::from_slice::<Value>(&raw_body)
+        .ok()
+        .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(ToString::to_string))
+        .unwrap_or_else(|| "gpt-image-1".into());
+    if !snap.group.model_allowlist.allows(&model) {
+        return Err(AppError::not_found("MODEL_NOT_ALLOWED", "Model not allowed in group").into());
+    }
+
+    let (mut guard, sticky_aid, _) =
+        admit_with_rehydration(&state, &snap, &req_id, 10_000, None, None).await?;
+    let settings = state.settings.load();
+    let sched = state
+        .scheduler
+        .select_and_acquire(
+            &ScheduleRequest {
+                req_id: req_id.clone(),
+                group_id: snap.group.id,
+                model: model.clone(),
+                require_oauth_only: false,
+                require_apikey_only: apikey_only,
+                exclude_free_plan: false,
+                sticky_account_id: sticky_aid,
+                response_account_id: None,
+                excluded_accounts: HashSet::new(),
+            },
+            &settings.scheduler,
+            &settings.quota_auto_pause,
+        )
+        .await?;
+
+    let acc = &sched.account;
+    guard.set_account(acc.id);
+    let bearer = acc
+        .credentials
+        .get("api_key")
+        .or_else(|| acc.credentials.get("access_token"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let base = acc.base_url();
+    let url = if base.ends_with("/v1") {
+        format!("{}{}", base, upstream_suffix.trim_start_matches("/v1"))
+    } else {
+        format!("{base}{upstream_suffix}")
+    };
+    let cg = state
+        .http_pool
+        .acquire_apikey_client(acc.id, sched.proxy.as_deref())?;
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json");
+    let resp = cg
+        .client()
+        .post(&url)
+        .header("Authorization", format!("Bearer {bearer}"))
+        .header("Content-Type", ct)
+        .body(raw_body)
+        .send()
+        .await
+        .map_err(|e| AppError::service_unavailable(ErrorPhase::Upstream, "UPSTREAM_TRANSPORT", e.to_string(), Some(5)))?;
+
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let resp_bytes = resp.bytes().await.unwrap_or_default();
+    let mut usage = TokenUsage::default();
+    if let Ok(v) = serde_json::from_slice::<Value>(&resp_bytes) {
+        extract_usage_from_value(v.get("usage"), &mut usage);
+    }
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(ToString::to_string);
+    settle_and_record_usage(
+        &state,
+        guard,
+        &snap,
+        acc,
+        &req_id,
+        None,
+        &model,
+        &model,
+        inbound_ep,
+        &url,
+        false,
+        None,
+        None,
+        None,
+        &usage,
+        started.elapsed().as_millis() as i32,
+        Some(started.elapsed().as_millis() as i32),
+        ua,
+        Some(client_ip),
+    )
+    .await;
+
+    Ok((status, [(header::CONTENT_TYPE, "application/json")], resp_bytes).into_response())
+}
+
+// =============================================================================
+// 6. Self-Service Key Introspection (/v1/usage, /v1/usage/errors, /v1/sub2api/billing)
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct V1UsageQuery {
+    pub days: Option<i64>,
+}
+
+pub async fn v1_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<V1UsageQuery>,
+) -> ApiResult<Response> {
+    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    if !check_ip_rate_limit(&state.redis, "v1_usage", &client_ip, 30, 60).await? {
+        return Err(AppError::rate_limited("USAGE_RATE_LIMITED", "Too many requests", Some(30)).into());
+    }
+    let (snap, _) = authenticate_gateway_key(&state, &headers, false).await?;
+    let days = q.days.unwrap_or(30);
+    if !(1..=90).contains(&days) {
+        return Err(AppError::bad_request("invalid_request_error", "Invalid days, allowed range is 1-90").into());
+    }
+    let payload = build_key_usage_payload(&state, &snap, days).await?;
+    let mut resp = Json(payload).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct V1UsageErrorsQuery {
+    pub range: Option<String>,
+    #[serde(default = "default_p1")]
+    pub page: i64,
+    #[serde(default = "default_ps10")]
+    pub page_size: i64,
+}
+fn default_p1() -> i64 { 1 }
+fn default_ps10() -> i64 { 10 }
+
+/// Native indexed AK-authenticated sanitized error diagnostics (eliminates status-work's 4000-row full scan!).
+pub async fn v1_usage_errors(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<V1UsageErrorsQuery>,
+) -> ApiResult<Json<Value>> {
+    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    if !check_ip_rate_limit(&state.redis, "v1_usage_err", &client_ip, 30, 60).await? {
+        return Err(AppError::rate_limited("USAGE_RATE_LIMITED", "Too many requests", Some(30)).into());
+    }
+    let (snap, _) = authenticate_gateway_key(&state, &headers, false).await?;
+    let days = match q.range.as_deref() {
+        Some("24h") => 1,
+        Some("30d") => 30,
+        _ => 7,
+    };
+    let page = q.page.max(1);
+    let limit = q.page_size.clamp(1, 50);
+    let offset = (page - 1) * limit;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT id, request_id, model, endpoint, status_code,
+               user_safe_category, user_safe_message, duration_ms, created_at
+        FROM ops_error_logs
+        WHERE api_key_id = $1 AND created_at >= now() - ($2 || ' days')::interval
+        ORDER BY created_at DESC LIMIT $3 OFFSET $4
+        "#,
+    )
+    .bind(snap.api_key_id)
+    .bind(days)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    use sqlx::Row;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<Uuid, _>("id"),
+                "request_id": r.get::<String, _>("request_id"),
+                "model": r.get::<Option<String>, _>("model"),
+                "endpoint": r.get::<String, _>("endpoint"),
+                "status_code": r.get::<i32, _>("status_code"),
+                "category": r.get::<String, _>("user_safe_category"),
+                "message": r.get::<String, _>("user_safe_message"),
+                "duration_ms": r.get::<i32, _>("duration_ms"),
+                "created_at": r.get::<chrono::DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+}
+
+pub async fn v1_sub2api_billing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let (snap, _) = authenticate_gateway_key(&state, &headers, false).await?;
+    let now = Utc::now();
+    let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone);
+    let eff = (snap.group.rate_multiplier * peak).round_dp(4);
+    Ok(Json(json!({
+        "object": "apicloud.key_billing",
+        "schema_version": 1,
+        "billing_scope": "token",
+        "group_rate_multiplier": snap.group.rate_multiplier,
+        "resolved_rate_multiplier": snap.group.rate_multiplier,
+        "peak_rate_enabled": snap.group.peak_rate_enabled,
+        "peak_start": snap.group.peak_start,
+        "peak_end": snap.group.peak_end,
+        "peak_rate_multiplier": snap.group.peak_rate_multiplier,
+        "applied_peak_multiplier": peak,
+        "effective_rate_multiplier": eff,
+        "timezone": state.cfg.timezone.name(),
+        "observed_at": now.to_rfc3339(),
+    })))
+}
+
+/// Silent handler for Codex CLI's noisy `/v1/analytics/codex/turn-costs` probe (zero error log pollution).
+pub async fn codex_turn_costs_silent() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+// =============================================================================
+// Settlement & Error Logging Helpers
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_and_record_usage(
+    state: &AppState,
+    guard: AdmissionGuard,
+    snap: &ApiKeyAuthSnapshot,
+    acc: &AccountSnapshot,
+    req_id: &str,
+    session_id: Option<String>,
+    requested_model: &str,
+    upstream_model: &str,
+    inbound_ep: &str,
+    upstream_ep: &str,
+    stream: bool,
+    ws_mode: Option<&str>,
+    service_tier: Option<&str>,
+    reasoning_effort: Option<&str>,
+    usage: &TokenUsage,
+    duration_ms: i32,
+    first_token_ms: Option<i32>,
+    user_agent: Option<String>,
+    ip_address: Option<String>,
+) {
+    let now = Utc::now();
+    let card = state.pricing.resolve(requested_model);
+    let breakdown = calculate_token_cost(
+        &card,
+        usage,
+        &snap.group,
+        acc.rate_multiplier,
+        acc.long_context_billing_enabled(),
+        service_tier,
+        now,
+        state.cfg.timezone,
+    );
+    let cost_micros = decimal_usd_to_micros(breakdown.actual_cost).unwrap_or(0);
+    guard.settle_now(cost_micros).await;
+
+    let ev = UsageSettlementEvent {
+        id: Uuid::now_v7(),
+        request_id: req_id.to_string(),
+        upstream_request_id: None,
+        session_id,
+        user_id: snap.user_id,
+        team_id: snap.team_id,
+        api_key_id: snap.api_key_id,
+        account_id: acc.id,
+        group_id: snap.group.id,
+        model: requested_model.to_string(),
+        requested_model: requested_model.to_string(),
+        upstream_model: upstream_model.to_string(),
+        inbound_endpoint: inbound_ep.to_string(),
+        upstream_endpoint: upstream_ep.to_string(),
+        stream,
+        openai_ws_mode: ws_mode.map(ToString::to_string),
+        service_tier: service_tier.map(ToString::to_string),
+        reasoning_effort: reasoning_effort.map(ToString::to_string),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_creation_tokens: usage.cache_creation_tokens,
+        input_cost: breakdown.input_cost,
+        output_cost: breakdown.output_cost,
+        cache_read_cost: breakdown.cache_read_cost,
+        cache_creation_cost: breakdown.cache_creation_cost,
+        total_cost: breakdown.total_cost,
+        actual_cost: breakdown.actual_cost,
+        account_cost: breakdown.account_cost,
+        rate_multiplier: breakdown.effective_multiplier,
+        long_context_applied: breakdown.long_context_applied,
+        duration_ms,
+        first_token_ms,
+        user_agent,
+        ip_address,
+        settled_at: now,
+        today_midnight_epoch: business_day_midnight_epoch(now, state.cfg.timezone),
+    };
+    state.batcher.enqueue_usage(ev).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_gateway_error(
+    state: &AppState,
+    req_id: &str,
+    snap: &ApiKeyAuthSnapshot,
+    account_id: Option<i64>,
+    proxy_id: Option<i64>,
+    model: Option<&str>,
+    endpoint: &str,
+    err: &AppError,
+    upstream_status: Option<i32>,
+    started: Instant,
+    client_ip: &str,
+    headers: &HeaderMap,
+) {
+    let (phase, cat) = match err {
+        AppError::Api {
+            phase, category, ..
+        } => (*phase, *category),
+        _ => (ErrorPhase::Internal, ErrorCategory::Internal),
+    };
+    let ev = OpsErrorLogEvent {
+        id: Uuid::now_v7(),
+        request_id: req_id.to_string(),
+        user_id: Some(snap.user_id),
+        team_id: snap.team_id,
+        api_key_id: Some(snap.api_key_id),
+        group_id: Some(snap.group.id),
+        account_id,
+        proxy_id,
+        model: model.map(ToString::to_string),
+        endpoint: endpoint.to_string(),
+        status_code: err.status_code() as i32,
+        upstream_status_code: upstream_status,
+        error_phase: phase.as_str().to_string(),
+        error_category: cat.as_str().to_string(),
+        user_safe_category: cat.user_safe_category().to_string(),
+        user_safe_message: err.user_safe_message(),
+        internal_message: err.to_string(),
+        duration_ms: started.elapsed().as_millis() as i32,
+        client_ip: Some(client_ip.to_string()),
+        user_agent: headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string),
+        cf_ray: headers
+            .get("cf-ray")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string),
+        created_at: Utc::now(),
+    };
+    state.batcher.try_enqueue_error(ev);
+}
+
+#[allow(dead_code)]
+fn _unused_types(_: HashMap<i64, ProxySnapshot>, _: ScheduledAccount) {}

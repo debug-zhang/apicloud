@@ -1,0 +1,456 @@
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemRole {
+    Admin,
+    Member,
+}
+
+impl SystemRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "admin" => Self::Admin,
+            _ => Self::Member,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamRole {
+    Member,
+    Tl,
+}
+
+impl TeamRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Tl => "tl",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "tl" => Self::Tl,
+            _ => Self::Member,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountAuthType {
+    Oauth,
+    Apikey,
+    CodexPat,
+    SetupToken,
+}
+
+impl AccountAuthType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Oauth => "oauth",
+            Self::Apikey => "apikey",
+            Self::CodexPat => "codex_pat",
+            Self::SetupToken => "setup_token",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "oauth" => Self::Oauth,
+            "codex_pat" => Self::CodexPat,
+            "setup_token" => Self::SetupToken,
+            _ => Self::Apikey,
+        }
+    }
+
+    pub fn is_codex_oauth_like(&self) -> bool {
+        matches!(self, Self::Oauth | Self::CodexPat | Self::SetupToken)
+    }
+}
+
+/// First-class 8-tier account runtime status (solves hidden `quota_paused` in sub2api).
+/// Strictly ordered by operational priority:
+/// 1. QuotaPaused  2. RateLimited  3. Overloaded  4. Error
+/// 5. TempUnschedulable  6. InactiveOrExpired  7. Paused  8. Active
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountRuntimeStatus {
+    QuotaPaused,
+    RateLimited,
+    Overloaded,
+    Error,
+    TempUnschedulable,
+    InactiveOrExpired,
+    Paused,
+    Active,
+}
+
+impl AccountRuntimeStatus {
+    /// 3-tier display sort group matching srecloud panel ops conventions:
+    /// Tier 0: Active / QuotaPaused / RateLimited / Overloaded / TempUnschedulable
+    /// Tier 1: Manually Paused / InactiveOrExpired
+    /// Tier 2: Error (pinned to bottom)
+    pub fn sort_tier(&self) -> u8 {
+        match self {
+            Self::Active
+            | Self::QuotaPaused
+            | Self::RateLimited
+            | Self::Overloaded
+            | Self::TempUnschedulable => 0,
+            Self::Paused | Self::InactiveOrExpired => 1,
+            Self::Error => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRuntimeEvaluation {
+    pub status: AccountRuntimeStatus,
+    pub schedulable_now: bool,
+    pub reason: Option<String>,
+    pub effective_5h_percent: Option<f64>,
+    pub effective_7d_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
+pub struct ModelAllowlist {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+
+impl ModelAllowlist {
+    /// Wildcard `*` supported anywhere in pattern (e.g. `gpt-6*`, `*-sol`, `*`).
+    pub fn allows(&self, model: &str) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        self.models.iter().any(|pattern| wildcard_match(pattern, model))
+    }
+}
+
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == t[ti] || p[pi] == b'?') {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CodexModelsManifestConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub account_ids: Vec<i64>,
+    #[serde(default = "default_true")]
+    pub fallback_to_scheduler: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupSnapshot {
+    pub id: i64,
+    pub name: String,
+    pub status: String,
+    pub rate_multiplier: Decimal,
+    pub peak_rate_enabled: bool,
+    pub peak_start: Option<String>,
+    pub peak_end: Option<String>,
+    pub peak_rate_multiplier: Decimal,
+    pub rpm_limit: Option<i32>,
+    pub long_context_pricing_enabled: bool,
+    pub model_allowlist: ModelAllowlist,
+    pub codex_models_manifest_config: CodexModelsManifestConfig,
+    pub model_pricing_overrides: serde_json::Value,
+    pub allow_image_generation: bool,
+    pub image_price_1k: Decimal,
+    pub image_price_2k: Decimal,
+    pub image_price_4k: Decimal,
+    pub allow_alpha_search: bool,
+    pub web_search_price_per_call: Decimal,
+    pub allow_messages_dispatch: bool,
+    pub messages_dispatch_model_config: serde_json::Value,
+    pub force_openai_fast: bool,
+    pub force_openai_ultrafast: bool,
+    pub free_openai_fast: bool,
+    pub max_reasoning_effort: Option<String>,
+    pub max_reasoning_effort_over_limit: String,
+    pub reasoning_effort_mappings: serde_json::Value,
+    pub require_oauth_only: bool,
+    pub policy_rev: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxySnapshot {
+    pub id: i64,
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: i32,
+    pub username: Option<String>,
+    pub password_plain: Option<String>,
+    pub status: String,
+    pub fallback_mode: String,
+    pub backup_proxy_id: Option<i64>,
+}
+
+impl ProxySnapshot {
+    pub fn to_proxy_url(&self) -> String {
+        let scheme = match self.protocol.as_str() {
+            "https" => "https",
+            "socks5" => "socks5",
+            "socks5h" => "socks5h",
+            _ => "http",
+        };
+        match (&self.username, &self.password_plain) {
+            (Some(u), Some(p)) if !u.is_empty() => {
+                format!("{scheme}://{u}:{p}@{}:{}", self.host, self.port)
+            }
+            (Some(u), None) if !u.is_empty() => format!("{scheme}://{u}@{}:{}", self.host, self.port),
+            _ => format!("{scheme}://{}:{}", self.host, self.port),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountSnapshot {
+    pub id: i64,
+    pub name: String,
+    pub auth_type: AccountAuthType,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub credentials: serde_json::Value,
+    pub extra: serde_json::Value,
+    pub proxy_id: Option<i64>,
+    pub priority: i32,
+    pub concurrency: i32,
+    pub load_factor: Decimal,
+    pub rate_multiplier: Decimal,
+    pub schedulable: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub auto_pause_on_expired: bool,
+    pub rate_limit_reset_at: Option<DateTime<Utc>>,
+    pub overload_until: Option<DateTime<Utc>>,
+    pub temp_unschedulable_until: Option<DateTime<Utc>>,
+    pub temp_unschedulable_reason: Option<String>,
+    pub parent_account_id: Option<i64>,
+    pub quota_dimension: String,
+    pub group_ids: Vec<i64>,
+}
+
+impl AccountSnapshot {
+    pub fn plan_type(&self) -> Option<&str> {
+        self.credentials
+            .get("plan_type")
+            .and_then(|v| v.as_str())
+            .or_else(|| self.extra.get("plan_type").and_then(|v| v.as_str()))
+    }
+
+    pub fn is_free_plan(&self) -> bool {
+        self.plan_type()
+            .map(|p| p.eq_ignore_ascii_case("free"))
+            .unwrap_or(false)
+    }
+
+    pub fn base_url(&self) -> String {
+        self.credentials
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("https://api.openai.com")
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    pub fn ws_mode(&self) -> &str {
+        self.extra
+            .get("openai_ws_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ctx_pool")
+    }
+
+    pub fn codex_cli_only(&self) -> bool {
+        self.extra
+            .get("codex_cli_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn long_context_billing_enabled(&self) -> bool {
+        self.extra
+            .get("openai_long_context_billing_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
+    pub fn model_mapping(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        self.credentials
+            .get("model_mapping")
+            .and_then(|v| v.as_object())
+            .filter(|m| !m.is_empty())
+    }
+
+    pub fn map_model(&self, requested: &str) -> String {
+        self.model_mapping()
+            .and_then(|m| m.get(requested))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| requested.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyAuthSnapshot {
+    pub api_key_id: i64,
+    pub key_prefix: String,
+    pub key_last4: String,
+    pub key_name: String,
+    pub key_status: String,
+    pub key_expires_at: Option<DateTime<Utc>>,
+    pub key_quota_limit: Option<Decimal>,
+    pub key_rate_limit_5h: Option<Decimal>,
+    pub key_rate_limit_1d: Option<Decimal>,
+    pub key_rate_limit_7d: Option<Decimal>,
+    pub ip_whitelist: Vec<String>,
+    pub ip_blacklist: Vec<String>,
+    pub user_id: i64,
+    pub user_email: String,
+    pub user_role: SystemRole,
+    pub user_status: String,
+    pub user_concurrency_limit: i32,
+    pub user_rpm_limit: Option<i32>,
+    pub user_quota_limit_5h: Option<Decimal>,
+    pub user_quota_limit_1d: Option<Decimal>,
+    pub user_quota_limit_7d: Option<Decimal>,
+    pub user_quota_limit_total: Option<Decimal>,
+    pub team_id: Option<i64>,
+    pub group: GroupSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageSettlementEvent {
+    pub id: Uuid,
+    pub request_id: String,
+    pub upstream_request_id: Option<String>,
+    pub session_id: Option<String>,
+    pub user_id: i64,
+    pub team_id: Option<i64>,
+    pub api_key_id: i64,
+    pub account_id: i64,
+    pub group_id: i64,
+    pub model: String,
+    pub requested_model: String,
+    pub upstream_model: String,
+    pub inbound_endpoint: String,
+    pub upstream_endpoint: String,
+    pub stream: bool,
+    pub openai_ws_mode: Option<String>,
+    pub service_tier: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub input_cost: Decimal,
+    pub output_cost: Decimal,
+    pub cache_read_cost: Decimal,
+    pub cache_creation_cost: Decimal,
+    pub total_cost: Decimal,
+    pub actual_cost: Decimal,
+    pub account_cost: Decimal,
+    pub rate_multiplier: Decimal,
+    pub long_context_applied: bool,
+    pub duration_ms: i32,
+    pub first_token_ms: Option<i32>,
+    pub user_agent: Option<String>,
+    pub ip_address: Option<String>,
+    pub settled_at: DateTime<Utc>,
+    pub today_midnight_epoch: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpsErrorLogEvent {
+    pub id: Uuid,
+    pub request_id: String,
+    pub user_id: Option<i64>,
+    pub team_id: Option<i64>,
+    pub api_key_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub account_id: Option<i64>,
+    pub proxy_id: Option<i64>,
+    pub model: Option<String>,
+    pub endpoint: String,
+    pub status_code: i32,
+    pub upstream_status_code: Option<i32>,
+    pub error_phase: String,
+    pub error_category: String,
+    pub user_safe_category: String,
+    pub user_safe_message: String,
+    pub internal_message: String,
+    pub duration_ms: i32,
+    pub client_ip: Option<String>,
+    pub user_agent: Option<String>,
+    pub cf_ray: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wildcard_allowlist() {
+        let mut al = ModelAllowlist {
+            enabled: true,
+            models: vec!["gpt-6*".into(), "*-sol".into(), "gpt-?.4".into()],
+        };
+        assert!(al.allows("gpt-6.3-astra"));
+        assert!(al.allows("gpt-5.6-sol"));
+        assert!(al.allows("gpt-5.4"));
+        assert!(!al.allows("o3"));
+
+        al.enabled = false;
+        assert!(al.allows("anything"));
+    }
+}

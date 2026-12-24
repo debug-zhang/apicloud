@@ -1,0 +1,1966 @@
+use apicloud_core::config::{RegistrationPolicy, RuntimeSettings, SchedulerSettings};
+use apicloud_core::crypto::{encrypt_secret, hmac_sha256, mask_api_key};
+use apicloud_core::domain::AccountAuthType;
+use apicloud_core::error::AppError;
+use apicloud_core::validation::{
+    normalize_and_validate_domain, optional_limit_to_redis_micros, validate_quota_limit,
+};
+use apicloud_db::repos::{
+    record_audit_log, save_runtime_settings, update_account_codex_extra,
+};
+use apicloud_openai::oauth::{
+    exchange_oauth_code, fetch_subscription_expiry, fetch_wham_usage, generate_pkce_auth_url,
+    parse_id_token_claims, refresh_oauth_token,
+};
+use apicloud_redis::cache::{InvalidationEvent, publish_invalidation};
+use apicloud_redis::lua::{update_quota_limits_in_place, user_quota_key};
+use apicloud_redis::state::{
+    delete_api_key_quota_cache, delete_user_quota_cache, get_account_concurrency_batch,
+};
+use apicloud_scheduler::quota_pause::evaluate_account_runtime;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::Json;
+use chrono::{DateTime, Duration, Utc};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+use sqlx::Row;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::auth::{AuthUser, extract_real_ip};
+use crate::http_error::ApiResult;
+use crate::routes::member_routes::PageQuery;
+use crate::state::AppState;
+
+// =============================================================================
+// Overview
+// =============================================================================
+
+pub async fn admin_overview(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+
+    let (users_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE deleted_at IS NULL")
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    let (teams_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM teams WHERE deleted_at IS NULL")
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    let (keys_cnt,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE deleted_at IS NULL")
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    let (groups_cnt,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM groups WHERE deleted_at IS NULL")
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    let (proxies_cnt,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM proxies WHERE deleted_at IS NULL")
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let snap = state.snapshots.load();
+    let settings = state.settings.load();
+    let now = Utc::now();
+    let mut active_accounts = 0usize;
+    let mut quota_paused_accounts = 0usize;
+    let mut error_accounts = 0usize;
+    for a in &snap.accounts {
+        let ev = evaluate_account_runtime(a, &settings.quota_auto_pause, now);
+        match ev.status {
+            apicloud_core::domain::AccountRuntimeStatus::Active => active_accounts += 1,
+            apicloud_core::domain::AccountRuntimeStatus::QuotaPaused => quota_paused_accounts += 1,
+            apicloud_core::domain::AccountRuntimeStatus::Error => error_accounts += 1,
+            _ => {}
+        }
+    }
+
+    let stats_24h = sqlx::query(
+        r#"
+        SELECT COUNT(*) AS requests,
+               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+               COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost,
+               COALESCE(AVG(first_token_ms)::float8, 0) AS avg_ttft_ms
+        FROM usage_logs WHERE created_at >= now() - interval '24 hours'
+        "#,
+    )
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let (errors_24h,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM ops_error_logs WHERE created_at >= now() - interval '24 hours'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(Json(json!({
+        "counts": {
+            "users": users_cnt,
+            "teams": teams_cnt,
+            "api_keys": keys_cnt,
+            "groups": groups_cnt,
+            "proxies": proxies_cnt,
+            "accounts_total": snap.accounts.len(),
+            "accounts_active": active_accounts,
+            "accounts_quota_paused": quota_paused_accounts,
+            "accounts_error": error_accounts,
+        },
+        "last_24h": {
+            "requests": stats_24h.get::<i64, _>("requests"),
+            "errors": errors_24h,
+            "total_tokens": stats_24h.get::<i64, _>("total_tokens"),
+            "real_tokens": stats_24h.get::<i64, _>("real_tokens"),
+            "actual_cost": stats_24h.get::<Decimal, _>("actual_cost"),
+            "avg_ttft_ms": stats_24h.get::<f64, _>("avg_ttft_ms"),
+        },
+        "registration_domains_configured": !settings.registration.allowed_email_domains.is_empty(),
+    })))
+}
+
+// =============================================================================
+// Teams & Team TL Management
+// =============================================================================
+
+pub async fn list_teams(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let rows = sqlx::query(
+        r#"
+        SELECT t.id, t.name, t.slug, t.description, t.status, t.join_policy,
+               t.inherit_default_quota_on_open_join,
+               t.default_quota_5h, t.default_quota_1d, t.default_quota_7d, t.default_quota_total,
+               t.default_concurrency, t.default_rpm_limit, t.default_group_id, t.created_at,
+               (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id AND tm.join_status = 'active') AS member_count,
+               (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id AND tm.join_status = 'pending') AS pending_count,
+               (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id AND tm.team_role = 'tl') AS tl_count
+        FROM teams t WHERE t.deleted_at IS NULL
+        ORDER BY t.id ASC
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "slug": r.get::<String, _>("slug"),
+                "description": r.get::<String, _>("description"),
+                "status": r.get::<String, _>("status"),
+                "join_policy": r.get::<String, _>("join_policy"),
+                "inherit_default_quota_on_open_join": r.get::<bool, _>("inherit_default_quota_on_open_join"),
+                "default_quota_5h": r.get::<Option<Decimal>, _>("default_quota_5h"),
+                "default_quota_1d": r.get::<Option<Decimal>, _>("default_quota_1d"),
+                "default_quota_7d": r.get::<Option<Decimal>, _>("default_quota_7d"),
+                "default_quota_total": r.get::<Option<Decimal>, _>("default_quota_total"),
+                "default_concurrency": r.get::<i32, _>("default_concurrency"),
+                "default_rpm_limit": r.get::<Option<i32>, _>("default_rpm_limit"),
+                "default_group_id": r.get::<Option<i64>, _>("default_group_id"),
+                "member_count": r.get::<i64, _>("member_count"),
+                "pending_count": r.get::<i64, _>("pending_count"),
+                "tl_count": r.get::<i64, _>("tl_count"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "teams": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTeamReq {
+    pub name: String,
+    pub slug: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_join_policy")]
+    pub join_policy: String,
+    pub join_code: Option<String>,
+    #[serde(default)]
+    pub inherit_default_quota_on_open_join: bool,
+    pub default_quota_5h: Option<Decimal>,
+    pub default_quota_1d: Option<Decimal>,
+    pub default_quota_7d: Option<Decimal>,
+    pub default_quota_total: Option<Decimal>,
+    #[serde(default = "default_conc")]
+    pub default_concurrency: i32,
+    pub default_rpm_limit: Option<i32>,
+    pub default_group_id: Option<i64>,
+    #[serde(default)]
+    pub group_ids: Vec<i64>,
+}
+
+fn default_join_policy() -> String {
+    "approval".to_string()
+}
+fn default_conc() -> i32 {
+    5
+}
+
+pub async fn create_team(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Json(req): Json<CreateTeamReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let q5 = validate_quota_limit(req.default_quota_5h)?;
+    let q1 = validate_quota_limit(req.default_quota_1d)?;
+    let q7 = validate_quota_limit(req.default_quota_7d.or(Some(Decimal::ZERO)))?;
+    let qt = validate_quota_limit(req.default_quota_total)?;
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let row = sqlx::query(
+        r#"
+        INSERT INTO teams (
+            name, slug, description, join_policy, inherit_default_quota_on_open_join,
+            default_quota_5h, default_quota_1d, default_quota_7d, default_quota_total,
+            default_concurrency, default_rpm_limit, default_group_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        RETURNING id
+        "#,
+    )
+    .bind(req.name.trim())
+    .bind(req.slug.trim().to_ascii_lowercase())
+    .bind(req.description.trim())
+    .bind(&req.join_policy)
+    .bind(req.inherit_default_quota_on_open_join)
+    .bind(q5)
+    .bind(q1)
+    .bind(q7)
+    .bind(qt)
+    .bind(req.default_concurrency.clamp(1, 1000))
+    .bind(req.default_rpm_limit)
+    .bind(req.default_group_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let team_id: i64 = row.get("id");
+
+    if let Some(code) = req.join_code.as_deref().filter(|s| !s.trim().is_empty()) {
+        let hash = hmac_sha256(&state.aes_key, &format!("team_join:{team_id}:{}", code.trim()));
+        sqlx::query("UPDATE teams SET join_code_hash = $2 WHERE id = $1")
+            .bind(team_id)
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+
+    for gid in &req.group_ids {
+        sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(team_id)
+            .bind(*gid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+    if let Some(dgid) = req.default_group_id {
+        sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(team_id)
+            .bind(dgid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "team.create",
+        "team",
+        Some(&team_id.to_string()),
+        json!({ "name": req.name, "join_policy": req.join_policy }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "id": team_id })))
+}
+
+pub async fn delete_team(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(team_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    sqlx::query("UPDATE teams SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL")
+        .bind(team_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetTeamRoleReq {
+    pub team_role: String, // "member" | "tl"
+}
+
+pub async fn set_team_member_role(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path((team_id, member_user_id)): Path<(i64, i64)>,
+    Json(req): Json<SetTeamRoleReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    if req.team_role != "member" && req.team_role != "tl" {
+        return Err(AppError::bad_request("INVALID_TEAM_ROLE", "team_role must be 'member' or 'tl'").into());
+    }
+    let res = sqlx::query(
+        "UPDATE team_members SET team_role = $3 WHERE team_id = $1 AND user_id = $2",
+    )
+    .bind(team_id)
+    .bind(member_user_id)
+    .bind(&req.team_role)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("MEMBER_NOT_FOUND", "User is not a member of this team").into());
+    }
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "team.set_member_role",
+        "team_member",
+        Some(&format!("{team_id}:{member_user_id}")),
+        json!({ "team_role": req.team_role }),
+        Some(&ip),
+    )
+    .await;
+    Ok(Json(json!({ "updated": true, "team_role": req.team_role })))
+}
+
+pub async fn approve_team_member(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((team_id, member_user_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    let res = sqlx::query(
+        "UPDATE team_members SET join_status = 'active' WHERE team_id = $1 AND user_id = $2",
+    )
+    .bind(team_id)
+    .bind(member_user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("MEMBER_NOT_FOUND", "Pending membership not found").into());
+    }
+
+    let team = sqlx::query(
+        r#"
+        SELECT default_quota_5h, default_quota_1d, default_quota_7d, default_quota_total,
+               default_concurrency, default_rpm_limit
+        FROM teams
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(team_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if let Some(t) = team {
+        let q5: Option<Decimal> = t.get("default_quota_5h");
+        let q1: Option<Decimal> = t.get("default_quota_1d");
+        let q7: Option<Decimal> = t.get("default_quota_7d");
+        let qt: Option<Decimal> = t.get("default_quota_total");
+        let conc: i32 = t.get("default_concurrency");
+        let rpm: Option<i32> = t.get("default_rpm_limit");
+
+        sqlx::query(
+            r#"
+            UPDATE users SET
+                status = 'active',
+                quota_limit_5h = COALESCE(quota_limit_5h, $2),
+                quota_limit_1d = COALESCE(quota_limit_1d, $3),
+                quota_limit_7d = CASE WHEN quota_limit_7d = 0 THEN $4 ELSE quota_limit_7d END,
+                quota_limit_total = COALESCE(quota_limit_total, $5),
+                concurrency_limit = GREATEST(concurrency_limit, $6),
+                rpm_limit = COALESCE(rpm_limit, $7),
+                updated_at = now()
+            WHERE id = $1 AND status = 'pending_team'
+            "#,
+        )
+        .bind(member_user_id)
+        .bind(q5)
+        .bind(q1)
+        .bind(q7)
+        .bind(qt)
+        .bind(conc)
+        .bind(rpm)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        // Sync in-place to Redis quota cache if already hydrated
+        let _ = update_quota_limits_in_place(
+            &state.redis,
+            &user_quota_key(member_user_id),
+            optional_limit_to_redis_micros(q5)?,
+            optional_limit_to_redis_micros(q1)?,
+            optional_limit_to_redis_micros(q7)?,
+            optional_limit_to_redis_micros(qt)?,
+        )
+        .await;
+    } else {
+        sqlx::query(
+            "UPDATE users SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'pending_team'",
+        )
+        .bind(member_user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+
+    Ok(Json(json!({ "approved": true })))
+}
+
+// =============================================================================
+// Users, Quotas (In-Place Lua + Atomic Reset Fence), Team Reassignment
+// =============================================================================
+
+pub async fn list_users(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let rows = sqlx::query(
+        r#"
+        SELECT u.id, u.email, u.username, u.role, u.status,
+               u.quota_limit_5h, u.quota_limit_1d, u.quota_limit_7d, u.quota_limit_total,
+               u.usage_5h, u.usage_1d, u.usage_7d, u.usage_total,
+               u.window_5h_start, u.window_1d_start, u.window_7d_start,
+               u.concurrency_limit, u.rpm_limit, u.notes, u.last_active_at, u.created_at,
+               tm.team_id, tm.team_role, tm.join_status, t.name AS team_name
+        FROM users u
+        LEFT JOIN team_members tm ON tm.user_id = u.id
+        LEFT JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL
+        WHERE u.deleted_at IS NULL
+        ORDER BY u.id ASC
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "email": r.get::<String, _>("email"),
+                "username": r.get::<String, _>("username"),
+                "role": r.get::<String, _>("role"),
+                "status": r.get::<String, _>("status"),
+                "team_id": r.get::<Option<i64>, _>("team_id"),
+                "team_name": r.get::<Option<String>, _>("team_name"),
+                "team_role": r.get::<Option<String>, _>("team_role"),
+                "join_status": r.get::<Option<String>, _>("join_status"),
+                "concurrency_limit": r.get::<i32, _>("concurrency_limit"),
+                "rpm_limit": r.get::<Option<i32>, _>("rpm_limit"),
+                "quota_limit_5h": r.get::<Option<Decimal>, _>("quota_limit_5h"),
+                "quota_limit_1d": r.get::<Option<Decimal>, _>("quota_limit_1d"),
+                "quota_limit_7d": r.get::<Option<Decimal>, _>("quota_limit_7d"),
+                "quota_limit_total": r.get::<Option<Decimal>, _>("quota_limit_total"),
+                "usage_5h": r.get::<Decimal, _>("usage_5h"),
+                "usage_1d": r.get::<Decimal, _>("usage_1d"),
+                "usage_7d": r.get::<Decimal, _>("usage_7d"),
+                "usage_total": r.get::<Decimal, _>("usage_total"),
+                "notes": r.get::<String, _>("notes"),
+                "last_active_at": r.get::<Option<DateTime<Utc>>, _>("last_active_at"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "users": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateUserQuotaReq {
+    pub quota_limit_5h: Option<Decimal>,
+    pub quota_limit_1d: Option<Decimal>,
+    pub quota_limit_7d: Option<Decimal>,
+    pub quota_limit_total: Option<Decimal>,
+    pub concurrency_limit: Option<i32>,
+    pub rpm_limit: Option<i32>,
+    pub status: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// Update user quota limits & concurrency WITHOUT deleting the Redis usage hash!
+/// Uses `update_quota_limits.lua` in-place so 200ms in-flight micro-batch usage is NEVER lost.
+pub async fn update_user_quota(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(target_user_id): Path<i64>,
+    Json(req): Json<UpdateUserQuotaReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let q5 = validate_quota_limit(req.quota_limit_5h)?;
+    let q1 = validate_quota_limit(req.quota_limit_1d)?;
+    let q7 = validate_quota_limit(req.quota_limit_7d)?;
+    let qt = validate_quota_limit(req.quota_limit_total)?;
+
+    sqlx::query(
+        r#"
+        UPDATE users SET
+            quota_limit_5h = $2,
+            quota_limit_1d = $3,
+            quota_limit_7d = $4,
+            quota_limit_total = $5,
+            concurrency_limit = COALESCE($6, concurrency_limit),
+            rpm_limit = $7,
+            status = COALESCE($8, status),
+            notes = COALESCE($9, notes),
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(target_user_id)
+    .bind(q5)
+    .bind(q1)
+    .bind(q7)
+    .bind(qt)
+    .bind(req.concurrency_limit.map(|v| v.clamp(1, 1000)))
+    .bind(req.rpm_limit)
+    .bind(&req.status)
+    .bind(&req.notes)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // In-place Lua limit update (preserves live Redis usage hash!)
+    let _ = update_quota_limits_in_place(
+        &state.redis,
+        &user_quota_key(target_user_id),
+        optional_limit_to_redis_micros(q5)?,
+        optional_limit_to_redis_micros(q1)?,
+        optional_limit_to_redis_micros(q7)?,
+        optional_limit_to_redis_micros(qt)?,
+    )
+    .await;
+
+    state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "user.update_quota",
+        "user",
+        Some(&target_user_id.to_string()),
+        json!({ "q5": q5, "q1": q1, "q7": q7, "qt": qt, "concurrency": req.concurrency_limit }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "updated": true })))
+}
+
+/// Atomic one-click user quota window reset with `quota_reset_at = NOW()` ABA fence!
+pub async fn reset_user_quota(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(target_user_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    sqlx::query(
+        r#"
+        UPDATE users SET
+            usage_5h = 0, usage_1d = 0, usage_7d = 0,
+            window_5h_start = NULL, window_1d_start = NULL, window_7d_start = NULL,
+            quota_reset_at = now(),
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(target_user_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    delete_user_quota_cache(&state.redis, target_user_id).await?;
+    state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "user.reset_quota",
+        "user",
+        Some(&target_user_id.to_string()),
+        json!({}),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "reset": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReassignUserTeamReq {
+    pub team_id: Option<i64>,
+    #[serde(default = "default_member_role")]
+    pub team_role: String,
+    #[serde(default)]
+    pub migrate_keys_to_default_group: bool,
+}
+
+fn default_member_role() -> String {
+    "member".to_string()
+}
+
+/// Reassign or remove a user's team. Atomically disables (or migrates if requested)
+/// any existing API keys bound to pools not belonging to the new team and evicts auth caches!
+pub async fn reassign_user_team(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(target_user_id): Path<i64>,
+    Json(req): Json<ReassignUserTeamReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query("DELETE FROM team_members WHERE user_id = $1")
+        .bind(target_user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let affected_hashes: Vec<(Vec<u8>,)>;
+
+    if let Some(new_tid) = req.team_id {
+        sqlx::query(
+            "INSERT INTO team_members (team_id, user_id, team_role, join_status) VALUES ($1, $2, $3, 'active')",
+        )
+        .bind(new_tid)
+        .bind(target_user_id)
+        .bind(&req.team_role)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        sqlx::query("UPDATE users SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'pending_team'")
+            .bind(target_user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        if req.migrate_keys_to_default_group {
+            let default_gid: Option<(Option<i64>,)> =
+                sqlx::query_as("SELECT default_group_id FROM teams WHERE id = $1")
+                    .bind(new_tid)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+            if let Some((Some(dgid),)) = default_gid {
+                affected_hashes = sqlx::query_as(
+                    "UPDATE api_keys SET group_id = $2, updated_at = now() WHERE user_id = $1 AND deleted_at IS NULL RETURNING key_hash",
+                )
+                .bind(target_user_id)
+                .bind(dgid)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            } else {
+                affected_hashes = Vec::new();
+            }
+        } else {
+            // Atomically disable keys bound to old team's exclusive groups
+            affected_hashes = sqlx::query_as(
+                r#"
+                UPDATE api_keys SET status = 'disabled', updated_at = now()
+                WHERE user_id = $1 AND deleted_at IS NULL AND status = 'active'
+                  AND group_id NOT IN (
+                      SELECT group_id FROM team_groups WHERE team_id = $2
+                      UNION
+                      SELECT default_group_id FROM teams WHERE id = $2 AND default_group_id IS NOT NULL
+                  )
+                RETURNING key_hash
+                "#,
+            )
+            .bind(target_user_id)
+            .bind(new_tid)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+    } else {
+        // Removed from all teams -> disable all active keys
+        sqlx::query("UPDATE users SET status = 'pending_team', updated_at = now() WHERE id = $1 AND role != 'admin'")
+            .bind(target_user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        affected_hashes = sqlx::query_as(
+            "UPDATE api_keys SET status = 'disabled', updated_at = now() WHERE user_id = $1 AND deleted_at IS NULL RETURNING key_hash",
+        )
+        .bind(target_user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    for (h,) in &affected_hashes {
+        let hex_h = hex::encode(h);
+        state.caches.invalidate_auth_key_hex(&hex_h);
+        let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthKey { key_hash_hex: hex_h }).await;
+    }
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "user.reassign_team",
+        "user",
+        Some(&target_user_id.to_string()),
+        json!({ "team_id": req.team_id, "keys_affected": affected_hashes.len() }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "updated": true, "keys_affected": affected_hashes.len() })))
+}
+
+// =============================================================================
+// Global API Keys Overview & One-Click Atomic Reset
+// =============================================================================
+
+pub async fn list_all_keys(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let rows = sqlx::query(
+        r#"
+        SELECT k.id, k.name, k.key_prefix, k.key_last4, k.status,
+               k.user_id, u.email AS user_email, u.username,
+               t.id AS team_id, t.name AS team_name,
+               k.group_id, g.name AS group_name,
+               k.quota_limit, k.quota_used,
+               k.rate_limit_5h, k.rate_limit_1d, k.rate_limit_7d,
+               k.usage_5h, k.usage_1d, k.usage_7d,
+               k.window_5h_start, k.window_1d_start, k.window_7d_start,
+               k.last_used_at, k.created_at
+        FROM api_keys k
+        JOIN users u ON u.id = k.user_id
+        JOIN groups g ON g.id = k.group_id
+        LEFT JOIN team_members tm ON tm.user_id = u.id
+        LEFT JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL
+        WHERE k.deleted_at IS NULL
+        ORDER BY k.usage_7d DESC, k.id ASC
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            let prefix: String = r.get("key_prefix");
+            let last4: String = r.get("key_last4");
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "masked_key": mask_api_key(&prefix, &last4),
+                "status": r.get::<String, _>("status"),
+                "user_id": r.get::<i64, _>("user_id"),
+                "user_email": r.get::<String, _>("user_email"),
+                "username": r.get::<String, _>("username"),
+                "team_id": r.get::<Option<i64>, _>("team_id"),
+                "team_name": r.get::<Option<String>, _>("team_name"),
+                "group_id": r.get::<i64, _>("group_id"),
+                "group_name": r.get::<String, _>("group_name"),
+                "quota_limit": r.get::<Option<Decimal>, _>("quota_limit"),
+                "quota_used": r.get::<Decimal, _>("quota_used"),
+                "rate_limit_5h": r.get::<Option<Decimal>, _>("rate_limit_5h"),
+                "rate_limit_1d": r.get::<Option<Decimal>, _>("rate_limit_1d"),
+                "rate_limit_7d": r.get::<Option<Decimal>, _>("rate_limit_7d"),
+                "usage_5h": r.get::<Decimal, _>("usage_5h"),
+                "usage_1d": r.get::<Decimal, _>("usage_1d"),
+                "usage_7d": r.get::<Decimal, _>("usage_7d"),
+                "window_5h_start": r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+                "window_1d_start": r.get::<Option<DateTime<Utc>>, _>("window_1d_start"),
+                "window_7d_start": r.get::<Option<DateTime<Utc>>, _>("window_7d_start"),
+                "last_used_at": r.get::<Option<DateTime<Utc>>, _>("last_used_at"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "keys": items })))
+}
+
+pub async fn reset_key_quota(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(key_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let row: Option<(Vec<u8>,)> = sqlx::query_as(
+        r#"
+        UPDATE api_keys SET
+            usage_5h = 0, usage_1d = 0, usage_7d = 0,
+            window_5h_start = NULL, window_1d_start = NULL, window_7d_start = NULL,
+            quota_reset_at = now(),
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        RETURNING key_hash
+        "#,
+    )
+    .bind(key_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let Some((hash_bytes,)) = row else {
+        return Err(AppError::not_found("KEY_NOT_FOUND", "API key not found").into());
+    };
+
+    delete_api_key_quota_cache(&state.redis, key_id).await?;
+    let hex_h = hex::encode(hash_bytes);
+    state.caches.invalidate_auth_key_hex(&hex_h);
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthKey { key_hash_hex: hex_h }).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "api_key.reset_quota",
+        "api_key",
+        Some(&key_id.to_string()),
+        json!({}),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "reset": true })))
+}
+
+// =============================================================================
+// Groups / Pools & Interactive Scheduler Simulator
+// =============================================================================
+
+pub async fn list_groups(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let rows = sqlx::query(
+        r#"
+        SELECT g.id, g.name, g.description, g.status, g.sort_order,
+               g.rate_multiplier, g.peak_rate_enabled, g.peak_start, g.peak_end, g.peak_rate_multiplier,
+               g.rpm_limit, g.long_context_pricing_enabled, g.model_allowlist,
+               g.allow_image_generation, g.allow_alpha_search, g.allow_messages_dispatch,
+               g.force_openai_fast, g.force_openai_ultrafast, g.free_openai_fast,
+               g.require_oauth_only, g.policy_rev, g.created_at,
+               (SELECT COUNT(*) FROM account_groups ag WHERE ag.group_id = g.id) AS account_count
+        FROM groups g WHERE g.deleted_at IS NULL
+        ORDER BY g.sort_order ASC, g.id ASC
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "description": r.get::<String, _>("description"),
+                "status": r.get::<String, _>("status"),
+                "sort_order": r.get::<i32, _>("sort_order"),
+                "rate_multiplier": r.get::<Decimal, _>("rate_multiplier"),
+                "peak_rate_enabled": r.get::<bool, _>("peak_rate_enabled"),
+                "peak_start": r.get::<Option<String>, _>("peak_start"),
+                "peak_end": r.get::<Option<String>, _>("peak_end"),
+                "peak_rate_multiplier": r.get::<Decimal, _>("peak_rate_multiplier"),
+                "rpm_limit": r.get::<Option<i32>, _>("rpm_limit"),
+                "long_context_pricing_enabled": r.get::<bool, _>("long_context_pricing_enabled"),
+                "model_allowlist": r.get::<serde_json::Value, _>("model_allowlist"),
+                "allow_image_generation": r.get::<bool, _>("allow_image_generation"),
+                "allow_alpha_search": r.get::<bool, _>("allow_alpha_search"),
+                "allow_messages_dispatch": r.get::<bool, _>("allow_messages_dispatch"),
+                "force_openai_fast": r.get::<bool, _>("force_openai_fast"),
+                "force_openai_ultrafast": r.get::<bool, _>("force_openai_ultrafast"),
+                "free_openai_fast": r.get::<bool, _>("free_openai_fast"),
+                "require_oauth_only": r.get::<bool, _>("require_oauth_only"),
+                "account_count": r.get::<i64, _>("account_count"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "groups": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertGroupReq {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub rate_multiplier: Option<Decimal>,
+    pub long_context_pricing_enabled: Option<bool>,
+    pub allow_image_generation: Option<bool>,
+    pub allow_alpha_search: Option<bool>,
+    pub allow_messages_dispatch: Option<bool>,
+    pub model_allowlist: Option<serde_json::Value>,
+    pub require_oauth_only: Option<bool>,
+}
+
+pub async fn create_group(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<UpsertGroupReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let r = sqlx::query(
+        r#"
+        INSERT INTO groups (
+            name, description, rate_multiplier, long_context_pricing_enabled,
+            allow_image_generation, allow_alpha_search, allow_messages_dispatch,
+            model_allowlist, require_oauth_only
+        ) VALUES ($1, $2, COALESCE($3, 1.0), COALESCE($4, true), COALESCE($5, false), COALESCE($6, false), COALESCE($7, false), COALESCE($8, '{"enabled":false,"models":[]}'::jsonb), COALESCE($9, false))
+        RETURNING id
+        "#,
+    )
+    .bind(req.name.trim())
+    .bind(req.description.trim())
+    .bind(req.rate_multiplier)
+    .bind(req.long_context_pricing_enabled)
+    .bind(req.allow_image_generation)
+    .bind(req.allow_alpha_search)
+    .bind(req.allow_messages_dispatch)
+    .bind(&req.model_allowlist)
+    .bind(req.require_oauth_only)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let id: i64 = r.get("id");
+    state.caches.invalidate_all_auth();
+    Ok(Json(json!({ "id": id })))
+}
+
+pub async fn delete_group(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(group_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    sqlx::query("UPDATE groups SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL")
+        .bind(group_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    state.caches.invalidate_all_auth();
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SimulateSchedulerReq {
+    pub group_id: i64,
+    pub scheduler: Option<SchedulerSettings>,
+}
+
+/// Interactive Weighted Scheduler Simulator (returns exact real-time selection probabilities per pool).
+pub async fn simulate_scheduler(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<SimulateSchedulerReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let settings = state.settings.load();
+    let cfg = req.scheduler.as_ref().unwrap_or(&settings.scheduler);
+    let snap = state.snapshots.load();
+    let ids: Vec<i64> = snap
+        .by_group
+        .get(&req.group_id)
+        .map(|l| l.iter().map(|a| a.id).collect())
+        .unwrap_or_default();
+    let conc_map = get_account_concurrency_batch(&state.redis, &ids, Utc::now().timestamp())
+        .await
+        .unwrap_or_default();
+    let preview = state
+        .scheduler
+        .preview_group_probabilities(req.group_id, &conc_map, cfg, &settings.quota_auto_pause);
+    Ok(Json(json!({
+        "group_id": req.group_id,
+        "weights": cfg,
+        "accounts": preview,
+    })))
+}
+
+// =============================================================================
+// Static Proxies / IPs (<= 5 accounts capacity guardrail)
+// =============================================================================
+
+pub async fn list_proxies(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let rows = sqlx::query(
+        r#"
+        SELECT p.id, p.name, p.protocol, p.host, p.port, p.username, p.status,
+               p.expires_at, p.expiry_warn_days, p.fallback_mode, p.backup_proxy_id,
+               p.last_exit_ip, p.last_geo, p.last_latency_ms, p.last_quality_grade,
+               p.last_quality_score, p.last_checked_at, p.created_at,
+               (SELECT COUNT(*) FROM accounts a WHERE a.proxy_id = p.id AND a.deleted_at IS NULL) AS account_count
+        FROM proxies p WHERE p.deleted_at IS NULL
+        ORDER BY p.id ASC
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            let acc_cnt: i64 = r.get("account_count");
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "name": r.get::<String, _>("name"),
+                "protocol": r.get::<String, _>("protocol"),
+                "host": r.get::<String, _>("host"),
+                "port": r.get::<i32, _>("port"),
+                "username": r.get::<Option<String>, _>("username"),
+                "status": r.get::<String, _>("status"),
+                "expires_at": r.get::<Option<DateTime<Utc>>, _>("expires_at"),
+                "expiry_warn_days": r.get::<i32, _>("expiry_warn_days"),
+                "fallback_mode": r.get::<String, _>("fallback_mode"),
+                "backup_proxy_id": r.get::<Option<i64>, _>("backup_proxy_id"),
+                "last_exit_ip": r.get::<Option<String>, _>("last_exit_ip"),
+                "last_geo": r.get::<Option<String>, _>("last_geo"),
+                "last_latency_ms": r.get::<Option<i32>, _>("last_latency_ms"),
+                "last_quality_grade": r.get::<Option<String>, _>("last_quality_grade"),
+                "last_quality_score": r.get::<Option<i32>, _>("last_quality_score"),
+                "last_checked_at": r.get::<Option<DateTime<Utc>>, _>("last_checked_at"),
+                "account_count": acc_cnt,
+                "over_capacity_warning": acc_cnt > 5,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "proxies": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateProxyReq {
+    pub name: String,
+    #[serde(default = "default_proto")]
+    pub protocol: String,
+    pub host: String,
+    pub port: i32,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub backup_proxy_id: Option<i64>,
+    #[serde(default = "default_fallback")]
+    pub fallback_mode: String,
+}
+
+fn default_proto() -> String {
+    "http".to_string()
+}
+fn default_fallback() -> String {
+    "none".to_string()
+}
+
+pub async fn create_proxy(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<CreateProxyReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let pw_enc = match req.password.as_deref().filter(|s| !s.is_empty()) {
+        Some(p) => Some(encrypt_secret(&state.aes_key, p)?),
+        None => None,
+    };
+    let r = sqlx::query(
+        r#"
+        INSERT INTO proxies (name, protocol, host, port, username, password_encrypted, expires_at, fallback_mode, backup_proxy_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        RETURNING id
+        "#,
+    )
+    .bind(req.name.trim())
+    .bind(&req.protocol)
+    .bind(req.host.trim())
+    .bind(req.port)
+    .bind(&req.username)
+    .bind(&pw_enc)
+    .bind(req.expires_at)
+    .bind(&req.fallback_mode)
+    .bind(req.backup_proxy_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let id: i64 = r.get("id");
+    state.reload_scheduler_snapshot().await;
+    Ok(Json(json!({ "id": id })))
+}
+
+pub async fn delete_proxy(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(proxy_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    sqlx::query("UPDATE proxies SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1")
+        .bind(proxy_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    state.reload_scheduler_snapshot().await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+// =============================================================================
+// OpenAI Accounts + OAuth PKCE + Proxy Binding Safety Lock
+// =============================================================================
+
+pub async fn list_accounts(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let snap = state.snapshots.load();
+    let settings = state.settings.load();
+    let now = Utc::now();
+
+    let ids: Vec<i64> = snap.accounts.iter().map(|a| a.id).collect();
+    let conc_map = get_account_concurrency_batch(&state.redis, &ids, now.timestamp())
+        .await
+        .unwrap_or_default();
+
+    // All-time local relay cumulative tokens per account (for side-by-side local vs upstream view!)
+    let usage_rows = sqlx::query(
+        r#"
+        SELECT account_id,
+               COUNT(*) AS requests,
+               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+               COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
+               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+               COALESCE(SUM(total_cost), 0) AS total_cost
+        FROM usage_logs
+        GROUP BY account_id
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let mut usage_map: HashMap<i64, serde_json::Value> = HashMap::new();
+    for r in usage_rows {
+        let aid: i64 = r.get("account_id");
+        usage_map.insert(
+            aid,
+            json!({
+                "requests": r.get::<i64, _>("requests"),
+                "total_tokens": r.get::<i64, _>("total_tokens"),
+                "real_tokens": r.get::<i64, _>("real_tokens"),
+                "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
+                "total_cost": r.get::<Decimal, _>("total_cost"),
+            }),
+        );
+    }
+
+    let mut items: Vec<(u8, f64, String, serde_json::Value)> = Vec::with_capacity(snap.accounts.len());
+    for a in &snap.accounts {
+        let eval = evaluate_account_runtime(a, &settings.quota_auto_pause, now);
+        let sort_tier = eval.status.sort_tier();
+        let u7_sort = eval.effective_7d_percent.unwrap_or(0.0);
+        let proxy_name = a
+            .proxy_id
+            .and_then(|pid| snap.proxies.get(&pid))
+            .map(|p| p.name.clone());
+
+        let dto = json!({
+            "id": a.id,
+            "name": a.name,
+            "auth_type": a.auth_type.as_str(),
+            "plan_type": a.plan_type(),
+            "status": a.status,
+            "schedulable": a.schedulable,
+            "runtime_status": eval.status,
+            "sort_tier": sort_tier,
+            "runtime_reason": eval.reason,
+            "usage_5h_percent": eval.effective_5h_percent,
+            "usage_7d_percent": eval.effective_7d_percent,
+            "codex_5h_reset_at": a.extra.get("codex_5h_reset_at"),
+            "codex_7d_reset_at": a.extra.get("codex_7d_reset_at"),
+            "priority": a.priority,
+            "concurrency_active": conc_map.get(&a.id).copied().unwrap_or(0),
+            "concurrency": a.concurrency,
+            "rate_multiplier": a.rate_multiplier,
+            "proxy_id": a.proxy_id,
+            "proxy_name": proxy_name,
+            "group_ids": a.group_ids,
+            "expires_at": a.expires_at,
+            "auto_pause_on_expired": a.auto_pause_on_expired,
+            "error_message": a.error_message,
+            "local_usage": usage_map.get(&a.id).cloned().unwrap_or_else(|| json!({
+                "requests": 0, "total_tokens": 0, "real_tokens": 0, "cache_read_tokens": 0, "total_cost": "0"
+            })),
+        });
+        items.push((sort_tier, u7_sort, a.name.clone(), dto));
+    }
+
+    // Exact 3-tier panel sorting: tier ASC -> 7d usage DESC -> name ASC
+    items.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let accounts: Vec<serde_json::Value> = items.into_iter().map(|x| x.3).collect();
+    Ok(Json(json!({ "accounts": accounts })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateAccountReq {
+    pub name: String,
+    #[serde(default = "default_auth_type")]
+    pub auth_type: String,
+    pub credentials: serde_json::Value,
+    #[serde(default)]
+    pub extra: serde_json::Value,
+    pub proxy_id: Option<i64>,
+    #[serde(default = "default_priority")]
+    pub priority: i32,
+    #[serde(default = "default_acc_conc")]
+    pub concurrency: i32,
+    #[serde(default)]
+    pub group_ids: Vec<i64>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+fn default_auth_type() -> String {
+    "apikey".to_string()
+}
+fn default_priority() -> i32 {
+    2
+}
+fn default_acc_conc() -> i32 {
+    6
+}
+
+pub async fn create_account(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Json(req): Json<CreateAccountReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let creds_str = serde_json::to_string(&req.credentials)
+        .map_err(|e| AppError::bad_request("INVALID_CREDENTIALS", e.to_string()))?;
+    let creds_enc = encrypt_secret(&state.aes_key, &creds_str)?;
+
+    // Auto-sync subscription_expires_at into expires_at if present
+    let synced_expires = req.expires_at.or_else(|| {
+        req.credentials
+            .get("subscription_expires_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    });
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let r = sqlx::query(
+        r#"
+        INSERT INTO accounts (
+            name, auth_type, credentials_encrypted, extra, proxy_id,
+            priority, concurrency, expires_at, auto_pause_on_expired
+        ) VALUES ($1, $2, $3, COALESCE($4, '{}'::jsonb), $5, $6, $7, $8, TRUE)
+        RETURNING id
+        "#,
+    )
+    .bind(req.name.trim())
+    .bind(AccountAuthType::from_db(&req.auth_type).as_str())
+    .bind(&creds_enc)
+    .bind(&req.extra)
+    .bind(req.proxy_id)
+    .bind(req.priority)
+    .bind(req.concurrency.clamp(1, 500))
+    .bind(synced_expires)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let account_id: i64 = r.get("id");
+    for gid in &req.group_ids {
+        sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(account_id)
+            .bind(*gid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    state.reload_scheduler_snapshot().await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "account.create",
+        "account",
+        Some(&account_id.to_string()),
+        json!({ "name": req.name, "auth_type": req.auth_type, "proxy_id": req.proxy_id }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "id": account_id })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAccountReq {
+    pub name: Option<String>,
+    pub priority: Option<i32>,
+    pub concurrency: Option<i32>,
+    pub schedulable: Option<bool>,
+    pub status: Option<String>,
+    /// Present when caller intends to change `proxy_id` (`Some(None)` clears proxy; `Some(Some(id))` sets it)
+    pub proxy_id: Option<Option<i64>>,
+    /// Explicit safety lock required whenever changing an existing account's `proxy_id`!
+    #[serde(default)]
+    pub confirm_proxy_change: bool,
+    pub group_ids: Option<Vec<i64>>,
+}
+
+pub async fn update_account(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(account_id): Path<i64>,
+    Json(req): Json<UpdateAccountReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+
+    let existing = sqlx::query("SELECT proxy_id FROM accounts WHERE id = $1 AND deleted_at IS NULL")
+        .bind(account_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found"))?;
+    let current_proxy: Option<i64> = existing.get("proxy_id");
+
+    let mut proxy_changed = false;
+    let next_proxy = match req.proxy_id {
+        Some(target_proxy) if target_proxy != current_proxy => {
+            if !req.confirm_proxy_change {
+                return Err(AppError::bad_request(
+                    "PROXY_CHANGE_CONFIRMATION_REQUIRED",
+                    "Changing an OpenAI account's proxy_id risks upstream 401/ban; pass confirm_proxy_change: true to proceed",
+                )
+                .into());
+            }
+            proxy_changed = true;
+            target_proxy
+        }
+        _ => current_proxy,
+    };
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query(
+        r#"
+        UPDATE accounts SET
+            name = COALESCE($2, name),
+            priority = COALESCE($3, priority),
+            concurrency = COALESCE($4, concurrency),
+            schedulable = COALESCE($5, schedulable),
+            status = COALESCE($6, status),
+            proxy_id = $7,
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(account_id)
+    .bind(&req.name)
+    .bind(req.priority)
+    .bind(req.concurrency)
+    .bind(req.schedulable)
+    .bind(&req.status)
+    .bind(next_proxy)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if let Some(gids) = &req.group_ids {
+        sqlx::query("DELETE FROM account_groups WHERE account_id = $1")
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        for gid in gids {
+            sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                .bind(account_id)
+                .bind(*gid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if proxy_changed {
+        state.http_pool.evict_account(account_id);
+        state.ws_pool.evict_account(account_id);
+    }
+    state.reload_scheduler_snapshot().await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "account.update",
+        "account",
+        Some(&account_id.to_string()),
+        json!({ "proxy_changed": proxy_changed, "next_proxy": next_proxy, "schedulable": req.schedulable }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "updated": true })))
+}
+
+pub async fn delete_account(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(account_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    sqlx::query("UPDATE accounts SET deleted_at = now(), schedulable = FALSE, status = 'disabled', updated_at = now() WHERE id = $1")
+        .bind(account_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    state.http_pool.evict_account(account_id);
+    state.ws_pool.evict_account(account_id);
+    state.reload_scheduler_snapshot().await;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+/// Generate PKCE OAuth authorization URL for onboarding a ChatGPT OAuth subscription account.
+pub async fn openai_oauth_url(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let challenge = generate_pkce_auth_url(None);
+    state.oauth_states.insert(
+        challenge.state.clone(),
+        (challenge.code_verifier.clone(), challenge.redirect_uri.clone()),
+    );
+    Ok(Json(json!({
+        "auth_url": challenge.auth_url,
+        "state": challenge.state,
+        "redirect_uri": challenge.redirect_uri,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OAuthExchangeReq {
+    pub name: String,
+    pub code: String,
+    pub state: String,
+    pub proxy_id: Option<i64>,
+    #[serde(default)]
+    pub group_ids: Vec<i64>,
+}
+
+pub async fn openai_oauth_exchange(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<OAuthExchangeReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let (verifier, redirect_uri) = state
+        .oauth_states
+        .remove(&req.state)
+        .ok_or_else(|| AppError::bad_request("INVALID_OAUTH_STATE", "OAuth state expired or invalid"))?;
+
+    let snap = state.snapshots.load();
+    let proxy = req.proxy_id.and_then(|pid| snap.proxies.get(&pid).cloned());
+    let tok = exchange_oauth_code(
+        &state.http_pool,
+        0,
+        proxy.as_deref(),
+        req.code.trim(),
+        &verifier,
+        &redirect_uri,
+    )
+    .await?;
+
+    let claims = tok
+        .id_token
+        .as_deref()
+        .map(parse_id_token_claims)
+        .unwrap_or_default();
+    let (sub_plan, sub_exp) = fetch_subscription_expiry(
+        &state.http_pool,
+        0,
+        proxy.as_deref(),
+        &tok.access_token,
+        claims.chatgpt_account_id.as_deref(),
+    )
+    .await
+    .unwrap_or((None, None));
+
+    let plan_type = sub_plan.or(claims.plan_type).unwrap_or_else(|| "pro".into());
+    let token_exp = Utc::now() + Duration::seconds(tok.expires_in.unwrap_or(3600));
+    let creds = json!({
+        "access_token": tok.access_token,
+        "refresh_token": tok.refresh_token,
+        "id_token": tok.id_token,
+        "token_expires_at": token_exp.to_rfc3339(),
+        "email": claims.email,
+        "chatgpt_account_id": claims.chatgpt_account_id,
+        "chatgpt_user_id": claims.chatgpt_user_id,
+        "plan_type": plan_type,
+        "subscription_expires_at": sub_exp.map(|d| d.to_rfc3339()),
+    });
+    let creds_enc = encrypt_secret(&state.aes_key, &creds.to_string())?;
+
+    let r = sqlx::query(
+        r#"
+        INSERT INTO accounts (name, auth_type, credentials_encrypted, proxy_id, expires_at, auto_pause_on_expired)
+        VALUES ($1, 'oauth', $2, $3, $4, TRUE)
+        RETURNING id
+        "#,
+    )
+    .bind(req.name.trim())
+    .bind(&creds_enc)
+    .bind(req.proxy_id)
+    .bind(sub_exp)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let aid: i64 = r.get("id");
+    for gid in &req.group_ids {
+        let _ = sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(aid)
+            .bind(*gid)
+            .execute(&state.db)
+            .await;
+    }
+
+    state.reload_scheduler_snapshot().await;
+    Ok(Json(json!({ "id": aid, "plan_type": plan_type, "subscription_expires_at": sub_exp })))
+}
+
+/// Refresh OAuth quota snapshot (`/wham/usage`) + subscription expiry sync via unified `wreq` Firefox pool.
+pub async fn refresh_account_quota(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(account_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let snap = state.snapshots.load();
+    let acc = snap
+        .by_id
+        .get(&account_id)
+        .cloned()
+        .ok_or_else(|| AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found"))?;
+    if !acc.auth_type.is_codex_oauth_like() {
+        return Err(AppError::bad_request("NOT_OAUTH_ACCOUNT", "Only OAuth/Codex accounts support quota probe").into());
+    }
+    let proxy = acc.proxy_id.and_then(|pid| snap.proxies.get(&pid).cloned());
+    let mut access_token = acc
+        .credentials
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // Auto-refresh token if refresh_token present and token missing/expiring
+    if access_token.is_empty()
+        && let Some(rt) = acc.credentials.get("refresh_token").and_then(|v| v.as_str()) {
+            let refreshed = refresh_oauth_token(&state.http_pool, account_id, proxy.as_deref(), rt).await?;
+            access_token = refreshed.access_token;
+        }
+    let chatgpt_aid = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str());
+    let quota = fetch_wham_usage(
+        &state.http_pool,
+        account_id,
+        proxy.as_deref(),
+        &access_token,
+        chatgpt_aid,
+    )
+    .await?;
+    let (_plan, sub_exp) = fetch_subscription_expiry(
+        &state.http_pool,
+        account_id,
+        proxy.as_deref(),
+        &access_token,
+        chatgpt_aid,
+    )
+    .await
+    .unwrap_or((None, None));
+
+    let patch = json!({
+        "codex_5h_used_percent": quota.five_hour_used_percent,
+        "codex_5h_reset_at": quota.five_hour_reset_at.map(|d| d.to_rfc3339()),
+        "codex_7d_used_percent": quota.seven_day_used_percent,
+        "codex_7d_reset_at": quota.seven_day_reset_at.map(|d| d.to_rfc3339()),
+        "codex_7d_window_minutes": quota.seven_day_window_minutes,
+        "codex_credits": quota.credits_balance,
+        "codex_usage_updated_at": Utc::now().to_rfc3339(),
+    });
+    update_account_codex_extra(&state.db, account_id, patch, sub_exp).await?;
+    state.reload_scheduler_snapshot().await;
+
+    Ok(Json(json!({ "refreshed": true, "quota": quota })))
+}
+
+// =============================================================================
+// Single-Source-of-Truth Runtime Settings & DB-Only Registration Domain Policy
+// =============================================================================
+
+pub async fn get_admin_settings(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> ApiResult<Json<RuntimeSettings>> {
+    user.require_admin()?;
+    Ok(Json((*state.settings.load_full()).clone()))
+}
+
+pub async fn update_admin_settings(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Json(mut next): Json<RuntimeSettings>,
+) -> ApiResult<Json<RuntimeSettings>> {
+    user.require_admin()?;
+
+    // Normalize & validate every registration email domain cleanly
+    let mut normalized_domains = Vec::new();
+    for d in &next.registration.allowed_email_domains {
+        let clean = normalize_and_validate_domain(d)?;
+        if !normalized_domains.contains(&clean) {
+            normalized_domains.push(clean);
+        }
+    }
+    next.registration.allowed_email_domains = normalized_domains;
+
+    save_runtime_settings(&state.db, &next, Some(user.user_id)).await?;
+    (state.log_reloader)(&next.log_level);
+    state.settings.store(Arc::new(next.clone()));
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Settings).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "settings.update",
+        "settings",
+        Some("runtime_settings"),
+        json!({
+            "registration_domains": next.registration.allowed_email_domains,
+            "log_level": next.log_level,
+            "weighted_enabled": next.scheduler.weighted_enabled,
+        }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(next))
+}
+
+/// Dedicated Admin-only endpoint to edit DB-persisted registration email domain allowlist.
+pub async fn update_registration_policy(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Json(mut policy): Json<RegistrationPolicy>,
+) -> ApiResult<Json<RegistrationPolicy>> {
+    user.require_admin()?;
+    let mut clean_domains = Vec::new();
+    for d in &policy.allowed_email_domains {
+        let norm = normalize_and_validate_domain(d)?;
+        if !clean_domains.contains(&norm) {
+            clean_domains.push(norm);
+        }
+    }
+    policy.allowed_email_domains = clean_domains;
+
+    let mut next = (*state.settings.load_full()).clone();
+    let old_domains = next.registration.allowed_email_domains.clone();
+    next.registration = policy.clone();
+
+    save_runtime_settings(&state.db, &next, Some(user.user_id)).await?;
+    state.settings.store(Arc::new(next));
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Settings).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "settings.update_registration_policy",
+        "settings",
+        Some("registration_policy"),
+        json!({
+            "old_domains": old_domains,
+            "new_domains": policy.allowed_email_domains,
+            "enabled": policy.enabled,
+        }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(policy))
+}
+
+// =============================================================================
+// Admin Usage, Error Logs & Audit Logs
+// =============================================================================
+
+pub async fn list_admin_usage(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(q): Query<PageQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let page = q.page.max(1);
+    let limit = q.page_size.clamp(1, 100);
+    let offset = (page - 1) * limit;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT l.id, l.request_id, l.user_id, u.email AS user_email, l.team_id,
+               l.api_key_id, l.account_id, a.name AS account_name, l.group_id,
+               l.model, l.inbound_endpoint, l.stream,
+               l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
+               l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
+        FROM usage_logs l
+        LEFT JOIN users u ON u.id = l.user_id
+        LEFT JOIN accounts a ON a.id = l.account_id
+        ORDER BY l.created_at DESC
+        LIMIT $1 OFFSET $2
+        "#,
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<uuid::Uuid, _>("id"),
+                "request_id": r.get::<String, _>("request_id"),
+                "user_id": r.get::<i64, _>("user_id"),
+                "user_email": r.get::<Option<String>, _>("user_email"),
+                "team_id": r.get::<Option<i64>, _>("team_id"),
+                "api_key_id": r.get::<i64, _>("api_key_id"),
+                "account_id": r.get::<i64, _>("account_id"),
+                "account_name": r.get::<Option<String>, _>("account_name"),
+                "group_id": r.get::<i64, _>("group_id"),
+                "model": r.get::<String, _>("model"),
+                "endpoint": r.get::<String, _>("inbound_endpoint"),
+                "stream": r.get::<bool, _>("stream"),
+                "input_tokens": r.get::<i64, _>("input_tokens"),
+                "output_tokens": r.get::<i64, _>("output_tokens"),
+                "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
+                "total_tokens": r.get::<i64, _>("total_tokens"),
+                "actual_cost": r.get::<Decimal, _>("actual_cost"),
+                "duration_ms": r.get::<i32, _>("duration_ms"),
+                "first_token_ms": r.get::<Option<i32>, _>("first_token_ms"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+}
+
+pub async fn list_admin_errors(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(q): Query<PageQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let page = q.page.max(1);
+    let limit = q.page_size.clamp(1, 100);
+    let offset = (page - 1) * limit;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT id, request_id, user_id, team_id, api_key_id, account_id, proxy_id,
+               model, endpoint, status_code, upstream_status_code,
+               error_phase, error_category, user_safe_message, internal_message,
+               duration_ms, client_ip, cf_ray, created_at
+        FROM ops_error_logs
+        ORDER BY created_at DESC
+        LIMIT $1 OFFSET $2
+        "#,
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<uuid::Uuid, _>("id"),
+                "request_id": r.get::<String, _>("request_id"),
+                "user_id": r.get::<Option<i64>, _>("user_id"),
+                "team_id": r.get::<Option<i64>, _>("team_id"),
+                "api_key_id": r.get::<Option<i64>, _>("api_key_id"),
+                "account_id": r.get::<Option<i64>, _>("account_id"),
+                "proxy_id": r.get::<Option<i64>, _>("proxy_id"),
+                "model": r.get::<Option<String>, _>("model"),
+                "endpoint": r.get::<String, _>("endpoint"),
+                "status_code": r.get::<i32, _>("status_code"),
+                "upstream_status_code": r.get::<Option<i32>, _>("upstream_status_code"),
+                "error_phase": r.get::<String, _>("error_phase"),
+                "error_category": r.get::<String, _>("error_category"),
+                "user_safe_message": r.get::<String, _>("user_safe_message"),
+                "internal_message": r.get::<String, _>("internal_message"),
+                "duration_ms": r.get::<i32, _>("duration_ms"),
+                "client_ip": r.get::<Option<String>, _>("client_ip"),
+                "cf_ray": r.get::<Option<String>, _>("cf_ray"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+}
+
+pub async fn list_audit_logs(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(q): Query<PageQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let page = q.page.max(1);
+    let limit = q.page_size.clamp(1, 100);
+    let offset = (page - 1) * limit;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT id, actor_user_id, actor_email, action, target_type, target_id, detail, client_ip, created_at
+        FROM audit_logs ORDER BY created_at DESC LIMIT $1 OFFSET $2
+        "#,
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<i64, _>("id"),
+                "actor_user_id": r.get::<Option<i64>, _>("actor_user_id"),
+                "actor_email": r.get::<String, _>("actor_email"),
+                "action": r.get::<String, _>("action"),
+                "target_type": r.get::<String, _>("target_type"),
+                "target_id": r.get::<Option<String>, _>("target_id"),
+                "detail": r.get::<serde_json::Value, _>("detail"),
+                "client_ip": r.get::<Option<String>, _>("client_ip"),
+                "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+}

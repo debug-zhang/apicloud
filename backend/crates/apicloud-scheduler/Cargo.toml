@@ -1,0 +1,20 @@
+[package]
+name = "apicloud-scheduler"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+apicloud-core.workspace = true
+apicloud-redis.workspace = true
+tokio.workspace = true
+arc-swap.workspace = true
+dashmap.workspace = true
+chrono.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
