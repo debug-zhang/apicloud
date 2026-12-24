@@ -1,5 +1,6 @@
 pub mod billing;
 pub mod budget;
+pub mod client_gate;
 pub mod config;
 pub mod crypto;
 pub mod domain;

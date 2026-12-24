@@ -29,14 +29,17 @@ wire_api = "responses"
 env_key = "APICLOUD_API_KEY"`;
 
   const shellExport = `export APICLOUD_API_KEY="${keyHint}"
-# Codex CLI
+
+# 1. Codex CLI（官方推荐）
 codex
 
-# OpenAI SDK / curl
-curl ${apiBaseUrl}/responses \\
-  -H "Authorization: Bearer $APICLOUD_API_KEY" \\
-  -H "Content-Type: application/json" \\
-  -d '{"model":"gpt-5.3-codex","input":"Hello from APICloud!"}'`;
+# 2. OpenAI Official Python SDK
+python3 - << 'EOF'
+from openai import OpenAI
+client = OpenAI(base_url="${apiBaseUrl}", api_key="${keyHint}")
+resp = client.responses.create(model="gpt-5.3-codex", input="Hello from APICloud!")
+print(resp.output_text)
+EOF`;
 
   const copyText = async (id: string, text: string) => {
     try {

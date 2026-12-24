@@ -18,7 +18,7 @@
   - `POST /v1/chat/completions` (automatic OAuth → Responses bridge + API Key passthrough)
   - `GET /v1/models` & `GET /v1/models/{model}` (with built-in group-policy-isolated Singleflight Codex Manifest caching & shrunk-catalog poisoning protection)
   - `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/alpha/search`
-  - `POST /v1/messages` & `/v1/messages/count_tokens` (optional Anthropic Messages → OpenAI bridge)
+  - **Strict Client Access Control (aligned with `sub2api`)**: gateway allows **Codex CLI** and **OpenAI SDK** clients only (rejecting Claude Code, browsers, and unauthorized clients), plus per-account **Codex Official Clients Only** toggle for OpenAI OAuth accounts
   - `GET /v1/usage`, `GET /v1/usage/errors`, `GET /v1/sub2api/billing` (API Key self-service metrics & sanitized error diagnostics)
 - **Built for Extreme Performance (Rust + Zero-Copy Hot Path)**
   - Single-pass `bytes::Bytes` ingress & zero-copy `memchr` SSE framing with `tikv-jemallocator`
@@ -42,14 +42,14 @@
 ## Architecture
 
 ```text
-Clients (Codex CLI / OpenAI SDK / Claude Code / Browser)
+Clients (Codex CLI / OpenAI SDK)
   │
   ▼
 APICloud (Axum 0.8 + Tokio + /app/static)
-  ├── Ingress & Auth (L1 moka + Negative Cache + BodyMemoryBudget)
+  ├── Ingress & Auth (Client Gate + L1 moka + Negative Cache + BodyMemoryBudget)
   ├── 4-Layer Weighted Scheduler (ArcSwap + FIFO Sticky Queue + Weighted Shuffle)
   ├── Unified OAuth Pool (wreq BoringSSL Firefox · HTTP + WSS · per account+proxy)
-  ├── API Key Pool (reqwest rustls · HTTP/2 PING · per account+proxy)
+  ├── API Key Pool (wreq HTTP/2 PING · per account+proxy)
   ├── Singleflight Models Cache (group_policy_hash isolated · Health Gate)
   ├── Transactional Micro-Batcher (Dedup sorted · quota_reset_at fence · Graceful Drain)
   ├── PostgreSQL (latest stable · UUIDv7 monthly partitions + DEFAULT fallback)

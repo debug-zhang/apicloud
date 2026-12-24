@@ -168,6 +168,7 @@ export interface AccountItem {
   plan_type?: string | null;
   status: string;
   schedulable: boolean;
+  codex_cli_only?: boolean;
   runtime_status: AccountRuntimeStatus;
   sort_tier: number;
   runtime_reason?: string | null;

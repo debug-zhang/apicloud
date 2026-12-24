@@ -18,7 +18,7 @@
   - `POST /v1/chat/completions`（OAuth 账号自动桥接 Responses API，API Key 账号原生透传）
   - `GET /v1/models` 与 `GET /v1/models/{model}`（内建按分组策略隔离的 Singleflight Codex Manifest 缓存与精简目录防污染门禁）
   - `POST /v1/embeddings`、`POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/alpha/search`
-  - `POST /v1/messages` 与 `/v1/messages/count_tokens`（可选 Anthropic Messages → OpenAI 协议桥接）
+  - **严格客户端准入控制（对齐 `sub2api`）**：网关默认仅允许 **Codex CLI** 与 **OpenAI SDK** 客户端访问（拒绝 Claude Code、浏览器及其他非授权客户端），并为 OpenAI OAuth 账号提供「仅允许 Codex 官方客户端」独立开关
   - `GET /v1/usage`、`GET /v1/usage/errors`、`GET /v1/sub2api/billing`（API Key 自助用量与脱敏错误查询）
 - **极致性能（Rust 零拷贝热路径）**
   - 单遍 `bytes::Bytes` 解析、`memchr` 零拷贝 SSE 分帧与 `tikv-jemallocator`（稳态 RSS < 50 MB）

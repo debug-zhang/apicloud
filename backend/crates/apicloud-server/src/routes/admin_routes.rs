@@ -1250,6 +1250,7 @@ pub async fn list_accounts(
             "plan_type": a.plan_type(),
             "status": a.status,
             "schedulable": a.schedulable,
+            "codex_cli_only": a.codex_cli_only(),
             "runtime_status": eval.status,
             "sort_tier": sort_tier,
             "runtime_reason": eval.reason,
@@ -1301,6 +1302,9 @@ pub struct CreateAccountReq {
     #[serde(default)]
     pub group_ids: Vec<i64>,
     pub expires_at: Option<DateTime<Utc>>,
+    /// Only takes effect for OpenAI OAuth accounts: restrict to Codex official clients only.
+    #[serde(default)]
+    pub codex_cli_only: bool,
 }
 
 fn default_auth_type() -> String {
@@ -1339,6 +1343,17 @@ pub async fn create_account(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let mut extra = if req.extra.is_object() {
+        req.extra.clone()
+    } else {
+        json!({})
+    };
+    if let Some(obj) = extra.as_object_mut()
+        && req.codex_cli_only
+    {
+        obj.insert("codex_cli_only".into(), json!(true));
+    }
+
     let r = sqlx::query(
         r#"
         INSERT INTO accounts (
@@ -1351,7 +1366,7 @@ pub async fn create_account(
     .bind(req.name.trim())
     .bind(AccountAuthType::from_db(&req.auth_type).as_str())
     .bind(&creds_enc)
-    .bind(&req.extra)
+    .bind(&extra)
     .bind(req.proxy_id)
     .bind(req.priority)
     .bind(req.concurrency.clamp(1, 500))
@@ -1406,6 +1421,8 @@ pub struct UpdateAccountReq {
     #[serde(default)]
     pub confirm_proxy_change: bool,
     pub group_ids: Option<Vec<i64>>,
+    /// Toggle `extra.codex_cli_only` (only takes effect for OpenAI OAuth accounts).
+    pub codex_cli_only: Option<bool>,
 }
 
 pub async fn update_account(
@@ -1456,6 +1473,7 @@ pub async fn update_account(
             schedulable = COALESCE($5, schedulable),
             status = COALESCE($6, status),
             proxy_id = $7,
+            extra = CASE WHEN $8::boolean IS NULL THEN extra ELSE jsonb_set(COALESCE(extra, '{}'::jsonb), '{codex_cli_only}', to_jsonb($8::boolean), true) END,
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
         "#,
@@ -1467,6 +1485,7 @@ pub async fn update_account(
     .bind(req.schedulable)
     .bind(&req.status)
     .bind(next_proxy)
+    .bind(req.codex_cli_only)
     .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;

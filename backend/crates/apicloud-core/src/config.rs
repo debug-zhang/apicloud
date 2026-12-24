@@ -168,13 +168,23 @@ pub struct QuotaAutoPauseDefaults {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexClientPolicy {
+    /// Enforce gateway-level allowlist: only Codex CLI and OpenAI SDK clients are allowed.
+    #[serde(default = "default_true")]
+    pub enforce_allowed_clients: bool,
+    /// Global override: restrict all OpenAI OAuth accounts to Codex official clients only.
+    #[serde(default)]
     pub enforce_codex_cli_only: bool,
+    #[serde(default)]
     pub allow_app_server_clients: bool,
     pub canonical_client_version: String,
     pub canonical_originator: String,
     pub compact_fallback_model: String,
     pub first_output_timeout_seconds: u64,
     pub high_reasoning_first_output_timeout_seconds: u64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +240,7 @@ impl Default for RuntimeSettings {
                 stale_snapshot_seconds: 7200,
             },
             codex_client: CodexClientPolicy {
+                enforce_allowed_clients: true,
                 enforce_codex_cli_only: false,
                 allow_app_server_clients: false,
                 canonical_client_version: "0.177.3".to_string(),

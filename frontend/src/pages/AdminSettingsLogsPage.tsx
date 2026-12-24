@@ -9,6 +9,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [domainsText, setDomainsText] = useState('');
   const [regEnabled, setRegEnabled] = useState(true);
   const [logLevel, setLogLevel] = useState('info');
+  const [enforceAllowedClients, setEnforceAllowedClients] = useState(true);
+  const [enforceCodexCliOnly, setEnforceCodexCliOnly] = useState(false);
   const [weightedEnabled, setWeightedEnabled] = useState(true);
   const [alpha, setAlpha] = useState('2.5');
   const [beta, setBeta] = useState('2.0');
@@ -26,9 +28,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     if (!settings) return;
     const reg = (settings.registration ?? {}) as { enabled?: boolean; allowed_email_domains?: string[] };
     const sch = (settings.scheduler ?? {}) as { weighted_enabled?: boolean; priority_decay?: number; load_penalty?: number };
+    const codex = (settings.codex_client ?? {}) as { enforce_allowed_clients?: boolean; enforce_codex_cli_only?: boolean };
     setRegEnabled(reg.enabled ?? true);
     setDomainsText((reg.allowed_email_domains ?? []).join(', '));
     setLogLevel(String(settings.log_level ?? 'info'));
+    setEnforceAllowedClients(codex.enforce_allowed_clients ?? true);
+    setEnforceCodexCliOnly(codex.enforce_codex_cli_only ?? false);
     setWeightedEnabled(sch.weighted_enabled ?? true);
     if (sch.priority_decay != null) setAlpha(String(sch.priority_decay));
     if (sch.load_penalty != null) setBeta(String(sch.load_penalty));
@@ -72,6 +77,11 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     const next = {
       ...settings,
       log_level: logLevel,
+      codex_client: {
+        ...(settings.codex_client as Record<string, unknown>),
+        enforce_allowed_clients: enforceAllowedClients,
+        enforce_codex_cli_only: enforceCodexCliOnly,
+      },
       scheduler: {
         ...(settings.scheduler as Record<string, unknown>),
         weighted_enabled: weightedEnabled,
@@ -168,6 +178,47 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
             <input type="checkbox" checked={weightedEnabled} onChange={(e) => setWeightedEnabled(e.target.checked)} />
             启用平滑加权调度（关闭时回退严格优先级）
           </label>
+          <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
+            <div className="text-[13px] font-semibold">API 客户端访问控制（对齐 sub2api）</div>
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13px] font-medium">仅允许 Codex CLI / OpenAI SDK 访问</div>
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  默认开启。开启后网关仅放行 Codex 官方客户端家族与 OpenAI 官方 SDK，拒绝 Claude Code、浏览器及其他客户端。
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={enforceAllowedClients}
+                onClick={() => setEnforceAllowedClients((v) => !v)}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  enforceAllowedClients ? 'bg-[var(--sem-green)]' : 'bg-[var(--border-strong)]'
+                }`}
+              >
+                <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${enforceAllowedClients ? 'translate-x-6' : 'translate-x-1'}`} />
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13px] font-medium">仅允许 Codex 官方客户端（全局 OAuth 开关）</div>
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  仅对 OpenAI OAuth 生效。开启后仅允许 Codex 官方客户端家族访问；关闭后完全绕过并保持账号级开关与原逻辑。
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={enforceCodexCliOnly}
+                onClick={() => setEnforceCodexCliOnly((v) => !v)}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  enforceCodexCliOnly ? 'bg-[var(--sem-green)]' : 'bg-[var(--border-strong)]'
+                }`}
+              >
+                <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${enforceCodexCliOnly ? 'translate-x-6' : 'translate-x-1'}`} />
+              </button>
+            </div>
+          </div>
           <div className="flex flex-wrap gap-2">
             <button type="button" onClick={saveRuntimeSettings} className="g-btn-primary px-4 py-2 text-[13px] cursor-pointer">
               保存并热生效

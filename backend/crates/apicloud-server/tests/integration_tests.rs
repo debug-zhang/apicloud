@@ -53,16 +53,20 @@ fn test_bootstrap_config() -> BootstrapConfig {
     cfg
 }
 
-async fn req_json(
+async fn req_json_with_ua(
     app: &Router,
     method: Method,
     uri: &str,
     bearer: Option<&str>,
+    ua: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(tok) = bearer {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if let Some(u) = ua {
+        builder = builder.header(header::USER_AGENT, u);
     }
     let req = if let Some(b) = body {
         builder
@@ -83,16 +87,30 @@ async fn req_json(
     (status, val)
 }
 
-async fn req_text(
+async fn req_json(
     app: &Router,
     method: Method,
     uri: &str,
     bearer: Option<&str>,
     body: Option<Value>,
+) -> (StatusCode, Value) {
+    req_json_with_ua(app, method, uri, bearer, None, body).await
+}
+
+async fn req_text(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    ua: Option<&str>,
+    body: Option<Value>,
 ) -> (StatusCode, String) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(tok) = bearer {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if let Some(u) = ua {
+        builder = builder.header(header::USER_AGENT, u);
     }
     let req = if let Some(b) = body {
         builder
@@ -873,18 +891,60 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 4b. GET /v1/models
-    let (st, models) = req_json(&app, Method::GET, "/v1/models", Some(&bob_ak), None).await;
+    // 4b. Client allowlist gate: reject Claude Code, browsers, curl, and /v1/messages; allow Codex CLI & OpenAI SDK!
+    for blocked_ua in [
+        "claude-code/1.0.24",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        "curl/8.7.1",
+    ] {
+        let (st, rej) = req_json_with_ua(
+            &app,
+            Method::GET,
+            "/v1/models",
+            Some(&bob_ak),
+            Some(blocked_ua),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Expected blocked client {blocked_ua} to get 403, got {st}: {rej}"
+        );
+        assert_eq!(rej["error"]["code"], "CLIENT_NOT_ALLOWED");
+    }
+    let (st, msg_rej) = req_json_with_ua(
+        &app,
+        Method::POST,
+        "/v1/messages",
+        Some(&bob_ak),
+        Some("claude-code/1.0.24"),
+        Some(json!({"model":"claude-sonnet-4-5","messages":[]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{msg_rej}");
+
+    // GET /v1/models with official OpenAI SDK UA -> 200 OK
+    let (st, models) = req_json_with_ua(
+        &app,
+        Method::GET,
+        "/v1/models",
+        Some(&bob_ak),
+        Some("OpenAI/Python 1.66.0"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{models}");
     assert_eq!(models["object"], "list");
     assert!(models["data"].as_array().unwrap().len() >= 2);
 
-    // 4c. POST /v1/responses (SSE streaming + First-Output Staging in-stream overload failover!)
+    // 4c. POST /v1/responses with official Codex CLI UA (SSE streaming + First-Output Staging failover!)
     let (st, sse_text) = req_text(
         &app,
         Method::POST,
         "/v1/responses",
         Some(&bob_ak),
+        Some("codex_cli_rs/0.177.3 (macOS; arm64) (codex-tui; 0.177.3)"),
         Some(json!({
             "model": "gpt-5.3-codex",
             "stream": true,
@@ -899,12 +959,13 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     );
     assert!(hits_1.load(Ordering::SeqCst) + hits_2.load(Ordering::SeqCst) >= 1);
 
-    // 4d. POST /v1/chat/completions
-    let (st, chat_resp) = req_json(
+    // 4d. POST /v1/chat/completions with official OpenAI SDK UA
+    let (st, chat_resp) = req_json_with_ua(
         &app,
         Method::POST,
         "/v1/chat/completions",
         Some(&bob_ak),
+        Some("OpenAI/JS 4.86.1"),
         Some(json!({
             "model": "gpt-4o",
             "messages": [{"role": "user", "content": "ping"}]

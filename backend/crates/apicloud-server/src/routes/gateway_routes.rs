@@ -1,4 +1,7 @@
 use apicloud_core::billing::{TokenUsage, calculate_token_cost, evaluate_peak_multiplier};
+use apicloud_core::client_gate::{
+    InboundClientKind, enforce_account_codex_only, enforce_gateway_client_allowlist,
+};
 use apicloud_core::domain::{
     AccountSnapshot, ApiKeyAuthSnapshot, OpsErrorLogEvent, ProxySnapshot, UsageSettlementEvent,
 };
@@ -7,10 +10,6 @@ use apicloud_core::validation::{business_day_midnight_epoch, decimal_usd_to_micr
 use apicloud_db::repos::{
     set_account_error, set_account_overload, set_account_rate_limited,
     set_account_temp_unschedulable, update_account_codex_extra,
-};
-use apicloud_openai::anthropic_bridge::{
-    anthropic_messages_to_openai_responses, estimate_anthropic_input_tokens,
-    openai_responses_to_anthropic_message,
 };
 use apicloud_openai::catalog::{
     build_local_codex_fallback_manifest, build_standard_models_list, codex_manifest_cache_key,
@@ -234,29 +233,22 @@ async fn admit_with_rehydration(
     )))
 }
 
-fn check_codex_client_gate(
+fn check_inbound_client_gate(
     headers: &HeaderMap,
+    policy: &apicloud_core::config::CodexClientPolicy,
+) -> Result<InboundClientKind, AppError> {
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
+    let originator = headers.get("originator").and_then(|v| v.to_str().ok());
+    let has_stainless_lang = headers.contains_key("x-stainless-lang");
+    enforce_gateway_client_allowlist(ua, originator, has_stainless_lang, policy)
+}
+
+fn check_codex_client_gate(
+    client_kind: InboundClientKind,
     account: &AccountSnapshot,
     policy: &apicloud_core::config::CodexClientPolicy,
 ) -> Result<(), AppError> {
-    if !policy.enforce_codex_cli_only && !account.codex_cli_only() {
-        return Ok(());
-    }
-    let has_codex_header = headers
-        .keys()
-        .any(|k| k.as_str().starts_with("x-codex-"));
-    let ua = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let is_official_ua = ua.starts_with("codex_cli_rs/") || ua.starts_with("codex-tui/");
-    if has_codex_header || is_official_ua {
-        return Ok(());
-    }
-    Err(AppError::forbidden(
-        "CODEX_CLI_ONLY",
-        "This account only allows official Codex CLI / Desktop clients",
-    ))
+    enforce_account_codex_only(client_kind, account, policy)
 }
 
 // =============================================================================
@@ -284,6 +276,8 @@ pub async fn responses_input_tokens(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
+    let settings = state.settings.load();
+    let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (_snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
     let val: Value = serde_json::from_slice(&body)
         .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
@@ -305,6 +299,8 @@ async fn handle_responses_inner(
 ) -> ApiResult<Response> {
     let started = Instant::now();
     let req_id = format!("req_{}", Uuid::now_v7().simple());
+    let settings = state.settings.load();
+    let client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
 
     // Global large-body memory budget permit (RAII released when staging finishes)
@@ -333,7 +329,6 @@ async fn handle_responses_inner(
     )
     .await?;
 
-    let settings = state.settings.load();
     let mut excluded: HashSet<i64> = HashSet::new();
     let mut working_val = parsed_val;
     let mut compact_fallback_used = false;
@@ -367,7 +362,7 @@ async fn handle_responses_inner(
         let acc = &scheduled.account;
         guard.set_account(acc.id);
 
-        if let Err(err) = check_codex_client_gate(&headers, acc, &settings.codex_client) {
+        if let Err(err) = check_codex_client_gate(client_kind, acc, &settings.codex_client) {
             record_gateway_error(&state, &req_id, &snap, Some(acc.id), acc.proxy_id, Some(&meta.model), inbound_endpoint, &err, None, started, &client_ip, &headers);
             return Err(err.into());
         }
@@ -927,6 +922,8 @@ pub async fn responses_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
+    let settings = state.settings.load();
+    let client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
     let conn_id = format!("ws_{}", Uuid::now_v7().simple());
     let now_sec = Utc::now().timestamp();
@@ -962,6 +959,7 @@ pub async fn responses_ws(
             sticky_hash,
             client_ip,
             headers,
+            client_kind,
         )
         .await;
     }))
@@ -977,6 +975,7 @@ async fn run_ws_session(
     sticky_hash: Option<String>,
     client_ip: String,
     inbound_headers: HeaderMap,
+    client_kind: InboundClientKind,
 ) {
     let mut lease_ticker = tokio::time::interval(std::time::Duration::from_secs(20));
     lease_ticker.tick().await;
@@ -1055,6 +1054,10 @@ async fn run_ws_session(
                         };
                         let acc = &scheduled.account;
                         guard.set_account(acc.id);
+                        if let Err(err) = check_codex_client_gate(client_kind, acc, &settings.codex_client) {
+                            let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code": "CODEX_CLI_ONLY", "message": err.user_safe_message()}}).to_string().into())).await;
+                            continue;
+                        }
 
                         let is_oauth = acc.auth_type.is_codex_oauth_like();
                         let (ws_url, bearer) = if is_oauth {
@@ -1224,6 +1227,8 @@ pub async fn list_models(
     headers: HeaderMap,
     Query(q): Query<ModelsQuery>,
 ) -> ApiResult<Response> {
+    let settings = state.settings.load();
+    let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
     let is_codex = q.client_version.is_some()
         || q.format
@@ -1354,6 +1359,8 @@ pub async fn get_single_model(
     headers: HeaderMap,
     Path(model_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let settings = state.settings.load();
+    let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
     let model = find_standard_model(&snap.group, &model_id).ok_or_else(|| {
         AppError::not_found("MODEL_NOT_FOUND", format!("Model '{model_id}' not found"))
@@ -1436,6 +1443,8 @@ pub async fn alpha_search(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
+    let settings = state.settings.load();
+    let client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
     if !snap.group.allow_alpha_search {
         return Err(AppError::forbidden(
@@ -1446,7 +1455,6 @@ pub async fn alpha_search(
     }
     let started = Instant::now();
     let req_id = format!("src_{}", Uuid::now_v7().simple());
-    let settings = state.settings.load();
     let (mut guard, sticky_aid, _) =
         admit_with_rehydration(&state, &snap, &req_id, 10_000, None, None).await?;
     let sched = state
@@ -1469,6 +1477,7 @@ pub async fn alpha_search(
         .await?;
     let acc = &sched.account;
     guard.set_account(acc.id);
+    check_codex_client_gate(client_kind, acc, &settings.codex_client)?;
     let token = acc.credentials.get("access_token").and_then(|v| v.as_str()).unwrap_or("");
     let cg = state.http_pool.acquire_oauth_client(acc.id, sched.proxy.as_deref())?;
     let resp = cg
@@ -1492,74 +1501,22 @@ pub async fn alpha_search(
     Ok((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
-pub async fn anthropic_messages(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    raw_body: Bytes,
-) -> ApiResult<Response> {
-    let (snap, _) = authenticate_gateway_key(&state, &headers, true).await?;
-    if !snap.group.allow_messages_dispatch {
-        return Err(AppError::forbidden(
-            "MESSAGES_BRIDGE_DISABLED",
-            "Anthropic Messages -> OpenAI bridge is disabled for this routing group",
-        )
-        .into());
-    }
-    let val: Value = serde_json::from_slice(&raw_body)
-        .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
-    let requested_model = val
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("claude-sonnet-4-5")
-        .to_string();
-    let mapped_model = snap
-        .group
-        .messages_dispatch_model_config
-        .get(&requested_model)
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            snap.group
-                .messages_dispatch_model_config
-                .get("default")
-                .and_then(|v| v.as_str())
-        })
-        .unwrap_or("gpt-6.3-astra");
-    let beta = headers.get("anthropic-beta").and_then(|v| v.to_str().ok());
-    let mut oa_req = anthropic_messages_to_openai_responses(&val, Some(mapped_model), beta)?;
-    // Force non-stream for clean Anthropic JSON synthesis (streaming bridge supported via SSE)
-    if let Some(obj) = oa_req.as_object_mut() {
-        obj.insert("stream".into(), Value::Bool(false));
-    }
-    let oa_bytes = Bytes::from(serde_json::to_vec(&oa_req).unwrap_or_default());
-    let resp = handle_responses_inner(state, headers, oa_bytes, "/v1/messages", false, false).await?;
-    let status = resp.status();
-    let body_bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024 * 1024)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
-    if !status.is_success() {
-        return Ok((status, [(header::CONTENT_TYPE, "application/json")], body_bytes).into_response());
-    }
-    let oa_resp: Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
-    let anth = openai_responses_to_anthropic_message(&oa_resp, &requested_model);
-    Ok(Json(anth).into_response())
+/// Claude Code / Anthropic Messages endpoints are intentionally rejected:
+/// APICloud allows ONLY Codex CLI and OpenAI SDK clients.
+pub async fn anthropic_messages() -> ApiResult<Response> {
+    Err(AppError::forbidden(
+        "CLIENT_NOT_ALLOWED",
+        "Only Codex CLI and OpenAI SDK clients are allowed",
+    )
+    .into())
 }
 
-pub async fn anthropic_count_tokens(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    raw_body: Bytes,
-) -> ApiResult<Json<Value>> {
-    let (snap, _) = authenticate_gateway_key(&state, &headers, true).await?;
-    if !snap.group.allow_messages_dispatch {
-        return Err(AppError::forbidden(
-            "MESSAGES_BRIDGE_DISABLED",
-            "Anthropic Messages bridge is disabled for this routing group",
-        )
-        .into());
-    }
-    let val: Value = serde_json::from_slice(&raw_body)
-        .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
-    Ok(Json(json!({ "input_tokens": estimate_anthropic_input_tokens(&val) })))
+pub async fn anthropic_count_tokens() -> ApiResult<Json<Value>> {
+    Err(AppError::forbidden(
+        "CLIENT_NOT_ALLOWED",
+        "Only Codex CLI and OpenAI SDK clients are allowed",
+    )
+    .into())
 }
 
 async fn proxy_apikey_json_endpoint(
@@ -1572,6 +1529,8 @@ async fn proxy_apikey_json_endpoint(
 ) -> ApiResult<Response> {
     let started = Instant::now();
     let req_id = format!("req_{}", Uuid::now_v7().simple());
+    let settings = state.settings.load();
+    let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
     let _permit = state.body_budget.try_acquire(raw_body.len())?;
 

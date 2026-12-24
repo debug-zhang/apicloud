@@ -238,7 +238,7 @@ async def main():
             ) as r:
                 ak = (await r.json())["key"]
 
-            ak_h = {"Authorization": f"Bearer {ak}"}
+            ak_h = {"Authorization": f"Bearer {ak}", "User-Agent": "OpenAI/Python 1.66.0"}
             # Warm caches once
             async with session.get(f"{base}/v1/models", headers=ak_h) as r:
                 assert r.status == 200

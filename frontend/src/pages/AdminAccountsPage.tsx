@@ -148,6 +148,7 @@ export function AdminAccountsPage() {
               <th className="py-2.5 px-4 font-medium">实时状态</th>
               <th className="py-2.5 px-4 font-medium">5h / 7d 配额水位</th>
               <th className="py-2.5 px-4 font-medium">优先级 / 并发</th>
+              <th className="py-2.5 px-4 font-medium">仅允许 Codex 官方客户端</th>
               <th className="py-2.5 px-4 font-medium">出口代理（防呆锁）</th>
               <th className="py-2.5 px-4 font-medium text-right">操作</th>
             </tr>
@@ -170,6 +171,36 @@ export function AdminAccountsPage() {
                 </td>
                 <td className="py-3 px-4 font-mono-num text-[12px]">
                   P{a.priority} · {a.concurrency_active}/{a.concurrency}
+                </td>
+                <td className="py-3 px-4">
+                  {a.auth_type === 'oauth' ? (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(a.codex_cli_only)}
+                      title="仅对 OpenAI OAuth 生效。开启后仅允许 Codex 官方客户端家族访问；关闭后完全绕过并保持原逻辑。"
+                      onClick={async () => {
+                        const next = !a.codex_cli_only;
+                        await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
+                          method: 'PUT',
+                          body: JSON.stringify({ codex_cli_only: next }),
+                        });
+                        qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+                        setMsg(`账号「${a.name}」已${next ? '开启' : '关闭'}「仅允许 Codex 官方客户端」`);
+                      }}
+                      className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer ${
+                        a.codex_cli_only ? 'bg-[var(--sem-green)]' : 'bg-[var(--border-strong)]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                          a.codex_cli_only ? 'translate-x-4.5' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-[var(--text-tertiary)]">仅 OAuth 生效</span>
+                  )}
                 </td>
                 <td className="py-3 px-4">
                   <select
