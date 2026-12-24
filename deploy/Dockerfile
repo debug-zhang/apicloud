@@ -7,7 +7,8 @@ FROM node:24-alpine AS frontend-builder
 WORKDIR /src/frontend
 RUN corepack enable && corepack prepare pnpm@10 --activate
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=apicloud-pnpm-store,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm run typecheck && pnpm run build
 # Pre-compress static assets so Axum ServeDir serves .br/.gz directly from page cache
@@ -25,8 +26,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY LICENSE /src/LICENSE
 COPY backend/ ./
-RUN cargo build --release --locked --bin apicloud && \
-    strip /src/backend/target/release/apicloud
+RUN --mount=type=cache,id=apicloud-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=apicloud-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=apicloud-cargo-target,target=/src/backend/target \
+    cargo build --release --locked --bin apicloud && \
+    mkdir -p /out && \
+    cp /src/backend/target/release/apicloud /out/apicloud && \
+    strip /out/apicloud
 
 # =============================================================================
 # Stage 3: Minimal Non-Root Runtime Image (debian:bookworm-slim)
@@ -39,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin apicloud
 
 WORKDIR /app
-COPY --from=backend-builder /src/backend/target/release/apicloud /app/apicloud
+COPY --from=backend-builder /out/apicloud /app/apicloud
 COPY --from=frontend-builder /src/frontend/dist /app/static
 RUN chown -R apicloud:apicloud /app
 
