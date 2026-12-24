@@ -24,7 +24,7 @@ pub struct ChannelMonitorQuery {
 }
 
 fn default_range() -> String {
-    "24h".to_string()
+    "3h".to_string()
 }
 
 /// Public/Unified Channel Availability Pulse Matrix + 6 KPIs + 3-State Errors + Inline Base Pricing.
@@ -34,12 +34,13 @@ pub async fn get_channel_monitor(
     Query(q): Query<ChannelMonitorQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let settings = state.settings.load();
-    let (window_secs, bucket_secs, bucket_count): (i64, i64, usize) = match q.range.as_str() {
-        "90m" => (90 * 60, 5 * 60, 18),
-        "7d" => (7 * 86400, 6 * 3600, 28),
-        "30d" => (30 * 86400, 86400, 30),
-        _ => (24 * 3600, 3600, 24),
-    };
+    let (resolved_range, window_secs, bucket_secs, bucket_count): (&str, i64, i64, usize) =
+        match q.range.as_str() {
+            "12h" => ("12h", 12 * 3600, 20 * 60, 36),
+            "24h" => ("24h", 24 * 3600, 30 * 60, 48),
+            "3d" => ("3d", 3 * 86400, 2 * 3600, 36),
+            _ => ("3h", 3 * 3600, 5 * 60, 36),
+        };
 
     let now = Utc::now();
     let since = now - Duration::seconds(window_secs);
@@ -293,7 +294,7 @@ pub async fn get_channel_monitor(
         .collect();
 
     Ok(Json(json!({
-        "range": q.range,
+        "range": resolved_range,
         "observed_at": now.to_rfc3339(),
         "kpis": {
             "success_rate": grand_success_rate,

@@ -7,10 +7,10 @@ import { PulseMatrix } from '../components/PulseMatrix';
 import type { ChannelMonitorResponse } from '../types';
 import { formatCompactNumber, formatDurationMs, formatPct } from '../utils/format';
 
-const RANGES = ['1h', '6h', '24h', '7d'] as const;
+const RANGES = ['3h', '12h', '24h', '3d'] as const;
 
 export function StatusPage() {
-  const [range, setRange] = useState<(typeof RANGES)[number]>('24h');
+  const [range, setRange] = useState<(typeof RANGES)[number]>('3h');
   const snapKey = `channel-monitor:${range}`;
 
   const { data, error, isFetching, refetch } = useQuery<ChannelMonitorResponse, Error>({
