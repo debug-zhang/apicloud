@@ -30,12 +30,49 @@ const queryClient = new QueryClient({
   },
 });
 
+const ROUTE_TO_PATH: Record<string, string> = {
+  status: '/',
+  login: '/login',
+  register: '/register',
+  onboarding: '/onboarding',
+  'me-dashboard': '/dashboard',
+  'me-keys': '/keys',
+  'me-usage': '/usage',
+  'me-profile': '/profile',
+  'team-overview': '/team',
+  'team-members': '/team/members',
+  'team-keys': '/team/keys',
+  'team-logs': '/team/logs',
+  'team-pools': '/team/pools',
+  'admin-overview': '/admin',
+  'admin-teams': '/admin/teams',
+  'admin-users': '/admin/users',
+  'admin-keys': '/admin/keys',
+  'admin-accounts': '/admin/accounts',
+  'admin-groups': '/admin/groups',
+  'admin-proxies': '/admin/proxies',
+  'admin-settings': '/admin/settings',
+  'admin-logs': '/admin/logs',
+};
+
+const PATH_TO_ROUTE: Record<string, string> = Object.fromEntries(
+  Object.entries(ROUTE_TO_PATH).map(([r, p]) => [p, r]),
+);
+
+function resolveRouteFromLocation(): string {
+  const hash = window.location.hash.replace(/^#\/?/, '');
+  if (hash && ROUTE_TO_PATH[hash]) {
+    window.history.replaceState(null, '', ROUTE_TO_PATH[hash]);
+    return hash;
+  }
+  const cleanPath = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (cleanPath === '/status') return 'status';
+  return PATH_TO_ROUTE[cleanPath] || 'status';
+}
+
 function AppContent() {
   const qc = useQueryClient();
-  const [route, setRoute] = useState<string>(() => {
-    const hash = window.location.hash.replace(/^#\/?/, '');
-    return hash || 'status';
-  });
+  const [route, setRoute] = useState<string>(() => resolveRouteFromLocation());
   const [locale, setLocale] = useState<Locale>('zh-CN');
   const [dark, setDark] = useState<boolean>(() => {
     try {
@@ -47,6 +84,12 @@ function AppContent() {
   const [codexModal, setCodexModal] = useState<{ open: boolean; keyHint?: string }>({ open: false });
 
   useEffect(() => {
+    const onPopState = () => setRoute(resolveRouteFromLocation());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     try {
       localStorage.setItem('apicloud_theme_v1', dark ? 'dark' : 'light');
@@ -56,8 +99,11 @@ function AppContent() {
   }, [dark]);
 
   const navigate = (next: string) => {
+    const targetPath = ROUTE_TO_PATH[next] ?? '/';
     setRoute(next);
-    window.location.hash = `#/${next}`;
+    if (window.location.pathname !== targetPath || window.location.hash) {
+      window.history.pushState(null, '', targetPath);
+    }
   };
 
   const hasToken = Boolean(getStoredToken());
