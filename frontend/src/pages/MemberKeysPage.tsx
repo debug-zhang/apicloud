@@ -16,7 +16,6 @@ export function MemberKeysPage({
   const qc = useQueryClient();
   const [name, setName] = useState('');
   const [groupId, setGroupId] = useState<string>('');
-  const [limit5h, setLimit5h] = useState('');
   const [limit1d, setLimit1d] = useState('');
   const [limit7d, setLimit7d] = useState('');
   const [creating, setCreating] = useState(false);
@@ -51,14 +50,12 @@ export function MemberKeysPage({
         body: JSON.stringify({
           name: name.trim(),
           group_id: groupId ? Number(groupId) : groups[0]?.id,
-          rate_limit_5h: limit5h.trim() || null,
           rate_limit_1d: limit1d.trim() || null,
           rate_limit_7d: limit7d.trim() || null,
         }),
       });
       setNewPlainKey(res.key);
       setName('');
-      setLimit5h('');
       setLimit1d('');
       setLimit7d('');
       qc.invalidateQueries({ queryKey: ['member-keys'] });
@@ -88,7 +85,7 @@ export function MemberKeysPage({
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">我的 API Key</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            可按业务场景自由创建多个 Key，全部受您个人总额度与可选单 Key 子限额保护；列表按 5h › 1d › 7d 消耗降序排列。
+            可按业务场景自由创建多个 Key，全部受个人总额度与可选单 Key 子限额保护；1d 按自然日（00:00–23:59）、7d 按自然周（周一 00:00–周日 23:59）统计。
           </p>
         </div>
         <button
@@ -108,8 +105,7 @@ export function MemberKeysPage({
             并发上限：{user.concurrency_limit}
           </span>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <QuotaBar label="5h" used={toNum(user.quota.usage_5h)} limit={parseLimit(user.quota.limit_5h)} />
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <QuotaBar label="1d" used={toNum(user.quota.usage_1d)} limit={parseLimit(user.quota.limit_1d)} />
           <QuotaBar label="7d" used={toNum(user.quota.usage_7d)} limit={parseLimit(user.quota.limit_7d)} />
         </div>
@@ -187,18 +183,9 @@ export function MemberKeysPage({
             type="number"
             step="0.01"
             min="0"
-            value={limit5h}
-            onChange={(e) => setLimit5h(e.target.value)}
-            placeholder="可选：5h 子限额 USD（留空不限）"
-            className="g-input text-[12px] font-mono-num"
-          />
-          <input
-            type="number"
-            step="0.01"
-            min="0"
             value={limit7d}
             onChange={(e) => setLimit7d(e.target.value)}
-            placeholder="可选：7d 子限额 USD（留空不限）"
+            placeholder="可选：周限额 7d USD（周一至周日，留空不限）"
             className="g-input text-[12px] font-mono-num"
           />
         </div>
@@ -217,7 +204,7 @@ export function MemberKeysPage({
                 <th className="py-2.5 px-5 font-medium">名称与掩码</th>
                 <th className="py-2.5 px-4 font-medium">路由池</th>
                 <th className="py-2.5 px-4 font-medium">状态</th>
-                <th className="py-2.5 px-4 font-medium min-w-[240px]">5h / 1d / 7d 消耗</th>
+                <th className="py-2.5 px-4 font-medium min-w-[240px]">1d / 7d 消耗</th>
                 <th className="py-2.5 px-4 font-medium text-right">最近使用</th>
                 <th className="py-2.5 px-5 font-medium text-right">操作</th>
               </tr>
@@ -258,7 +245,6 @@ export function MemberKeysPage({
                     </td>
                     <td className="py-3 px-4">
                       <div className="flex flex-col gap-1">
-                        <QuotaBar compact label="5h" used={toNum(k.usage_5h)} limit={parseLimit(k.rate_limit_5h)} />
                         <QuotaBar compact label="1d" used={toNum(k.usage_1d)} limit={parseLimit(k.rate_limit_1d)} />
                         <QuotaBar compact label="7d" used={toNum(k.usage_7d)} limit={parseLimit(k.rate_limit_7d)} />
                       </div>

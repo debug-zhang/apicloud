@@ -45,6 +45,7 @@ pub struct AdmitParams {
     pub inflight_ttl_sec: u64,
     pub now_sec: i64,
     pub today_midnight_tz_sec: i64,
+    pub week_monday_midnight_tz_sec: i64,
     pub sticky_session_hash: Option<String>,
     pub previous_response_id: Option<String>,
 }
@@ -81,6 +82,7 @@ pub struct SettleParams {
     pub actual_cost_micros: i64,
     pub now_sec: i64,
     pub today_midnight_tz_sec: i64,
+    pub week_monday_midnight_tz_sec: i64,
     pub account_id: Option<i64>,
     pub sticky_session_hash: Option<String>,
     pub sticky_ttl_sec: u64,
@@ -151,6 +153,7 @@ pub async fn admit_request(redis: &RedisPool, p: &AdmitParams) -> AppResult<Admi
         .arg(p.today_midnight_tz_sec)
         .arg(has_sticky)
         .arg(has_resp)
+        .arg(p.week_monday_midnight_tz_sec)
         .invoke_async(&mut conn)
         .await
         .map_err(|e| AppError::Redis(format!("admit_request Lua failed: {e}")))?;
@@ -377,6 +380,7 @@ pub async fn settle_request(redis: &RedisPool, p: &SettleParams) -> AppResult<()
         .arg(p.sticky_ttl_sec)
         .arg(expected_prev)
         .arg(604_800i64)
+        .arg(p.week_monday_midnight_tz_sec.to_string())
         .invoke_async(&mut conn)
         .await
         .map_err(|e| AppError::Redis(format!("settle_request Lua failed: {e}")))?;

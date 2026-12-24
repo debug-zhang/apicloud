@@ -44,12 +44,15 @@ local cost_num       = tonumber(cost_str) or 0
 local now_sec_str    = ARGV[3]
 local now_sec        = tonumber(now_sec_str)
 local midnight_str   = ARGV[4]
+local midnight_num   = tonumber(midnight_str) or 0
 local has_account    = ARGV[5] == "1"
 local aid_str        = ARGV[6]
 local has_sticky     = ARGV[7] == "1"
 local sticky_ttl     = tonumber(ARGV[8]) or 3600
 local expected_prev  = ARGV[9] or ""
 local quota_ttl      = tonumber(ARGV[10]) or 604800
+local week_mon_str   = ARGV[11] or midnight_str
+local week_mon_num   = tonumber(week_mon_str) or midnight_num
 
 -- 1. Release concurrency slots & inflight reservation
 redis.call('ZREM', u_conc_key, req_id)
@@ -69,24 +72,17 @@ local function apply_cost(hkey)
         return
     end
 
-    -- 5h window: activation timestamp + 18000s
-    local w5 = tonumber(redis.call('HGET', hkey, 'win_5h') or '0') or 0
-    if w5 == 0 or now_sec >= (w5 + 18000) then
-        redis.call('HSET', hkey, 'win_5h', now_sec_str, 'usage_5h', '0')
-    end
-    redis.call('HINCRBY', hkey, 'usage_5h', cost_str)
-
-    -- 1d window: activation-day business midnight + 86400s
+    -- 1d window: calendar day (00:00:00 - 23:59:59 in business timezone)
     local w1 = tonumber(redis.call('HGET', hkey, 'win_1d') or '0') or 0
-    if w1 == 0 or now_sec >= (w1 + 86400) then
+    if w1 == 0 or w1 < midnight_num then
         redis.call('HSET', hkey, 'win_1d', midnight_str, 'usage_1d', '0')
     end
     redis.call('HINCRBY', hkey, 'usage_1d', cost_str)
 
-    -- 7d window: activation-day business midnight + 604800s (NOT calendar Monday!)
+    -- 7d window: calendar week (Monday 00:00:00 - Sunday 23:59:59 in business timezone)
     local w7 = tonumber(redis.call('HGET', hkey, 'win_7d') or '0') or 0
-    if w7 == 0 or now_sec >= (w7 + 604800) then
-        redis.call('HSET', hkey, 'win_7d', midnight_str, 'usage_7d', '0')
+    if w7 == 0 or w7 < week_mon_num then
+        redis.call('HSET', hkey, 'win_7d', week_mon_str, 'usage_7d', '0')
     end
     redis.call('HINCRBY', hkey, 'usage_7d', cost_str)
 

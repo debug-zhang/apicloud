@@ -1,6 +1,9 @@
 use apicloud_core::billing::evaluate_peak_multiplier;
 use apicloud_core::crypto::mask_api_key;
 use apicloud_core::error::AppError;
+use apicloud_core::validation::{
+    business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
+};
 use apicloud_redis::state::check_ip_rate_limit;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -525,6 +528,14 @@ pub async fn build_key_usage_payload(
         })
         .collect();
 
+    let now_eff = Utc::now();
+    let day_start = business_day_midnight_epoch(now_eff, state.cfg.timezone);
+    let week_start = business_week_monday_midnight_epoch(now_eff, state.cfg.timezone);
+    let uw1: Option<DateTime<Utc>> = u_row.get("window_1d_start");
+    let uw7: Option<DateTime<Utc>> = u_row.get("window_7d_start");
+    let kw1: Option<DateTime<Utc>> = k_row.get("window_1d_start");
+    let kw7: Option<DateTime<Utc>> = k_row.get("window_7d_start");
+
     Ok(json!({
         "mode": "quota_limited",
         "isValid": snap.key_status == "active",
@@ -540,12 +551,12 @@ pub async fn build_key_usage_payload(
             "limit_7d": u_row.get::<Option<Decimal>, _>("quota_limit_7d"),
             "limit_total": u_row.get::<Option<Decimal>, _>("quota_limit_total"),
             "usage_5h": u_row.get::<Decimal, _>("usage_5h"),
-            "usage_1d": u_row.get::<Decimal, _>("usage_1d"),
-            "usage_7d": u_row.get::<Decimal, _>("usage_7d"),
+            "usage_1d": effective_calendar_usage(u_row.get::<Decimal, _>("usage_1d"), uw1, day_start),
+            "usage_7d": effective_calendar_usage(u_row.get::<Decimal, _>("usage_7d"), uw7, week_start),
             "usage_total": u_row.get::<Decimal, _>("usage_total"),
             "window_5h_start": u_row.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
-            "window_1d_start": u_row.get::<Option<DateTime<Utc>>, _>("window_1d_start"),
-            "window_7d_start": u_row.get::<Option<DateTime<Utc>>, _>("window_7d_start"),
+            "window_1d_start": uw1,
+            "window_7d_start": uw7,
         },
         "key_quota": {
             "quota_limit": k_row.get::<Option<Decimal>, _>("quota_limit"),
@@ -554,11 +565,11 @@ pub async fn build_key_usage_payload(
             "limit_1d": k_row.get::<Option<Decimal>, _>("rate_limit_1d"),
             "limit_7d": k_row.get::<Option<Decimal>, _>("rate_limit_7d"),
             "usage_5h": k_row.get::<Decimal, _>("usage_5h"),
-            "usage_1d": k_row.get::<Decimal, _>("usage_1d"),
-            "usage_7d": k_row.get::<Decimal, _>("usage_7d"),
+            "usage_1d": effective_calendar_usage(k_row.get::<Decimal, _>("usage_1d"), kw1, day_start),
+            "usage_7d": effective_calendar_usage(k_row.get::<Decimal, _>("usage_7d"), kw7, week_start),
             "window_5h_start": k_row.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
-            "window_1d_start": k_row.get::<Option<DateTime<Utc>>, _>("window_1d_start"),
-            "window_7d_start": k_row.get::<Option<DateTime<Utc>>, _>("window_7d_start"),
+            "window_1d_start": kw1,
+            "window_7d_start": kw7,
         },
         "usage": {
             "today": {

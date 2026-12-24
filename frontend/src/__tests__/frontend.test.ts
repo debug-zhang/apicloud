@@ -90,8 +90,8 @@ describe('APICloud Frontend Core Logic', () => {
     ]);
   });
 
-  it('sorts API keys by 5h > 1d > 7d consumption descending', () => {
-    const mk = (id: number, u5: string, u1: string, u7: string): ApiKeyItem => ({
+  it('sorts API keys by 1d > 7d consumption descending', () => {
+    const mk = (id: number, u1: string, u7: string): ApiKeyItem => ({
       id,
       name: `k-${id}`,
       masked_key: `sk-123456…000${id}`,
@@ -103,7 +103,7 @@ describe('APICloud Frontend Core Logic', () => {
       rate_limit_5h: null,
       rate_limit_1d: null,
       rate_limit_7d: null,
-      usage_5h: u5,
+      usage_5h: '0',
       usage_1d: u1,
       usage_7d: u7,
       last_used_at: null,
@@ -111,12 +111,12 @@ describe('APICloud Frontend Core Logic', () => {
     });
 
     const sorted = sortApiKeysByUsage([
-      mk(1, '0', '10', '100'),
-      mk(2, '5', '5', '5'),
-      mk(3, '0', '20', '20'),
-      mk(4, '0', '10', '200'),
+      mk(1, '10', '100'),
+      mk(2, '5', '500'),
+      mk(3, '20', '20'),
+      mk(4, '10', '200'),
     ]);
-    expect(sorted.map((k) => k.id)).toEqual([2, 3, 4, 1]);
+    expect(sorted.map((k) => k.id)).toEqual([3, 4, 1, 2]);
   });
 
   it('derives 3-state monitor error degradation and distinguishes gap vs empty slots', () => {

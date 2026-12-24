@@ -83,12 +83,10 @@ export function sortAccountsByHealth(accounts: AccountItem[]): AccountItem[] {
 }
 
 /**
- * 5h > 1d > 7d consumption sort for API Keys (descending usage priority).
+ * 1d > 7d consumption sort for API Keys (descending usage priority).
  */
 export function sortApiKeysByUsage(keys: ApiKeyItem[]): ApiKeyItem[] {
   return [...keys].sort((a, b) => {
-    const u5 = toNum(b.usage_5h) - toNum(a.usage_5h);
-    if (u5 !== 0) return u5;
     const u1 = toNum(b.usage_1d) - toNum(a.usage_1d);
     if (u1 !== 0) return u1;
     const u7 = toNum(b.usage_7d) - toNum(a.usage_7d);

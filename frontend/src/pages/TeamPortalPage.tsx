@@ -131,7 +131,7 @@ export function TeamPortalPage({
                 <th className="py-2.5 px-4 font-medium">成员</th>
                 <th className="py-2.5 px-4 font-medium">角色 / 状态</th>
                 <th className="py-2.5 px-4 font-medium">Key 数 / 并发</th>
-                <th className="py-2.5 px-4 font-medium min-w-[240px]">5h / 1d / 7d 消耗</th>
+                <th className="py-2.5 px-4 font-medium min-w-[240px]">1d / 7d 消耗</th>
                 <th className="py-2.5 px-4 font-medium text-right">最近活跃</th>
               </tr>
             </thead>
@@ -152,7 +152,6 @@ export function TeamPortalPage({
                   </td>
                   <td className="py-3 px-4">
                     <div className="flex flex-col gap-1">
-                      <QuotaBar compact label="5h" used={toNum(m.usage_5h as string)} limit={parseLimit(m.quota_limit_5h as string)} />
                       <QuotaBar compact label="1d" used={toNum(m.usage_1d as string)} limit={parseLimit(m.quota_limit_1d as string)} />
                       <QuotaBar compact label="7d" used={toNum(m.usage_7d as string)} limit={parseLimit(m.quota_limit_7d as string)} />
                     </div>
@@ -175,7 +174,7 @@ export function TeamPortalPage({
                 <th className="py-2.5 px-4 font-medium">归属成员</th>
                 <th className="py-2.5 px-4 font-medium">Key 名称与掩码</th>
                 <th className="py-2.5 px-4 font-medium">路由池</th>
-                <th className="py-2.5 px-4 font-medium min-w-[240px]">5h › 1d › 7d 消耗</th>
+                <th className="py-2.5 px-4 font-medium min-w-[240px]">1d › 7d 消耗</th>
                 <th className="py-2.5 px-4 font-medium text-right">最近使用</th>
               </tr>
             </thead>
@@ -193,7 +192,6 @@ export function TeamPortalPage({
                   <td className="py-3 px-4 text-[var(--text-secondary)]">{k.group_name}</td>
                   <td className="py-3 px-4">
                     <div className="flex flex-col gap-1">
-                      <QuotaBar compact label="5h" used={toNum(k.usage_5h)} limit={parseLimit(k.rate_limit_5h)} />
                       <QuotaBar compact label="1d" used={toNum(k.usage_1d)} limit={parseLimit(k.rate_limit_1d)} />
                       <QuotaBar compact label="7d" used={toNum(k.usage_7d)} limit={parseLimit(k.rate_limit_7d)} />
                     </div>

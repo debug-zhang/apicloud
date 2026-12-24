@@ -36,7 +36,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
   });
 
   const resetKey = async (id: number) => {
-    if (!confirm('确认原子清零该 API Key 5h/1d/7d 窗口用量？')) return;
+    if (!confirm('确认原子清零该 API Key 1d / 7d 窗口用量？')) return;
     await apiFetch(`/api/v1/admin/keys/${id}/reset-quota`, { method: 'POST' });
     qc.invalidateQueries({ queryKey: ['admin-keys'] });
   };
@@ -77,7 +77,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">全局 API Key 治理</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            按 5h › 1d › 7d 消耗降序展示全站 Key，支持一键原子清零（含 ABA 重置围栏）
+            按 1d › 7d 消耗降序展示全站 Key（1d 按自然日 00:00–23:59，7d 按周一 00:00–周日 23:59），支持一键原子清零
           </p>
         </div>
         <div className="g-card overflow-x-auto">
@@ -87,7 +87,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                 <th className="py-2.5 px-4 font-medium">归属用户 / 团队</th>
                 <th className="py-2.5 px-4 font-medium">Key 名称与掩码</th>
                 <th className="py-2.5 px-4 font-medium">路由池</th>
-                <th className="py-2.5 px-4 font-medium min-w-[230px]">5h › 1d › 7d 消耗</th>
+                <th className="py-2.5 px-4 font-medium min-w-[230px]">1d › 7d 消耗</th>
                 <th className="py-2.5 px-4 font-medium text-right">最近使用</th>
                 <th className="py-2.5 px-4 font-medium text-right">操作</th>
               </tr>
@@ -106,7 +106,6 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                   <td className="py-3 px-4 text-[var(--text-secondary)]">{k.group_name}</td>
                   <td className="py-3 px-4">
                     <div className="flex flex-col gap-1">
-                      <QuotaBar compact label="5h" used={toNum(k.usage_5h)} limit={parseLimit(k.rate_limit_5h)} />
                       <QuotaBar compact label="1d" used={toNum(k.usage_1d)} limit={parseLimit(k.rate_limit_1d)} />
                       <QuotaBar compact label="7d" used={toNum(k.usage_7d)} limit={parseLimit(k.rate_limit_7d)} />
                     </div>

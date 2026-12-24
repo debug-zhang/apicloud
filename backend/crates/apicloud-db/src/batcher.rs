@@ -224,37 +224,31 @@ async fn commit_usage_batch(
                 .timestamp_opt(ev.today_midnight_epoch, 0)
                 .single()
                 .unwrap_or(ev.settled_at);
+            let week_monday_dt = Utc
+                .timestamp_opt(ev.week_monday_midnight_epoch, 0)
+                .single()
+                .unwrap_or(midnight_dt);
             sqlx::query(
                 r#"
                 UPDATE users SET
-                    window_5h_start = CASE
-                        WHEN $2 < quota_reset_at THEN window_5h_start
-                        WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $2
-                        ELSE window_5h_start
-                    END,
-                    usage_5h = CASE
-                        WHEN $2 < quota_reset_at THEN usage_5h
-                        WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $3
-                        ELSE usage_5h + $3
-                    END,
                     window_1d_start = CASE
                         WHEN $2 < quota_reset_at THEN window_1d_start
-                        WHEN window_1d_start IS NULL OR $2 >= window_1d_start + interval '1 day' THEN $4
+                        WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $4
                         ELSE window_1d_start
                     END,
                     usage_1d = CASE
                         WHEN $2 < quota_reset_at THEN usage_1d
-                        WHEN window_1d_start IS NULL OR $2 >= window_1d_start + interval '1 day' THEN $3
+                        WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $3
                         ELSE usage_1d + $3
                     END,
                     window_7d_start = CASE
                         WHEN $2 < quota_reset_at THEN window_7d_start
-                        WHEN window_7d_start IS NULL OR $2 >= window_7d_start + interval '7 days' THEN $4
+                        WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $5
                         ELSE window_7d_start
                     END,
                     usage_7d = CASE
                         WHEN $2 < quota_reset_at THEN usage_7d
-                        WHEN window_7d_start IS NULL OR $2 >= window_7d_start + interval '7 days' THEN $3
+                        WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $3
                         ELSE usage_7d + $3
                     END,
                     usage_total = usage_total + $3,
@@ -267,6 +261,7 @@ async fn commit_usage_batch(
             .bind(ev.settled_at)
             .bind(ev.actual_cost)
             .bind(midnight_dt)
+            .bind(week_monday_dt)
             .execute(&mut *tx)
             .await?;
         }
@@ -278,37 +273,31 @@ async fn commit_usage_batch(
                 .timestamp_opt(ev.today_midnight_epoch, 0)
                 .single()
                 .unwrap_or(ev.settled_at);
+            let week_monday_dt = Utc
+                .timestamp_opt(ev.week_monday_midnight_epoch, 0)
+                .single()
+                .unwrap_or(midnight_dt);
             sqlx::query(
                 r#"
                 UPDATE api_keys SET
-                    window_5h_start = CASE
-                        WHEN $2 < quota_reset_at THEN window_5h_start
-                        WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $2
-                        ELSE window_5h_start
-                    END,
-                    usage_5h = CASE
-                        WHEN $2 < quota_reset_at THEN usage_5h
-                        WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $3
-                        ELSE usage_5h + $3
-                    END,
                     window_1d_start = CASE
                         WHEN $2 < quota_reset_at THEN window_1d_start
-                        WHEN window_1d_start IS NULL OR $2 >= window_1d_start + interval '1 day' THEN $4
+                        WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $4
                         ELSE window_1d_start
                     END,
                     usage_1d = CASE
                         WHEN $2 < quota_reset_at THEN usage_1d
-                        WHEN window_1d_start IS NULL OR $2 >= window_1d_start + interval '1 day' THEN $3
+                        WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $3
                         ELSE usage_1d + $3
                     END,
                     window_7d_start = CASE
                         WHEN $2 < quota_reset_at THEN window_7d_start
-                        WHEN window_7d_start IS NULL OR $2 >= window_7d_start + interval '7 days' THEN $4
+                        WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $5
                         ELSE window_7d_start
                     END,
                     usage_7d = CASE
                         WHEN $2 < quota_reset_at THEN usage_7d
-                        WHEN window_7d_start IS NULL OR $2 >= window_7d_start + interval '7 days' THEN $3
+                        WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $3
                         ELSE usage_7d + $3
                     END,
                     quota_used = quota_used + $3,
@@ -321,6 +310,7 @@ async fn commit_usage_batch(
             .bind(ev.settled_at)
             .bind(ev.actual_cost)
             .bind(midnight_dt)
+            .bind(week_monday_dt)
             .execute(&mut *tx)
             .await?;
         }

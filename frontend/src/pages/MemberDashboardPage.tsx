@@ -134,16 +134,15 @@ export function MemberDashboardPage({
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="g-card p-5 flex flex-col gap-3.5">
           <div className="flex items-center justify-between">
-            <h2 className="text-[15px] font-semibold">个人滚动额度管控</h2>
+            <h2 className="text-[15px] font-semibold">个人额度管控</h2>
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
               团队配额 · 无需充值
             </span>
           </div>
-          <QuotaBar label="5h" used={toNum(profile.quota.usage_5h)} limit={parseLimit(profile.quota.limit_5h)} />
           <QuotaBar label="1d" used={toNum(profile.quota.usage_1d)} limit={parseLimit(profile.quota.limit_1d)} />
           <QuotaBar label="7d" used={toNum(profile.quota.usage_7d)} limit={parseLimit(profile.quota.limit_7d)} />
           <p className="text-[12px] text-[var(--text-tertiary)] pt-1 border-t border-[var(--border-hairline)]">
-            名下所有 API Key 共享用户维度 5h / 1d / 7d 总额度，如需调额请联系管理员。
+            1d 按自然日（00:00–23:59）统计，7d 按自然周（周一 00:00–周日 23:59）统计；名下所有 API Key 共享用户维度总额度。
           </p>
         </div>
 

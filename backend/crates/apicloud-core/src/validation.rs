@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use regex::Regex;
 use rust_decimal::Decimal;
@@ -145,7 +145,7 @@ pub fn optional_limit_to_redis_micros(limit: Option<Decimal>) -> AppResult<i64> 
 }
 
 /// Compute business-timezone midnight (00:00:00) Unix timestamp for the day containing `now`.
-/// Used identically for both `1d` (+1 day) and `7d` (+7 days from activation day midnight) rolling windows.
+/// Used for calendar-day `1d` quota window (00:00:00 - 23:59:59).
 pub fn business_day_midnight_epoch(now: DateTime<Utc>, tz: Tz) -> i64 {
     let local = now.with_timezone(&tz);
     let naive_midnight = local
@@ -155,6 +155,33 @@ pub fn business_day_midnight_epoch(now: DateTime<Utc>, tz: Tz) -> i64 {
         .earliest()
         .map(|dt| dt.timestamp())
         .unwrap_or_else(|| now.timestamp() - (now.timestamp().rem_euclid(86_400)))
+}
+
+/// Compute business-timezone Monday midnight (00:00:00) Unix timestamp for the ISO week containing `now`.
+/// Used for calendar-week `7d` quota window (Monday 00:00:00 - Sunday 23:59:59).
+pub fn business_week_monday_midnight_epoch(now: DateTime<Utc>, tz: Tz) -> i64 {
+    let local = now.with_timezone(&tz);
+    let days_since_monday = i64::from(local.weekday().num_days_from_monday());
+    let monday_date = local.date_naive() - chrono::Duration::days(days_since_monday);
+    let naive_monday = monday_date.and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("00:00:00"));
+    tz.from_local_datetime(&naive_monday)
+        .earliest()
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| business_day_midnight_epoch(now, tz) - days_since_monday * 86_400)
+}
+
+/// Returns effective usage for a calendar-aligned window (`1d` or `7d`).
+/// If `window_start` is missing or strictly before `period_start_epoch`, the window has rolled over
+/// and the effective usage is `0`.
+pub fn effective_calendar_usage(
+    usage: Decimal,
+    window_start: Option<DateTime<Utc>>,
+    period_start_epoch: i64,
+) -> Decimal {
+    match window_start {
+        Some(ws) if ws.timestamp() >= period_start_epoch => usage,
+        _ => Decimal::ZERO,
+    }
 }
 
 #[cfg(test)]
@@ -223,5 +250,20 @@ mod tests {
             .unwrap()
             .timestamp();
         assert_eq!(midnight, expected);
+
+        // 2026-12-21 is Monday CST; Mon 00:00 through Sun 23:59:59 CST share the same Monday 00:00 boundary!
+        let mon_00 = tz.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap().with_timezone(&Utc);
+        let thu_23 = tz.with_ymd_and_hms(2026, 12, 24, 23, 50, 0).unwrap().with_timezone(&Utc);
+        let sun_2359 = tz.with_ymd_and_hms(2026, 12, 27, 23, 59, 59).unwrap().with_timezone(&Utc);
+        let next_mon = tz.with_ymd_and_hms(2026, 12, 28, 0, 0, 0).unwrap().with_timezone(&Utc);
+        assert_eq!(business_week_monday_midnight_epoch(mon_00, tz), mon_00.timestamp());
+        assert_eq!(business_week_monday_midnight_epoch(thu_23, tz), mon_00.timestamp());
+        assert_eq!(business_week_monday_midnight_epoch(sun_2359, tz), mon_00.timestamp());
+        assert_eq!(business_week_monday_midnight_epoch(next_mon, tz), next_mon.timestamp());
+
+        let u = Decimal::from(12);
+        assert_eq!(effective_calendar_usage(u, Some(thu_23), mon_00.timestamp()), u);
+        assert_eq!(effective_calendar_usage(u, Some(thu_23), next_mon.timestamp()), Decimal::ZERO);
+        assert_eq!(effective_calendar_usage(u, None, mon_00.timestamp()), Decimal::ZERO);
     }
 }

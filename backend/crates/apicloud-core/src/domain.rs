@@ -407,6 +407,7 @@ pub struct UsageSettlementEvent {
     pub ip_address: Option<String>,
     pub settled_at: DateTime<Utc>,
     pub today_midnight_epoch: i64,
+    pub week_monday_midnight_epoch: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

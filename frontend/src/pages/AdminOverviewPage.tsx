@@ -108,7 +108,7 @@ export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }
           <ul className="text-[13px] text-[var(--text-secondary)] space-y-1.5 list-disc pl-5">
             <li>严格只保留 OpenAI 协议（HTTP / SSE / WebSocket / Anthropic 桥接）</li>
             <li>PostgreSQL 19 原生 UUIDv7 分区表 + Redis 8 原子 Lua 配额与 FIFO 粘性锁</li>
-            <li>零资金流配额管控：5h / 1d / 7d 滚动窗口 + 管理员一键原子重置 ABA 围栏</li>
+            <li>零资金流配额管控：1d（00:00–23:59）/ 7d（周一 00:00–周日 23:59）自然周期限额 + 管理员一键原子重置 ABA 围栏</li>
             <li>Team TL 严格只读隔离：后端零写接口，其他成员 Key 强制掩码，号池完全脱敏</li>
           </ul>
         </div>

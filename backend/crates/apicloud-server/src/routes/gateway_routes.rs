@@ -6,7 +6,9 @@ use apicloud_core::domain::{
     AccountSnapshot, ApiKeyAuthSnapshot, OpsErrorLogEvent, ProxySnapshot, UsageSettlementEvent,
 };
 use apicloud_core::error::{AppError, ErrorCategory, ErrorPhase};
-use apicloud_core::validation::{business_day_midnight_epoch, decimal_usd_to_micros};
+use apicloud_core::validation::{
+    business_day_midnight_epoch, business_week_monday_midnight_epoch, decimal_usd_to_micros,
+};
 use apicloud_db::repos::{
     set_account_error, set_account_overload, set_account_rate_limited,
     set_account_temp_unschedulable, update_account_codex_extra,
@@ -149,6 +151,7 @@ async fn admit_with_rehydration(
     let now = Utc::now();
     let now_sec = now.timestamp();
     let midnight = business_day_midnight_epoch(now, state.cfg.timezone);
+    let week_monday = business_week_monday_midnight_epoch(now, state.cfg.timezone);
     let settings = state.settings.load();
 
     let params = AdmitParams {
@@ -163,6 +166,7 @@ async fn admit_with_rehydration(
         inflight_ttl_sec: 900,
         now_sec,
         today_midnight_tz_sec: midnight,
+        week_monday_midnight_tz_sec: week_monday,
         sticky_session_hash: sticky_hash.clone(),
         previous_response_id: prev_resp_id.clone(),
     };
@@ -194,6 +198,7 @@ async fn admit_with_rehydration(
                         actual_cost_micros: 0,
                         now_sec,
                         today_midnight_tz_sec: midnight,
+                        week_monday_midnight_tz_sec: week_monday,
                         account_id: None,
                         sticky_session_hash: sticky_hash,
                         sticky_ttl_sec: settings.scheduler.sticky_session_ttl_seconds,
@@ -1836,6 +1841,7 @@ async fn settle_and_record_usage(
         ip_address,
         settled_at: now,
         today_midnight_epoch: business_day_midnight_epoch(now, state.cfg.timezone),
+        week_monday_midnight_epoch: business_week_monday_midnight_epoch(now, state.cfg.timezone),
     };
     state.batcher.enqueue_usage(ev).await;
 }

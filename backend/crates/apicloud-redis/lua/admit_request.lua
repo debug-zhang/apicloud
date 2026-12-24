@@ -25,9 +25,10 @@
 --   5: est_cost_micros_str (integer string, e.g. "500000")
 --   6: inflight_ttl_sec (int)
 --   7: now_sec (int)
---   8: today_midnight_tz_sec (int)
---   9: has_sticky_key ("1" or "0")
---  10: has_resp_key ("1" or "0")
+--  8: today_midnight_tz_sec (int)
+--  9: has_sticky_key ("1" or "0")
+-- 10: has_resp_key ("1" or "0")
+-- 11: week_monday_midnight_tz_sec (int)
 
 local u_quota_key = KEYS[1]
 local k_quota_key = KEYS[2]
@@ -50,6 +51,7 @@ local now_sec        = tonumber(ARGV[7])
 local today_midnight = tonumber(ARGV[8])
 local has_sticky     = ARGV[9] == "1"
 local has_resp       = ARGV[10] == "1"
+local week_monday    = tonumber(ARGV[11]) or today_midnight
 
 -- 1. Strictly detect missing quota caches
 local u_exists = redis.call('EXISTS', u_quota_key)
@@ -62,11 +64,11 @@ elseif k_exists == 0 then
     return {'ERR', 'CACHE_MISS', 'key'}
 end
 
--- Helper to compute effective window usage accounting for expiration
-local function eff_usage(hkey, u_field, w_field, window_secs)
+-- Helper to compute effective calendar window usage (0 if stored window precedes current boundary)
+local function eff_calendar_usage(hkey, u_field, w_field, boundary_sec)
     local used = tonumber(redis.call('HGET', hkey, u_field) or '0') or 0
     local w_start = tonumber(redis.call('HGET', hkey, w_field) or '0') or 0
-    if w_start > 0 and (now_sec >= w_start + window_secs) then
+    if w_start > 0 and w_start < boundary_sec then
         return 0
     end
     return used
@@ -85,7 +87,8 @@ for i = 1, #inf_vals do
 end
 
 -- 2. Check User Quota Windows (-1 = NULL unlimited; 0 = blocked)
-local function check_window(hkey, lim_field, u_field, w_field, window_secs, inflight_add, err_code)
+--    1d = calendar day (00:00 - 23:59), 7d = calendar week (Monday 00:00 - Sunday 23:59)
+local function check_window(hkey, lim_field, u_field, w_field, boundary_sec, inflight_add, err_code)
     local lim = tonumber(redis.call('HGET', hkey, lim_field) or '-1')
     if lim == nil or lim < 0 then
         return nil
@@ -93,7 +96,7 @@ local function check_window(hkey, lim_field, u_field, w_field, window_secs, infl
     if lim == 0 then
         return err_code
     end
-    local used = (window_secs > 0) and eff_usage(hkey, u_field, w_field, window_secs)
+    local used = (boundary_sec > 0) and eff_calendar_usage(hkey, u_field, w_field, boundary_sec)
         or (tonumber(redis.call('HGET', hkey, u_field) or '0') or 0)
     if (used + inflight_add + est_cost) > lim then
         return err_code
@@ -101,21 +104,17 @@ local function check_window(hkey, lim_field, u_field, w_field, window_secs, infl
     return nil
 end
 
-local err = check_window(u_quota_key, 'limit_5h', 'usage_5h', 'win_5h', 18000, total_inflight, 'USER_QUOTA_5H_EXCEEDED')
+local err = check_window(u_quota_key, 'limit_1d', 'usage_1d', 'win_1d', today_midnight, total_inflight, 'USER_QUOTA_1D_EXCEEDED')
 if err then return {'ERR', err, ''} end
-err = check_window(u_quota_key, 'limit_1d', 'usage_1d', 'win_1d', 86400, total_inflight, 'USER_QUOTA_1D_EXCEEDED')
-if err then return {'ERR', err, ''} end
-err = check_window(u_quota_key, 'limit_7d', 'usage_7d', 'win_7d', 604800, total_inflight, 'USER_QUOTA_7D_EXCEEDED')
+err = check_window(u_quota_key, 'limit_7d', 'usage_7d', 'win_7d', week_monday, total_inflight, 'USER_QUOTA_7D_EXCEEDED')
 if err then return {'ERR', err, ''} end
 err = check_window(u_quota_key, 'limit_total', 'usage_total', '', 0, total_inflight, 'USER_QUOTA_TOTAL_EXCEEDED')
 if err then return {'ERR', err, ''} end
 
--- 3. Check API Key Sub-Limits
-err = check_window(k_quota_key, 'limit_5h', 'usage_5h', 'win_5h', 18000, 0, 'KEY_QUOTA_5H_EXCEEDED')
+-- 3. Check API Key Sub-Limits (calendar 1d & calendar 7d + total)
+err = check_window(k_quota_key, 'limit_1d', 'usage_1d', 'win_1d', today_midnight, 0, 'KEY_QUOTA_1D_EXCEEDED')
 if err then return {'ERR', err, ''} end
-err = check_window(k_quota_key, 'limit_1d', 'usage_1d', 'win_1d', 86400, 0, 'KEY_QUOTA_1D_EXCEEDED')
-if err then return {'ERR', err, ''} end
-err = check_window(k_quota_key, 'limit_7d', 'usage_7d', 'win_7d', 604800, 0, 'KEY_QUOTA_7D_EXCEEDED')
+err = check_window(k_quota_key, 'limit_7d', 'usage_7d', 'win_7d', week_monday, 0, 'KEY_QUOTA_7D_EXCEEDED')
 if err then return {'ERR', err, ''} end
 err = check_window(k_quota_key, 'limit_total', 'usage_total', '', 0, 0, 'KEY_QUOTA_TOTAL_EXCEEDED')
 if err then return {'ERR', err, ''} end

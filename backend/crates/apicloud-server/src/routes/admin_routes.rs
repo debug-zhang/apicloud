@@ -3,6 +3,7 @@ use apicloud_core::crypto::{encrypt_secret, hmac_sha256, mask_api_key};
 use apicloud_core::domain::AccountAuthType;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
+    business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
     normalize_and_validate_domain, optional_limit_to_redis_micros, validate_quota_limit,
 };
 use apicloud_db::repos::{
@@ -502,9 +503,15 @@ pub async fn list_users(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let now = Utc::now();
+    let day_start = business_day_midnight_epoch(now, state.cfg.timezone);
+    let week_start = business_week_monday_midnight_epoch(now, state.cfg.timezone);
+
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
+            let w1: Option<DateTime<Utc>> = r.get("window_1d_start");
+            let w7: Option<DateTime<Utc>> = r.get("window_7d_start");
             json!({
                 "id": r.get::<i64, _>("id"),
                 "email": r.get::<String, _>("email"),
@@ -522,8 +529,8 @@ pub async fn list_users(
                 "quota_limit_7d": r.get::<Option<Decimal>, _>("quota_limit_7d"),
                 "quota_limit_total": r.get::<Option<Decimal>, _>("quota_limit_total"),
                 "usage_5h": r.get::<Decimal, _>("usage_5h"),
-                "usage_1d": r.get::<Decimal, _>("usage_1d"),
-                "usage_7d": r.get::<Decimal, _>("usage_7d"),
+                "usage_1d": effective_calendar_usage(r.get::<Decimal, _>("usage_1d"), w1, day_start),
+                "usage_7d": effective_calendar_usage(r.get::<Decimal, _>("usage_7d"), w7, week_start),
                 "usage_total": r.get::<Decimal, _>("usage_total"),
                 "notes": r.get::<String, _>("notes"),
                 "last_active_at": r.get::<Option<DateTime<Utc>>, _>("last_active_at"),
@@ -830,11 +837,17 @@ pub async fn list_all_keys(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let now = Utc::now();
+    let day_start = business_day_midnight_epoch(now, state.cfg.timezone);
+    let week_start = business_week_monday_midnight_epoch(now, state.cfg.timezone);
+
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
             let prefix: String = r.get("key_prefix");
             let last4: String = r.get("key_last4");
+            let w1: Option<DateTime<Utc>> = r.get("window_1d_start");
+            let w7: Option<DateTime<Utc>> = r.get("window_7d_start");
             json!({
                 "id": r.get::<i64, _>("id"),
                 "name": r.get::<String, _>("name"),
@@ -853,11 +866,11 @@ pub async fn list_all_keys(
                 "rate_limit_1d": r.get::<Option<Decimal>, _>("rate_limit_1d"),
                 "rate_limit_7d": r.get::<Option<Decimal>, _>("rate_limit_7d"),
                 "usage_5h": r.get::<Decimal, _>("usage_5h"),
-                "usage_1d": r.get::<Decimal, _>("usage_1d"),
-                "usage_7d": r.get::<Decimal, _>("usage_7d"),
+                "usage_1d": effective_calendar_usage(r.get::<Decimal, _>("usage_1d"), w1, day_start),
+                "usage_7d": effective_calendar_usage(r.get::<Decimal, _>("usage_7d"), w7, week_start),
                 "window_5h_start": r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
-                "window_1d_start": r.get::<Option<DateTime<Utc>>, _>("window_1d_start"),
-                "window_7d_start": r.get::<Option<DateTime<Utc>>, _>("window_7d_start"),
+                "window_1d_start": w1,
+                "window_7d_start": w7,
                 "last_used_at": r.get::<Option<DateTime<Utc>>, _>("last_used_at"),
                 "created_at": r.get::<DateTime<Utc>, _>("created_at"),
             })

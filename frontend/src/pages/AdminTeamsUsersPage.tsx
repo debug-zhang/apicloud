@@ -15,7 +15,6 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const [err, setErr] = useState<string | null>(null);
 
   const [editUserId, setEditUserId] = useState<number | null>(null);
-  const [q5, setQ5] = useState('');
   const [q1, setQ1] = useState('');
   const [q7, setQ7] = useState('');
   const [conc, setConc] = useState('5');
@@ -84,7 +83,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
     await apiFetch(`/api/v1/admin/users/${userId}/quota`, {
       method: 'PUT',
       body: JSON.stringify({
-        quota_limit_5h: q5.trim() === '' ? null : q5.trim(),
+        quota_limit_5h: null,
         quota_limit_1d: q1.trim() === '' ? null : q1.trim(),
         quota_limit_7d: q7.trim() === '' ? null : q7.trim(),
         concurrency_limit: Number(conc) || 5,
@@ -95,7 +94,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   };
 
   const resetUserQuota = async (userId: number) => {
-    if (!confirm('确认原子清零该用户 5h / 1d / 7d 消耗？')) return;
+    if (!confirm('确认原子清零该用户 1d / 7d 消耗？')) return;
     await apiFetch(`/api/v1/admin/users/${userId}/reset-quota`, { method: 'POST' });
     qc.invalidateQueries({ queryKey: ['admin-users'] });
   };
@@ -180,7 +179,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
       <div>
         <h1 className="text-[22px] font-semibold tracking-tight">用户、团队角色与额度管控</h1>
         <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-          配置 5h / 1d / 7d 限额（留空 = 不限，0 = 封禁）、并发上限、审批入队及一键设/撤 Team TL
+          配置自然日 1d（00:00–23:59）/ 自然周 7d（周一 00:00–周日 23:59）限额（留空 = 不限，0 = 封禁）、并发上限、审批入队及一键设/撤 Team TL
         </p>
       </div>
 
@@ -190,7 +189,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
             <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
               <th className="py-2.5 px-4 font-medium">用户</th>
               <th className="py-2.5 px-4 font-medium">团队与角色</th>
-              <th className="py-2.5 px-4 font-medium min-w-[230px]">5h / 1d / 7d 消耗与限额</th>
+              <th className="py-2.5 px-4 font-medium min-w-[230px]">1d / 7d 消耗与限额</th>
               <th className="py-2.5 px-4 font-medium text-right">操作</th>
             </tr>
           </thead>
@@ -243,15 +242,13 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                   </td>
                   <td className="py-3 px-4">
                     {isEditing ? (
-                      <div className="grid grid-cols-4 gap-1.5">
-                        <input value={q5} onChange={(e) => setQ5(e.target.value)} placeholder="5h" className="g-input py-1 px-2 text-[12px] font-mono-num" />
+                      <div className="grid grid-cols-3 gap-1.5">
                         <input value={q1} onChange={(e) => setQ1(e.target.value)} placeholder="1d" className="g-input py-1 px-2 text-[12px] font-mono-num" />
                         <input value={q7} onChange={(e) => setQ7(e.target.value)} placeholder="7d" className="g-input py-1 px-2 text-[12px] font-mono-num" />
                         <input value={conc} onChange={(e) => setConc(e.target.value)} placeholder="并发" className="g-input py-1 px-2 text-[12px] font-mono-num" />
                       </div>
                     ) : (
                       <div className="flex flex-col gap-1">
-                        <QuotaBar compact label="5h" used={toNum(u.usage_5h as string)} limit={parseLimit(u.quota_limit_5h as string)} />
                         <QuotaBar compact label="1d" used={toNum(u.usage_1d as string)} limit={parseLimit(u.quota_limit_1d as string)} />
                         <QuotaBar compact label="7d" used={toNum(u.usage_7d as string)} limit={parseLimit(u.quota_limit_7d as string)} />
                       </div>
@@ -269,7 +266,6 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                           type="button"
                           onClick={() => {
                             setEditUserId(uid);
-                            setQ5(u.quota_limit_5h ? String(u.quota_limit_5h) : '');
                             setQ1(u.quota_limit_1d ? String(u.quota_limit_1d) : '');
                             setQ7(u.quota_limit_7d ? String(u.quota_limit_7d) : '');
                             setConc(String(u.concurrency_limit ?? 5));

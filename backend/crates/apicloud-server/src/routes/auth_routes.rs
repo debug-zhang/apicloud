@@ -2,7 +2,10 @@ use apicloud_core::config::EmailVerificationMode;
 use apicloud_core::crypto::{generate_otp_6digits, hmac_sha256};
 use apicloud_core::domain::SystemRole;
 use apicloud_core::error::AppError;
-use apicloud_core::validation::{normalize_and_validate_email, validate_registration_email};
+use apicloud_core::validation::{
+    business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
+    normalize_and_validate_email, validate_registration_email,
+};
 use apicloud_redis::state::check_ip_rate_limit;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -492,6 +495,12 @@ pub async fn load_user_profile_json(
         default_group_id: r.get("default_group_id"),
     });
 
+    let now = Utc::now();
+    let day_start = business_day_midnight_epoch(now, state.cfg.timezone);
+    let week_start = business_week_monday_midnight_epoch(now, state.cfg.timezone);
+    let w1: Option<chrono::DateTime<Utc>> = r.get("window_1d_start");
+    let w7: Option<chrono::DateTime<Utc>> = r.get("window_7d_start");
+
     Ok(json!({
         "id": r.get::<i64, _>("id"),
         "email": r.get::<String, _>("email"),
@@ -506,12 +515,12 @@ pub async fn load_user_profile_json(
             "limit_7d": r.get::<Option<rust_decimal::Decimal>, _>("quota_limit_7d"),
             "limit_total": r.get::<Option<rust_decimal::Decimal>, _>("quota_limit_total"),
             "usage_5h": r.get::<rust_decimal::Decimal, _>("usage_5h"),
-            "usage_1d": r.get::<rust_decimal::Decimal, _>("usage_1d"),
-            "usage_7d": r.get::<rust_decimal::Decimal, _>("usage_7d"),
+            "usage_1d": effective_calendar_usage(r.get::<rust_decimal::Decimal, _>("usage_1d"), w1, day_start),
+            "usage_7d": effective_calendar_usage(r.get::<rust_decimal::Decimal, _>("usage_7d"), w7, week_start),
             "usage_total": r.get::<rust_decimal::Decimal, _>("usage_total"),
             "window_5h_start": r.get::<Option<chrono::DateTime<Utc>>, _>("window_5h_start"),
-            "window_1d_start": r.get::<Option<chrono::DateTime<Utc>>, _>("window_1d_start"),
-            "window_7d_start": r.get::<Option<chrono::DateTime<Utc>>, _>("window_7d_start"),
+            "window_1d_start": w1,
+            "window_7d_start": w7,
         },
         "team": team,
         "last_login_at": r.get::<Option<chrono::DateTime<Utc>>, _>("last_login_at"),

@@ -1,6 +1,9 @@
 use apicloud_core::crypto::{generate_api_key, hmac_sha256, mask_api_key};
 use apicloud_core::error::AppError;
-use apicloud_core::validation::validate_quota_limit;
+use apicloud_core::validation::{
+    business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
+    validate_quota_limit,
+};
 use apicloud_redis::cache::{InvalidationEvent, publish_invalidation};
 use axum::extract::{Path, Query, State};
 use axum::Json;
@@ -386,11 +389,17 @@ pub async fn list_member_keys(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let now = Utc::now();
+    let day_start = business_day_midnight_epoch(now, state.cfg.timezone);
+    let week_start = business_week_monday_midnight_epoch(now, state.cfg.timezone);
+
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
             let prefix: String = r.get("key_prefix");
             let last4: String = r.get("key_last4");
+            let w1: Option<DateTime<Utc>> = r.get("window_1d_start");
+            let w7: Option<DateTime<Utc>> = r.get("window_7d_start");
             json!({
                 "id": r.get::<i64, _>("id"),
                 "name": r.get::<String, _>("name"),
@@ -405,11 +414,11 @@ pub async fn list_member_keys(
                 "rate_limit_1d": r.get::<Option<Decimal>, _>("rate_limit_1d"),
                 "rate_limit_7d": r.get::<Option<Decimal>, _>("rate_limit_7d"),
                 "usage_5h": r.get::<Decimal, _>("usage_5h"),
-                "usage_1d": r.get::<Decimal, _>("usage_1d"),
-                "usage_7d": r.get::<Decimal, _>("usage_7d"),
+                "usage_1d": effective_calendar_usage(r.get::<Decimal, _>("usage_1d"), w1, day_start),
+                "usage_7d": effective_calendar_usage(r.get::<Decimal, _>("usage_7d"), w7, week_start),
                 "window_5h_start": r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
-                "window_1d_start": r.get::<Option<DateTime<Utc>>, _>("window_1d_start"),
-                "window_7d_start": r.get::<Option<DateTime<Utc>>, _>("window_7d_start"),
+                "window_1d_start": w1,
+                "window_7d_start": w7,
                 "expires_at": r.get::<Option<DateTime<Utc>>, _>("expires_at"),
                 "ip_whitelist": r.get::<serde_json::Value, _>("ip_whitelist"),
                 "ip_blacklist": r.get::<serde_json::Value, _>("ip_blacklist"),

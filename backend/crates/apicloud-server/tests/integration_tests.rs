@@ -285,6 +285,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     let now_s = Utc::now().timestamp();
     let now_ms = Utc::now().timestamp_millis();
     let day_start = now_s - 3600;
+    let week_monday = day_start - 2 * 86400;
 
     // 1a. Missing hash -> CACHE_MISS
     let miss = admit_request(
@@ -301,6 +302,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             inflight_ttl_sec: 60,
             now_sec: now_s,
             today_midnight_tz_sec: day_start,
+            week_monday_midnight_tz_sec: week_monday,
             sticky_session_hash: None,
             previous_response_id: None,
         },
@@ -309,22 +311,22 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     .unwrap();
     assert!(matches!(miss, AdmitOutcome::CacheMiss { .. }), "got {miss:?}");
 
-    // 1b. Hydrate with large $10,000,000 limit (10^15 micros) + old 5h window (>18000s ago -> must roll to 0!)
+    // 1b. Hydrate with large $10,000,000 limit (10^15 micros) + yesterday's 1d window (< day_start -> resets to 0!)
     hydrate_quota_cache(
         &state.redis,
         &uq_key,
         &QuotaHydration {
-            limit_5h: 1_000_000_000_000_000, // $10,000,000 in 1e-8 micros!
-            limit_1d: 1_000_000_000_000_000,
+            limit_5h: -1,
+            limit_1d: 1_000_000_000_000_000, // $10,000,000 in 1e-8 micros!
             limit_7d: 1_000_000_000_000_000,
             limit_total: -1,
-            usage_5h: 999_999_999_999_999,
-            usage_1d: 500_000_000, // $5
-            usage_7d: 500_000_000,
+            usage_5h: 0,
+            usage_1d: 999_999_999_999_999,
+            usage_7d: 500_000_000, // $5 in current week
             usage_total: 500_000_000,
-            win_5h: now_s - 20_000, // expired > 5h ago
-            win_1d: day_start,
-            win_7d: now_s - 3600,
+            win_5h: 0,
+            win_1d: day_start - 86_400, // yesterday -> must reset on calendar day boundary!
+            win_7d: week_monday,
         },
         3600,
     )
@@ -366,6 +368,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             inflight_ttl_sec: 60,
             now_sec: now_s,
             today_midnight_tz_sec: day_start,
+            week_monday_midnight_tz_sec: week_monday,
             sticky_session_hash: None,
             previous_response_id: None,
         },
@@ -385,6 +388,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             actual_cost_micros: 125_000_000,
             now_sec: now_s,
             today_midnight_tz_sec: day_start,
+            week_monday_midnight_tz_sec: week_monday,
             account_id: Some(1),
             sticky_session_hash: None,
             sticky_ttl_sec: 0,
@@ -397,7 +401,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     let updated = update_quota_limits_in_place(
         &state.redis,
         &uq_key,
-        500_000_000,
+        -1,
         1_000_000_000,
         2_000_000_000,
         -1,
@@ -405,13 +409,13 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     .await
     .unwrap();
     assert!(updated);
-    let u5: i64 = redis::cmd("HGET")
+    let u1: i64 = redis::cmd("HGET")
         .arg(&uq_key)
-        .arg("usage_5h")
+        .arg("usage_1d")
         .query_async(&mut conn)
         .await
         .unwrap();
-    assert_eq!(u5, 125_000_000, "In-place limit update must preserve accumulated usage_5h");
+    assert_eq!(u1, 125_000_000, "In-place limit update must preserve accumulated calendar-day usage_1d");
 
     // 1e. FIFO sticky wait anti-barge-in & 2s dead-head lease eviction
     let s1 = try_acquire_sticky(&state.redis, 501, "req_a", 1, 60, 10, now_s, now_ms, 2000)
@@ -438,6 +442,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             actual_cost_micros: 0,
             now_sec: now_s,
             today_midnight_tz_sec: day_start,
+            week_monday_midnight_tz_sec: week_monday,
             account_id: Some(501),
             sticky_session_hash: None,
             sticky_ttl_sec: 0,
@@ -1049,6 +1054,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             ip_address: None,
             settled_at: Utc::now() - Duration::seconds(10), // BEFORE reset!
             today_midnight_epoch: day_start,
+            week_monday_midnight_epoch: week_monday,
         })
         .await;
     state.batcher.flush_now().await;

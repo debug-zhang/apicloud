@@ -30,7 +30,7 @@
   - First-Output Staging with in-stream `server_is_overloaded` soft-cooldown + seamless failover, plus `invalid_encrypted_content` auto-strip retry
   - First-class 8-tier runtime account status (including live `quota_paused`), automatic subscription expiry sync, and `proxy_id` modification safety lock
 - **Zero-Money Team Quota Governance & Unified Google-Aesthetic Console**
-  - **No billing/payment bloat**: virtual USD quota windows (`5h` / `1d` / `7d` / `total`) strictly enforce `NULL` = unlimited and `0` = blocked
+  - **No billing/payment bloat**: virtual USD quota windows (`1d` 00:00–23:59 / `7d` Mon 00:00–Sun 23:59 / `total`) strictly enforce `NULL` = unlimited and `0` = blocked
   - **Admin-managed DB email domain allowlist** (always enforced, never hardcoded, never stored in `.env`) + strict ASCII single-account-per-email uniqueness + OTP verification
   - **Three-tier RBAC** in one Material 3 / Google Cloud–inspired Light & True Dark UI:
     - **Member**: self-register, join a team, manage multiple API keys (with Codex CLI `env_key` config generator), view channel availability pulse matrix, usage & sanitized error logs
