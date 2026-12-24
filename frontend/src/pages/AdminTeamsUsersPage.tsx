@@ -9,7 +9,6 @@ import { parseLimit, toNum } from '../utils/format';
 export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const qc = useQueryClient();
   const [teamName, setTeamName] = useState('');
-  const [teamSlug, setTeamSlug] = useState('');
   const [joinPolicy, setJoinPolicy] = useState('approval');
   const [default7d, setDefault7d] = useState('50');
   const [defaultGroupId, setDefaultGroupId] = useState('');
@@ -45,7 +44,6 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
         method: 'POST',
         body: JSON.stringify({
           name: teamName.trim(),
-          slug: teamSlug.trim() || teamName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'),
           join_policy: joinPolicy,
           default_quota_7d: default7d.trim() || '0',
           default_concurrency: 5,
@@ -54,7 +52,6 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
         }),
       });
       setTeamName('');
-      setTeamSlug('');
       qc.invalidateQueries({ queryKey: ['admin-teams'] });
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '创建团队失败');
@@ -122,9 +119,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
           </p>
         </div>
 
-        <form onSubmit={createTeam} className="g-card p-5 grid grid-cols-1 md:grid-cols-5 gap-3">
+        <form onSubmit={createTeam} className="g-card p-5 grid grid-cols-1 md:grid-cols-4 gap-3">
           <input required value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="团队名称（如 SRE 团队）" className="g-input text-[13px]" />
-          <input value={teamSlug} onChange={(e) => setTeamSlug(e.target.value)} placeholder="Slug（如 sre-core）" className="g-input text-[13px] font-mono-num" />
           <select value={joinPolicy} onChange={(e) => setJoinPolicy(e.target.value)} className="g-input text-[13px]">
             <option value="approval">需管理员审批</option>
             <option value="open">开放加入</option>
@@ -139,7 +135,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
               <Plus className="w-4 h-4" /> 新建
             </button>
           </div>
-          {err && <div className="md:col-span-5 text-[13px] text-[var(--sem-red)]">{err}</div>}
+          {err && <div className="md:col-span-4 text-[13px] text-[var(--sem-red)]">{err}</div>}
         </form>
 
         <div className="g-card overflow-x-auto">
@@ -156,10 +152,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
             <tbody className="divide-y divide-[var(--border-hairline)]">
               {teams.map((t) => (
                 <tr key={t.id} className="hover:bg-[var(--bg-surface-hover)]">
-                  <td className="py-3 px-4">
-                    <div className="font-medium">{t.name}</div>
-                    <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">{t.slug}</div>
-                  </td>
+                  <td className="py-3 px-4 font-medium">{t.name}</td>
                   <td className="py-3 px-4 text-[12px]">{t.join_policy}</td>
                   <td className="py-3 px-4 font-mono-num">{t.default_quota_7d ?? '∞'} USD</td>
                   <td className="py-3 px-4 font-mono-num text-[12px]">

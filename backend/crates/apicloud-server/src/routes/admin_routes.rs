@@ -186,7 +186,8 @@ pub async fn list_teams(
 #[derive(Debug, Deserialize)]
 pub struct CreateTeamReq {
     pub name: String,
-    pub slug: String,
+    #[serde(default)]
+    pub slug: Option<String>,
     #[serde(default)]
     pub description: String,
     #[serde(default = "default_join_policy")]
@@ -231,6 +232,17 @@ pub async fn create_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let resolved_slug = req
+        .slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| {
+            let uid = uuid::Uuid::now_v7().simple().to_string();
+            format!("team-{}", &uid[..12])
+        });
+
     let row = sqlx::query(
         r#"
         INSERT INTO teams (
@@ -242,7 +254,7 @@ pub async fn create_team(
         "#,
     )
     .bind(req.name.trim())
-    .bind(req.slug.trim().to_ascii_lowercase())
+    .bind(&resolved_slug)
     .bind(req.description.trim())
     .bind(&req.join_policy)
     .bind(req.inherit_default_quota_on_open_join)
