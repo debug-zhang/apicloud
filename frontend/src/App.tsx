@@ -9,7 +9,6 @@ import { AdminKeysGroupsProxiesPage } from './pages/AdminKeysGroupsProxiesPage';
 import { AdminOverviewPage } from './pages/AdminOverviewPage';
 import { AdminSettingsLogsPage } from './pages/AdminSettingsLogsPage';
 import { AdminTeamsUsersPage } from './pages/AdminTeamsUsersPage';
-import { KeyLookupPage } from './pages/KeyLookupPage';
 import { LoginPage } from './pages/LoginPage';
 import { MemberDashboardPage } from './pages/MemberDashboardPage';
 import { MemberKeysPage } from './pages/MemberKeysPage';
@@ -104,7 +103,6 @@ function AppContent() {
 
   const renderPage = () => {
     if (route === 'status') return <StatusPage />;
-    if (route === 'key-lookup') return <KeyLookupPage />;
     if (route === 'login') {
       return <LoginPage onSuccess={handleAuthSuccess} onGoRegister={() => navigate('register')} />;
     }
@@ -129,8 +127,13 @@ function AppContent() {
         />
       );
     }
-    if (route === 'me-keys') {
-      return <MemberKeysPage onOpenCodexGuide={(keyHint) => setCodexModal({ open: true, keyHint })} />;
+    if (route === 'me-keys' || route === 'key-lookup') {
+      return (
+        <MemberKeysPage
+          user={user}
+          onOpenCodexGuide={(keyHint) => setCodexModal({ open: true, keyHint })}
+        />
+      );
     }
     if (route === 'me-usage') return <MemberUsageErrorsPage />;
     if (route === 'me-profile') return <ProfilePage user={user} />;

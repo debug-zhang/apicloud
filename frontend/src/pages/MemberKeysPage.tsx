@@ -3,12 +3,14 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, Plus, Terminal, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { QuotaBar } from '../components/QuotaBar';
-import type { ApiKeyItem, GroupItem } from '../types';
+import type { ApiKeyItem, GroupItem, UserProfile } from '../types';
 import { formatRelativeTime, parseLimit, sortApiKeysByUsage, toNum } from '../utils/format';
 
 export function MemberKeysPage({
+  user,
   onOpenCodexGuide,
 }: {
+  user: UserProfile;
   onOpenCodexGuide: (keyHint?: string) => void;
 }) {
   const qc = useQueryClient();
@@ -97,6 +99,20 @@ export function MemberKeysPage({
           <Terminal className="w-4 h-4" />
           Codex CLI 配置模板
         </button>
+      </div>
+
+      <div className="g-card p-5 flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[14px] font-semibold">个人维度实时额度总览（名下全部 {keys.length} 个 API Key 共享）</div>
+          <span className="text-[12px] font-mono-num text-[var(--text-secondary)]">
+            并发上限：{user.concurrency_limit}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <QuotaBar label="5h" used={toNum(user.quota.usage_5h)} limit={parseLimit(user.quota.limit_5h)} />
+          <QuotaBar label="1d" used={toNum(user.quota.usage_1d)} limit={parseLimit(user.quota.limit_1d)} />
+          <QuotaBar label="7d" used={toNum(user.quota.usage_7d)} limit={parseLimit(user.quota.limit_7d)} />
+        </div>
       </div>
 
       {newPlainKey && (

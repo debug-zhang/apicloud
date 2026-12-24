@@ -63,7 +63,6 @@ export function AppShell({
       titleKey: 'navPublic',
       items: [
         { id: 'status', labelKey: 'navStatus', sectionKey: 'navPublic', icon: <Activity className="w-4 h-4" /> },
-        { id: 'key-lookup', labelKey: 'navKeyLookup', sectionKey: 'navPublic', icon: <Search className="w-4 h-4" /> },
       ],
     },
   ];
