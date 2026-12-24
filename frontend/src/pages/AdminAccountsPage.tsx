@@ -116,24 +116,28 @@ export function AdminAccountsPage() {
 
       {msg && <div className="rounded-xl bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)] px-4 py-2 text-[13px]">{msg}</div>}
 
-      <form onSubmit={handleAddApiKeyAccount} className="g-card p-5 grid grid-cols-1 md:grid-cols-6 gap-3">
-        <input required value={name} onChange={(e) => setName(e.target.value)} placeholder="账号别名" className="g-input text-[13px]" />
-        <input required type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="OpenAI API Key (sk-...)" className="g-input text-[13px] font-mono-num" />
-        <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="Base URL（默认官方）" className="g-input text-[13px] font-mono-num" />
-        <select value={proxyId} onChange={(e) => setProxyId(e.target.value)} className="g-input text-[13px]">
-          <option value="">直连（无代理）</option>
-          {proxies.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select>
-        <div className="flex gap-2">
-          <input value={priority} onChange={(e) => setPriority(e.target.value)} title="优先级 (1=最高)" className="g-input text-[13px] font-mono-num w-14" />
-          <input value={concurrency} onChange={(e) => setConcurrency(e.target.value)} title="并发数" className="g-input text-[13px] font-mono-num w-14" />
-          <select value={groupId || (groups[0]?.id ? String(groups[0].id) : '')} onChange={(e) => setGroupId(e.target.value)} className="g-input text-[12px] flex-1">
-            {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-          </select>
+      <form onSubmit={handleAddApiKeyAccount} className="g-card p-5 flex flex-col gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <input required value={name} onChange={(e) => setName(e.target.value)} placeholder="账号别名（如 openai-prod-01）" className="g-input text-[13px]" />
+          <input required type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="OpenAI API Key (sk-...)" className="g-input text-[13px] font-mono-num" />
+          <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="Base URL（留空默认官方 api.openai.com）" className="g-input text-[13px] font-mono-num" />
         </div>
-        <button type="submit" className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center justify-center gap-1 cursor-pointer">
-          <Plus className="w-4 h-4" /> 添加 API Key
-        </button>
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-3 items-center">
+          <select value={proxyId} onChange={(e) => setProxyId(e.target.value)} className="g-input text-[13px]">
+            <option value="">出口代理：直连（无代理）</option>
+            {proxies.map((p) => <option key={p.id} value={p.id}>代理：{p.name}</option>)}
+          </select>
+          <select value={groupId || (groups[0]?.id ? String(groups[0].id) : '')} onChange={(e) => setGroupId(e.target.value)} className="g-input text-[13px] md:col-span-2">
+            {groups.map((g) => <option key={g.id} value={g.id}>路由池：{g.name}</option>)}
+          </select>
+          <div className="flex gap-2">
+            <input value={priority} onChange={(e) => setPriority(e.target.value)} placeholder="优先级" title="优先级 (1=最高)" className="g-input text-[13px] font-mono-num w-1/2" />
+            <input value={concurrency} onChange={(e) => setConcurrency(e.target.value)} placeholder="并发" title="并发上限" className="g-input text-[13px] font-mono-num w-1/2" />
+          </div>
+          <button type="submit" className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center justify-center gap-1 cursor-pointer">
+            <Plus className="w-4 h-4" /> 添加 API Key
+          </button>
+        </div>
       </form>
 
       <div className="g-card overflow-x-auto">

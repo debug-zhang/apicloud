@@ -120,61 +120,63 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.g-card {
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  border-radius: 16px;
-  box-shadow: var(--shadow-card);
-}
+@layer components {
+  .g-card {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 16px;
+    box-shadow: var(--shadow-card);
+  }
 
-.g-btn-primary {
-  background-color: var(--brand-primary);
-  color: #ffffff;
-  border-radius: 9999px;
-  font-weight: 500;
-  transition: background-color 150ms ease, box-shadow 150ms ease;
-}
+  .g-btn-primary {
+    background-color: var(--brand-primary);
+    color: #ffffff;
+    border-radius: 9999px;
+    font-weight: 500;
+    transition: background-color 150ms ease, box-shadow 150ms ease;
+  }
 
-.dark .g-btn-primary {
-  color: #131314;
-}
+  .dark .g-btn-primary {
+    color: #131314;
+  }
 
-.g-btn-primary:hover {
-  background-color: var(--brand-primary-hover);
-}
+  .g-btn-primary:hover {
+    background-color: var(--brand-primary-hover);
+  }
 
-.g-btn-tonal {
-  background-color: var(--brand-pill-bg);
-  color: var(--brand-pill-text);
-  border-radius: 9999px;
-  font-weight: 500;
-}
+  .g-btn-tonal {
+    background-color: var(--brand-pill-bg);
+    color: var(--brand-pill-text);
+    border-radius: 9999px;
+    font-weight: 500;
+  }
 
-.g-btn-outline {
-  background-color: transparent;
-  color: var(--text-primary);
-  border: 1px solid var(--border-strong);
-  border-radius: 9999px;
-  font-weight: 500;
-}
+  .g-btn-outline {
+    background-color: transparent;
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+    border-radius: 9999px;
+    font-weight: 500;
+  }
 
-.g-btn-outline:hover {
-  background-color: var(--bg-surface-alt);
-}
+  .g-btn-outline:hover {
+    background-color: var(--bg-surface-alt);
+  }
 
-.g-input {
-  background-color: var(--bg-surface);
-  color: var(--text-primary);
-  border: 1px solid var(--border-strong);
-  border-radius: 10px;
-  padding: 8px 12px;
-  outline: none;
-  transition: border-color 150ms ease, box-shadow 150ms ease;
-}
+  .g-input {
+    background-color: var(--bg-surface);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 8px 12px;
+    outline: none;
+    transition: border-color 150ms ease, box-shadow 150ms ease;
+  }
 
-.g-input:focus {
-  border-color: var(--brand-primary);
-  box-shadow: 0 0 0 3px var(--brand-pill-bg);
+  .g-input:focus {
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 3px var(--brand-pill-bg);
+  }
 }
 
 /* Fixed-track pulse availability matrix ensuring pixel-perfect header/row alignment */
