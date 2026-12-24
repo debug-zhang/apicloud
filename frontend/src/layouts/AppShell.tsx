@@ -127,9 +127,7 @@ export function AppShell({
           onClick={() => onNavigate('status')}
           className="flex items-center gap-2.5 cursor-pointer"
         >
-          <span className="w-8 h-8 rounded-xl bg-[var(--brand-primary)] text-white dark:text-[#131314] font-bold flex items-center justify-center text-[15px]">
-            A
-          </span>
+          <img src="/favicon.svg" alt="APICloud" className="w-8 h-8 rounded-xl shrink-0" />
           <div className="text-left leading-tight">
             <div className="font-semibold text-[15px] tracking-tight text-[var(--text-primary)]">
               {t('appTitle')}
