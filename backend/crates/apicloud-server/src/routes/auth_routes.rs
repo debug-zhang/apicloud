@@ -4,7 +4,7 @@ use apicloud_core::domain::SystemRole;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
-    normalize_and_validate_email, validate_registration_email,
+    validate_registration_email,
 };
 use apicloud_redis::state::check_ip_rate_limit;
 use axum::extract::State;
@@ -57,18 +57,25 @@ pub async fn send_verify_code(
         .into());
     }
 
+    if req.purpose != "register" {
+        return Err(AppError::bad_request(
+            "INVALID_PURPOSE",
+            "Only registration verification codes are supported",
+        )
+        .into());
+    }
+
     let settings = state.settings.load();
-    if req.purpose == "register"
-        && !settings.registration.enabled {
-            return Err(AppError::forbidden("REGISTRATION_DISABLED", "Registration is currently disabled").into());
-        }
+    if !settings.registration.enabled {
+        return Err(AppError::forbidden(
+            "REGISTRATION_DISABLED",
+            "Registration is currently disabled",
+        )
+        .into());
+    }
 
     // Always-enforced DB domain allowlist for registration (fail-closed if empty!)
-    let email = if req.purpose == "register" {
-        validate_registration_email(&req.email, &settings.registration.allowed_email_domains)?
-    } else {
-        normalize_and_validate_email(&req.email)?
-    };
+    let email = validate_registration_email(&req.email, &settings.registration.allowed_email_domains)?;
 
     if req.purpose == "register" {
         // Unconditional full-table check: one account per email permanently!

@@ -26,8 +26,11 @@ pub struct WsPoolKey {
     pub handshake_compat_key: String,
 }
 
-pub fn compute_handshake_compat_key(headers: &http::HeaderMap) -> String {
+pub fn compute_handshake_compat_key(api_key_id: i64, headers: &http::HeaderMap) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"api_key_id=");
+    hasher.update(api_key_id.to_string().as_bytes());
+    hasher.update(b"\n");
     for name in [
         "session-id",
         "session_id",

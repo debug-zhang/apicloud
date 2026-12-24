@@ -2,12 +2,15 @@ import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { QuotaBar } from '../components/QuotaBar';
+import { useToast } from '../components/ToastProvider';
 import type { GroupItem, TeamItem } from '../types';
-import { parseLimit, toNum } from '../utils/format';
+import { formatQuotaUsd, parseLimit, toNum } from '../utils/format';
 
 export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const qc = useQueryClient();
+  const toast = useToast();
   const [teamName, setTeamName] = useState('');
   const [joinPolicy, setJoinPolicy] = useState('approval');
   const [default7d, setDefault7d] = useState('50');
@@ -18,6 +21,14 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const [q1, setQ1] = useState('');
   const [q7, setQ7] = useState('');
   const [conc, setConc] = useState('5');
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const { data: teams = [] } = useQuery<TeamItem[]>({
     queryKey: ['admin-teams'],
@@ -57,56 +68,115 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
     }
   };
 
-  const deleteTeam = async (id: number) => {
-    if (!confirm('确认删除该团队？')) return;
-    await apiFetch(`/api/v1/admin/teams/${id}`, { method: 'DELETE' });
-    qc.invalidateQueries({ queryKey: ['admin-teams'] });
+  const deleteTeam = (id: number, name: string) => {
+    setConfirmState({
+      title: '删除团队',
+      description: `确认删除团队「${name}」？删除后该团队成员需重新分配团队。`,
+      confirmLabel: '确认删除',
+      danger: true,
+      onConfirm: async () => {
+        await apiFetch(`/api/v1/admin/teams/${id}`, { method: 'DELETE' });
+        qc.invalidateQueries({ queryKey: ['admin-teams'] });
+        toast.success(`已删除团队「${name}」`);
+      },
+    });
   };
 
   const approveMember = async (teamId: number, userId: number) => {
-    await apiFetch(`/api/v1/admin/teams/${teamId}/members/${userId}/approve`, { method: 'POST' });
-    qc.invalidateQueries({ queryKey: ['admin-users'] });
-    qc.invalidateQueries({ queryKey: ['admin-teams'] });
+    try {
+      await apiFetch(`/api/v1/admin/teams/${teamId}/members/${userId}/approve`, { method: 'POST' });
+      qc.invalidateQueries({ queryKey: ['admin-users'] });
+      qc.invalidateQueries({ queryKey: ['admin-teams'] });
+      toast.success('已批准成员入队');
+    } catch (ex) {
+      toast.error(ex, '审批入队失败');
+    }
   };
 
   const toggleTl = async (teamId: number, userId: number, currentRole: string) => {
-    const nextRole = currentRole === 'tl' ? 'member' : 'tl';
-    await apiFetch(`/api/v1/admin/teams/${teamId}/members/${userId}/role`, {
-      method: 'PUT',
-      body: JSON.stringify({ team_role: nextRole }),
-    });
-    qc.invalidateQueries({ queryKey: ['admin-users'] });
-    qc.invalidateQueries({ queryKey: ['admin-teams'] });
+    try {
+      const nextRole = currentRole === 'tl' ? 'member' : 'tl';
+      await apiFetch(`/api/v1/admin/teams/${teamId}/members/${userId}/role`, {
+        method: 'PUT',
+        body: JSON.stringify({ team_role: nextRole }),
+      });
+      qc.invalidateQueries({ queryKey: ['admin-users'] });
+      qc.invalidateQueries({ queryKey: ['admin-teams'] });
+      toast.success(nextRole === 'tl' ? '已指派为 Team TL（只读超管视角）' : '已撤销 Team TL 角色');
+    } catch (ex) {
+      toast.error(ex, '更新团队角色失败');
+    }
   };
 
   const saveQuota = async (userId: number) => {
-    await apiFetch(`/api/v1/admin/users/${userId}/quota`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        quota_limit_5h: null,
-        quota_limit_1d: q1.trim() === '' ? null : q1.trim(),
-        quota_limit_7d: q7.trim() === '' ? null : q7.trim(),
-        concurrency_limit: Number(conc) || 5,
-      }),
-    });
-    setEditUserId(null);
-    qc.invalidateQueries({ queryKey: ['admin-users'] });
+    try {
+      await apiFetch(`/api/v1/admin/users/${userId}/quota`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          quota_limit_1d: q1.trim() === '' ? null : q1.trim(),
+          quota_limit_7d: q7.trim() === '' ? null : q7.trim(),
+          concurrency_limit: Number(conc) || 5,
+        }),
+      });
+      setEditUserId(null);
+      qc.invalidateQueries({ queryKey: ['admin-users'] });
+      toast.success('用户限额与并发上限已更新');
+    } catch (ex) {
+      toast.error(ex, '保存用户限额失败');
+    }
   };
 
-  const resetUserQuota = async (userId: number) => {
-    if (!confirm('确认原子清零该用户 1d / 7d 消耗？')) return;
-    await apiFetch(`/api/v1/admin/users/${userId}/reset-quota`, { method: 'POST' });
-    qc.invalidateQueries({ queryKey: ['admin-users'] });
+  const resetUserQuota = (userId: number, email: string) => {
+    setConfirmState({
+      title: '原子清零周期用量',
+      description: `确认清零用户 ${email} 的 1d / 7d 当前周期用量？该操作通过 ABA 围栏实时生效，不影响历史账单与总限额。`,
+      confirmLabel: '确认清零',
+      danger: false,
+      onConfirm: async () => {
+        await apiFetch(`/api/v1/admin/users/${userId}/reset-quota`, { method: 'POST' });
+        qc.invalidateQueries({ queryKey: ['admin-users'] });
+        toast.success(`已清零 ${email} 的 1d / 7d 周期用量`);
+      },
+    });
   };
 
   const reassignTeam = async (userId: number, nextTeamId: string) => {
-    await apiFetch(`/api/v1/admin/users/${userId}/team`, {
-      method: 'PUT',
-      body: JSON.stringify({ team_id: nextTeamId ? Number(nextTeamId) : null }),
-    });
-    qc.invalidateQueries({ queryKey: ['admin-users'] });
-    qc.invalidateQueries({ queryKey: ['admin-teams'] });
+    try {
+      await apiFetch(`/api/v1/admin/users/${userId}/team`, {
+        method: 'PUT',
+        body: JSON.stringify({ team_id: nextTeamId ? Number(nextTeamId) : null }),
+      });
+      qc.invalidateQueries({ queryKey: ['admin-users'] });
+      qc.invalidateQueries({ queryKey: ['admin-teams'] });
+      toast.success('已更新用户所属团队');
+    } catch (ex) {
+      toast.error(ex, '变更所属团队失败');
+    }
   };
+
+  const confirmDialogEl = (
+    <ConfirmDialog
+      open={Boolean(confirmState)}
+      title={confirmState?.title ?? ''}
+      description={confirmState?.description ?? ''}
+      confirmLabel={confirmState?.confirmLabel ?? '确认'}
+      danger={confirmState?.danger}
+      busy={confirmBusy}
+      onCancel={() => setConfirmState(null)}
+      onConfirm={async () => {
+        if (!confirmState) return;
+        setConfirmBusy(true);
+        try {
+          await confirmState.onConfirm();
+          setConfirmState(null);
+        } catch (ex) {
+          toast.error(ex);
+        } finally {
+          setConfirmBusy(false);
+        }
+      }}
+    />
+  );
 
   if (mode === 'teams') {
     return (
@@ -153,7 +223,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                 <tr key={t.id} className="hover:bg-[var(--bg-surface-hover)]">
                   <td className="py-3 px-4 font-medium">{t.name}</td>
                   <td className="py-3 px-4 text-[12px]">{t.join_policy}</td>
-                  <td className="py-3 px-4 font-mono-num">{t.default_quota_7d ?? '∞'} USD</td>
+                  <td className="py-3 px-4 font-mono-num">{formatQuotaUsd(t.default_quota_7d)}</td>
                   <td className="py-3 px-4 font-mono-num text-[12px]">
                     {t.member_count ?? 0} 人 · {t.tl_count ?? 0} TL ·{' '}
                     <span className={(t.pending_count ?? 0) > 0 ? 'text-[var(--sem-amber)] font-semibold' : ''}>
@@ -161,7 +231,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                     </span>
                   </td>
                   <td className="py-3 px-4 text-right">
-                    <button type="button" onClick={() => deleteTeam(t.id)} className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer">
+                    <button type="button" onClick={() => deleteTeam(t.id, t.name)} className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer">
                       <Trash2 className="w-4 h-4" />
                     </button>
                   </td>
@@ -170,6 +240,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
             </tbody>
           </table>
         </div>
+        {confirmDialogEl}
       </div>
     );
   }
@@ -266,8 +337,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                           type="button"
                           onClick={() => {
                             setEditUserId(uid);
-                            setQ1(u.quota_limit_1d ? String(u.quota_limit_1d) : '');
-                            setQ7(u.quota_limit_7d ? String(u.quota_limit_7d) : '');
+                            setQ1(u.quota_limit_1d ? String(Number(u.quota_limit_1d)) : '');
+                            setQ7(u.quota_limit_7d ? String(Number(u.quota_limit_7d)) : '');
                             setConc(String(u.concurrency_limit ?? 5));
                           }}
                           className="g-btn-outline px-2.5 py-1 text-[12px] cursor-pointer"
@@ -276,9 +347,9 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                         </button>
                         <button
                           type="button"
-                          onClick={() => resetUserQuota(uid)}
+                          onClick={() => resetUserQuota(uid, String(u.email ?? ''))}
                           className="g-btn-outline px-2.5 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer"
-                          title="一键原子清零用量"
+                          title="一键原子清零 1d / 7d 周期用量"
                         >
                           <RotateCcw className="w-3 h-3" /> 清零
                         </button>
@@ -291,6 +362,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
           </tbody>
         </table>
       </div>
+      {confirmDialogEl}
     </div>
   );
 }

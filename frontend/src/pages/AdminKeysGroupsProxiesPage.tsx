@@ -1,13 +1,17 @@
 import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { AlertTriangle, Globe, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { EmptyState } from '../components/EmptyState';
 import { QuotaBar } from '../components/QuotaBar';
+import { useToast } from '../components/ToastProvider';
 import type { ApiKeyItem, GroupItem, ProxyItem } from '../types';
 import { formatRelativeTime, parseLimit, sortApiKeysByUsage, toNum } from '../utils/format';
 
 export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' | 'proxies' }) {
   const qc = useQueryClient();
+  const toast = useToast();
   const [gName, setGName] = useState('');
   const [gMult, setGMult] = useState('1.0');
   const [pName, setPName] = useState('');
@@ -16,6 +20,14 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
   const [pPort, setPPort] = useState('8080');
   const [pUser, setPUser] = useState('');
   const [pPass, setPPass] = useState('');
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const { data: keys = [] } = useQuery<ApiKeyItem[]>({
     queryKey: ['admin-keys'],
@@ -35,41 +47,82 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     enabled: mode === 'proxies',
   });
 
-  const resetKey = async (id: number) => {
-    if (!confirm('确认原子清零该 API Key 1d / 7d 窗口用量？')) return;
-    await apiFetch(`/api/v1/admin/keys/${id}/reset-quota`, { method: 'POST' });
-    qc.invalidateQueries({ queryKey: ['admin-keys'] });
+  const resetKey = (id: number) => {
+    setConfirmState({
+      title: '清零 API Key 周期用量',
+      description: '确认原子清零该 API Key 的 1d / 7d 窗口用量？',
+      confirmLabel: '确认清零',
+      onConfirm: async () => {
+        await apiFetch(`/api/v1/admin/keys/${id}/reset-quota`, { method: 'POST' });
+        qc.invalidateQueries({ queryKey: ['admin-keys'] });
+        toast.success('已清零该 API Key 1d / 7d 用量');
+      },
+    });
   };
 
   const createGroup = async (e: FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/v1/admin/groups', {
-      method: 'POST',
-      body: JSON.stringify({ name: gName.trim(), rate_multiplier: gMult.trim() || '1.0' }),
-    });
-    setGName('');
-    qc.invalidateQueries({ queryKey: ['admin-groups'] });
+    try {
+      await apiFetch('/api/v1/admin/groups', {
+        method: 'POST',
+        body: JSON.stringify({ name: gName.trim(), rate_multiplier: gMult.trim() || '1.0' }),
+      });
+      setGName('');
+      qc.invalidateQueries({ queryKey: ['admin-groups'] });
+      toast.success('路由分组创建成功');
+    } catch (ex) {
+      toast.error(ex, '创建路由分组失败');
+    }
   };
 
   const createProxy = async (e: FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/v1/admin/proxies', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: pName.trim(),
-        protocol: pProto,
-        host: pHost.trim(),
-        port: Number(pPort) || 8080,
-        username: pUser.trim() || null,
-        password: pPass || null,
-      }),
-    });
-    setPName('');
-    setPHost('');
-    setPUser('');
-    setPPass('');
-    qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+    try {
+      await apiFetch('/api/v1/admin/proxies', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: pName.trim(),
+          protocol: pProto,
+          host: pHost.trim(),
+          port: Number(pPort) || 8080,
+          username: pUser.trim() || null,
+          password: pPass || null,
+        }),
+      });
+      setPName('');
+      setPHost('');
+      setPUser('');
+      setPPass('');
+      qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+      toast.success('静态出口代理已添加');
+    } catch (ex) {
+      toast.error(ex, '添加代理失败');
+    }
   };
+
+  const confirmDialogEl = (
+    <ConfirmDialog
+      open={Boolean(confirmState)}
+      title={confirmState?.title ?? ''}
+      description={confirmState?.description ?? ''}
+      confirmLabel={confirmState?.confirmLabel ?? '确认'}
+      danger={confirmState?.danger}
+      busy={confirmBusy}
+      onCancel={() => setConfirmState(null)}
+      onConfirm={async () => {
+        if (!confirmState) return;
+        setConfirmBusy(true);
+        try {
+          await confirmState.onConfirm();
+          setConfirmState(null);
+        } catch (ex) {
+          toast.error(ex);
+        } finally {
+          setConfirmBusy(false);
+        }
+      }}
+    />
+  );
 
   if (mode === 'keys') {
     return (
@@ -160,11 +213,19 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                   <td className="py-3 px-4 text-right">
                     <button
                       type="button"
-                      onClick={async () => {
-                        if (!confirm('确认删除该分组？')) return;
-                        await apiFetch(`/api/v1/admin/groups/${g.id}`, { method: 'DELETE' });
-                        qc.invalidateQueries({ queryKey: ['admin-groups'] });
-                      }}
+                      onClick={() =>
+                        setConfirmState({
+                          title: '删除路由分组',
+                          description: `确认删除路由分组「${g.name}」？`,
+                          confirmLabel: '确认删除',
+                          danger: true,
+                          onConfirm: async () => {
+                            await apiFetch(`/api/v1/admin/groups/${g.id}`, { method: 'DELETE' });
+                            qc.invalidateQueries({ queryKey: ['admin-groups'] });
+                            toast.success(`已删除路由分组「${g.name}」`);
+                          },
+                        })
+                      }
                       className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -175,6 +236,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             </tbody>
           </table>
         </div>
+        {confirmDialogEl}
       </div>
     );
   }
@@ -187,21 +249,41 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
           每条出口代理建议绑定不超过 5 个 OpenAI 账号；超过 5 个时自动高亮风险预警，切勿频繁变更已绑定账号的出口 IP
         </p>
       </div>
-      <form onSubmit={createProxy} className="g-card p-5 grid grid-cols-1 md:grid-cols-6 gap-3">
-        <input required value={pName} onChange={(e) => setPName(e.target.value)} placeholder="代理别名" className="g-input text-[13px]" />
-        <select value={pProto} onChange={(e) => setPProto(e.target.value)} className="g-input text-[13px]">
-          <option value="http">HTTP</option>
-          <option value="https">HTTPS</option>
-          <option value="socks5">SOCKS5</option>
-          <option value="socks5h">SOCKS5H</option>
-        </select>
-        <input required value={pHost} onChange={(e) => setPHost(e.target.value)} placeholder="Host / IP" className="g-input text-[13px] font-mono-num" />
-        <input required value={pPort} onChange={(e) => setPPort(e.target.value)} placeholder="Port" className="g-input text-[13px] font-mono-num" />
-        <input value={pUser} onChange={(e) => setPUser(e.target.value)} placeholder="用户名（可选）" className="g-input text-[13px]" />
-        <div className="flex gap-2">
-          <input type="password" value={pPass} onChange={(e) => setPPass(e.target.value)} placeholder="密码" className="g-input text-[13px] w-24" />
-          <button type="submit" className="g-btn-primary px-3 py-2 text-[13px] inline-flex items-center gap-1 cursor-pointer flex-1 justify-center">
-            <Plus className="w-4 h-4" /> 添加
+      <form onSubmit={createProxy} className="g-card p-5 flex flex-col gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            代理别名
+            <input required value={pName} onChange={(e) => setPName(e.target.value)} placeholder="如 jp-static-01" className="g-input text-[13px]" />
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            协议
+            <select value={pProto} onChange={(e) => setPProto(e.target.value)} className="g-input text-[13px]">
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+              <option value="socks5">SOCKS5</option>
+              <option value="socks5h">SOCKS5H</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            Host / IP
+            <input required value={pHost} onChange={(e) => setPHost(e.target.value)} placeholder="1.2.3.4" className="g-input text-[13px] font-mono-num" />
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            端口
+            <input required value={pPort} onChange={(e) => setPPort(e.target.value)} placeholder="8080" className="g-input text-[13px] font-mono-num" />
+          </label>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            用户名（可选）
+            <input value={pUser} onChange={(e) => setPUser(e.target.value)} placeholder="鉴权用户名" className="g-input text-[13px]" />
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            密码（可选）
+            <input type="password" value={pPass} onChange={(e) => setPPass(e.target.value)} placeholder="鉴权密码" className="g-input text-[13px]" />
+          </label>
+          <button type="submit" className="g-btn-primary px-5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer justify-center whitespace-nowrap">
+            <Plus className="w-4 h-4" /> 添加出口代理
           </button>
         </div>
       </form>
@@ -217,38 +299,59 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-hairline)]">
-            {proxies.map((p) => {
-              const cnt = p.account_count ?? 0;
-              const highDensity = cnt > 5;
-              return (
-                <tr key={p.id} className="hover:bg-[var(--bg-surface-hover)]">
-                  <td className="py-3 px-4 font-medium">{p.name}</td>
-                  <td className="py-3 px-4 font-mono-num text-[12px]">{p.protocol}://{p.host}:{p.port}</td>
-                  <td className="py-3 px-4">
-                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-mono-num ${highDensity ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] font-semibold' : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'}`}>
-                      {highDensity && <AlertTriangle className="w-3.5 h-3.5" />}
-                      {cnt} / 5 账号
-                    </span>
-                  </td>
-                  <td className="py-3 px-4 text-right">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        if (!confirm('确认删除该代理？')) return;
-                        await apiFetch(`/api/v1/admin/proxies/${p.id}`, { method: 'DELETE' });
-                        qc.invalidateQueries({ queryKey: ['admin-proxies'] });
-                      }}
-                      className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
+            {proxies.length === 0 ? (
+              <tr>
+                <td colSpan={4}>
+                  <EmptyState
+                    icon={<Globe className="w-5 h-5" />}
+                    title="暂未配置出口代理"
+                    description="在上方添加静态住宅或机房代理，便于为 OpenAI OAuth 账号绑定固定出口 IP。"
+                  />
+                </td>
+              </tr>
+            ) : (
+              proxies.map((p) => {
+                const cnt = p.account_count ?? 0;
+                const highDensity = cnt > 5;
+                return (
+                  <tr key={p.id} className="hover:bg-[var(--bg-surface-hover)]">
+                    <td className="py-3 px-4 font-medium">{p.name}</td>
+                    <td className="py-3 px-4 font-mono-num text-[12px]">{p.protocol}://{p.host}:{p.port}</td>
+                    <td className="py-3 px-4">
+                      <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-mono-num ${highDensity ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] font-semibold' : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'}`}>
+                        {highDensity && <AlertTriangle className="w-3.5 h-3.5" />}
+                        {cnt} / 5 账号
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 text-right">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmState({
+                            title: '删除出口代理',
+                            description: `确认删除代理「${p.name}」？请确保无在线账号依赖此代理。`,
+                            confirmLabel: '确认删除',
+                            danger: true,
+                            onConfirm: async () => {
+                              await apiFetch(`/api/v1/admin/proxies/${p.id}`, { method: 'DELETE' });
+                              qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+                              toast.success(`已删除代理「${p.name}」`);
+                            },
+                          })
+                        }
+                        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
           </tbody>
         </table>
       </div>
+      {confirmDialogEl}
     </div>
   );
 }

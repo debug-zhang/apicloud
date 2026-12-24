@@ -51,6 +51,11 @@ const STYLE_MAP: Record<string, { bg: string; dot: string; key: I18nKey }> = {
     dot: 'bg-[var(--sem-gray)]',
     key: 'statusSchedulableOff',
   },
+  inactive_or_expired: {
+    bg: 'bg-[var(--sem-gray-bg)] text-[var(--sem-gray)]',
+    dot: 'bg-[var(--sem-gray)]',
+    key: 'statusDisabled',
+  },
 };
 
 export function AccountStatusBadge({ status }: { status: string }) {

@@ -81,20 +81,20 @@
   --sem-gray: #9aa0a6;
   --sem-gray-bg: rgba(154, 160, 166, 0.14);
 
-  /* 11-level Pulse Availability Matrix (Dark) */
+  /* 11-level Pulse Availability Matrix (Dark — strictly monotonic luminance) */
   --hc-gap: #282a2c;
   --hc-empty: #35373a;
-  --hc-0: #d93025;
-  --hc-1: #ea4335;
-  --hc-2: #f28b82;
+  --hc-0: #b3261e;
+  --hc-1: #d93025;
+  --hc-2: #ea4335;
   --hc-3: #e37400;
   --hc-4: #f9ab00;
   --hc-5: #fdd663;
-  --hc-6: #34a853;
-  --hc-7: #5bb974;
-  --hc-8: #81c995;
-  --hc-9: #a8dab5;
-  --hc-10: #1e8e3e;
+  --hc-6: #1e5e32;
+  --hc-7: #2d8448;
+  --hc-8: #46a763;
+  --hc-9: #78c48d;
+  --hc-10: #a8dab5;
 
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 1px 3px 1px rgba(0, 0, 0, 0.2);
   --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.55);
@@ -118,6 +118,23 @@ body {
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+@keyframes g-shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.g-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface-alt) 25%,
+    var(--border-hairline) 50%,
+    var(--bg-surface-alt) 75%
+  );
+  background-size: 200% 100%;
+  animation: g-shimmer 1.5s infinite linear;
+  border-radius: 8px;
 }
 
 @layer components {

@@ -13,6 +13,18 @@ export function formatUsd(value: number | string | null | undefined, digits = 2)
   return `$${num.toFixed(digits)}`;
 }
 
+/**
+ * Clean USD quota formatter: strips ugly PostgreSQL 8-decimal trailing zeros
+ * (e.g. `100.00000000` -> `$100`, `0.50000000` -> `$0.50`, `null` -> `∞`).
+ */
+export function formatQuotaUsd(value: number | string | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '∞';
+  const num = toNum(value, Number.NaN);
+  if (!Number.isFinite(num)) return '—';
+  if (Math.abs(num - Math.round(num)) < 1e-6) return `$${Math.round(num)}`;
+  return `$${Number(num.toFixed(4))}`;
+}
+
 export function formatCompactNumber(n: number | null | undefined): string {
   if (n === null || n === undefined || !Number.isFinite(n)) return '—';
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;

@@ -194,6 +194,12 @@ pub async fn get_member_dashboard(
 ) -> ApiResult<Json<serde_json::Value>> {
     let profile = load_user_profile_json(&state, user.user_id).await?;
 
+    let today_start_dt = DateTime::<Utc>::from_timestamp(
+        business_day_midnight_epoch(Utc::now(), state.cfg.timezone),
+        0,
+    )
+    .unwrap_or_else(Utc::now);
+
     let today_row = sqlx::query(
         r#"
         SELECT COUNT(*) AS requests,
@@ -204,10 +210,11 @@ pub async fn get_member_dashboard(
                COALESCE(SUM(actual_cost), 0) AS actual_cost,
                COALESCE(AVG(duration_ms)::float8, 0) AS avg_duration_ms
         FROM usage_logs
-        WHERE user_id = $1 AND created_at >= date_trunc('day', now())
+        WHERE user_id = $1 AND created_at >= $2
         "#,
     )
     .bind(user.user_id)
+    .bind(today_start_dt)
     .fetch_one(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;

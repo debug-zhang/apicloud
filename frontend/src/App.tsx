@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, getStoredToken, setStoredToken } from './api/client';
 import { CodexConfigModal } from './components/CodexConfigModal';
+import { ToastProvider } from './components/ToastProvider';
 import { I18nContext, translate, type Locale } from './i18n';
 import { AppShell } from './layouts/AppShell';
 import { AdminAccountsPage } from './pages/AdminAccountsPage';
@@ -73,7 +74,15 @@ function resolveRouteFromLocation(): string {
 function AppContent() {
   const qc = useQueryClient();
   const [route, setRoute] = useState<string>(() => resolveRouteFromLocation());
-  const [locale, setLocale] = useState<Locale>('zh-CN');
+  const [locale, setLocale] = useState<Locale>(() => {
+    try {
+      const saved = localStorage.getItem('apicloud_locale_v1');
+      if (saved === 'en-US' || saved === 'zh-CN') return saved;
+    } catch {
+      // ignore
+    }
+    return 'zh-CN';
+  });
   const [dark, setDark] = useState<boolean>(() => {
     try {
       return localStorage.getItem('apicloud_theme_v1') === 'dark';
@@ -82,6 +91,14 @@ function AppContent() {
     }
   });
   const [codexModal, setCodexModal] = useState<{ open: boolean; keyHint?: string }>({ open: false });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('apicloud_locale_v1', locale);
+    } catch {
+      // ignore
+    }
+  }, [locale]);
 
   useEffect(() => {
     const onPopState = () => setRoute(resolveRouteFromLocation());
@@ -107,13 +124,15 @@ function AppContent() {
   };
 
   const hasToken = Boolean(getStoredToken());
-  const { data: user = null, refetch: refetchMe } = useQuery<UserProfile | null>({
+  const { data: user = null, isLoading: authLoading, refetch: refetchMe } = useQuery<UserProfile | null>({
     queryKey: ['auth-me'],
     queryFn: async () => {
       if (!getStoredToken()) return null;
       try {
         return await apiFetch<UserProfile>('/api/v1/auth/me');
       } catch {
+        setStoredToken(null);
+        qc.setQueryData(['auth-me'], null);
         return null;
       }
     },
@@ -157,6 +176,14 @@ function AppContent() {
     }
 
     if (!user) {
+      if (hasToken && authLoading) {
+        return (
+          <div className="flex flex-col items-center justify-center min-h-[55vh] gap-3">
+            <img src="/favicon.svg" alt="APICloud" className="w-10 h-10 rounded-xl animate-pulse" />
+            <div className="text-[13px] text-[var(--text-secondary)]">正在加载工作台…</div>
+          </div>
+        );
+      }
       return <LoginPage onSuccess={handleAuthSuccess} onGoRegister={() => navigate('register')} />;
     }
 
@@ -230,7 +257,9 @@ function AppContent() {
 export function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <AppContent />
+      <ToastProvider>
+        <AppContent />
+      </ToastProvider>
     </QueryClientProvider>
   );
 }

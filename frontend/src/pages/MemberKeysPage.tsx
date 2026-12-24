@@ -1,8 +1,11 @@
 import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, Plus, Terminal, Trash2 } from 'lucide-react';
+import { Check, Copy, KeyRound, Plus, Terminal, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { EmptyState } from '../components/EmptyState';
 import { QuotaBar } from '../components/QuotaBar';
+import { useToast } from '../components/ToastProvider';
 import type { ApiKeyItem, GroupItem, UserProfile } from '../types';
 import { formatRelativeTime, parseLimit, sortApiKeysByUsage, toNum } from '../utils/format';
 
@@ -14,6 +17,7 @@ export function MemberKeysPage({
   onOpenCodexGuide: (keyHint?: string) => void;
 }) {
   const qc = useQueryClient();
+  const toast = useToast();
   const [name, setName] = useState('');
   const [groupId, setGroupId] = useState<string>('');
   const [limit1d, setLimit1d] = useState('');
@@ -22,6 +26,8 @@ export function MemberKeysPage({
   const [error, setError] = useState<string | null>(null);
   const [newPlainKey, setNewPlainKey] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ApiKeyItem | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const { data: keys = [], isLoading } = useQuery<ApiKeyItem[]>({
     queryKey: ['member-keys'],
@@ -66,23 +72,33 @@ export function MemberKeysPage({
     }
   };
 
-  const handleDelete = async (id: number) => {
-    if (!confirm('确认吊销并删除该 API Key？吊销后立即失效。')) return;
-    await apiFetch(`/api/v1/me/keys/${id}`, { method: 'DELETE' });
-    qc.invalidateQueries({ queryKey: ['member-keys'] });
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiFetch(`/api/v1/me/keys/${deleteTarget.id}`, { method: 'DELETE' });
+      qc.invalidateQueries({ queryKey: ['member-keys'] });
+      toast.success(`已吊销并删除 API Key「${deleteTarget.name}」`);
+      setDeleteTarget(null);
+    } catch (ex) {
+      toast.error(ex, '删除 API Key 失败');
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const copyNewKey = async () => {
     if (!newPlainKey) return;
     await navigator.clipboard.writeText(newPlainKey);
     setCopied(true);
+    toast.success('已复制 API Key 到剪贴板');
     setTimeout(() => setCopied(false), 1800);
   };
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0 flex-1">
           <h1 className="text-[22px] font-semibold tracking-tight">我的 API Key</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
             可按业务场景自由创建多个 Key，全部受个人总额度与可选单 Key 子限额保护；1d 按自然日（00:00–23:59）、7d 按自然周（周一 00:00–周日 23:59）统计。
@@ -91,7 +107,7 @@ export function MemberKeysPage({
         <button
           type="button"
           onClick={() => onOpenCodexGuide(newPlainKey || undefined)}
-          className="g-btn-tonal px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
+          className="g-btn-tonal px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
         >
           <Terminal className="w-4 h-4" />
           Codex CLI 配置模板
@@ -105,16 +121,26 @@ export function MemberKeysPage({
             并发上限：{user.concurrency_limit}
           </span>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 md:gap-8">
           <QuotaBar label="1d" used={toNum(user.quota.usage_1d)} limit={parseLimit(user.quota.limit_1d)} />
           <QuotaBar label="7d" used={toNum(user.quota.usage_7d)} limit={parseLimit(user.quota.limit_7d)} />
         </div>
       </div>
 
       {newPlainKey && (
-        <div className="rounded-2xl border border-[var(--sem-green)] bg-[var(--sem-green-bg)] p-4 flex flex-col gap-2">
-          <div className="text-[13px] font-semibold text-[var(--sem-green)]">
-            新 API Key 已生成（明文仅展示这一次，请立即妥善保存）
+        <div className="rounded-2xl border border-[var(--sem-green)] bg-[var(--sem-green-bg)] p-4 flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[13px] font-semibold text-[var(--sem-green)]">
+              新 API Key 已生成（明文仅展示这一次，请立即妥善保存）
+            </div>
+            <button
+              type="button"
+              onClick={() => setNewPlainKey(null)}
+              className="p-1 rounded-full hover:bg-black/10 text-[var(--sem-green)] cursor-pointer"
+              aria-label="关闭明文提示"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <code className="font-mono-num text-[13px] px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] break-all flex-1">
@@ -139,61 +165,81 @@ export function MemberKeysPage({
         </div>
       )}
 
-      <form onSubmit={handleCreate} className="g-card p-5 flex flex-col gap-3">
+      <form onSubmit={handleCreate} className="g-card p-5 flex flex-col gap-4">
         <div className="text-[14px] font-semibold">创建新的 API Key</div>
-        <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
-          <input
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Key 名称（如 codex-macbook）"
-            className="g-input text-[13px] md:col-span-2"
-          />
-          <select
-            value={groupId || (groups[0]?.id ? String(groups[0].id) : '')}
-            onChange={(e) => setGroupId(e.target.value)}
-            className="g-input text-[13px]"
-          >
-            {groups.map((g) => (
-              <option key={g.id} value={g.id}>
-                {g.name} ({g.rate_multiplier}x)
-              </option>
-            ))}
-          </select>
-          <input
-            type="number"
-            step="0.01"
-            min="0"
-            value={limit1d}
-            onChange={(e) => setLimit1d(e.target.value)}
-            placeholder="日限额 USD（可选）"
-            className="g-input text-[13px] font-mono-num"
-          />
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            Key 名称
+            <input
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="如 codex-macbook"
+              className="g-input text-[13px]"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            绑定路由池
+            <select
+              value={groupId || (groups[0]?.id ? String(groups[0].id) : '')}
+              onChange={(e) => setGroupId(e.target.value)}
+              className="g-input text-[13px]"
+            >
+              {groups.length === 0 ? (
+                <option value="">加载路由池…</option>
+              ) : (
+                groups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name} ({g.rate_multiplier}x)
+                  </option>
+                ))
+              )}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            可选 1d 日限额 (USD)
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={limit1d}
+              onChange={(e) => setLimit1d(e.target.value)}
+              placeholder="留空不限"
+              className="g-input text-[13px] font-mono-num"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            可选 7d 周限额 (USD)
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={limit7d}
+              onChange={(e) => setLimit7d(e.target.value)}
+              placeholder="周一至周日，留空不限"
+              className="g-input text-[13px] font-mono-num"
+            />
+          </label>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          {error ? (
+            <div className="text-[13px] text-[var(--sem-red)] bg-[var(--sem-red-bg)] px-3 py-1.5 rounded-lg">
+              {error}
+            </div>
+          ) : (
+            <span className="text-[12px] text-[var(--text-tertiary)]">
+              子限额仅约束该 Key，所有 Key 仍受个人总限额统一管控
+            </span>
+          )}
           <button
             type="submit"
             disabled={creating}
-            className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            className="g-btn-primary px-5 py-2 text-[13px] inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer shrink-0"
           >
             <Plus className="w-4 h-4" />
             {creating ? '创建中…' : '创建 Key'}
           </button>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <input
-            type="number"
-            step="0.01"
-            min="0"
-            value={limit7d}
-            onChange={(e) => setLimit7d(e.target.value)}
-            placeholder="可选：周限额 7d USD（周一至周日，留空不限）"
-            className="g-input text-[12px] font-mono-num"
-          />
-        </div>
-        {error && (
-          <div className="text-[13px] text-[var(--sem-red)] bg-[var(--sem-red-bg)] px-3 py-2 rounded-lg">
-            {error}
-          </div>
-        )}
       </form>
 
       <div className="g-card overflow-hidden">
@@ -218,8 +264,12 @@ export function MemberKeysPage({
                 </tr>
               ) : keys.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
-                    您还没有创建 API Key，请在上方创建一个
+                  <td colSpan={6}>
+                    <EmptyState
+                      icon={<KeyRound className="w-5 h-5" />}
+                      title="暂无 API Key"
+                      description="在上方创建您的第一把 API Key，即可配合 Codex CLI 或 OpenAI SDK 开始调用。"
+                    />
                   </td>
                 </tr>
               ) : (
@@ -255,7 +305,7 @@ export function MemberKeysPage({
                     <td className="py-3 px-5 text-right">
                       <button
                         type="button"
-                        onClick={() => handleDelete(k.id)}
+                        onClick={() => setDeleteTarget(k)}
                         className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] hover:bg-[var(--sem-red-bg)] cursor-pointer"
                         title="吊销并删除"
                       >
@@ -269,6 +319,17 @@ export function MemberKeysPage({
           </table>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="吊销并删除 API Key"
+        description={`确认永久吊销「${deleteTarget?.name ?? ''}」（${deleteTarget?.masked_key ?? ''}）？吊销后立即失效，使用该 Key 的客户端将无法继续请求。`}
+        confirmLabel="确认吊销"
+        danger
+        busy={deleting}
+        onConfirm={confirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }

@@ -11,7 +11,7 @@ use apicloud_db::repos::{
 };
 use apicloud_openai::oauth::{
     exchange_oauth_code, fetch_subscription_expiry, fetch_wham_usage, generate_pkce_auth_url,
-    parse_id_token_claims, refresh_oauth_token,
+    parse_id_token_claims,
 };
 use apicloud_redis::cache::{InvalidationEvent, publish_invalidation};
 use apicloud_redis::lua::{update_quota_limits_in_place, user_quota_key};
@@ -420,7 +420,7 @@ pub async fn approve_team_member(
         let conc: i32 = t.get("default_concurrency");
         let rpm: Option<i32> = t.get("default_rpm_limit");
 
-        sqlx::query(
+        let updated_row = sqlx::query(
             r#"
             UPDATE users SET
                 status = 'active',
@@ -432,6 +432,7 @@ pub async fn approve_team_member(
                 rpm_limit = COALESCE(rpm_limit, $7),
                 updated_at = now()
             WHERE id = $1 AND status = 'pending_team'
+            RETURNING quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total
             "#,
         )
         .bind(member_user_id)
@@ -441,7 +442,7 @@ pub async fn approve_team_member(
         .bind(qt)
         .bind(conc)
         .bind(rpm)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -449,14 +450,33 @@ pub async fn approve_team_member(
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // Sync in-place to Redis quota cache if already hydrated
-        let _ = update_quota_limits_in_place(
-            &state.redis,
-            &user_quota_key(member_user_id),
-            optional_limit_to_redis_micros(q5)?,
-            optional_limit_to_redis_micros(q1)?,
-            optional_limit_to_redis_micros(q7)?,
-            optional_limit_to_redis_micros(qt)?,
+        // Sync merged effective limits in-place to Redis quota cache
+        if let Some(ur) = updated_row {
+            let eff_q5: Option<Decimal> = ur.get("quota_limit_5h");
+            let eff_q1: Option<Decimal> = ur.get("quota_limit_1d");
+            let eff_q7: Option<Decimal> = ur.get("quota_limit_7d");
+            let eff_qt: Option<Decimal> = ur.get("quota_limit_total");
+            let _ = update_quota_limits_in_place(
+                &state.redis,
+                &user_quota_key(member_user_id),
+                optional_limit_to_redis_micros(eff_q5)?,
+                optional_limit_to_redis_micros(eff_q1)?,
+                optional_limit_to_redis_micros(eff_q7)?,
+                optional_limit_to_redis_micros(eff_qt)?,
+            )
+            .await;
+        }
+        state.caches.invalidate_all_auth();
+        let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+        let _ = record_audit_log(
+            &state.db,
+            Some(user.user_id),
+            &user.email,
+            "team.approve_member",
+            "user",
+            Some(&member_user_id.to_string()),
+            json!({ "team_id": team_id }),
+            None,
         )
         .await;
     } else {
@@ -541,20 +561,33 @@ pub async fn list_users(
     Ok(Json(json!({ "users": items })))
 }
 
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateUserQuotaReq {
-    pub quota_limit_5h: Option<Decimal>,
-    pub quota_limit_1d: Option<Decimal>,
-    pub quota_limit_7d: Option<Decimal>,
-    pub quota_limit_total: Option<Decimal>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub quota_limit_5h: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub quota_limit_1d: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub quota_limit_7d: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub quota_limit_total: Option<Option<Decimal>>,
     pub concurrency_limit: Option<i32>,
-    pub rpm_limit: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub rpm_limit: Option<Option<i32>>,
     pub status: Option<String>,
     pub notes: Option<String>,
 }
 
 /// Update user quota limits & concurrency WITHOUT deleting the Redis usage hash!
-/// Uses `update_quota_limits.lua` in-place so 200ms in-flight micro-batch usage is NEVER lost.
+/// Uses tri-state patch semantics so omitted fields are preserved and NEVER silently wiped to NULL.
 pub async fn update_user_quota(
     State(state): State<AppState>,
     user: AuthUser,
@@ -563,10 +596,40 @@ pub async fn update_user_quota(
     Json(req): Json<UpdateUserQuotaReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    let q5 = validate_quota_limit(req.quota_limit_5h)?;
-    let q1 = validate_quota_limit(req.quota_limit_1d)?;
-    let q7 = validate_quota_limit(req.quota_limit_7d)?;
-    let qt = validate_quota_limit(req.quota_limit_total)?;
+
+    let cur = sqlx::query(
+        r#"
+        SELECT quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total, rpm_limit
+        FROM users
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(target_user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
+
+    let q5 = match req.quota_limit_5h {
+        Some(v) => validate_quota_limit(v)?,
+        None => cur.get("quota_limit_5h"),
+    };
+    let q1 = match req.quota_limit_1d {
+        Some(v) => validate_quota_limit(v)?,
+        None => cur.get("quota_limit_1d"),
+    };
+    let q7 = match req.quota_limit_7d {
+        Some(v) => validate_quota_limit(v)?,
+        None => cur.get("quota_limit_7d"),
+    };
+    let qt = match req.quota_limit_total {
+        Some(v) => validate_quota_limit(v)?,
+        None => cur.get("quota_limit_total"),
+    };
+    let rpm = match req.rpm_limit {
+        Some(v) => v.map(|n| n.clamp(1, 100_000)),
+        None => cur.get("rpm_limit"),
+    };
 
     sqlx::query(
         r#"
@@ -589,7 +652,7 @@ pub async fn update_user_quota(
     .bind(q7)
     .bind(qt)
     .bind(req.concurrency_limit.map(|v| v.clamp(1, 1000)))
-    .bind(req.rpm_limit)
+    .bind(rpm)
     .bind(&req.status)
     .bind(&req.notes)
     .execute(&state.db)
@@ -692,6 +755,20 @@ pub async fn reassign_user_team(
     Json(req): Json<ReassignUserTeamReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    if req.team_role != "member" && req.team_role != "tl" {
+        return Err(AppError::bad_request("INVALID_TEAM_ROLE", "team_role must be 'member' or 'tl'").into());
+    }
+    if let Some(new_tid) = req.team_id {
+        let team_exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM teams WHERE id = $1 AND deleted_at IS NULL")
+                .bind(new_tid)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        if team_exists.is_none() {
+            return Err(AppError::not_found("TEAM_NOT_FOUND", "Target team not found").into());
+        }
+    }
     let mut tx = state
         .db
         .begin()
@@ -782,11 +859,10 @@ pub async fn reassign_user_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    for (h,) in &affected_hashes {
-        let hex_h = hex::encode(h);
-        state.caches.invalidate_auth_key_hex(&hex_h);
-        let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthKey { key_hash_hex: hex_h }).await;
-    }
+    // Invalidate all auth cache entries for this user's keys (including retained active keys whose team_id changed)
+    let _ = affected_hashes;
+    state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
@@ -944,7 +1020,7 @@ pub async fn list_groups(
                g.allow_image_generation, g.allow_alpha_search, g.allow_messages_dispatch,
                g.force_openai_fast, g.force_openai_ultrafast, g.free_openai_fast,
                g.require_oauth_only, g.policy_rev, g.created_at,
-               (SELECT COUNT(*) FROM account_groups ag WHERE ag.group_id = g.id) AS account_count
+               (SELECT COUNT(*) FROM account_groups ag JOIN accounts a ON a.id = ag.account_id AND a.deleted_at IS NULL WHERE ag.group_id = g.id) AS account_count
         FROM groups g WHERE g.deleted_at IS NULL
         ORDER BY g.sort_order ASC, g.id ASC
         "#,
@@ -1708,12 +1784,18 @@ pub async fn refresh_account_quota(
         .unwrap_or("")
         .to_string();
 
-    // Auto-refresh token if refresh_token present and token missing/expiring
-    if access_token.is_empty()
-        && let Some(rt) = acc.credentials.get("refresh_token").and_then(|v| v.as_str()) {
-            let refreshed = refresh_oauth_token(&state.http_pool, account_id, proxy.as_deref(), rt).await?;
-            access_token = refreshed.access_token;
-        }
+    // Auto-refresh & persist token if missing or expiring within 5 minutes
+    let token_expiring = acc
+        .credentials
+        .get("token_expires_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|exp| exp.with_timezone(&Utc) <= Utc::now() + Duration::minutes(5));
+    if (access_token.is_empty() || token_expiring)
+        && let Some(fresh_token) = state.refresh_and_persist_oauth_token(account_id).await?
+    {
+        access_token = fresh_token;
+    }
     let chatgpt_aid = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str());
     let quota = fetch_wham_usage(
         &state.http_pool,

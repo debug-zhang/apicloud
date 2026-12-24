@@ -288,6 +288,197 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Incremental Responses API SSE -> OpenAI Chat Completions SSE (`chat.completion.chunk`) translator.
+/// Handles text deltas, function/tool call deltas, finish_reason (`stop` / `tool_calls` / `length`),
+/// usage telemetry, and trailing `data: [DONE]\n\n`.
+pub struct ResponsesToChatSseTranslator {
+    model: String,
+    id: String,
+    created: i64,
+    sent_role: bool,
+    sent_done: bool,
+    has_tool_calls: bool,
+    next_tool_index: usize,
+    item_to_tool_index: std::collections::HashMap<String, usize>,
+    line_buf: Vec<u8>,
+}
+
+impl ResponsesToChatSseTranslator {
+    pub fn new(requested_model: String) -> Self {
+        Self {
+            model: requested_model,
+            id: format!("chatcmpl-{}", chrono::Utc::now().timestamp_millis()),
+            created: chrono::Utc::now().timestamp(),
+            sent_role: false,
+            sent_done: false,
+            has_tool_calls: false,
+            next_tool_index: 0,
+            item_to_tool_index: std::collections::HashMap::new(),
+            line_buf: Vec::with_capacity(2048),
+        }
+    }
+
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        for &b in chunk {
+            if b == b'\n' {
+                if let Some(bytes) = self.process_line() {
+                    out.extend(bytes);
+                }
+                self.line_buf.clear();
+            } else if b != b'\r' {
+                self.line_buf.push(b);
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        if !self.line_buf.is_empty() {
+            if let Some(bytes) = self.process_line() {
+                out.extend(bytes);
+            }
+            self.line_buf.clear();
+        }
+        if !self.sent_done {
+            self.sent_done = true;
+            out.push(Bytes::from_static(b"data: [DONE]\n\n"));
+        }
+        out
+    }
+
+    fn format_chunk(&self, delta: Value, finish_reason: Option<&str>, usage: Option<Value>) -> Bytes {
+        let mut obj = serde_json::json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason
+            }]
+        });
+        if let Some(u) = usage {
+            obj["usage"] = u;
+        }
+        Bytes::from(format!("data: {}\n\n", obj))
+    }
+
+    fn process_line(&mut self) -> Option<Vec<Bytes>> {
+        let trimmed = trim_ascii_start(&self.line_buf);
+        if !trimmed.starts_with(b"data:") {
+            return None;
+        }
+        let payload = trim_ascii_start(&trimmed[5..]);
+        if payload.is_empty() || payload == b"[DONE]" {
+            return None;
+        }
+        let val: Value = serde_json::from_slice(payload).ok()?;
+        let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let mut frames = Vec::new();
+
+        match ev_type {
+            "response.created" => {
+                if let Some(rid) = val.pointer("/response/id").and_then(|v| v.as_str()) {
+                    self.id = rid.to_string();
+                }
+                if !self.sent_role {
+                    self.sent_role = true;
+                    frames.push(self.format_chunk(serde_json::json!({ "role": "assistant", "content": "" }), None, None));
+                }
+            }
+            "response.output_text.delta" => {
+                if !self.sent_role {
+                    self.sent_role = true;
+                    frames.push(self.format_chunk(serde_json::json!({ "role": "assistant" }), None, None));
+                }
+                if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
+                    frames.push(self.format_chunk(serde_json::json!({ "content": delta }), None, None));
+                }
+            }
+            "response.output_item.added" => {
+                if let Some(item) = val.get("item")
+                    && item.get("type").and_then(|v| v.as_str()) == Some("function_call")
+                {
+                    if !self.sent_role {
+                        self.sent_role = true;
+                        frames.push(self.format_chunk(serde_json::json!({ "role": "assistant" }), None, None));
+                    }
+                    self.has_tool_calls = true;
+                    let idx = self.next_tool_index;
+                    self.next_tool_index += 1;
+                    if let Some(item_id) = item.get("id").and_then(|v| v.as_str()) {
+                        self.item_to_tool_index.insert(item_id.to_string(), idx);
+                    }
+                    let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("call_0");
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    frames.push(self.format_chunk(
+                        serde_json::json!({
+                            "tool_calls": [{
+                                "index": idx,
+                                "id": call_id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": "" }
+                            }]
+                        }),
+                        None,
+                        None,
+                    ));
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let idx = val
+                    .get("item_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|id| self.item_to_tool_index.get(id).copied())
+                    .unwrap_or_else(|| self.next_tool_index.saturating_sub(1));
+                if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
+                    frames.push(self.format_chunk(
+                        serde_json::json!({
+                            "tool_calls": [{
+                                "index": idx,
+                                "function": { "arguments": delta }
+                            }]
+                        }),
+                        None,
+                        None,
+                    ));
+                }
+            }
+            "response.completed" | "response.incomplete" => {
+                let finish_reason = if self.has_tool_calls {
+                    "tool_calls"
+                } else if ev_type == "response.incomplete" {
+                    "length"
+                } else {
+                    "stop"
+                };
+                let usage = val.pointer("/response/usage").map(|u| {
+                    let pt = u.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ct = u.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let cached = u.pointer("/input_tokens_details/cached_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                    serde_json::json!({
+                        "prompt_tokens": pt,
+                        "completion_tokens": ct,
+                        "total_tokens": pt + ct,
+                        "prompt_tokens_details": { "cached_tokens": cached }
+                    })
+                });
+                frames.push(self.format_chunk(serde_json::json!({}), Some(finish_reason), usage));
+                if !self.sent_done {
+                    self.sent_done = true;
+                    frames.push(Bytes::from_static(b"data: [DONE]\n\n"));
+                }
+            }
+            _ => {}
+        }
+
+        if frames.is_empty() { None } else { Some(frames) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +504,24 @@ mod tests {
         assert_eq!(insp.telemetry.usage.input_tokens, 200);
         assert_eq!(insp.telemetry.usage.cache_read_tokens, 800);
         assert_eq!(insp.telemetry.usage.output_tokens, 250);
+    }
+
+    #[test]
+    fn test_responses_to_chat_sse_translator_text_and_tools() {
+        let mut tr = ResponsesToChatSseTranslator::new("gpt-6.3-astra".into());
+        let mut chunks = Vec::new();
+        chunks.extend(tr.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_chat_1\"}}\n\n"));
+        chunks.extend(tr.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n"));
+        chunks.extend(tr.feed(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_abc\",\"name\":\"get_weather\"}}\n\n"));
+        chunks.extend(tr.feed(b"data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"city\\\":\\\"HZ\\\"}\"}\n\n"));
+        chunks.extend(tr.feed(b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"));
+        chunks.extend(tr.finish());
+
+        let combined: String = chunks.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+        assert!(combined.contains("\"object\":\"chat.completion.chunk\""));
+        assert!(combined.contains("\"content\":\"Hi\""));
+        assert!(combined.contains("\"name\":\"get_weather\""));
+        assert!(combined.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(combined.contains("data: [DONE]\n\n"));
     }
 }

@@ -37,6 +37,9 @@ pub async fn get_channel_monitor(
     Query(q): Query<ChannelMonitorQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let settings = state.settings.load();
+    if !settings.public_status_enabled {
+        return Err(AppError::forbidden("PUBLIC_STATUS_DISABLED", "Public status page is disabled").into());
+    }
     let (resolved_range, window_secs, bucket_secs, bucket_count): (&str, i64, i64, usize) =
         match q.range.as_str() {
             "12h" => ("12h", 12 * 3600, 20 * 60, 36),
@@ -382,6 +385,12 @@ pub async fn build_key_usage_payload(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let today_start_dt = DateTime::<Utc>::from_timestamp(
+        business_day_midnight_epoch(Utc::now(), state.cfg.timezone),
+        0,
+    )
+    .unwrap_or_else(Utc::now);
+
     let today_row = sqlx::query(
         r#"
         SELECT COUNT(*) AS requests,
@@ -393,10 +402,11 @@ pub async fn build_key_usage_payload(
                COALESCE(SUM(actual_cost), 0) AS actual_cost,
                COALESCE(AVG(duration_ms)::float8, 0) AS avg_duration_ms
         FROM usage_logs
-        WHERE api_key_id = $1 AND created_at >= date_trunc('day', now())
+        WHERE api_key_id = $1 AND created_at >= $2
         "#,
     )
     .bind(snap.api_key_id)
+    .bind(today_start_dt)
     .fetch_one(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;

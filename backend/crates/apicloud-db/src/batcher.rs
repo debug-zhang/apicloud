@@ -144,8 +144,24 @@ async fn flush_all(
 ) {
     if !usage_buf.is_empty() {
         let batch = std::mem::take(usage_buf);
-        if let Err(e) = commit_usage_batch(pool, batch).await {
-            error!("Failed to commit usage batch: {e}");
+        let delays_ms = [50u64, 150, 350];
+        let mut last_err = None;
+        for attempt in 0..=delays_ms.len() {
+            match commit_usage_batch(pool, batch.clone()).await {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < delays_ms.len() {
+                        tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            error!("Failed to commit usage batch after retries: {e}");
         }
     }
     if !err_buf.is_empty() {

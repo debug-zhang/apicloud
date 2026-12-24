@@ -3,11 +3,12 @@ name: Build & Publish Docker Image
 on:
   push:
     branches: [main]
-    tags: ["v*"]
     paths:
       - "backend/**"
       - "frontend/**"
       - "deploy/Dockerfile"
+  release:
+    types: [published]
   workflow_dispatch:
 
 concurrency:

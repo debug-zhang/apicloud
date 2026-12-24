@@ -1,18 +1,21 @@
 use apicloud_core::budget::BodyMemoryBudget;
 use apicloud_core::config::{BootstrapConfig, RuntimeSettings};
+use apicloud_core::crypto::encrypt_secret;
 use apicloud_core::pricing::PricingCatalog;
 use apicloud_db::batcher::SettlementBatcher;
 use apicloud_db::repos::{
     load_api_key_quota_state, load_model_pricing_overrides, load_runtime_settings,
     load_scheduler_pool_data, load_user_quota_state,
 };
+use apicloud_openai::oauth::refresh_oauth_token;
 use apicloud_openai::pool::UpstreamClientPool;
 use apicloud_openai::ws::UpstreamWsPool;
-use apicloud_redis::cache::{GatewayCaches, QuotaEntityKey};
+use apicloud_redis::cache::{GatewayCaches, InvalidationEvent, QuotaEntityKey, publish_invalidation};
 use apicloud_redis::client::RedisPool;
 use apicloud_redis::lua::{
     QuotaHydration, api_key_quota_key, hydrate_quota_cache, user_quota_key,
 };
+use apicloud_redis::state::{acquire_oauth_refresh_lock, release_oauth_refresh_lock};
 use apicloud_scheduler::ewma::EwmaTracker;
 use apicloud_scheduler::scheduler::AccountScheduler;
 use apicloud_scheduler::snapshot::{SchedulerPoolSnapshot, SnapshotStore};
@@ -135,6 +138,86 @@ impl AppState {
             hydrate_quota_cache(&self.redis, &api_key_quota_key(api_key_id), &h, 604_800).await?;
         }
         Ok(())
+    }
+
+    /// Refresh an OAuth account's `access_token` using a distributed Redis lock,
+    /// encrypt and persist the updated credentials back to PostgreSQL, broadcast cluster invalidation,
+    /// and reload the in-memory scheduler snapshot.
+    pub async fn refresh_and_persist_oauth_token(
+        &self,
+        account_id: i64,
+    ) -> apicloud_core::error::AppResult<Option<String>> {
+        let locked = acquire_oauth_refresh_lock(&self.redis, account_id)
+            .await
+            .unwrap_or(false);
+        if !locked {
+            // Another worker is refreshing this account; wait briefly and read fresh snapshot.
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            self.reload_scheduler_snapshot().await;
+            let fresh = self.snapshots.load();
+            return Ok(fresh
+                .by_id
+                .get(&account_id)
+                .and_then(|a| a.credentials.get("access_token"))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string));
+        }
+
+        let result = async {
+            let snap = self.snapshots.load();
+            let Some(acc) = snap.by_id.get(&account_id).cloned() else {
+                return Ok(None);
+            };
+            let Some(rt) = acc
+                .credentials
+                .get("refresh_token")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Ok(None);
+            };
+            let proxy = acc.proxy_id.and_then(|pid| snap.proxies.get(&pid).cloned());
+            let tok = refresh_oauth_token(&self.http_pool, account_id, proxy.as_deref(), rt).await?;
+
+            let mut updated_creds = acc.credentials.clone();
+            if let Some(obj) = updated_creds.as_object_mut() {
+                obj.insert(
+                    "access_token".into(),
+                    serde_json::Value::String(tok.access_token.clone()),
+                );
+                if let Some(new_rt) = tok.refresh_token.filter(|s| !s.is_empty()) {
+                    obj.insert("refresh_token".into(), serde_json::Value::String(new_rt));
+                }
+                if let Some(new_id) = tok.id_token.filter(|s| !s.is_empty()) {
+                    obj.insert("id_token".into(), serde_json::Value::String(new_id));
+                }
+                let exp = chrono::Utc::now()
+                    + chrono::Duration::seconds(tok.expires_in.unwrap_or(3600));
+                obj.insert(
+                    "token_expires_at".into(),
+                    serde_json::Value::String(exp.to_rfc3339()),
+                );
+            }
+
+            let enc = encrypt_secret(&self.aes_key, &updated_creds.to_string())?;
+            sqlx::query(
+                "UPDATE accounts SET credentials_encrypted = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+            )
+            .bind(account_id)
+            .bind(&enc)
+            .execute(&self.db)
+            .await
+            .map_err(|e| apicloud_core::error::AppError::Database(e.to_string()))?;
+
+            self.reload_scheduler_snapshot().await;
+            let _ = publish_invalidation(&self.redis, &InvalidationEvent::Scheduler).await;
+            info!(account_id, "Refreshed and persisted OpenAI OAuth access_token");
+            Ok(Some(tok.access_token))
+        }
+        .await;
+
+        let _ = release_oauth_refresh_lock(&self.redis, account_id).await;
+        result
     }
 
     pub fn build_models_l1() -> Cache<String, (String, String)> {

@@ -196,6 +196,41 @@ pub async fn init_app_state(
                     Err(e) => warn!("Account expiry sweep error: {e}"),
                     _ => {}
                 }
+
+                // Proactively refresh OAuth access tokens expiring within 10 minutes
+                let snap = state_exp.snapshots.load();
+                let refresh_horizon = chrono::Utc::now() + chrono::Duration::minutes(10);
+                for acc in snap.by_id.values() {
+                    if acc.status != "active" || !acc.auth_type.is_codex_oauth_like() {
+                        continue;
+                    }
+                    let has_rt = acc
+                        .credentials
+                        .get("refresh_token")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_rt {
+                        continue;
+                    }
+                    let needs_refresh = match acc
+                        .credentials
+                        .get("token_expires_at")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    {
+                        Some(exp) => exp.with_timezone(&chrono::Utc) <= refresh_horizon,
+                        None => acc
+                            .credentials
+                            .get("access_token")
+                            .and_then(|v| v.as_str())
+                            .is_none_or(|s| s.is_empty()),
+                    };
+                    if needs_refresh
+                        && let Err(e) = state_exp.refresh_and_persist_oauth_token(acc.id).await
+                    {
+                        warn!(account_id = acc.id, "Proactive OAuth token refresh failed: {e}");
+                    }
+                }
             }
         });
     }
@@ -409,8 +444,11 @@ pub fn build_router(state: AppState) -> Router {
 
     let mut router = Router::new()
         .route("/health", get(health_handler))
+        .route("/healthz", get(health_handler))
         .merge(gateway_router)
         .merge(api_router)
+        .route("/api/{*rest}", axum::routing::any(api_not_found_handler))
+        .route("/v1/{*rest}", axum::routing::any(api_not_found_handler))
         .layer(CorsLayer::permissive())
         .with_state(state.clone());
 
@@ -425,6 +463,19 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     router
+}
+
+async fn api_not_found_handler() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": {
+                "code": "NOT_FOUND",
+                "type": "not_found_error",
+                "message": "The requested API endpoint does not exist"
+            }
+        })),
+    )
 }
 
 async fn health_handler() -> (StatusCode, Json<serde_json::Value>) {

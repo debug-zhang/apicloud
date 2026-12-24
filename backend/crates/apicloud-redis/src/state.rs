@@ -7,7 +7,7 @@ use crate::lua::{
     account_concurrency_key, api_key_quota_key, response_owner_key, user_quota_key,
 };
 
-/// Sliding-window IP rate limiter (protects registration, OTP, login, /key-lookup, /v1/usage*).
+/// Sliding-window IP rate limiter (atomic Lua INCR + EXPIRE, zero orphaned keys on crash).
 pub async fn check_ip_rate_limit(
     redis: &RedisPool,
     prefix: &str,
@@ -17,16 +17,21 @@ pub async fn check_ip_rate_limit(
 ) -> AppResult<bool> {
     let mut conn = redis.manager();
     let key = format!("ratelimit:{prefix}:{ip}");
-    let count: u64 = conn
-        .incr(&key, 1u64)
+    let script = redis::Script::new(
+        r#"
+        local c = redis.call('INCR', KEYS[1])
+        if c == 1 or redis.call('TTL', KEYS[1]) < 0 then
+            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+        end
+        return c
+        "#,
+    );
+    let count: u64 = script
+        .key(&key)
+        .arg(window_secs as i64)
+        .invoke_async(&mut conn)
         .await
-        .map_err(|e| AppError::Redis(format!("rate limit INCR failed: {e}")))?;
-    if count == 1 {
-        let _: bool = conn
-            .expire(&key, window_secs as i64)
-            .await
-            .map_err(|e| AppError::Redis(format!("rate limit EXPIRE failed: {e}")))?;
-    }
+        .map_err(|e| AppError::Redis(format!("rate limit script failed: {e}")))?;
     Ok(count <= limit)
 }
 
@@ -57,7 +62,7 @@ pub fn parse_response_owner(raw: &str) -> Option<(i64, i64, i64)> {
     Some((a, u, k))
 }
 
-/// Distributed WebSocket ingress lease per API Key (TTL 60s, refreshed every 20s).
+/// Distributed WebSocket ingress lease per API Key (atomic Lua; TTL 60s, refreshed every 20s).
 pub async fn acquire_ws_ingress_lease(
     redis: &RedisPool,
     api_key_id: i64,
@@ -68,26 +73,28 @@ pub async fn acquire_ws_ingress_lease(
 ) -> AppResult<bool> {
     let mut conn = redis.manager();
     let key = format!("concurrency:ws_ingress:key:{api_key_id}");
-    let _: i64 = conn
-        .zrembyscore(&key, "-inf", now_sec)
+    let script = redis::Script::new(
+        r#"
+        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]))
+        local cur = redis.call('ZCARD', KEYS[1])
+        if cur >= tonumber(ARGV[2]) then
+            return 0
+        end
+        redis.call('ZADD', KEYS[1], tonumber(ARGV[1]) + tonumber(ARGV[3]), ARGV[4])
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]) + 30)
+        return 1
+        "#,
+    );
+    let ok: i64 = script
+        .key(&key)
+        .arg(now_sec)
+        .arg(max_conns as i64)
+        .arg(ttl_sec)
+        .arg(conn_id)
+        .invoke_async(&mut conn)
         .await
         .map_err(|e| AppError::Redis(e.to_string()))?;
-    let cur: usize = conn
-        .zcard(&key)
-        .await
-        .map_err(|e| AppError::Redis(e.to_string()))?;
-    if cur >= max_conns {
-        return Ok(false);
-    }
-    let _: () = conn
-        .zadd(&key, conn_id, now_sec + ttl_sec)
-        .await
-        .map_err(|e| AppError::Redis(e.to_string()))?;
-    let _: bool = conn
-        .expire(&key, ttl_sec + 30)
-        .await
-        .map_err(|e| AppError::Redis(e.to_string()))?;
-    Ok(true)
+    Ok(ok == 1)
 }
 
 pub async fn refresh_ws_ingress_lease(
@@ -99,8 +106,53 @@ pub async fn refresh_ws_ingress_lease(
 ) -> AppResult<()> {
     let mut conn = redis.manager();
     let key = format!("concurrency:ws_ingress:key:{api_key_id}");
-    let _: () = conn
-        .zadd(&key, conn_id, now_sec + ttl_sec)
+    let script = redis::Script::new(
+        r#"
+        redis.call('ZADD', KEYS[1], tonumber(ARGV[1]) + tonumber(ARGV[2]), ARGV[3])
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]) + 30)
+        return 1
+        "#,
+    );
+    let _: i64 = script
+        .key(&key)
+        .arg(now_sec)
+        .arg(ttl_sec)
+        .arg(conn_id)
+        .invoke_async(&mut conn)
+        .await
+        .map_err(|e| AppError::Redis(e.to_string()))?;
+    Ok(())
+}
+
+/// Immediately release a single upstream account concurrency slot on failover retry
+/// and wake up any FIFO sticky waiter on `apicloud:slot_released:{account_id}`.
+pub async fn release_account_concurrency_slot(
+    redis: &RedisPool,
+    account_id: i64,
+    req_id: &str,
+) -> AppResult<()> {
+    let mut conn = redis.manager();
+    let conc_key = account_concurrency_key(account_id);
+    let wait_key = format!("wait:account:{account_id}:order");
+    let script = redis::Script::new(
+        r#"
+        local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+        if redis.call('ZCARD', KEYS[1]) == 0 then
+            redis.call('SREM', KEYS[2], ARGV[2])
+        end
+        if removed > 0 and redis.call('ZCARD', KEYS[3]) > 0 then
+            redis.call('PUBLISH', 'apicloud:slot_released:' .. ARGV[2], '1')
+        end
+        return removed
+        "#,
+    );
+    let _: i64 = script
+        .key(&conc_key)
+        .key("concurrency:account:active_index")
+        .key(&wait_key)
+        .arg(req_id)
+        .arg(account_id.to_string())
+        .invoke_async(&mut conn)
         .await
         .map_err(|e| AppError::Redis(e.to_string()))?;
     Ok(())

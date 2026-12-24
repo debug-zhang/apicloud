@@ -216,9 +216,20 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
         for msg in msgs {
             let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
             let content = msg.get("content");
-            if role == "system" {
-                if let Some(text) = content.and_then(|c| c.as_str()) {
-                    instructions.push(text.to_string());
+            if role == "system" || role == "developer" {
+                match content {
+                    Some(Value::String(text)) => instructions.push(text.to_string()),
+                    Some(Value::Array(arr)) => {
+                        let joined: String = arr
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !joined.is_empty() {
+                            instructions.push(joined);
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -271,11 +282,40 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
                 }
                 _ => serde_json::json!([]),
             };
-            input_items.push(serde_json::json!({
-                "type": "message",
-                "role": mapped_role,
-                "content": parts
-            }));
+            let has_text = match &parts {
+                Value::Array(arr) => !arr.is_empty(),
+                _ => false,
+            };
+            if has_text || role != "assistant" {
+                input_items.push(serde_json::json!({
+                    "type": "message",
+                    "role": mapped_role,
+                    "content": parts
+                }));
+            }
+            if role == "assistant"
+                && let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array())
+            {
+                for tc in tcs {
+                    let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0");
+                    let name = tc
+                        .pointer("/function/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let arguments = tc
+                        .pointer("/function/arguments")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("{}");
+                    if !name.is_empty() {
+                        input_items.push(serde_json::json!({
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": arguments
+                        }));
+                    }
+                }
+            }
         }
     }
 
@@ -344,11 +384,12 @@ pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) ->
         }
     }
 
+    let has_tool_calls = !tool_calls.is_empty();
     let mut message = serde_json::json!({
         "role": "assistant",
         "content": text_parts.join("")
     });
-    if !tool_calls.is_empty() {
+    if has_tool_calls {
         message["tool_calls"] = Value::Array(tool_calls);
     }
 
@@ -373,7 +414,7 @@ pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) ->
         "choices": [{
             "index": 0,
             "message": message,
-            "finish_reason": "stop"
+            "finish_reason": if has_tool_calls { "tool_calls" } else { "stop" }
         }],
         "usage": {
             "prompt_tokens": prompt_tokens,

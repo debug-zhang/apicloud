@@ -18,7 +18,8 @@ use apicloud_openai::catalog::{
     compute_etag, find_standard_model, validate_codex_manifest_health,
 };
 use apicloud_openai::sse::{
-    FirstOutputStage, SseFrameInspector, extract_usage_from_value, parse_codex_ratelimit_headers,
+    FirstOutputStage, ResponsesToChatSseTranslator, SseFrameInspector, extract_usage_from_value,
+    parse_codex_ratelimit_headers,
 };
 use apicloud_openai::transform::{
     chat_completions_to_responses, compress_zstd, derive_session_hash, parse_and_validate_ingress,
@@ -31,8 +32,8 @@ use apicloud_redis::lua::{
 };
 use apicloud_redis::state::{
     acquire_ws_ingress_lease, check_ip_rate_limit, get_models_manifest_cache, parse_response_owner,
-    refresh_ws_ingress_lease, release_ws_ingress_lease, set_models_manifest_cache,
-    set_response_owner,
+    refresh_ws_ingress_lease, release_account_concurrency_slot, release_ws_ingress_lease,
+    set_models_manifest_cache, set_response_owner,
 };
 use apicloud_scheduler::scheduler::{ScheduleRequest, ScheduledAccount};
 use axum::Json;
@@ -84,6 +85,17 @@ impl AdmissionGuard {
 
     fn set_account(&mut self, account_id: i64) {
         self.params.account_id = Some(account_id);
+    }
+
+    async fn release_current_account(&mut self) {
+        if let Some(prev_aid) = self.params.account_id.take() {
+            let _ = release_account_concurrency_slot(
+                &self.state.redis,
+                prev_aid,
+                &self.params.req_id,
+            )
+            .await;
+        }
     }
 
     async fn settle_now(mut self, cost_micros: i64) {
@@ -335,11 +347,16 @@ async fn handle_responses_inner(
     .await?;
 
     let mut excluded: HashSet<i64> = HashSet::new();
+    let mut refreshed_oauth_accounts: HashSet<i64> = HashSet::new();
+    let mut last_codex_gate_err: Option<AppError> = None;
     let mut working_val = parsed_val;
     let mut compact_fallback_used = false;
     let mut stripped_encrypted_once = false;
 
     for _attempt in 0..4 {
+        // Release any previously acquired account concurrency slot before failover retry!
+        guard.release_current_account().await;
+
         let sched_req = ScheduleRequest {
             req_id: req_id.clone(),
             group_id: snap.group.id,
@@ -359,8 +376,9 @@ async fn handle_responses_inner(
         {
             Ok(s) => s,
             Err(err) => {
-                record_gateway_error(&state, &req_id, &snap, None, None, Some(&meta.model), inbound_endpoint, &err, None, started, &client_ip, &headers);
-                return Err(err.into());
+                let final_err = last_codex_gate_err.unwrap_or(err);
+                record_gateway_error(&state, &req_id, &snap, None, None, Some(&meta.model), inbound_endpoint, &final_err, None, started, &client_ip, &headers);
+                return Err(final_err.into());
             }
         };
 
@@ -368,8 +386,10 @@ async fn handle_responses_inner(
         guard.set_account(acc.id);
 
         if let Err(err) = check_codex_client_gate(client_kind, acc, &settings.codex_client) {
-            record_gateway_error(&state, &req_id, &snap, Some(acc.id), acc.proxy_id, Some(&meta.model), inbound_endpoint, &err, None, started, &client_ip, &headers);
-            return Err(err.into());
+            // In mixed pools (OAuth codex-only + API Key), skip this OAuth account and try others first.
+            excluded.insert(acc.id);
+            last_codex_gate_err = Some(err);
+            continue;
         }
 
         let upstream_model = acc.map_model(&meta.model);
@@ -518,7 +538,15 @@ async fn handle_responses_inner(
                 continue;
             }
             if code_u16 == 401 {
-                let _ = set_account_error(&state.db, acc.id, &format!("Upstream 401: {}", &err_text[..err_text.len().min(200)])).await;
+                if is_oauth
+                    && refreshed_oauth_accounts.insert(acc.id)
+                    && let Ok(Some(_)) = state.refresh_and_persist_oauth_token(acc.id).await
+                {
+                    // Retry with newly refreshed token without excluding or marking account in error.
+                    continue;
+                }
+                let safe_snippet: String = err_text.chars().take(200).collect();
+                let _ = set_account_error(&state.db, acc.id, &format!("Upstream 401: {safe_snippet}")).await;
                 state.reload_scheduler_snapshot().await;
                 excluded.insert(acc.id);
                 continue;
@@ -621,8 +649,20 @@ async fn handle_responses_inner(
 
             tokio::spawn(async move {
                 let mut client_alive = true;
+                let mut chat_translator = if convert_to_chat_completion {
+                    Some(ResponsesToChatSseTranslator::new(meta_bg.model.clone()))
+                } else {
+                    None
+                };
+
                 for c in staged_chunks {
-                    if client_alive && tx.send(Ok(c)).await.is_err() {
+                    if let Some(tr) = chat_translator.as_mut() {
+                        for out_frame in tr.feed(&c) {
+                            if client_alive && tx.send(Ok(out_frame)).await.is_err() {
+                                client_alive = false;
+                            }
+                        }
+                    } else if client_alive && tx.send(Ok(c)).await.is_err() {
                         client_alive = false;
                     }
                 }
@@ -630,7 +670,14 @@ async fn handle_responses_inner(
                     match next_chunk {
                         Ok(c) => {
                             inspector.feed(&c);
-                            if client_alive && tx.send(Ok(c)).await.is_err() {
+                            if let Some(tr) = chat_translator.as_mut() {
+                                for out_frame in tr.feed(&c) {
+                                    if client_alive && tx.send(Ok(out_frame)).await.is_err() {
+                                        client_alive = false;
+                                        debug!(req_id = %req_id_bg, "Client disconnected mid-stream; draining upstream for accurate billing");
+                                    }
+                                }
+                            } else if client_alive && tx.send(Ok(c)).await.is_err() {
                                 client_alive = false;
                                 debug!(req_id = %req_id_bg, "Client disconnected mid-stream; draining upstream for accurate billing");
                             }
@@ -642,6 +689,13 @@ async fn handle_responses_inner(
                     }
                 }
                 inspector.finish();
+                if let Some(tr) = chat_translator.as_mut() {
+                    for out_frame in tr.finish() {
+                        if client_alive && tx.send(Ok(out_frame)).await.is_err() {
+                            client_alive = false;
+                        }
+                    }
+                }
 
                 if inspector.telemetry.in_stream_overload {
                     // Post-commit in-stream overload -> still apply soft cooldown & EWMA error!
@@ -951,7 +1005,7 @@ pub async fn responses_ws(
         .into());
     }
 
-    let compat_key = compute_handshake_compat_key(&headers);
+    let compat_key = compute_handshake_compat_key(snap.api_key_id, &headers);
     let sticky_hash = derive_session_hash(&headers, None);
     let state_clone = state.clone();
     Ok(ws.on_upgrade(move |socket| async move {
@@ -1015,8 +1069,10 @@ async fn run_ws_session(
                             .unwrap_or("")
                             .to_string();
 
-                        // Per-turn model allowlist check!
-                        if !model.is_empty() && !snap.group.model_allowlist.allows(&model) {
+                        // Per-turn model allowlist check (empty model cannot bypass non-empty allowlist!)
+                        if !snap.group.model_allowlist.models.is_empty()
+                            && (model.is_empty() || !snap.group.model_allowlist.allows(&model))
+                        {
                             let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"MODEL_NOT_ALLOWED","message":"Model is not allowed in this group"}}).to_string().into())).await;
                             continue;
                         }
@@ -1072,8 +1128,13 @@ async fn run_ws_session(
                             )
                         } else {
                             let base = acc.base_url().replace("https://", "wss://").replace("http://", "ws://");
+                            let endpoint = if base.ends_with("/v1") {
+                                format!("{base}/responses")
+                            } else {
+                                format!("{base}/v1/responses")
+                            };
                             (
-                                format!("{base}/v1/responses"),
+                                endpoint,
                                 acc.credentials.get("api_key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                             )
                         };
@@ -1496,13 +1557,64 @@ pub async fn alpha_search(
         .map_err(|e| AppError::service_unavailable(ErrorPhase::Upstream, "ALPHA_SEARCH_ERROR", e.to_string(), Some(5)))?;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let bytes = resp.bytes().await.unwrap_or_default();
-    let call_cost_micros = if status.is_success() {
-        decimal_usd_to_micros(snap.group.web_search_price_per_call).unwrap_or(0)
+    let call_cost = if status.is_success() {
+        snap.group.web_search_price_per_call
     } else {
-        0
+        rust_decimal::Decimal::ZERO
     };
+    let call_cost_micros = decimal_usd_to_micros(call_cost).unwrap_or(0);
+    let settle_midnight = guard.params.today_midnight_tz_sec;
+    let settle_week_monday = guard.params.week_monday_midnight_tz_sec;
     guard.settle_now(call_cost_micros).await;
-    let _ = (started, client_ip);
+    if status.is_success() {
+        let now = Utc::now();
+        state
+            .batcher
+            .enqueue_usage(UsageSettlementEvent {
+                id: Uuid::now_v7(),
+                request_id: req_id,
+                upstream_request_id: None,
+                session_id: None,
+                user_id: snap.user_id,
+                team_id: snap.team_id,
+                api_key_id: snap.api_key_id,
+                account_id: acc.id,
+                group_id: snap.group.id,
+                model: "codex-alpha-search".into(),
+                requested_model: "codex-alpha-search".into(),
+                upstream_model: "codex-alpha-search".into(),
+                inbound_endpoint: "/v1/alpha/search".into(),
+                upstream_endpoint: CHATGPT_ALPHA_SEARCH_URL.into(),
+                stream: false,
+                openai_ws_mode: None,
+                service_tier: None,
+                reasoning_effort: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                input_cost: rust_decimal::Decimal::ZERO,
+                output_cost: rust_decimal::Decimal::ZERO,
+                cache_read_cost: rust_decimal::Decimal::ZERO,
+                cache_creation_cost: rust_decimal::Decimal::ZERO,
+                total_cost: call_cost,
+                actual_cost: call_cost,
+                account_cost: call_cost,
+                rate_multiplier: rust_decimal::Decimal::ONE,
+                long_context_applied: false,
+                duration_ms: started.elapsed().as_millis() as i32,
+                first_token_ms: None,
+                user_agent: headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string),
+                ip_address: Some(client_ip),
+                settled_at: now,
+                today_midnight_epoch: settle_midnight,
+                week_monday_midnight_epoch: settle_week_monday,
+            })
+            .await;
+    }
     Ok((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
@@ -1801,6 +1913,8 @@ async fn settle_and_record_usage(
         state.cfg.timezone,
     );
     let cost_micros = decimal_usd_to_micros(breakdown.actual_cost).unwrap_or(0);
+    let settle_midnight = guard.params.today_midnight_tz_sec;
+    let settle_week_monday = guard.params.week_monday_midnight_tz_sec;
     guard.settle_now(cost_micros).await;
 
     let ev = UsageSettlementEvent {
@@ -1840,8 +1954,8 @@ async fn settle_and_record_usage(
         user_agent,
         ip_address,
         settled_at: now,
-        today_midnight_epoch: business_day_midnight_epoch(now, state.cfg.timezone),
-        week_monday_midnight_epoch: business_week_monday_midnight_epoch(now, state.cfg.timezone),
+        today_midnight_epoch: settle_midnight,
+        week_monday_midnight_epoch: settle_week_monday,
     };
     state.batcher.enqueue_usage(ev).await;
 }

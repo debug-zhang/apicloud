@@ -31,6 +31,8 @@ export function StatusPage() {
 
   const kpis = data?.kpis;
   const pricing = data?.pricing ?? [];
+  const totalReqs = (kpis?.success_count ?? 0) + (kpis?.error_count ?? 0);
+  const hasTraffic = totalReqs > 0;
 
   return (
     <div className="flex flex-col gap-6">
@@ -74,28 +76,37 @@ export function StatusPage() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
           label={`${range} 综合成功率`}
-          value={formatPct(kpis?.success_rate, 2)}
-          subtext={kpis ? `成功 ${formatCompactNumber(kpis.success_count)} / 错误 ${formatCompactNumber(kpis.error_count)}` : undefined}
+          value={hasTraffic ? formatPct(kpis?.success_rate, 2) : '—'}
+          subtext={
+            hasTraffic && kpis
+              ? `成功 ${formatCompactNumber(kpis.success_count)} / 错误 ${formatCompactNumber(kpis.error_count)}`
+              : '当前窗口内暂无流量'
+          }
           icon={<Activity className="w-4 h-4" />}
-          accent="green"
+          accent={hasTraffic ? 'green' : 'gray'}
         />
         <KpiCard
           label="P50 首字延迟 (TTFT)"
-          value={formatDurationMs(kpis?.ttft_p50_ms)}
-          subtext="实时流式响应首包"
+          value={hasTraffic ? formatDurationMs(kpis?.ttft_p50_ms) : '—'}
+          subtext={hasTraffic ? '实时流式响应首包' : '等待请求样本'}
           icon={<Clock className="w-4 h-4" />}
-          accent="blue"
+          accent={hasTraffic ? 'blue' : 'gray'}
         />
         <KpiCard
           label="Prompt 缓存命中率"
-          value={formatPct(kpis?.cache_rate, 1)}
-          subtext={kpis ? `命中 ${formatCompactNumber(kpis.cache_read_tokens)} tokens` : undefined}
+          value={hasTraffic ? formatPct(kpis?.cache_rate, 1) : '—'}
+          subtext={
+            hasTraffic && kpis
+              ? `命中 ${formatCompactNumber(kpis.cache_read_tokens)} tokens`
+              : '暂无缓存统计'
+          }
           icon={<Zap className="w-4 h-4" />}
-          accent="amber"
+          accent={hasTraffic ? 'amber' : 'gray'}
         />
         <KpiCard
           label="吞吐量 (RPM / TPM)"
-          value={kpis ? `${kpis.rpm.toFixed(1)} RPM` : '—'}
+          value={kpis ? kpis.rpm.toFixed(1) : '—'}
+          unit={kpis ? 'RPM' : undefined}
           subtext={kpis ? `${formatCompactNumber(kpis.tpm)} TPM · ${kpis.tokens_per_sec.toFixed(0)} tok/s` : undefined}
           icon={<Cpu className="w-4 h-4" />}
           accent="gray"

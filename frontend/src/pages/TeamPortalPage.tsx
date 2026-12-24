@@ -76,11 +76,19 @@ export function TeamPortalPage({
     enabled: tab === 'pools',
   });
 
+  const TAB_TITLES: Record<typeof tab, string> = {
+    overview: '团队总览',
+    members: '团队成员与额度',
+    keys: '团队 API Key（掩码只读）',
+    logs: '团队调用与异常诊断',
+    pools: '可用号池健康水位（脱敏）',
+  };
+
   return (
     <div className="flex flex-col gap-5" data-testid="team-tl-readonly-view">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">团队视角</h1>
+          <h1 className="text-[22px] font-semibold tracking-tight">{TAB_TITLES[tab]}</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
             查看本团队全员额度、掩码 Key、调用诊断与脱敏号池水位（无跨团队数据、无写操作权限）
           </p>
@@ -275,21 +283,27 @@ export function TeamPortalPage({
                   倍率 {pool.rate_multiplier}x · {pool.nodes.length} 个匿名节点
                 </span>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-4">
-                {pool.nodes.map((n) => (
-                  <div key={n.alias} className="rounded-xl border border-[var(--border-hairline)] p-3 flex flex-col gap-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono-num font-semibold text-[13px]">{n.alias}</span>
-                      <AccountStatusBadge status={n.runtime_status} />
+              {pool.nodes.length === 0 ? (
+                <div className="px-5 py-8 text-center text-[13px] text-[var(--text-secondary)]">
+                  该路由池暂未分配活跃上游节点
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-4">
+                  {pool.nodes.map((n) => (
+                    <div key={n.alias} className="rounded-xl border border-[var(--border-hairline)] p-3 flex flex-col gap-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono-num font-semibold text-[13px]">{n.alias}</span>
+                        <AccountStatusBadge status={n.runtime_status} />
+                      </div>
+                      <div className="text-[12px] font-mono-num text-[var(--text-secondary)] flex justify-between">
+                        <span>5h: {n.usage_5h_percent != null ? `${n.usage_5h_percent.toFixed(0)}%` : '—'}</span>
+                        <span>7d: {n.usage_7d_percent != null ? `${n.usage_7d_percent.toFixed(0)}%` : '—'}</span>
+                        <span>并发: {n.concurrency_active}/{n.concurrency_limit}</span>
+                      </div>
                     </div>
-                    <div className="text-[12px] font-mono-num text-[var(--text-secondary)] flex justify-between">
-                      <span>5h: {n.usage_5h_percent != null ? `${n.usage_5h_percent.toFixed(0)}%` : '—'}</span>
-                      <span>7d: {n.usage_7d_percent != null ? `${n.usage_7d_percent.toFixed(0)}%` : '—'}</span>
-                      <span>并发: {n.concurrency_active}/{n.concurrency_limit}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           ))}
         </div>

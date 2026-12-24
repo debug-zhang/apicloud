@@ -16,6 +16,19 @@ interface CommandPaletteProps {
 export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (i) => i.label.toLowerCase().includes(q) || i.section.toLowerCase().includes(q),
+    );
+  }, [items, query]);
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [query, open]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -31,18 +44,30 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter(
-      (i) => i.label.toLowerCase().includes(q) || i.section.toLowerCase().includes(q),
-    );
-  }, [items, query]);
-
   if (!open) return null;
+
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (filtered.length > 0) setActiveIdx((i) => (i + 1) % filtered.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (filtered.length > 0) setActiveIdx((i) => (i - 1 + filtered.length) % filtered.length);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = filtered[activeIdx];
+      if (target) {
+        onSelect(target.route);
+        setOpen(false);
+      }
+    }
+  };
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="快速跳转命令面板"
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-24 px-4"
       onClick={() => setOpen(false)}
     >
@@ -57,7 +82,8 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="输入页面名称快速跳转…"
+            onKeyDown={handleInputKeyDown}
+            placeholder="输入页面名称快速跳转（↑↓ 选择，Enter 确认）…"
             className="w-full bg-transparent outline-none text-[14px] text-[var(--text-primary)]"
           />
           <kbd className="text-[11px] font-mono-num px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)]">
@@ -70,19 +96,22 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
               无匹配项
             </div>
           ) : (
-            filtered.map((item) => (
+            filtered.map((item, idx) => (
               <button
                 key={item.id}
                 type="button"
+                onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => {
                   onSelect(item.route);
                   setOpen(false);
                 }}
-                className="w-full px-4 py-2.5 text-left flex items-center justify-between hover:bg-[var(--bg-surface-alt)] cursor-pointer transition-colors"
+                className={`w-full px-4 py-2.5 text-left flex items-center justify-between cursor-pointer transition-colors ${
+                  idx === activeIdx
+                    ? 'bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]'
+                    : 'hover:bg-[var(--bg-surface-alt)] text-[var(--text-primary)]'
+                }`}
               >
-                <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                  {item.label}
-                </span>
+                <span className="text-[13px] font-medium">{item.label}</span>
                 <span className="text-[11px] text-[var(--text-tertiary)]">{item.section}</span>
               </button>
             ))

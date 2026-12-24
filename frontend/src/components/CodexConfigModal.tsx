@@ -36,8 +36,15 @@ codex
 # 2. OpenAI Official Python SDK
 python3 - << 'EOF'
 from openai import OpenAI
-client = OpenAI(base_url="${apiBaseUrl}", api_key="${keyHint}")
-resp = client.responses.create(model="gpt-6.3-astra", input="Hello from APICloud!")
+
+client = OpenAI(
+    base_url="${apiBaseUrl}",
+    api_key="${keyHint}",
+)
+resp = client.responses.create(
+    model="gpt-6.3-astra",
+    input="Hello from APICloud!",
+)
 print(resp.output_text)
 EOF`;
 

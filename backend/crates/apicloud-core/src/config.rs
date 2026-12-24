@@ -116,6 +116,7 @@ impl BootstrapConfig {
 /// Single-Source-of-Truth runtime settings stored exclusively in PostgreSQL `settings` table
 /// and hot-swapped in memory via `ArcSwap` + Redis Pub/Sub invalidation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuntimeSettings {
     pub registration: RegistrationPolicy,
     pub scheduler: SchedulerSettings,
@@ -133,12 +134,14 @@ pub struct RuntimeSettings {
 /// Note: Domain allowlist enforcement is ALWAYS ON (no disable switch).
 /// Empty `allowed_email_domains` fails closed and rejects all registrations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RegistrationPolicy {
     pub enabled: bool,
     pub allowed_email_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SchedulerSettings {
     pub weighted_enabled: bool,
     pub weight_priority: f64,
@@ -160,6 +163,7 @@ pub struct SchedulerSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QuotaAutoPauseDefaults {
     pub default_threshold_5h: f64,
     pub default_threshold_7d: f64,
@@ -167,6 +171,7 @@ pub struct QuotaAutoPauseDefaults {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CodexClientPolicy {
     /// Enforce gateway-level allowlist: only Codex CLI and OpenAI SDK clients are allowed.
     #[serde(default = "default_true")]
@@ -188,6 +193,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TransportCooldownSettings {
     pub reachability_cooldown_seconds: u64,
     pub proxy_auth_cooldown_seconds: u64,
@@ -200,6 +206,7 @@ pub struct TransportCooldownSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelsCacheSettings {
     pub ttl_seconds: u64,
     pub stale_while_revalidate_seconds: u64,
@@ -207,64 +214,100 @@ pub struct ModelsCacheSettings {
     pub min_visible_codex_models: usize,
 }
 
+impl Default for RegistrationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            // Fail-closed by default: Admin MUST configure allowed domain(s) in DB via UI/API.
+            allowed_email_domains: Vec::new(),
+        }
+    }
+}
+
+impl Default for SchedulerSettings {
+    fn default() -> Self {
+        Self {
+            weighted_enabled: true,
+            weight_priority: 3.0,
+            weight_load: 2.0,
+            weight_queue: 0.7,
+            weight_error_rate: 0.8,
+            weight_ttft: 0.5,
+            weight_reset: 0.2,
+            weight_quota_headroom: 0.3,
+            weight_upstream_cost: 0.2,
+            lb_top_k: 7,
+            sticky_session_ttl_seconds: 3600,
+            sticky_session_max_waiting: 3,
+            sticky_session_wait_timeout_seconds: 120,
+            sticky_escape_enabled: true,
+            sticky_escape_ttft_ms: 15_000.0,
+            sticky_escape_error_rate: 0.5,
+            response_id_ttl_seconds: 3600,
+        }
+    }
+}
+
+impl Default for QuotaAutoPauseDefaults {
+    fn default() -> Self {
+        Self {
+            default_threshold_5h: 0.0,
+            default_threshold_7d: 80.0,
+            stale_snapshot_seconds: 7200,
+        }
+    }
+}
+
+impl Default for CodexClientPolicy {
+    fn default() -> Self {
+        Self {
+            enforce_allowed_clients: true,
+            enforce_codex_cli_only: false,
+            allow_app_server_clients: false,
+            canonical_client_version: "0.177.3".to_string(),
+            canonical_originator: "codex_cli_rs".to_string(),
+            compact_fallback_model: "gpt-5.4".to_string(),
+            first_output_timeout_seconds: 45,
+            high_reasoning_first_output_timeout_seconds: 120,
+        }
+    }
+}
+
+impl Default for TransportCooldownSettings {
+    fn default() -> Self {
+        Self {
+            reachability_cooldown_seconds: 30,
+            proxy_auth_cooldown_seconds: 600,
+            rate_limit_429_default_seconds: 60,
+            overload_529_default_seconds: 180,
+            retry_after_max_seconds: 300,
+            h2_fallback_error_threshold: 2,
+            h2_fallback_window_seconds: 60,
+            h2_fallback_ttl_seconds: 600,
+        }
+    }
+}
+
+impl Default for ModelsCacheSettings {
+    fn default() -> Self {
+        Self {
+            ttl_seconds: 3600,
+            stale_while_revalidate_seconds: 1800,
+            min_codex_models: 5,
+            min_visible_codex_models: 3,
+        }
+    }
+}
+
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
-            registration: RegistrationPolicy {
-                enabled: true,
-                // Fail-closed by default: Admin MUST configure allowed domain(s) in DB via UI/API.
-                allowed_email_domains: Vec::new(),
-            },
-            scheduler: SchedulerSettings {
-                weighted_enabled: true,
-                weight_priority: 3.0,
-                weight_load: 2.0,
-                weight_queue: 0.7,
-                weight_error_rate: 0.8,
-                weight_ttft: 0.5,
-                weight_reset: 0.2,
-                weight_quota_headroom: 0.3,
-                weight_upstream_cost: 0.2,
-                lb_top_k: 7,
-                sticky_session_ttl_seconds: 3600,
-                sticky_session_max_waiting: 3,
-                sticky_session_wait_timeout_seconds: 120,
-                sticky_escape_enabled: true,
-                sticky_escape_ttft_ms: 15_000.0,
-                sticky_escape_error_rate: 0.5,
-                response_id_ttl_seconds: 3600,
-            },
-            quota_auto_pause: QuotaAutoPauseDefaults {
-                default_threshold_5h: 0.0,
-                default_threshold_7d: 80.0,
-                stale_snapshot_seconds: 7200,
-            },
-            codex_client: CodexClientPolicy {
-                enforce_allowed_clients: true,
-                enforce_codex_cli_only: false,
-                allow_app_server_clients: false,
-                canonical_client_version: "0.177.3".to_string(),
-                canonical_originator: "codex_cli_rs".to_string(),
-                compact_fallback_model: "gpt-5.4".to_string(),
-                first_output_timeout_seconds: 45,
-                high_reasoning_first_output_timeout_seconds: 120,
-            },
-            cooldowns: TransportCooldownSettings {
-                reachability_cooldown_seconds: 30,
-                proxy_auth_cooldown_seconds: 600,
-                rate_limit_429_default_seconds: 60,
-                overload_529_default_seconds: 180,
-                retry_after_max_seconds: 300,
-                h2_fallback_error_threshold: 2,
-                h2_fallback_window_seconds: 60,
-                h2_fallback_ttl_seconds: 600,
-            },
-            models_cache: ModelsCacheSettings {
-                ttl_seconds: 3600,
-                stale_while_revalidate_seconds: 1800,
-                min_codex_models: 5,
-                min_visible_codex_models: 3,
-            },
+            registration: RegistrationPolicy::default(),
+            scheduler: SchedulerSettings::default(),
+            quota_auto_pause: QuotaAutoPauseDefaults::default(),
+            codex_client: CodexClientPolicy::default(),
+            cooldowns: TransportCooldownSettings::default(),
+            models_cache: ModelsCacheSettings::default(),
             curated_monitor_models: vec![
                 "gpt-6.3-astra".into(),
                 "gpt-6.2-astra".into(),

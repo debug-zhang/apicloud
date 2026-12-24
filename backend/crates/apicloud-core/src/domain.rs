@@ -235,6 +235,18 @@ pub struct ProxySnapshot {
     pub backup_proxy_id: Option<i64>,
 }
 
+fn encode_userinfo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 impl ProxySnapshot {
     pub fn to_proxy_url(&self) -> String {
         let scheme = match self.protocol.as_str() {
@@ -245,9 +257,17 @@ impl ProxySnapshot {
         };
         match (&self.username, &self.password_plain) {
             (Some(u), Some(p)) if !u.is_empty() => {
-                format!("{scheme}://{u}:{p}@{}:{}", self.host, self.port)
+                format!(
+                    "{scheme}://{}:{}@{}:{}",
+                    encode_userinfo(u),
+                    encode_userinfo(p),
+                    self.host,
+                    self.port
+                )
             }
-            (Some(u), None) if !u.is_empty() => format!("{scheme}://{u}@{}:{}", self.host, self.port),
+            (Some(u), None) if !u.is_empty() => {
+                format!("{scheme}://{}@{}:{}", encode_userinfo(u), self.host, self.port)
+            }
             _ => format!("{scheme}://{}:{}", self.host, self.port),
         }
     }
