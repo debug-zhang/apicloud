@@ -19,7 +19,7 @@ export function CodexConfigModal({
   if (!open) return null;
 
   const codexToml = `model_provider = "apicloud"
-model = "gpt-5.3-codex"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 
 [model_providers.apicloud]
@@ -37,7 +37,7 @@ codex
 python3 - << 'EOF'
 from openai import OpenAI
 client = OpenAI(base_url="${apiBaseUrl}", api_key="${keyHint}")
-resp = client.responses.create(model="gpt-5.3-codex", input="Hello from APICloud!")
+resp = client.responses.create(model="gpt-6.3-astra", input="Hello from APICloud!")
 print(resp.output_text)
 EOF`;
 
