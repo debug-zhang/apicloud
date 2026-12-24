@@ -182,7 +182,7 @@ export function TeamPortalPage({
                 <th className="py-2.5 px-4 font-medium">归属成员</th>
                 <th className="py-2.5 px-4 font-medium">Key 名称与掩码</th>
                 <th className="py-2.5 px-4 font-medium">路由池</th>
-                <th className="py-2.5 px-4 font-medium min-w-[240px]">1d › 7d 消耗</th>
+                <th className="py-2.5 px-4 font-medium min-w-[240px]">1d / 7d 消耗</th>
                 <th className="py-2.5 px-4 font-medium text-right">最近使用</th>
               </tr>
             </thead>
@@ -232,16 +232,24 @@ export function TeamPortalPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
-                {(usageRes?.items ?? []).map((it) => (
-                  <tr key={String(it.id)}>
-                    <td className="py-2 px-4 text-[12px] text-[var(--text-secondary)]">{formatRelativeTime(String(it.created_at ?? ''))}</td>
-                    <td className="py-2 px-4 font-mono-num text-[12px]">{String(it.user_email ?? '')}</td>
-                    <td className="py-2 px-4 font-mono-num">{String(it.model ?? '')}</td>
-                    <td className="py-2 px-4 font-mono-num text-right">{formatCompactNumber(Number(it.total_tokens ?? 0))}</td>
-                    <td className="py-2 px-4 font-mono-num text-right text-[12px]">{formatDurationMs(Number(it.duration_ms ?? 0))}</td>
-                    <td className="py-2 px-4 font-mono-num text-right">{formatUsd(String(it.actual_cost ?? '0'), 4)}</td>
+                {(usageRes?.items ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
+                      暂无团队调用记录
+                    </td>
                   </tr>
-                ))}
+                ) : (
+                  (usageRes?.items ?? []).map((it) => (
+                    <tr key={String(it.id)}>
+                      <td className="py-2 px-4 text-[12px] text-[var(--text-secondary)]">{formatRelativeTime(String(it.created_at ?? ''))}</td>
+                      <td className="py-2 px-4 font-mono-num text-[12px]">{String(it.user_email ?? '')}</td>
+                      <td className="py-2 px-4 font-mono-num">{String(it.model ?? '')}</td>
+                      <td className="py-2 px-4 font-mono-num text-right">{formatCompactNumber(Number(it.total_tokens ?? 0))}</td>
+                      <td className="py-2 px-4 font-mono-num text-right text-[12px]">{formatDurationMs(Number(it.duration_ms ?? 0))}</td>
+                      <td className="py-2 px-4 font-mono-num text-right">{formatUsd(String(it.actual_cost ?? '0'), 4)}</td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>

@@ -103,6 +103,7 @@ export function PulseMatrix({ data, error, isFetching, onRetry }: PulseMatrixPro
           ) : (
             models.map((m) => {
               const isSelected = selectedModel === m.model;
+              const hasReqs = m.requests > 0;
               return (
                 <div
                   key={m.model}
@@ -114,20 +115,26 @@ export function PulseMatrix({ data, error, isFetching, onRetry }: PulseMatrixPro
                   <div className="font-mono-num text-[13px] font-medium text-[var(--text-primary)] truncate">
                     {m.model}
                   </div>
-                  <div className="font-mono-num text-right text-[13px] font-semibold text-[var(--sem-green)]">
-                    {formatPct(m.success_rate, 1)}
+                  <div
+                    className={`font-mono-num text-right text-[13px] font-semibold ${
+                      hasReqs ? 'text-[var(--sem-green)]' : 'text-[var(--text-tertiary)]'
+                    }`}
+                  >
+                    {hasReqs ? formatPct(m.success_rate, 1) : '—'}
                   </div>
                   <div className="font-mono-num text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                    {formatDurationMs(m.ttft_p50_ms)} / {formatDurationMs(m.ttft_p90_ms)}
+                    {hasReqs
+                      ? `${formatDurationMs(m.ttft_p50_ms)} / ${formatDurationMs(m.ttft_p90_ms)}`
+                      : '—'}
                   </div>
                   <div className="font-mono-num text-right text-[12px] text-[var(--text-secondary)]">
-                    {formatPct(m.cache_rate, 0)}
+                    {hasReqs ? formatPct(m.cache_rate, 0) : '—'}
                   </div>
                   <div className="font-mono-num text-right text-[13px]">
                     {formatCompactNumber(m.requests)}
                   </div>
                   <div className="font-mono-num text-right text-[12px] text-[var(--text-secondary)]">
-                    {m.rpm.toFixed(1)}
+                    {hasReqs ? m.rpm.toFixed(1) : '0.0'}
                   </div>
                   <div className="flex items-center gap-[2px] pl-2 h-6">
                     {m.timeline.map((slot, idx) => (

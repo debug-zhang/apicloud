@@ -396,7 +396,11 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                   <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">{formatRelativeTime(String(a.created_at ?? ''))}</td>
                   <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">{String(a.actor_email ?? '')}</td>
                   <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">{String(a.action ?? '')} ({String(a.target_type ?? '')}:{String(a.target_id ?? '')})</td>
-                  <td className="py-2.5 px-4 font-mono-num text-[11px] text-[var(--text-secondary)] break-words max-w-md">{JSON.stringify(a.detail ?? {})}</td>
+                  <td className="py-2.5 px-4 font-mono-num text-[11px] text-[var(--text-secondary)] max-w-md">
+                    <div className="break-all whitespace-pre-wrap leading-relaxed">
+                      {JSON.stringify(a.detail ?? {}, null, 0).replace(/,/g, ', ').replace(/:/g, ': ')}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>

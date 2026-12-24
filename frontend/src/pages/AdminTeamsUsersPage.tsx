@@ -63,6 +63,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
       });
       setTeamName('');
       qc.invalidateQueries({ queryKey: ['admin-teams'] });
+      toast.success('团队创建成功');
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '创建团队失败');
     }
@@ -222,7 +223,17 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
               {teams.map((t) => (
                 <tr key={t.id} className="hover:bg-[var(--bg-surface-hover)]">
                   <td className="py-3 px-4 font-medium">{t.name}</td>
-                  <td className="py-3 px-4 text-[12px]">{t.join_policy}</td>
+                  <td className="py-3 px-4 text-[12px]">
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                      {t.join_policy === 'approval'
+                        ? '需审批'
+                        : t.join_policy === 'open'
+                          ? '开放加入'
+                          : t.join_policy === 'join_code'
+                            ? '邀请码'
+                            : '已关闭'}
+                    </span>
+                  </td>
                   <td className="py-3 px-4 font-mono-num">{formatQuotaUsd(t.default_quota_7d)}</td>
                   <td className="py-3 px-4 font-mono-num text-[12px]">
                     {t.member_count ?? 0} 人 · {t.tl_count ?? 0} TL ·{' '}
@@ -337,8 +348,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                           type="button"
                           onClick={() => {
                             setEditUserId(uid);
-                            setQ1(u.quota_limit_1d ? String(Number(u.quota_limit_1d)) : '');
-                            setQ7(u.quota_limit_7d ? String(Number(u.quota_limit_7d)) : '');
+                            setQ1(u.quota_limit_1d != null && u.quota_limit_1d !== '' ? String(Number(u.quota_limit_1d)) : '');
+                            setQ7(u.quota_limit_7d != null && u.quota_limit_7d !== '' ? String(Number(u.quota_limit_7d)) : '');
                             setConc(String(u.concurrency_limit ?? 5));
                           }}
                           className="g-btn-outline px-2.5 py-1 text-[12px] cursor-pointer"

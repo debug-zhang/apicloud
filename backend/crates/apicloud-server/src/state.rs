@@ -151,11 +151,33 @@ impl AppState {
             .await
             .unwrap_or(false);
         if !locked {
-            // Another worker is refreshing this account; wait briefly and read fresh snapshot.
-            tokio::time::sleep(Duration::from_millis(450)).await;
-            self.reload_scheduler_snapshot().await;
-            let fresh = self.snapshots.load();
-            return Ok(fresh
+            // Another worker is refreshing this account; poll briefly (up to 3.5s) until token rotates.
+            let prev_tok = self
+                .snapshots
+                .load()
+                .by_id
+                .get(&account_id)
+                .and_then(|a| a.credentials.get("access_token"))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                self.reload_scheduler_snapshot().await;
+                let fresh_tok = self
+                    .snapshots
+                    .load()
+                    .by_id
+                    .get(&account_id)
+                    .and_then(|a| a.credentials.get("access_token"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                if fresh_tok.is_some() && fresh_tok != prev_tok {
+                    return Ok(fresh_tok);
+                }
+            }
+            return Ok(self
+                .snapshots
+                .load()
                 .by_id
                 .get(&account_id)
                 .and_then(|a| a.credentials.get("access_token"))

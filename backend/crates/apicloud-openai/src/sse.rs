@@ -472,6 +472,26 @@ impl ResponsesToChatSseTranslator {
                     frames.push(Bytes::from_static(b"data: [DONE]\n\n"));
                 }
             }
+            "response.failed" | "error" => {
+                let err_obj = val
+                    .get("error")
+                    .or_else(|| val.pointer("/response/error"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        serde_json::json!({
+                            "type": "upstream_error",
+                            "message": "Upstream stream failed"
+                        })
+                    });
+                frames.push(Bytes::from(format!(
+                    "data: {}\n\n",
+                    serde_json::json!({ "error": err_obj })
+                )));
+                if !self.sent_done {
+                    self.sent_done = true;
+                    frames.push(Bytes::from_static(b"data: [DONE]\n\n"));
+                }
+            }
             _ => {}
         }
 

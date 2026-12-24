@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Globe, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api/client';
@@ -28,6 +28,10 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     onConfirm: () => Promise<void>;
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+
+  useEffect(() => {
+    setConfirmState(null);
+  }, [mode]);
 
   const { data: keys = [] } = useQuery<ApiKeyItem[]>({
     queryKey: ['admin-keys'],
@@ -130,7 +134,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">全局 API Key 治理</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            按 1d › 7d 消耗降序展示全站 Key（1d 按自然日 00:00–23:59，7d 按周一 00:00–周日 23:59），支持一键原子清零
+            按 1d / 7d 消耗降序展示全站 Key（1d 按自然日 00:00–23:59，7d 按周一 00:00–周日 23:59），支持一键原子清零
           </p>
         </div>
         <div className="g-card overflow-x-auto">
@@ -140,7 +144,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                 <th className="py-2.5 px-4 font-medium">归属用户 / 团队</th>
                 <th className="py-2.5 px-4 font-medium">Key 名称与掩码</th>
                 <th className="py-2.5 px-4 font-medium">路由池</th>
-                <th className="py-2.5 px-4 font-medium min-w-[230px]">1d › 7d 消耗</th>
+                <th className="py-2.5 px-4 font-medium min-w-[230px]">1d / 7d 消耗</th>
                 <th className="py-2.5 px-4 font-medium text-right">最近使用</th>
                 <th className="py-2.5 px-4 font-medium text-right">操作</th>
               </tr>
@@ -174,6 +178,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             </tbody>
           </table>
         </div>
+        {confirmDialogEl}
       </div>
     );
   }

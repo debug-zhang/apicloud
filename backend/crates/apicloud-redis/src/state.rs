@@ -1,11 +1,28 @@
 use apicloud_core::error::{AppError, AppResult};
 use redis::AsyncCommands;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use crate::client::RedisPool;
 use crate::lua::{
-    account_concurrency_key, api_key_quota_key, response_owner_key, user_quota_key,
+    account_concurrency_key, account_wait_order_key, api_key_quota_key, response_owner_key,
+    user_quota_key,
 };
+
+static RELEASE_ACCOUNT_SLOT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+        if redis.call('ZCARD', KEYS[1]) == 0 then
+            redis.call('ZREM', KEYS[2], KEYS[1])
+        end
+        if removed > 0 and redis.call('ZCARD', KEYS[3]) > 0 then
+            redis.call('PUBLISH', 'apicloud:slot_released:' .. ARGV[2], '1')
+        end
+        return removed
+        "#,
+    )
+});
 
 /// Sliding-window IP rate limiter (atomic Lua INCR + EXPIRE, zero orphaned keys on crash).
 pub async fn check_ip_rate_limit(
@@ -133,20 +150,8 @@ pub async fn release_account_concurrency_slot(
 ) -> AppResult<()> {
     let mut conn = redis.manager();
     let conc_key = account_concurrency_key(account_id);
-    let wait_key = format!("wait:account:{account_id}:order");
-    let script = redis::Script::new(
-        r#"
-        local removed = redis.call('ZREM', KEYS[1], ARGV[1])
-        if redis.call('ZCARD', KEYS[1]) == 0 then
-            redis.call('SREM', KEYS[2], ARGV[2])
-        end
-        if removed > 0 and redis.call('ZCARD', KEYS[3]) > 0 then
-            redis.call('PUBLISH', 'apicloud:slot_released:' .. ARGV[2], '1')
-        end
-        return removed
-        "#,
-    );
-    let _: i64 = script
+    let wait_key = account_wait_order_key(account_id);
+    let _: i64 = RELEASE_ACCOUNT_SLOT_SCRIPT
         .key(&conc_key)
         .key("concurrency:account:active_index")
         .key(&wait_key)

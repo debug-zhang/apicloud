@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 /* ============================================================================
  * APICloud Design System — Google Material 3 × Google Cloud / Gemini Workspace

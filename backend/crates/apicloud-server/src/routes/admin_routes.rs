@@ -330,6 +330,19 @@ pub async fn delete_team(
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+    state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "team.delete",
+        "team",
+        Some(&team_id.to_string()),
+        json!({ "team_id": team_id }),
+        None,
+    )
+    .await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -627,7 +640,7 @@ pub async fn update_user_quota(
         None => cur.get("quota_limit_total"),
     };
     let rpm = match req.rpm_limit {
-        Some(v) => v.map(|n| n.clamp(1, 100_000)),
+        Some(v) => v.map(|n| n.clamp(0, 100_000)),
         None => cur.get("rpm_limit"),
     };
 
@@ -1106,6 +1119,18 @@ pub async fn create_group(
 
     let id: i64 = r.get("id");
     state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "group.create",
+        "group",
+        Some(&id.to_string()),
+        json!({ "name": req.name.trim(), "rate_multiplier": req.rate_multiplier }),
+        None,
+    )
+    .await;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -1121,6 +1146,18 @@ pub async fn delete_group(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
     state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "group.delete",
+        "group",
+        Some(&group_id.to_string()),
+        json!({ "group_id": group_id }),
+        None,
+    )
+    .await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1266,6 +1303,18 @@ pub async fn create_proxy(
 
     let id: i64 = r.get("id");
     state.reload_scheduler_snapshot().await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "proxy.create",
+        "proxy",
+        Some(&id.to_string()),
+        json!({ "name": req.name.trim(), "protocol": req.protocol, "host": req.host.trim(), "port": req.port }),
+        None,
+    )
+    .await;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -1281,6 +1330,18 @@ pub async fn delete_proxy(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
     state.reload_scheduler_snapshot().await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "proxy.delete",
+        "proxy",
+        Some(&proxy_id.to_string()),
+        json!({ "proxy_id": proxy_id }),
+        None,
+    )
+    .await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1648,6 +1709,18 @@ pub async fn delete_account(
     state.http_pool.evict_account(account_id);
     state.ws_pool.evict_account(account_id);
     state.reload_scheduler_snapshot().await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "account.delete",
+        "account",
+        Some(&account_id.to_string()),
+        json!({ "account_id": account_id }),
+        None,
+    )
+    .await;
     Ok(Json(json!({ "deleted": true })))
 }
 

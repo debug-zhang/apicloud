@@ -1069,8 +1069,8 @@ async fn run_ws_session(
                             .unwrap_or("")
                             .to_string();
 
-                        // Per-turn model allowlist check (empty model cannot bypass non-empty allowlist!)
-                        if !snap.group.model_allowlist.models.is_empty()
+                        // Per-turn model allowlist check (respects `enabled` flag; empty model cannot bypass!)
+                        if snap.group.model_allowlist.enabled
                             && (model.is_empty() || !snap.group.model_allowlist.allows(&model))
                         {
                             let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"MODEL_NOT_ALLOWED","message":"Model is not allowed in this group"}}).to_string().into())).await;

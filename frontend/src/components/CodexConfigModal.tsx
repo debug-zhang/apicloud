@@ -60,11 +60,14 @@ EOF`;
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Codex CLI / OpenAI SDK 接入指引"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onClick={onClose}
     >
       <div
-        className="g-card w-full max-w-2xl p-6 flex flex-col gap-4 max-h-[85vh] overflow-y-auto"
+        className="g-card w-full max-w-2xl p-6 pb-7 flex flex-col gap-4 max-h-[88vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
@@ -74,6 +77,7 @@ EOF`;
           </div>
           <button
             type="button"
+            aria-label="关闭"
             onClick={onClose}
             className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] cursor-pointer"
           >

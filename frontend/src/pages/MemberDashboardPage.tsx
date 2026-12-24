@@ -124,7 +124,8 @@ export function MemberDashboardPage({
         />
         <KpiCard
           label="并发上限 / 平均耗时"
-          value={`${profile.concurrency_limit} 并发`}
+          value={String(profile.concurrency_limit)}
+          unit="并发"
           subtext={`今日均值 ${formatDurationMs(today.avg_duration_ms)}`}
           icon={<Terminal className="w-4 h-4" />}
           accent="gray"
