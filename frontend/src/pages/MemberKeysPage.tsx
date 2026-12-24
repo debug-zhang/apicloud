@@ -1,0 +1,272 @@
+import { useState, type FormEvent } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Check, Copy, Plus, Terminal, Trash2 } from 'lucide-react';
+import { apiFetch } from '../api/client';
+import { QuotaBar } from '../components/QuotaBar';
+import type { ApiKeyItem, GroupItem } from '../types';
+import { formatRelativeTime, parseLimit, sortApiKeysByUsage, toNum } from '../utils/format';
+
+export function MemberKeysPage({
+  onOpenCodexGuide,
+}: {
+  onOpenCodexGuide: (keyHint?: string) => void;
+}) {
+  const qc = useQueryClient();
+  const [name, setName] = useState('');
+  const [groupId, setGroupId] = useState<string>('');
+  const [limit5h, setLimit5h] = useState('');
+  const [limit1d, setLimit1d] = useState('');
+  const [limit7d, setLimit7d] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [newPlainKey, setNewPlainKey] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const { data: keys = [], isLoading } = useQuery<ApiKeyItem[]>({
+    queryKey: ['member-keys'],
+    queryFn: async () => {
+      const res = await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys');
+      return sortApiKeysByUsage(res.keys ?? []);
+    },
+  });
+
+  const { data: groups = [] } = useQuery<GroupItem[]>({
+    queryKey: ['member-groups'],
+    queryFn: async () => {
+      const res = await apiFetch<{ groups: GroupItem[] }>('/api/v1/me/groups');
+      return res.groups ?? [];
+    },
+  });
+
+  const handleCreate = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setCreating(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ key: string }>('/api/v1/me/keys', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          group_id: groupId ? Number(groupId) : groups[0]?.id,
+          rate_limit_5h: limit5h.trim() || null,
+          rate_limit_1d: limit1d.trim() || null,
+          rate_limit_7d: limit7d.trim() || null,
+        }),
+      });
+      setNewPlainKey(res.key);
+      setName('');
+      setLimit5h('');
+      setLimit1d('');
+      setLimit7d('');
+      qc.invalidateQueries({ queryKey: ['member-keys'] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建 API Key 失败');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleDelete = async (id: number) => {
+    if (!confirm('确认吊销并删除该 API Key？吊销后立即失效。')) return;
+    await apiFetch(`/api/v1/me/keys/${id}`, { method: 'DELETE' });
+    qc.invalidateQueries({ queryKey: ['member-keys'] });
+  };
+
+  const copyNewKey = async () => {
+    if (!newPlainKey) return;
+    await navigator.clipboard.writeText(newPlainKey);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[22px] font-semibold tracking-tight">我的 API Key</h1>
+          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
+            可按业务场景自由创建多个 Key，全部受您个人总额度与可选单 Key 子限额保护；列表按 5h › 1d › 7d 消耗降序排列。
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => onOpenCodexGuide(newPlainKey || undefined)}
+          className="g-btn-tonal px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
+        >
+          <Terminal className="w-4 h-4" />
+          Codex CLI 配置模板
+        </button>
+      </div>
+
+      {newPlainKey && (
+        <div className="rounded-2xl border border-[var(--sem-green)] bg-[var(--sem-green-bg)] p-4 flex flex-col gap-2">
+          <div className="text-[13px] font-semibold text-[var(--sem-green)]">
+            新 API Key 已生成（明文仅展示这一次，请立即妥善保存）
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <code className="font-mono-num text-[13px] px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] break-all flex-1">
+              {newPlainKey}
+            </code>
+            <button
+              type="button"
+              onClick={copyNewKey}
+              className="g-btn-primary px-4 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+            >
+              {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {copied ? '已复制' : '复制 Key'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenCodexGuide(newPlainKey)}
+              className="g-btn-outline px-3 py-1.5 text-[12px] cursor-pointer"
+            >
+              一键生成 Codex 配置
+            </button>
+          </div>
+        </div>
+      )}
+
+      <form onSubmit={handleCreate} className="g-card p-5 flex flex-col gap-3">
+        <div className="text-[14px] font-semibold">创建新的 API Key</div>
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+          <input
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Key 名称（如 codex-macbook）"
+            className="g-input text-[13px] md:col-span-2"
+          />
+          <select
+            value={groupId || (groups[0]?.id ? String(groups[0].id) : '')}
+            onChange={(e) => setGroupId(e.target.value)}
+            className="g-input text-[13px]"
+          >
+            {groups.map((g) => (
+              <option key={g.id} value={g.id}>
+                {g.name} ({g.rate_multiplier}x)
+              </option>
+            ))}
+          </select>
+          <input
+            type="number"
+            step="0.01"
+            min="0"
+            value={limit1d}
+            onChange={(e) => setLimit1d(e.target.value)}
+            placeholder="日限额 USD（可选）"
+            className="g-input text-[13px] font-mono-num"
+          />
+          <button
+            type="submit"
+            disabled={creating}
+            className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            {creating ? '创建中…' : '创建 Key'}
+          </button>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <input
+            type="number"
+            step="0.01"
+            min="0"
+            value={limit5h}
+            onChange={(e) => setLimit5h(e.target.value)}
+            placeholder="可选：5h 子限额 USD（留空不限）"
+            className="g-input text-[12px] font-mono-num"
+          />
+          <input
+            type="number"
+            step="0.01"
+            min="0"
+            value={limit7d}
+            onChange={(e) => setLimit7d(e.target.value)}
+            placeholder="可选：7d 子限额 USD（留空不限）"
+            className="g-input text-[12px] font-mono-num"
+          />
+        </div>
+        {error && (
+          <div className="text-[13px] text-[var(--sem-red)] bg-[var(--sem-red-bg)] px-3 py-2 rounded-lg">
+            {error}
+          </div>
+        )}
+      </form>
+
+      <div className="g-card overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-[13px]">
+            <thead>
+              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                <th className="py-2.5 px-5 font-medium">名称与掩码</th>
+                <th className="py-2.5 px-4 font-medium">路由池</th>
+                <th className="py-2.5 px-4 font-medium">状态</th>
+                <th className="py-2.5 px-4 font-medium min-w-[240px]">5h / 1d / 7d 消耗</th>
+                <th className="py-2.5 px-4 font-medium text-right">最近使用</th>
+                <th className="py-2.5 px-5 font-medium text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-hairline)]">
+              {isLoading ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
+                    加载中…
+                  </td>
+                </tr>
+              ) : keys.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
+                    您还没有创建 API Key，请在上方创建一个
+                  </td>
+                </tr>
+              ) : (
+                keys.map((k) => (
+                  <tr key={k.id} className="hover:bg-[var(--bg-surface-hover)]">
+                    <td className="py-3 px-5">
+                      <div className="font-medium text-[var(--text-primary)]">{k.name}</div>
+                      <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                        {k.masked_key}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-[var(--text-secondary)]">{k.group_name}</td>
+                    <td className="py-3 px-4">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                          k.status === 'active'
+                            ? 'bg-[var(--sem-green-bg)] text-[var(--sem-green)]'
+                            : 'bg-[var(--sem-gray-bg)] text-[var(--sem-gray)]'
+                        }`}
+                      >
+                        {k.status}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="flex flex-col gap-1">
+                        <QuotaBar compact label="5h" used={toNum(k.usage_5h)} limit={parseLimit(k.rate_limit_5h)} />
+                        <QuotaBar compact label="1d" used={toNum(k.usage_1d)} limit={parseLimit(k.rate_limit_1d)} />
+                        <QuotaBar compact label="7d" used={toNum(k.usage_7d)} limit={parseLimit(k.rate_limit_7d)} />
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right text-[12px] text-[var(--text-secondary)]">
+                      {formatRelativeTime(k.last_used_at)}
+                    </td>
+                    <td className="py-3 px-5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(k.id)}
+                        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] hover:bg-[var(--sem-red-bg)] cursor-pointer"
+                        title="吊销并删除"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}

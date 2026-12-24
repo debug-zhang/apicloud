@@ -1,0 +1,94 @@
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  details?: unknown;
+
+  constructor(status: number, code: string, message: string, details?: unknown) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+const TOKEN_KEY = 'apicloud_token_v1';
+
+export function getStoredToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredToken(token: string | null): void {
+  try {
+    if (token) {
+      localStorage.setItem(TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage failures in private browsing
+  }
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: RequestInit & { skipAuth?: boolean } = {},
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (!headers.has('Content-Type') && options.body && !(options.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (!options.skipAuth) {
+    const token = getStoredToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+  }
+
+  const res = await fetch(path, { ...options, headers });
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+  const payload = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '');
+
+  if (!res.ok) {
+    const errObj =
+      payload && typeof payload === 'object'
+        ? (payload as Record<string, unknown>).error ?? payload
+        : null;
+    const rec = errObj && typeof errObj === 'object' ? (errObj as Record<string, unknown>) : {};
+    const code = String(rec.code || `HTTP_${res.status}`);
+    const message = String(rec.message || (typeof payload === 'string' && payload) || res.statusText);
+    if (res.status === 401 && !options.skipAuth) {
+      setStoredToken(null);
+    }
+    throw new ApiError(res.status, code, message, payload);
+  }
+
+  return payload as T;
+}
+
+export function saveSnapshot<T>(key: string, data: T): void {
+  try {
+    localStorage.setItem(
+      `apicloud_snap_v1:${key}`,
+      JSON.stringify({ ts: Date.now(), data }),
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function loadSnapshot<T>(key: string, maxAgeMs = 120_000): T | undefined {
+  try {
+    const raw = localStorage.getItem(`apicloud_snap_v1:${key}`);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as { ts: number; data: T };
+    if (Date.now() - parsed.ts > maxAgeMs) return undefined;
+    return parsed.data;
+  } catch {
+    return undefined;
+  }
+}

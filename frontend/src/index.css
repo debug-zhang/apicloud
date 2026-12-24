@@ -1,0 +1,194 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * APICloud Design System — Google Material 3 × Google Cloud / Gemini Workspace
+ * Crisp surfaces, hairline borders, restrained semantics, zero visual noise.
+ * ============================================================================ */
+
+:root {
+  --bg-canvas: #f8f9fa;
+  --bg-surface: #ffffff;
+  --bg-surface-alt: #f1f3f4;
+  --bg-surface-hover: #f8f9fa;
+  --border-hairline: #e8eaed;
+  --border-strong: #dadce0;
+
+  --text-primary: #202124;
+  --text-secondary: #5f6368;
+  --text-tertiary: #80868b;
+
+  --brand-primary: #1a73e8;
+  --brand-primary-hover: #1557b0;
+  --brand-pill-bg: #e8f0fe;
+  --brand-pill-text: #1967d2;
+
+  --sem-green: #1e8e3e;
+  --sem-green-bg: #e6f4ea;
+  --sem-amber: #e37400;
+  --sem-amber-bg: #fef7e0;
+  --sem-red: #d93025;
+  --sem-red-bg: #fce8e6;
+  --sem-indigo: #1967d2;
+  --sem-indigo-bg: #e8f0fe;
+  --sem-gray: #5f6368;
+  --sem-gray-bg: #f1f3f4;
+
+  /* 11-level Pulse Availability Matrix (Light) */
+  --hc-gap: #f1f3f4;
+  --hc-empty: #e8eaed;
+  --hc-0: #d93025;
+  --hc-1: #ea4335;
+  --hc-2: #f28b82;
+  --hc-3: #e37400;
+  --hc-4: #f9ab00;
+  --hc-5: #fdd663;
+  --hc-6: #a8dab5;
+  --hc-7: #81c995;
+  --hc-8: #5bb974;
+  --hc-9: #34a853;
+  --hc-10: #1e8e3e;
+
+  --shadow-card: 0 1px 2px rgba(60, 64, 67, 0.08), 0 1px 3px 1px rgba(60, 64, 67, 0.04);
+  --shadow-popover: 0 4px 12px rgba(60, 64, 67, 0.14), 0 1px 3px rgba(60, 64, 67, 0.08);
+}
+
+.dark {
+  /* Google True Dark (Gemini / Google Cloud Dark Tokens) */
+  --bg-canvas: #131314;
+  --bg-surface: #1e1f20;
+  --bg-surface-alt: #282a2c;
+  --bg-surface-hover: #2d2f31;
+  --border-hairline: #3c4043;
+  --border-strong: #5f6368;
+
+  --text-primary: #e8eaed;
+  --text-secondary: #9aa0a6;
+  --text-tertiary: #80868b;
+
+  --brand-primary: #8ab4f8;
+  --brand-primary-hover: #aecbfa;
+  --brand-pill-bg: rgba(138, 180, 248, 0.16);
+  --brand-pill-text: #8ab4f8;
+
+  --sem-green: #81c995;
+  --sem-green-bg: rgba(129, 201, 149, 0.14);
+  --sem-amber: #fdd663;
+  --sem-amber-bg: rgba(253, 214, 99, 0.14);
+  --sem-red: #f28b82;
+  --sem-red-bg: rgba(242, 139, 130, 0.14);
+  --sem-indigo: #8ab4f8;
+  --sem-indigo-bg: rgba(138, 180, 248, 0.16);
+  --sem-gray: #9aa0a6;
+  --sem-gray-bg: rgba(154, 160, 166, 0.14);
+
+  /* 11-level Pulse Availability Matrix (Dark) */
+  --hc-gap: #282a2c;
+  --hc-empty: #35373a;
+  --hc-0: #d93025;
+  --hc-1: #ea4335;
+  --hc-2: #f28b82;
+  --hc-3: #e37400;
+  --hc-4: #f9ab00;
+  --hc-5: #fdd663;
+  --hc-6: #34a853;
+  --hc-7: #5bb974;
+  --hc-8: #81c995;
+  --hc-9: #a8dab5;
+  --hc-10: #1e8e3e;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 1px 3px 1px rgba(0, 0, 0, 0.2);
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: 'Google Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 0;
+  padding: 0;
+}
+
+.font-mono-num {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.g-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 16px;
+  box-shadow: var(--shadow-card);
+}
+
+.g-btn-primary {
+  background-color: var(--brand-primary);
+  color: #ffffff;
+  border-radius: 9999px;
+  font-weight: 500;
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.dark .g-btn-primary {
+  color: #131314;
+}
+
+.g-btn-primary:hover {
+  background-color: var(--brand-primary-hover);
+}
+
+.g-btn-tonal {
+  background-color: var(--brand-pill-bg);
+  color: var(--brand-pill-text);
+  border-radius: 9999px;
+  font-weight: 500;
+}
+
+.g-btn-outline {
+  background-color: transparent;
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 9999px;
+  font-weight: 500;
+}
+
+.g-btn-outline:hover {
+  background-color: var(--bg-surface-alt);
+}
+
+.g-input {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 8px 12px;
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.g-input:focus {
+  border-color: var(--brand-primary);
+  box-shadow: 0 0 0 3px var(--brand-pill-bg);
+}
+
+/* Fixed-track pulse availability matrix ensuring pixel-perfect header/row alignment */
+.pulse-grid {
+  display: grid;
+  grid-template-columns: 156px 68px 98px 76px 68px 56px minmax(180px, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+/* Fixed-track quota bar ensuring vertical bar alignment across rows */
+.quota-bar-track {
+  display: grid;
+  grid-template-columns: 28px minmax(64px, 1fr) 104px;
+  align-items: center;
+  gap: 8px;
+}
