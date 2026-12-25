@@ -6,7 +6,7 @@
 
 **面向小型团队内部协作的轻量级自托管 OpenAI 网关**
 
-*Rust & TypeScript Clean-room 架构 · PostgreSQL 19 · Redis 8 · 公益开源 · 无盈利性质*
+*Rust & TypeScript Clean-room 架构 · PostgreSQL 19 · Redis 8 · 公益非盈利 · 源码可用*
 
 <p align="center">
   <a href="./README.md">English</a> |
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-d93025?style=flat-square" alt="License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-d93025?style=flat-square" alt="License" /></a>
   <a href="https://github.com/debug-zhang/apicloud/actions/workflows/docker-publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/debug-zhang/apicloud/docker-publish.yml?branch=main&style=flat-square&label=GHCR%20Build" alt="GHCR Build" /></a>
   <img src="https://img.shields.io/badge/Rust-1.101%2B-orange?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/TypeScript-7.1%2B-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
@@ -40,12 +40,12 @@
 
 **APICloud** 是基于 **Rust** 与 **TypeScript** 构建的轻量级自托管 OpenAI 网关，专为**小型研发团队内部协作**设计。你可以在同一套统一控制台中管理已合法授权的 OpenAI 接入、团队成员权限、路由分组、公平配额护栏、用量统计与脱敏错误诊断。
 
-与面向公网运营或商业化分发的通用多厂商中转站不同，APICloud 出于**公益开源性质、无任何盈利与商业设计**：代码层彻底去除充值钱包、支付网关、订单流水与套餐售卖功能，虚拟 USD 周期额度仅用于防止个别脚本或突发流量耗尽团队内部共享资源，不涉及任何真实资金流。
+与面向公网运营或商业化分发的通用多厂商中转站不同，APICloud 出于**公益非盈利与源码可用性质、无任何商业设计**：代码层彻底去除充值钱包、支付网关、订单流水与套餐售卖功能，虚拟 USD 周期额度仅用于防止个别脚本或突发流量耗尽团队内部共享资源，不涉及任何真实资金流。
 
 > [!IMPORTANT]
 > - 本项目仅面向**合法授权的私有化部署与小型团队内部协作场景**，用于组织内部鉴权、OpenAI 路由管理、用量统计与非盈利性质的公平配额管控。
 > - 使用者必须合法取得上游 API Key、账号、模型服务或接口权限，并严格遵守上游服务条款及所在司法辖区的适用法律法规。
-> - 本项目以**公益开源、非商业盈利**为初衷，不包含任何支付、充值、售卖或分销返佣功能。
+> - 本项目以**公益非盈利、源码可用**为初衷，不包含任何支付、充值、售卖或分销返佣功能。
 > - 成员自助注册强制受管理员在数据库中配置的组织邮箱域名白名单约束（未配置时默认拒绝注册），不面向公众匿名开放。
 
 <!-- -->
@@ -262,4 +262,4 @@ make test
 
 - 本 README 描述当前源码树的功能状态。
 - OpenAI 协议兼容实践参考了开源社区的相关经验（含 [sub2api](https://github.com/Wei-Shaw/sub2api) 与 [new-api](https://github.com/QuantumNous/new-api)）。
-- 本项目采用 **MIT + NO CLAUDE License（MITNC-1.0）**，详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 本项目采用 **MIT + No Capture License（MITNC-1.1）**，详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

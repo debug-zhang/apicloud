@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-d93025?style=flat-square" alt="License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-d93025?style=flat-square" alt="License" /></a>
   <a href="https://github.com/debug-zhang/apicloud/actions/workflows/docker-publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/debug-zhang/apicloud/docker-publish.yml?branch=main&style=flat-square&label=GHCR%20Build" alt="GHCR Build" /></a>
   <img src="https://img.shields.io/badge/Rust-1.101%2B-orange?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/TypeScript-7.1%2B-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
@@ -40,7 +40,7 @@
 
 **APICloud** is a lightweight, self-hosted OpenAI gateway built in **Rust** and **TypeScript** for **small engineering teams**. It provides a single internal entry point to manage authorized OpenAI access, team memberships, routing pools, fair-use quotas, usage analytics, and error diagnostics in one unified console.
 
-Unlike commercial or public-facing multi-provider relay platforms, APICloud is developed as a **public-interest, strictly non-commercial** open-source tool for **private small-team collaboration**: it intentionally omits payment gateways, top-up wallets, billing invoices, and reselling workflows. Virtual USD quotas exist solely as internal fair-use guardrails to keep shared team resources stable.
+Unlike commercial or public-facing multi-provider relay platforms, APICloud is developed as a **public-interest, strictly non-commercial** source-available tool for **private small-team collaboration**: it intentionally omits payment gateways, top-up wallets, billing invoices, and reselling workflows. Virtual USD quotas exist solely as internal fair-use guardrails to keep shared team resources stable.
 
 > [!IMPORTANT]
 > - This project is intended **solely for lawful, authorized private deployment and small-team internal collaboration** — including organization-level authentication, OpenAI routing management, usage analytics, and non-monetary fair-use quota governance.
@@ -262,4 +262,4 @@ make test
 
 - This README describes the current source tree.
 - Informed by real-world OpenAI gateway protocol practices from the open-source community (including [sub2api](https://github.com/Wei-Shaw/sub2api) and [new-api](https://github.com/QuantumNous/new-api)).
-- Licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Licensed under the **MIT + No Capture License (MITNC-1.1)** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

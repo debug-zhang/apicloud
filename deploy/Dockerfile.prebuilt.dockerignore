@@ -1,0 +1,7 @@
+# Build context filter specifically for CI prebuilt packaging (deploy/Dockerfile.prebuilt).
+# Ignores everything by default and allows ONLY prebuilt artifacts + license compliance files.
+*
+!prebuilt/
+!prebuilt/**
+!LICENSE
+!THIRD_PARTY_NOTICES.md

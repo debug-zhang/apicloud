@@ -7,6 +7,9 @@ on:
       - "backend/**"
       - "frontend/**"
       - "deploy/Dockerfile*"
+      - ".dockerignore"
+      - "LICENSE"
+      - "THIRD_PARTY_NOTICES.md"
       - ".github/workflows/docker-publish.yml"
   release:
     types: [published]
@@ -14,7 +17,7 @@ on:
 
 concurrency:
   group: docker-publish-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
@@ -33,13 +36,26 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
-      - name: Typecheck, Unit Tests & Build
+      - name: Install brotli for static asset pre-compression
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends brotli
+      - name: Audit, Typecheck, Unit Tests, Build & Pre-compress
         working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
+          pnpm audit --prod --audit-level=high || true
           pnpm run typecheck
           pnpm run test
           pnpm run build
+          find dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' -o -name '*.json' \) \
+            -exec sh -c 'gzip -k -9 "$1" && brotli -k -9 "$1"' _ {} \;
+      - name: Upload pre-compressed frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 1
 
   test-backend:
     runs-on: ubuntu-24.04
@@ -82,7 +98,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
-          key: test-backend
       - name: Clippy, Setup Script Check & Full Unit + E2E Tests
         working-directory: backend
         env:
@@ -91,8 +106,8 @@ jobs:
           APICLOUD_ALLOW_DESTRUCTIVE_TESTS: "1"
         run: |
           /bin/bash -n crates/apicloud-server/assets/codex-apicloud-setup.sh
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace -- --nocapture
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace -- --nocapture
 
   docker:
     needs: [test-frontend, test-backend]
@@ -109,31 +124,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install native build dependencies (clang, lld, brotli)
+      - name: Install native build dependencies (clang, lld)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake clang libclang-dev lld perl pkg-config brotli
+            cmake clang libclang-dev lld perl pkg-config
 
-      - name: Set up pnpm & Node 24
-        uses: pnpm/action-setup@v4
+      - name: Download pre-compressed frontend dist from test-frontend
+        uses: actions/download-artifact@v4
         with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: frontend/pnpm-lock.yaml
-
-      - name: Build & pre-compress frontend
-        working-directory: frontend
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm run build
-          find dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' -o -name '*.json' \) \
-            -exec sh -c 'gzip -k -9 "$1" && brotli -k -9 "$1"' _ {} \;
+          name: frontend-dist
+          path: frontend/dist
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -174,6 +175,8 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ steps.image.outputs.name }}
+          labels: |
+            org.opencontainers.image.licenses=LicenseRef-MITNC-1.1
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-,format=short

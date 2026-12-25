@@ -7,13 +7,13 @@ services:
     ports:
       - "127.0.0.1:5439:5432"
     environment:
-      PGDATA: /var/lib/postgresql/data
+      # Official postgres:19-alpine VOLUME is /var/lib/postgresql (default PGDATA=/var/lib/postgresql/19/docker)
       POSTGRES_USER: apicloud
       POSTGRES_PASSWORD: apicloud_dev_password
       POSTGRES_DB: apicloud
       TZ: Asia/Shanghai
     volumes:
-      - apicloud_dev_pgdata:/var/lib/postgresql/data
+      - apicloud_dev_pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U apicloud -d apicloud && psql -U apicloud -d apicloud -Atqc 'SELECT 1' >/dev/null"]
       interval: 5s

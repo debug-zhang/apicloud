@@ -11,14 +11,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --chown=root:root prebuilt/apicloud /app/apicloud
 COPY --chown=root:root prebuilt/static /app/static
-RUN chmod 0555 /app/apicloud && chmod -R a+rX,go-w,u-w /app/static
+COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
+RUN chmod 0555 /app/apicloud && chmod 0444 /app/LICENSE /app/THIRD_PARTY_NOTICES.md && chmod -R a+rX,go-w,u-w /app/static
+
+LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.1"
 
 USER 1000:1000
 ENV SERVER_HOST=0.0.0.0 \
     SERVER_PORT=8080 \
     STATIC_DIR=/app/static \
     RUST_LOG=info \
-    MALLOC_CONF=dirty_decay_ms:5000,muzzy_decay_ms:5000
+    _RJEM_MALLOC_CONF=dirty_decay_ms:5000,muzzy_decay_ms:5000
 
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \

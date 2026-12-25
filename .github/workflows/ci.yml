@@ -54,10 +54,10 @@ jobs:
           fi
 
           if [ -n "${changed}" ]; then
-            if printf '%s\n' "${changed}" | grep -Eq '^(backend/|\.github/workflows/ci\.yml$)'; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(backend/|deploy/|\.dockerignore$|LICENSE$|THIRD_PARTY_NOTICES\.md$|\.github/workflows/(ci|docker-publish)\.yml$)'; then
               backend="true"
             fi
-            if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|\.github/workflows/ci\.yml$)'; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|deploy/|\.dockerignore$|\.github/workflows/(ci|docker-publish)\.yml$)'; then
               frontend="true"
             fi
           fi
@@ -117,8 +117,8 @@ jobs:
           APICLOUD_ALLOW_DESTRUCTIVE_TESTS: "1"
         run: |
           /bin/bash -n crates/apicloud-server/assets/codex-apicloud-setup.sh
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace -- --nocapture
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace -- --nocapture
 
   frontend:
     needs: changes
@@ -135,10 +135,11 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
-      - name: Install, Typecheck, Test & Build
+      - name: Install, Audit, Typecheck, Test & Build
         working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
+          pnpm audit --prod --audit-level=high || true
           pnpm run typecheck
           pnpm run test
           pnpm run build
