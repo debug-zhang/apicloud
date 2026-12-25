@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use crate::client::RedisPool;
 use crate::lua::{
     account_concurrency_key, account_wait_order_key, api_key_quota_key, response_owner_key,
-    user_quota_key,
+    sticky_session_key, user_quota_key,
 };
 
 static RELEASE_ACCOUNT_SLOT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
@@ -136,6 +136,24 @@ pub async fn refresh_ws_ingress_lease(
         .arg(ttl_sec)
         .arg(conn_id)
         .invoke_async(&mut conn)
+        .await
+        .map_err(|e| AppError::Redis(e.to_string()))?;
+    Ok(())
+}
+
+/// Actively clear a sticky session binding when the pinned account suffers a post-commit overload
+/// so the very next turn escapes immediately instead of getting stuck on an overloaded account (#9183).
+pub async fn clear_sticky_session(
+    redis: &RedisPool,
+    group_id: i64,
+    session_hash: &str,
+) -> AppResult<()> {
+    if session_hash.is_empty() {
+        return Ok(());
+    }
+    let mut conn = redis.manager();
+    let _: i64 = conn
+        .del(sticky_session_key(group_id, session_hash))
         .await
         .map_err(|e| AppError::Redis(e.to_string()))?;
     Ok(())

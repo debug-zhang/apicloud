@@ -17,6 +17,9 @@ use apicloud_openai::catalog::{
     build_local_codex_fallback_manifest, build_standard_models_list, codex_manifest_cache_key,
     compute_etag, find_standard_model, validate_codex_manifest_health,
 };
+use apicloud_openai::fingerprint::{
+    apply_fingerprint_body, apply_fingerprint_headers, resolve_codex_fingerprint_ids,
+};
 use apicloud_openai::sse::{
     FirstOutputStage, ResponsesToChatSseTranslator, SseFrameInspector, extract_usage_from_value,
     parse_codex_ratelimit_headers,
@@ -25,15 +28,18 @@ use apicloud_openai::transform::{
     chat_completions_to_responses, compress_zstd, derive_session_hash, parse_and_validate_ingress,
     responses_json_to_chat_completion, strip_invalid_encrypted_content, transform_for_codex_oauth,
 };
+use apicloud_openai::upstream_error::{
+    UpstreamErrorAction, classify_upstream_error, extract_retry_after_from_json,
+};
 use apicloud_openai::ws::{WsPoolKey, compute_handshake_compat_key};
 use apicloud_redis::cache::QuotaEntityKey;
 use apicloud_redis::lua::{
     AdmitOutcome, AdmitParams, SettleParams, admit_request, settle_request,
 };
 use apicloud_redis::state::{
-    acquire_ws_ingress_lease, check_ip_rate_limit, get_models_manifest_cache, parse_response_owner,
-    refresh_ws_ingress_lease, release_account_concurrency_slot, release_ws_ingress_lease,
-    set_models_manifest_cache, set_response_owner,
+    acquire_ws_ingress_lease, check_ip_rate_limit, clear_sticky_session, get_models_manifest_cache,
+    parse_response_owner, refresh_ws_ingress_lease, release_account_concurrency_slot,
+    release_ws_ingress_lease, set_models_manifest_cache, set_response_owner,
 };
 use apicloud_scheduler::scheduler::{ScheduleRequest, ScheduledAccount};
 use axum::Json;
@@ -87,6 +93,11 @@ impl AdmissionGuard {
         self.params.account_id = Some(account_id);
     }
 
+    /// Prevent failed or overloaded completions from pinning/overwriting sticky session affinity.
+    fn skip_sticky_update(&mut self) {
+        self.params.sticky_session_hash = None;
+    }
+
     async fn release_current_account(&mut self) {
         if let Some(prev_aid) = self.params.account_id.take() {
             let _ = release_account_concurrency_slot(
@@ -121,6 +132,8 @@ impl Drop for AdmissionGuard {
             let state = self.state.clone();
             let mut params = self.params.clone();
             params.actual_cost_micros = 0;
+            // Never overwrite existing sticky session binding on abnormal/failed abort (#9499)
+            params.sticky_session_hash = None;
             tokio::spawn(async move {
                 let u_lock = state
                     .caches
@@ -450,9 +463,31 @@ async fn handle_responses_inner(
             outbound_body
         };
 
-        let upstream_resp = match req_builder.body(send_bytes).send().await {
-            Ok(r) => r,
-            Err(e) => {
+        let first_output_timeout = {
+            let high_reasoning = meta
+                .reasoning_effort
+                .as_deref()
+                .is_some_and(|e| matches!(e, "high" | "xhigh" | "max"))
+                || upstream_model.contains("o3")
+                || upstream_model.contains("o4")
+                || upstream_model.contains("pro");
+            let secs = if high_reasoning {
+                settings.codex_client.high_reasoning_first_output_timeout_seconds
+            } else {
+                settings.codex_client.first_output_timeout_seconds
+            }
+            .max(10);
+            std::time::Duration::from_secs(secs)
+        };
+
+        let upstream_resp = match tokio::time::timeout(
+            first_output_timeout,
+            req_builder.body(send_bytes).send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 let err_str = e.to_string();
                 let is_proxy_auth = err_str.contains("authentication") || err_str.contains("407");
                 let cd_secs = if is_proxy_auth {
@@ -461,9 +496,10 @@ async fn handle_responses_inner(
                     settings.cooldowns.reachability_cooldown_seconds
                 };
                 if let Some(pid) = acc.proxy_id
-                    && (err_str.contains("h2") || err_str.contains("HTTP/2") || err_str.contains("reset")) {
-                        state.http_pool.record_proxy_h2_error(pid, &settings.cooldowns);
-                    }
+                    && (err_str.contains("h2") || err_str.contains("HTTP/2") || err_str.contains("reset"))
+                {
+                    state.http_pool.record_proxy_h2_error(pid, &settings.cooldowns);
+                }
                 let _ = set_account_temp_unschedulable(
                     &state.db,
                     acc.id,
@@ -472,6 +508,18 @@ async fn handle_responses_inner(
                 )
                 .await;
                 state.ewma.record_error(acc.id);
+                excluded.insert(acc.id);
+                state.reload_scheduler_snapshot().await;
+                continue;
+            }
+            Err(_) => {
+                // First-byte/header timeout (#2738 / #4248): soft overload cooldown + failover
+                let _ = state.ewma.record_overload(acc.id);
+                let cd = state.ewma.get(acc.id).overload_backoff_seconds(
+                    settings.cooldowns.overload_529_default_seconds,
+                    settings.cooldowns.retry_after_max_seconds,
+                );
+                let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
                 excluded.insert(acc.id);
                 state.reload_scheduler_snapshot().await;
                 continue;
@@ -493,63 +541,118 @@ async fn handle_responses_inner(
         if !up_status.is_success() {
             let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes).to_string();
-
-            // Self-heal cross-account `invalid_encrypted_content` once!
-            if up_status.as_u16() == 400
-                && err_text.contains("invalid_encrypted_content")
-                && !stripped_encrypted_once
-                && let Ok((stripped, removed)) =
-                    strip_invalid_encrypted_content(&serde_json::to_vec(&working_val).unwrap_or_default())
-                    && removed > 0
-                        && let Ok(next_v) = serde_json::from_slice(&stripped) {
-                            working_val = next_v;
-                            stripped_encrypted_once = true;
-                            continue;
-                        }
+            let code_u16 = up_status.as_u16();
 
             // Self-heal `/compact` fallback model once
-            if is_compact && !compact_fallback_used && up_status.as_u16() >= 400
-                && let Some(obj) = working_val.as_object_mut() {
-                    obj.insert(
-                        "model".into(),
-                        Value::String(settings.codex_client.compact_fallback_model.clone()),
-                    );
-                    compact_fallback_used = true;
-                    continue;
-                }
-
-            // Handle retryable upstream failures (429 / 500 / 502 / 503 / 529) -> cooldown + failover!
-            let code_u16 = up_status.as_u16();
-            if matches!(code_u16, 429 | 500 | 502 | 503 | 529) {
-                let ra = up_headers
-                    .get(header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
-                    .min(settings.cooldowns.retry_after_max_seconds);
-                if code_u16 == 429 {
-                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
-                } else {
-                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
-                }
-                state.ewma.record_error(acc.id);
-                excluded.insert(acc.id);
-                state.reload_scheduler_snapshot().await;
+            if is_compact
+                && !compact_fallback_used
+                && code_u16 >= 400
+                && let Some(obj) = working_val.as_object_mut()
+            {
+                obj.insert(
+                    "model".into(),
+                    Value::String(settings.codex_client.compact_fallback_model.clone()),
+                );
+                compact_fallback_used = true;
                 continue;
             }
-            if code_u16 == 401 {
-                if is_oauth
-                    && refreshed_oauth_accounts.insert(acc.id)
-                    && let Ok(Some(_)) = state.refresh_and_persist_oauth_token(acc.id).await
-                {
-                    // Retry with newly refreshed token without excluding or marking account in error.
+
+            match classify_upstream_error(code_u16, &up_headers, &err_text) {
+                UpstreamErrorAction::InvalidEncryptedContent => {
+                    if !stripped_encrypted_once
+                        && let Ok((stripped, removed)) = strip_invalid_encrypted_content(
+                            &serde_json::to_vec(&working_val).unwrap_or_default(),
+                        )
+                        && removed > 0
+                        && let Ok(next_v) = serde_json::from_slice(&stripped)
+                    {
+                        working_val = next_v;
+                        stripped_encrypted_once = true;
+                        continue;
+                    }
+                }
+                UpstreamErrorAction::AccountDeactivated { snippet } => {
+                    let _ = set_account_error(&state.db, acc.id, &format!("Account deactivated: {snippet}")).await;
+                    state.ewma.record_error(acc.id);
+                    excluded.insert(acc.id);
+                    state.reload_scheduler_snapshot().await;
                     continue;
                 }
-                let safe_snippet: String = err_text.chars().take(200).collect();
-                let _ = set_account_error(&state.db, acc.id, &format!("Upstream 401: {safe_snippet}")).await;
-                state.reload_scheduler_snapshot().await;
-                excluded.insert(acc.id);
-                continue;
+                UpstreamErrorAction::IpNotAuthorized { cooldown_secs, snippet } => {
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(cooldown_secs as i64),
+                        &format!("proxy_ip_rejected: {snippet}"),
+                    )
+                    .await;
+                    state.ewma.record_error(acc.id);
+                    excluded.insert(acc.id);
+                    state.reload_scheduler_snapshot().await;
+                    continue;
+                }
+                UpstreamErrorAction::CloudflareHtml403 { cooldown_secs } => {
+                    // Brief cooldown only — never permanently ban accounts on edge HTML 403 (#4491)
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(cooldown_secs as i64),
+                        "cloudflare_html_403",
+                    )
+                    .await;
+                    excluded.insert(acc.id);
+                    state.reload_scheduler_snapshot().await;
+                    continue;
+                }
+                UpstreamErrorAction::OAuthTokenInvalid { missing_scope, snippet } => {
+                    if is_oauth
+                        && !missing_scope
+                        && refreshed_oauth_accounts.insert(acc.id)
+                        && let Ok(Some(_)) = state.refresh_and_persist_oauth_token(acc.id).await
+                    {
+                        // Retry same account immediately with freshly refreshed OAuth token (#5542)
+                        continue;
+                    }
+                    let msg = if missing_scope {
+                        format!("OAuth missing scope (re-authorize required): {snippet}")
+                    } else {
+                        format!("Upstream 401: {snippet}")
+                    };
+                    let _ = set_account_error(&state.db, acc.id, &msg).await;
+                    state.reload_scheduler_snapshot().await;
+                    excluded.insert(acc.id);
+                    continue;
+                }
+                UpstreamErrorAction::UsageLimitOrQuota { retry_after_secs } => {
+                    // Never shorten existing long cooldowns (PG uses GREATEST) + failover immediately
+                    let ra = retry_after_secs
+                        .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
+                        .min(settings.cooldowns.retry_after_max_seconds);
+                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                    state.ewma.record_error(acc.id);
+                    excluded.insert(acc.id);
+                    state.reload_scheduler_snapshot().await;
+                    continue;
+                }
+                UpstreamErrorAction::ServerOverloaded { retry_after_secs } => {
+                    // Exponential overload backoff + Sticky Escape trigger (#8239 / #8645 / #9183)
+                    let _ = state.ewma.record_overload(acc.id);
+                    let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
+                        settings.cooldowns.overload_529_default_seconds,
+                        settings.cooldowns.retry_after_max_seconds,
+                    );
+                    let cd = retry_after_secs
+                        .unwrap_or(backoff)
+                        .max(backoff)
+                        .min(settings.cooldowns.retry_after_max_seconds);
+                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                    excluded.insert(acc.id);
+                    state.reload_scheduler_snapshot().await;
+                    continue;
+                }
+                UpstreamErrorAction::ClientOrPolicyError => {
+                    // Client 4xx, prompt usage policy, or response protection -> ZERO account penalty!
+                }
             }
 
             let app_err = AppError::Api {
@@ -558,7 +661,7 @@ async fn handle_responses_inner(
                 error_type: "upstream_error".into(),
                 message: err_text.clone(),
                 phase: ErrorPhase::Upstream,
-                category: if code_u16 == 400 {
+                category: if code_u16 < 500 {
                     ErrorCategory::InvalidRequest
                 } else {
                     ErrorCategory::Upstream5xx
@@ -577,20 +680,38 @@ async fn handle_responses_inner(
             .unwrap_or(is_oauth && !is_compact);
 
         if is_sse_upstream && meta.stream {
-            // Zero-copy SSE streaming with First-Output Staging & in-stream overload failover!
+            // Zero-copy SSE streaming with First-Output Staging, first-output timeout, and in-stream failover!
             let mut stream = upstream_resp.bytes_stream();
             let mut inspector = SseFrameInspector::new();
             let mut stage = FirstOutputStage::default();
             let mut first_token_ms: Option<i32> = None;
-            let mut need_failover = false;
+            let mut need_overload_failover = false;
+            let mut need_ratelimit_failover = false;
+            let mut need_strip_retry = false;
             let mut retry_after_hint = None;
 
-            while let Some(chunk_res) = stream.next().await {
-                match chunk_res {
-                    Ok(chunk) => {
+            let stage_deadline = Instant::now() + first_output_timeout;
+            loop {
+                let remaining = stage_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
+                    need_overload_failover = true;
+                    break;
+                }
+                match tokio::time::timeout(remaining, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => {
                         inspector.feed(&chunk);
+                        if inspector.telemetry.invalid_encrypted_content && !inspector.saw_semantic_output {
+                            need_strip_retry = true;
+                            break;
+                        }
+                        if inspector.telemetry.in_stream_rate_limit && !inspector.saw_semantic_output {
+                            need_ratelimit_failover = true;
+                            retry_after_hint = inspector.telemetry.retry_after_seconds;
+                            break;
+                        }
                         if inspector.telemetry.in_stream_overload && !inspector.saw_semantic_output {
-                            need_failover = true;
+                            need_overload_failover = true;
                             retry_after_hint = inspector.telemetry.retry_after_seconds;
                             break;
                         }
@@ -600,20 +721,55 @@ async fn handle_responses_inner(
                             break;
                         }
                     }
-                    Err(e) => {
+                    Ok(Some(Err(e))) => {
                         warn!(account_id = acc.id, "Upstream SSE read error during staging: {e}");
-                        need_failover = true;
+                        need_overload_failover = true;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
+                        need_overload_failover = true;
                         break;
                     }
                 }
             }
 
-            if need_failover {
+            if need_strip_retry
+                && !stripped_encrypted_once
+                && let Ok((stripped, removed)) = strip_invalid_encrypted_content(
+                    &serde_json::to_vec(&working_val).unwrap_or_default(),
+                )
+                && removed > 0
+                && let Ok(next_v) = serde_json::from_slice(&stripped)
+            {
+                working_val = next_v;
+                stripped_encrypted_once = true;
+                continue;
+            }
+
+            if need_ratelimit_failover {
+                let ra = retry_after_hint
+                    .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
+                    .min(settings.cooldowns.retry_after_max_seconds);
+                let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                state.ewma.record_error(acc.id);
+                excluded.insert(acc.id);
+                state.reload_scheduler_snapshot().await;
+                continue;
+            }
+
+            if need_overload_failover {
+                let _ = state.ewma.record_overload(acc.id);
+                let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
+                    settings.cooldowns.overload_529_default_seconds,
+                    settings.cooldowns.retry_after_max_seconds,
+                );
                 let cd = retry_after_hint
-                    .unwrap_or(settings.cooldowns.overload_529_default_seconds)
+                    .unwrap_or(backoff)
+                    .max(backoff)
                     .min(settings.cooldowns.retry_after_max_seconds);
                 let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
-                state.ewma.record_error(acc.id);
                 excluded.insert(acc.id);
                 state.reload_scheduler_snapshot().await;
                 continue;
@@ -697,16 +853,40 @@ async fn handle_responses_inner(
                     }
                 }
 
-                if inspector.telemetry.in_stream_overload {
-                    // Post-commit in-stream overload -> still apply soft cooldown & EWMA error!
+                if inspector.telemetry.in_stream_rate_limit {
                     let settings_now = state_bg.settings.load();
+                    let ra = inspector
+                        .telemetry
+                        .retry_after_seconds
+                        .unwrap_or(settings_now.cooldowns.rate_limit_429_default_seconds)
+                        .min(settings_now.cooldowns.retry_after_max_seconds);
+                    let _ = set_account_rate_limited(&state_bg.db, acc_bg.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                    state_bg.ewma.record_error(acc_bg.id);
+                    guard.skip_sticky_update();
+                    if let Some(sh) = sticky_bg.as_deref() {
+                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh).await;
+                    }
+                    state_bg.reload_scheduler_snapshot().await;
+                } else if inspector.telemetry.in_stream_overload {
+                    // Post-commit in-stream overload -> exponential cooldown + actively clear sticky binding (#9183)
+                    let settings_now = state_bg.settings.load();
+                    let _ = state_bg.ewma.record_overload(acc_bg.id);
+                    let backoff = state_bg.ewma.get(acc_bg.id).overload_backoff_seconds(
+                        settings_now.cooldowns.overload_529_default_seconds,
+                        settings_now.cooldowns.retry_after_max_seconds,
+                    );
                     let cd = inspector
                         .telemetry
                         .retry_after_seconds
-                        .unwrap_or(settings_now.cooldowns.overload_529_default_seconds)
+                        .unwrap_or(backoff)
+                        .max(backoff)
                         .min(settings_now.cooldowns.retry_after_max_seconds);
                     let _ = set_account_overload(&state_bg.db, acc_bg.id, Utc::now() + Duration::seconds(cd as i64)).await;
-                    state_bg.ewma.record_error(acc_bg.id);
+                    guard.skip_sticky_update();
+                    if let Some(sh) = sticky_bg.as_deref() {
+                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh).await;
+                    }
+                    state_bg.reload_scheduler_snapshot().await;
                 } else {
                     state_bg
                         .ewma
@@ -771,14 +951,43 @@ async fn handle_responses_inner(
             let mut insp = SseFrameInspector::new();
             insp.feed(&resp_bytes);
             insp.finish();
+            if insp.telemetry.invalid_encrypted_content
+                && !stripped_encrypted_once
+                && let Ok((stripped, removed)) = strip_invalid_encrypted_content(
+                    &serde_json::to_vec(&working_val).unwrap_or_default(),
+                )
+                && removed > 0
+                && let Ok(next_v) = serde_json::from_slice(&stripped)
+            {
+                working_val = next_v;
+                stripped_encrypted_once = true;
+                continue;
+            }
+            if insp.telemetry.in_stream_rate_limit {
+                let ra = insp
+                    .telemetry
+                    .retry_after_seconds
+                    .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
+                    .min(settings.cooldowns.retry_after_max_seconds);
+                let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                state.ewma.record_error(acc.id);
+                excluded.insert(acc.id);
+                state.reload_scheduler_snapshot().await;
+                continue;
+            }
             if insp.telemetry.in_stream_overload {
+                let _ = state.ewma.record_overload(acc.id);
+                let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
+                    settings.cooldowns.overload_529_default_seconds,
+                    settings.cooldowns.retry_after_max_seconds,
+                );
                 let cd = insp
                     .telemetry
                     .retry_after_seconds
-                    .unwrap_or(settings.cooldowns.overload_529_default_seconds)
+                    .unwrap_or(backoff)
+                    .max(backoff)
                     .min(settings.cooldowns.retry_after_max_seconds);
                 let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
-                state.ewma.record_error(acc.id);
                 excluded.insert(acc.id);
                 state.reload_scheduler_snapshot().await;
                 continue;
@@ -880,12 +1089,22 @@ fn prepare_upstream_responses_request(
         } else {
             CHATGPT_CODEX_RESPONSES_URL.to_string()
         };
+        let responses_lite = inbound_headers.contains_key("x-openai-internal-codex-responses-lite")
+            || inbound_headers.contains_key("x-responses-lite");
+        // Resolve converged Codex fingerprint IDs ONCE so headers & body share identical turn_id / installation_id
+        let fp_ids = resolve_codex_fingerprint_ids(
+            acc,
+            inbound_headers,
+            &codex_cfg.default_fingerprint_mode,
+        );
         let body = transform_for_codex_oauth(
             val.clone(),
             upstream_model,
             is_compact,
             force_tier,
             sticky_hash,
+            responses_lite,
+            fp_ids.as_ref(),
         )?;
         let mut hdrs = vec![
             ("OpenAI-Beta".into(), "responses=experimental".into()),
@@ -899,23 +1118,30 @@ fn prepare_upstream_responses_request(
             ),
         ];
         if let Some(cid) = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str())
-            && !cid.is_empty() {
-                hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
-            }
+            && !cid.is_empty()
+        {
+            hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
+        }
         // Safe allowlisted Codex headers + x-codex-turn-state provenance check (strip if switched accounts!)
         for name in [
             "conversation_id",
             "session_id",
             "session-id",
+            "thread-id",
+            "x-client-request-id",
             "x-codex-beta-features",
             "x-codex-installation-id",
             "x-codex-turn-metadata",
             "x-codex-window-id",
             "x-responses-lite",
+            "x-openai-internal-codex-responses-lite",
         ] {
             if let Some(v) = inbound_headers.get(name).and_then(|h| h.to_str().ok()) {
                 hdrs.push((name.to_string(), v.to_string()));
             }
+        }
+        if let Some(fp) = fp_ids.as_ref() {
+            apply_fingerprint_headers(&mut hdrs, fp);
         }
         if let Some(ts) = inbound_headers
             .get("x-codex-turn-state")
@@ -1095,156 +1321,403 @@ async fn run_ws_session(
                         };
 
                         let settings = state.settings.load();
-                        let sched_req = ScheduleRequest {
-                            req_id: turn_req_id.clone(),
-                            group_id: snap.group.id,
-                            model: model.clone(),
-                            require_oauth_only: snap.group.require_oauth_only,
-                            require_apikey_only: false,
-                            exclude_free_plan: false,
-                            sticky_account_id: sticky_aid,
-                            response_account_id: resp_aid,
-                            excluded_accounts: HashSet::new(),
-                        };
-                        let scheduled = match state.scheduler.select_and_acquire(&sched_req, &settings.scheduler, &settings.quota_auto_pause).await {
-                            Ok(s) => s,
-                            Err(e) => {
-                                let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"ROUTING_UNAVAILABLE","message": e.user_safe_message()}}).to_string().into())).await;
-                                continue;
-                            }
-                        };
-                        let acc = &scheduled.account;
-                        guard.set_account(acc.id);
-                        if let Err(err) = check_codex_client_gate(client_kind, acc, &settings.codex_client) {
-                            let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code": "CODEX_CLI_ONLY", "message": err.user_safe_message()}}).to_string().into())).await;
-                            continue;
-                        }
+                        let mut ws_excluded: HashSet<i64> = HashSet::new();
+                        let mut ws_refreshed: HashSet<i64> = HashSet::new();
+                        let mut turn_completed_or_sent = false;
+                        let mut last_ws_err: Option<String> = None;
 
-                        let is_oauth = acc.auth_type.is_codex_oauth_like();
-                        let (ws_url, bearer) = if is_oauth {
-                            (
-                                CHATGPT_CODEX_WS_URL.to_string(),
-                                acc.credentials.get("access_token").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            )
-                        } else {
-                            let base = acc.base_url().replace("https://", "wss://").replace("http://", "ws://");
-                            let endpoint = if base.ends_with("/v1") {
-                                format!("{base}/responses")
-                            } else {
-                                format!("{base}/v1/responses")
+                        for _ws_attempt in 0..3 {
+                            guard.release_current_account().await;
+                            let sched_req = ScheduleRequest {
+                                req_id: turn_req_id.clone(),
+                                group_id: snap.group.id,
+                                model: model.clone(),
+                                require_oauth_only: snap.group.require_oauth_only,
+                                require_apikey_only: false,
+                                exclude_free_plan: false,
+                                sticky_account_id: sticky_aid,
+                                response_account_id: resp_aid,
+                                excluded_accounts: ws_excluded.clone(),
                             };
-                            (
-                                endpoint,
-                                acc.credentials.get("api_key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            )
-                        };
-
-                        let mut extra_hdrs = vec![
-                            ("OpenAI-Beta".into(), "responses=experimental".into()),
-                            ("originator".into(), settings.codex_client.canonical_originator.clone()),
-                        ];
-                        if let Some(cid) = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str()) {
-                            extra_hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
-                        }
-
-                        let ws_key = WsPoolKey {
-                            account_id: acc.id,
-                            proxy_id: acc.proxy_id,
-                            handshake_compat_key: compat_key.clone(),
-                        };
-
-                        // Exclusive single-turn checkout via unified wreq BoringSSL Firefox WS pool!
-                        let mut up_conn = match state.ws_pool.checkout_or_dial(
-                            &state.http_pool,
-                            ws_key,
-                            is_oauth,
-                            scheduled.proxy.as_deref(),
-                            &ws_url,
-                            &bearer,
-                            &extra_hdrs,
-                        ).await {
-                            Ok(c) => c,
-                            Err(e) => {
-                                let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"UPSTREAM_WS_ERROR","message": e.user_safe_message()}}).to_string().into())).await;
-                                continue;
-                            }
-                        };
-
-                        if up_conn.ws.send(WreqWsMsg::text(text.to_string())).await.is_err() {
-                            continue;
-                        }
-
-                        let mut turn_usage = TokenUsage::default();
-                        let mut turn_resp_id: Option<String> = None;
-                        let mut turn_healthy = true;
-                        let mut first_ms: Option<i32> = None;
-
-                        while let Some(up_frame) = up_conn.ws.next().await {
-                            match up_frame {
-                                Ok(WreqWsMsg::Text(t)) => {
-                                    if first_ms.is_none() {
-                                        first_ms = Some(turn_started.elapsed().as_millis() as i32);
-                                    }
-                                    let t_str = t.to_string();
-                                    let _ = client_ws.send(AxumWsMsg::Text(t_str.clone().into())).await;
-                                    if let Ok(ev) = serde_json::from_str::<Value>(&t_str) {
-                                        match ev.get("type").and_then(|x| x.as_str()).unwrap_or("") {
-                                            "response.created" => {
-                                                turn_resp_id = ev.pointer("/response/id").and_then(|x| x.as_str()).map(ToString::to_string);
-                                            }
-                                            "response.completed" => {
-                                                extract_usage_from_value(ev.pointer("/response/usage"), &mut turn_usage);
-                                                break;
-                                            }
-                                            "response.failed" | "error" => {
-                                                break;
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                Ok(WreqWsMsg::Ping(p)) => {
-                                    let _ = up_conn.ws.send(WreqWsMsg::Pong(p)).await;
-                                }
-                                Ok(WreqWsMsg::Pong(_)) => {}
-                                _ => {
-                                    turn_healthy = false;
+                            let scheduled = match state
+                                .scheduler
+                                .select_and_acquire(&sched_req, &settings.scheduler, &settings.quota_auto_pause)
+                                .await
+                            {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    last_ws_err = Some(e.user_safe_message());
                                     break;
                                 }
+                            };
+                            let acc = scheduled.account.clone();
+                            guard.set_account(acc.id);
+                            if let Err(err) = check_codex_client_gate(client_kind, &acc, &settings.codex_client) {
+                                ws_excluded.insert(acc.id);
+                                last_ws_err = Some(err.user_safe_message());
+                                continue;
                             }
+
+                            let is_oauth = acc.auth_type.is_codex_oauth_like();
+                            let (ws_url, bearer) = if is_oauth {
+                                (
+                                    CHATGPT_CODEX_WS_URL.to_string(),
+                                    acc.credentials
+                                        .get("access_token")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                )
+                            } else {
+                                let base = acc
+                                    .base_url()
+                                    .replace("https://", "wss://")
+                                    .replace("http://", "ws://");
+                                let endpoint = if base.ends_with("/v1") {
+                                    format!("{base}/responses")
+                                } else {
+                                    format!("{base}/v1/responses")
+                                };
+                                (
+                                    endpoint,
+                                    acc.credentials
+                                        .get("api_key")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                )
+                            };
+
+                            let fp_ids = if is_oauth {
+                                resolve_codex_fingerprint_ids(
+                                    &acc,
+                                    &inbound_headers,
+                                    &settings.codex_client.default_fingerprint_mode,
+                                )
+                            } else {
+                                None
+                            };
+
+                            let mut extra_hdrs = vec![
+                                ("OpenAI-Beta".into(), "responses=experimental".into()),
+                                ("originator".into(), settings.codex_client.canonical_originator.clone()),
+                            ];
+                            if let Some(cid) = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str())
+                                && !cid.is_empty()
+                            {
+                                extra_hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
+                            }
+                            for hname in [
+                                "session-id",
+                                "session_id",
+                                "thread-id",
+                                "x-codex-beta-features",
+                                "x-codex-installation-id",
+                                "x-codex-turn-metadata",
+                                "x-codex-window-id",
+                                "x-openai-internal-codex-responses-lite",
+                            ] {
+                                if let Some(hv) = inbound_headers.get(hname).and_then(|v| v.to_str().ok()) {
+                                    extra_hdrs.push((hname.to_string(), hv.to_string()));
+                                }
+                            }
+                            if let Some(fp) = fp_ids.as_ref() {
+                                apply_fingerprint_headers(&mut extra_hdrs, fp);
+                            }
+
+                            let ws_key = WsPoolKey {
+                                account_id: acc.id,
+                                proxy_id: acc.proxy_id,
+                                handshake_compat_key: compat_key.clone(),
+                            };
+
+                            let mut up_conn = match state
+                                .ws_pool
+                                .checkout_or_dial(
+                                    &state.http_pool,
+                                    ws_key,
+                                    is_oauth,
+                                    scheduled.proxy.as_deref(),
+                                    &ws_url,
+                                    &bearer,
+                                    &extra_hdrs,
+                                )
+                                .await
+                            {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    let es = e.to_string();
+                                    if is_oauth
+                                        && (es.contains("401") || es.contains("Unauthorized"))
+                                        && ws_refreshed.insert(acc.id)
+                                        && let Ok(Some(_)) = state.refresh_and_persist_oauth_token(acc.id).await
+                                    {
+                                        continue;
+                                    }
+                                    let _ = state.ewma.record_overload(acc.id);
+                                    let cd = state.ewma.get(acc.id).overload_backoff_seconds(
+                                        settings.cooldowns.reachability_cooldown_seconds,
+                                        settings.cooldowns.retry_after_max_seconds,
+                                    );
+                                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                                    ws_excluded.insert(acc.id);
+                                    state.reload_scheduler_snapshot().await;
+                                    last_ws_err = Some(e.user_safe_message());
+                                    continue;
+                                }
+                            };
+
+                            // Apply converged fingerprint body & parallel_tool_calls normalization on WS turn payload
+                            let mut outbound_val = val.clone();
+                            if is_oauth {
+                                let ws_lite = inbound_headers.contains_key("x-openai-internal-codex-responses-lite")
+                                    || inbound_headers.contains_key("x-responses-lite");
+                                if ws_lite
+                                    && let Some(obj) = outbound_val.as_object_mut()
+                                {
+                                    obj.insert("parallel_tool_calls".into(), Value::Bool(false));
+                                }
+                                if let Some(fp) = fp_ids.as_ref() {
+                                    apply_fingerprint_body(&mut outbound_val, fp);
+                                }
+                            }
+                            let outbound_text = serde_json::to_string(&outbound_val)
+                                .unwrap_or_else(|_| text.to_string());
+
+                            if up_conn.ws.send(WreqWsMsg::text(outbound_text)).await.is_err() {
+                                ws_excluded.insert(acc.id);
+                                continue;
+                            }
+
+                            let mut turn_usage = TokenUsage::default();
+                            let mut turn_resp_id: Option<String> = None;
+                            let mut turn_healthy = true;
+                            let mut first_ms: Option<i32> = None;
+                            let mut staged_frames: Vec<String> = Vec::new();
+                            let mut emitted_semantic = false;
+                            let mut ws_need_overload_failover = false;
+                            let mut ws_need_ratelimit_failover = false;
+                            let mut ws_retry_after: Option<u64> = None;
+
+                            while let Some(up_frame) = up_conn.ws.next().await {
+                                match up_frame {
+                                    Ok(WreqWsMsg::Text(t)) => {
+                                        let t_str = t.to_string();
+                                        let mut is_overload_err = false;
+                                        let mut is_ratelimit_err = false;
+                                        let mut is_terminal = false;
+                                        let mut is_semantic_frame = false;
+
+                                        if let Ok(ev) = serde_json::from_str::<Value>(&t_str) {
+                                            let ev_t = ev.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                                            match ev_t {
+                                                "response.created" => {
+                                                    turn_resp_id = ev
+                                                        .pointer("/response/id")
+                                                        .and_then(|x| x.as_str())
+                                                        .map(ToString::to_string);
+                                                }
+                                                "response.completed" => {
+                                                    is_semantic_frame = true;
+                                                    is_terminal = true;
+                                                    extract_usage_from_value(
+                                                        ev.pointer("/response/usage"),
+                                                        &mut turn_usage,
+                                                    );
+                                                }
+                                                "response.failed" | "error" => {
+                                                    is_terminal = true;
+                                                    let err_obj = ev
+                                                        .pointer("/response/error")
+                                                        .or_else(|| ev.get("error"))
+                                                        .unwrap_or(&ev);
+                                                    let code = err_obj.get("code").and_then(|x| x.as_str()).unwrap_or("");
+                                                    let msg = err_obj
+                                                        .get("message")
+                                                        .and_then(|x| x.as_str())
+                                                        .unwrap_or("")
+                                                        .to_ascii_lowercase();
+                                                    ws_retry_after = extract_retry_after_from_json(&ev);
+                                                    if code == "usage_limit_reached"
+                                                        || code == "insufficient_quota"
+                                                        || code == "rate_limit_exceeded"
+                                                        || msg.contains("usage_limit_reached")
+                                                    {
+                                                        is_ratelimit_err = true;
+                                                    } else if code == "server_is_overloaded"
+                                                        || code == "slow_down"
+                                                        || msg.contains("overloaded")
+                                                    {
+                                                        is_overload_err = true;
+                                                    }
+                                                }
+                                                t if t.contains(".delta") || t.contains("content_part.added") => {
+                                                    is_semantic_frame = true;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+
+                                        if !emitted_semantic && (is_overload_err || is_ratelimit_err) {
+                                            turn_healthy = false;
+                                            ws_need_overload_failover = is_overload_err;
+                                            ws_need_ratelimit_failover = is_ratelimit_err;
+                                            break;
+                                        }
+
+                                        if !emitted_semantic {
+                                            staged_frames.push(t_str);
+                                            if is_semantic_frame || is_terminal {
+                                                emitted_semantic = true;
+                                                first_ms = Some(turn_started.elapsed().as_millis() as i32);
+                                                for sf in staged_frames.drain(..) {
+                                                    let _ = client_ws.send(AxumWsMsg::Text(sf.into())).await;
+                                                }
+                                            }
+                                        } else {
+                                            let _ = client_ws.send(AxumWsMsg::Text(t_str.into())).await;
+                                        }
+
+                                        if is_terminal {
+                                            if is_overload_err || is_ratelimit_err {
+                                                turn_healthy = false;
+                                                ws_need_overload_failover = is_overload_err;
+                                                ws_need_ratelimit_failover = is_ratelimit_err;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    Ok(WreqWsMsg::Ping(p)) => {
+                                        let _ = up_conn.ws.send(WreqWsMsg::Pong(p)).await;
+                                    }
+                                    Ok(WreqWsMsg::Pong(_)) => {}
+                                    _ => {
+                                        turn_healthy = false;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // Pre-output failover: discard staged frames, cool down account, try next!
+                            if !emitted_semantic && (ws_need_overload_failover || ws_need_ratelimit_failover) {
+                                if ws_need_ratelimit_failover {
+                                    let ra = ws_retry_after
+                                        .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
+                                        .min(settings.cooldowns.retry_after_max_seconds);
+                                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                                    state.ewma.record_error(acc.id);
+                                } else {
+                                    let _ = state.ewma.record_overload(acc.id);
+                                    let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
+                                        settings.cooldowns.overload_529_default_seconds,
+                                        settings.cooldowns.retry_after_max_seconds,
+                                    );
+                                    let cd = ws_retry_after
+                                        .unwrap_or(backoff)
+                                        .max(backoff)
+                                        .min(settings.cooldowns.retry_after_max_seconds);
+                                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                                }
+                                ws_excluded.insert(acc.id);
+                                state.reload_scheduler_snapshot().await;
+                                continue;
+                            }
+
+                            // Flush any remaining pre-semantic frames if stream ended cleanly
+                            for sf in staged_frames.drain(..) {
+                                let _ = client_ws.send(AxumWsMsg::Text(sf.into())).await;
+                            }
+
+                            if turn_healthy {
+                                state.ws_pool.checkin(up_conn).await;
+                            }
+
+                            if ws_need_overload_failover {
+                                let _ = state.ewma.record_overload(acc.id);
+                                let cd = state.ewma.get(acc.id).overload_backoff_seconds(
+                                    settings.cooldowns.overload_529_default_seconds,
+                                    settings.cooldowns.retry_after_max_seconds,
+                                );
+                                let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                                guard.skip_sticky_update();
+                                if let Some(sh) = sticky_hash.as_deref() {
+                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh).await;
+                                }
+                                state.reload_scheduler_snapshot().await;
+                            } else if ws_need_ratelimit_failover {
+                                let ra = ws_retry_after
+                                    .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
+                                    .min(settings.cooldowns.retry_after_max_seconds);
+                                let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                                state.ewma.record_error(acc.id);
+                                guard.skip_sticky_update();
+                                if let Some(sh) = sticky_hash.as_deref() {
+                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh).await;
+                                }
+                                state.reload_scheduler_snapshot().await;
+                            } else {
+                                state.ewma.record_success(acc.id, first_ms.unwrap_or(100) as f64);
+                            }
+
+                            if let Some(rid) = &turn_resp_id {
+                                let ttl = settings.scheduler.response_id_ttl_seconds;
+                                let _ = set_response_owner(
+                                    &state.redis,
+                                    snap.group.id,
+                                    rid,
+                                    acc.id,
+                                    snap.user_id,
+                                    snap.api_key_id,
+                                    ttl,
+                                )
+                                .await;
+                            }
+
+                            let ua = inbound_headers
+                                .get(header::USER_AGENT)
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToString::to_string);
+                            settle_and_record_usage(
+                                &state,
+                                guard,
+                                &snap,
+                                &acc,
+                                &turn_req_id,
+                                sticky_hash.clone(),
+                                &model,
+                                &acc.map_model(&model),
+                                "/v1/responses",
+                                &ws_url,
+                                true,
+                                Some("ctx_pool"),
+                                None,
+                                None,
+                                &turn_usage,
+                                turn_started.elapsed().as_millis() as i32,
+                                first_ms,
+                                ua,
+                                Some(client_ip.clone()),
+                            )
+                            .await;
+                            turn_completed_or_sent = true;
+                            break;
                         }
 
-                        if turn_healthy {
-                            state.ws_pool.checkin(up_conn).await;
+                        if !turn_completed_or_sent {
+                            let _ = client_ws
+                                .send(AxumWsMsg::Text(
+                                    json!({
+                                        "type": "error",
+                                        "error": {
+                                            "code": "UPSTREAM_WS_ERROR",
+                                            "message": last_ws_err.unwrap_or_else(|| "All candidate OpenAI accounts failed for WebSocket turn".into())
+                                        }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
                         }
-
-                        if let Some(rid) = &turn_resp_id {
-                            let ttl = settings.scheduler.response_id_ttl_seconds;
-                            let _ = set_response_owner(&state.redis, snap.group.id, rid, acc.id, snap.user_id, snap.api_key_id, ttl).await;
-                        }
-
-                        let ua = inbound_headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(ToString::to_string);
-                        settle_and_record_usage(
-                            &state,
-                            guard,
-                            &snap,
-                            acc,
-                            &turn_req_id,
-                            sticky_hash.clone(),
-                            &model,
-                            &acc.map_model(&model),
-                            "/v1/responses",
-                            &ws_url,
-                            true,
-                            Some("ctx_pool"),
-                            None,
-                            None,
-                            &turn_usage,
-                            turn_started.elapsed().as_millis() as i32,
-                            first_ms,
-                            ua,
-                            Some(client_ip.clone()),
-                        ).await;
                     }
                     AxumWsMsg::Ping(p) => {
                         let _ = client_ws.send(AxumWsMsg::Pong(p)).await;

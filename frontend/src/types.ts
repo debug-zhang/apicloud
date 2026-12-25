@@ -170,6 +170,8 @@ export interface AccountItem {
   status: string;
   schedulable: boolean;
   codex_cli_only?: boolean;
+  codex_fingerprint_mode?: 'off' | 'device' | 'session' | 'full' | null;
+  effective_fingerprint_mode?: 'off' | 'device' | 'session' | 'full';
   auto_pause_5h_threshold?: number | null;
   auto_pause_7d_threshold?: number | null;
   effective_pause_5h_threshold?: number;
@@ -184,6 +186,16 @@ export interface AccountItem {
   priority: number;
   concurrency_active: number;
   concurrency: number;
+  effective_concurrency?: number;
+  health_metrics?: {
+    rpm_1m: number;
+    ttft_ms: number;
+    error_rate: number;
+    samples: number;
+    overload_count: number;
+    overload_streak: number;
+    effective_concurrency: number;
+  };
   rate_multiplier: string;
   proxy_id: number | null;
   proxy_name?: string | null;

@@ -1,3 +1,4 @@
+use crate::upstream_error::extract_retry_after_from_json;
 use apicloud_core::billing::TokenUsage;
 use bytes::{Buf, Bytes, BytesMut};
 use memchr::memchr;
@@ -11,6 +12,7 @@ pub struct SseTelemetry {
     pub completed: bool,
     pub completed_payload: Option<Value>,
     pub in_stream_overload: bool,
+    pub in_stream_rate_limit: bool,
     pub retry_after_seconds: Option<u64>,
     pub invalid_encrypted_content: bool,
     pub error_message: Option<String>,
@@ -90,6 +92,8 @@ impl SseFrameInspector {
             || contains_subslice(payload, b"\"type\": \"error\"")
             || contains_subslice(payload, b"server_is_overloaded")
             || contains_subslice(payload, b"slow_down")
+            || contains_subslice(payload, b"usage_limit_reached")
+            || contains_subslice(payload, b"insufficient_quota")
             || contains_subslice(payload, b"invalid_encrypted_content")
             || contains_subslice(payload, b"\"usage\"");
 
@@ -135,20 +139,27 @@ impl SseFrameInspector {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Upstream stream error");
+                let lower_msg = msg.to_ascii_lowercase();
                 self.telemetry.error_message = Some(msg.to_string());
 
-                if code == "server_is_overloaded"
-                    || code == "slow_down"
+                if code == "usage_limit_reached"
+                    || code == "insufficient_quota"
                     || code == "rate_limit_exceeded"
-                    || msg.contains("server_is_overloaded")
-                    || msg.contains("overloaded")
+                    || lower_msg.contains("usage_limit_reached")
+                    || lower_msg.contains("insufficient_quota")
+                {
+                    self.telemetry.in_stream_rate_limit = true;
+                    self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
+                } else if code == "server_is_overloaded"
+                    || code == "slow_down"
+                    || lower_msg.contains("server_is_overloaded")
+                    || lower_msg.contains("currently overloaded")
+                    || lower_msg.contains("overloaded")
                 {
                     self.telemetry.in_stream_overload = true;
-                    self.telemetry.retry_after_seconds = err_obj
-                        .get("retry_after")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.ceil() as u64)));
+                    self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
                 }
-                if code == "invalid_encrypted_content" || msg.contains("invalid_encrypted_content")
+                if code == "invalid_encrypted_content" || lower_msg.contains("invalid_encrypted_content")
                 {
                     self.telemetry.invalid_encrypted_content = true;
                 }

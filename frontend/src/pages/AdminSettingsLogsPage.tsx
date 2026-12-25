@@ -24,6 +24,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [logLevel, setLogLevel] = useState('info');
   const [enforceAllowedClients, setEnforceAllowedClients] = useState(true);
   const [enforceCodexCliOnly, setEnforceCodexCliOnly] = useState(false);
+  const [defaultFingerprintMode, setDefaultFingerprintMode] = useState('off');
+  const [adaptiveConcurrency, setAdaptiveConcurrency] = useState(true);
   const [defaultPause5h, setDefaultPause5h] = useState('0');
   const [defaultPause7d, setDefaultPause7d] = useState('80');
   const [weightedEnabled, setWeightedEnabled] = useState(true);
@@ -53,10 +55,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
       weighted_enabled?: boolean;
       weight_priority?: number;
       weight_load?: number;
+      adaptive_concurrency_enabled?: boolean;
     };
     const codex = (settings.codex_client ?? {}) as {
       enforce_allowed_clients?: boolean;
       enforce_codex_cli_only?: boolean;
+      default_fingerprint_mode?: string;
     };
     const qap = (settings.quota_auto_pause ?? {}) as {
       default_threshold_5h?: number;
@@ -67,9 +71,11 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     setLogLevel(String(settings.log_level ?? 'info'));
     setEnforceAllowedClients(codex.enforce_allowed_clients ?? true);
     setEnforceCodexCliOnly(codex.enforce_codex_cli_only ?? false);
+    setDefaultFingerprintMode(codex.default_fingerprint_mode ?? 'off');
     if (qap.default_threshold_5h != null) setDefaultPause5h(String(qap.default_threshold_5h));
     if (qap.default_threshold_7d != null) setDefaultPause7d(String(qap.default_threshold_7d));
     setWeightedEnabled(sch.weighted_enabled ?? true);
+    setAdaptiveConcurrency(sch.adaptive_concurrency_enabled ?? true);
     if (sch.weight_priority != null) setWeightPriority(String(sch.weight_priority));
     if (sch.weight_load != null) setWeightLoad(String(sch.weight_load));
   }, [settings]);
@@ -125,6 +131,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
           ...(settings.codex_client as Record<string, unknown>),
           enforce_allowed_clients: enforceAllowedClients,
           enforce_codex_cli_only: enforceCodexCliOnly,
+          default_fingerprint_mode: defaultFingerprintMode,
         },
         quota_auto_pause: {
           ...(settings.quota_auto_pause as Record<string, unknown>),
@@ -134,6 +141,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         scheduler: {
           ...(settings.scheduler as Record<string, unknown>),
           weighted_enabled: weightedEnabled,
+          adaptive_concurrency_enabled: adaptiveConcurrency,
           weight_priority: Number(weightPriority) || 3.0,
           weight_load: Number(weightLoad) || 2.0,
         },
@@ -241,6 +249,15 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
             <span className="text-[13px]">启用平滑加权调度（关闭时回退严格优先级）</span>
             <Switch checked={weightedEnabled} onChange={setWeightedEnabled} ariaLabel="启用平滑加权调度" />
           </div>
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-[13px] font-medium">503 / 高报错账号自适应软降并发</div>
+              <div className="text-[12px] text-[var(--text-secondary)]">
+                当账号连续触发 503 Overloaded 或报错率 ≥ 25% 时，自动临时减半其调度并发（最低降至 1）并立即触发粘性会话逃逸；恢复成功后自动回升。
+              </div>
+            </div>
+            <Switch checked={adaptiveConcurrency} onChange={setAdaptiveConcurrency} ariaLabel="503 / 高报错账号自适应软降并发" />
+          </div>
           <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
             <div className="text-[13px] font-semibold">API 客户端访问控制</div>
             <div className="flex items-center justify-between gap-4">
@@ -261,6 +278,21 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </div>
               <Switch checked={enforceCodexCliOnly} onChange={setEnforceCodexCliOnly} ariaLabel="严格模式：全局仅允许 Codex 官方客户端" />
             </div>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] pt-1">
+              <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                全局默认设备指纹收敛策略（单账号可独立覆盖）
+              </span>
+              <select
+                value={defaultFingerprintMode}
+                onChange={(e) => setDefaultFingerprintMode(e.target.value)}
+                className="g-input text-[13px] mt-0.5"
+              >
+                <option value="off">关闭（off — 默认显式关闭，避免对存量账号产生额外指纹改写）</option>
+                <option value="device">仅收敛设备 ID（device — 1 台随机设备 + 多会话，多人共享池推荐）</option>
+                <option value="session">收敛设备与会话（session — 1 设备 1 会话 + 每客户端独立线程）</option>
+                <option value="full">完全收敛（full — 1 设备 1 会话 1 线程）</option>
+              </select>
+            </label>
           </div>
           <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
             <div>

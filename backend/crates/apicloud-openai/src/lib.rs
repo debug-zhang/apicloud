@@ -1,7 +1,9 @@
 pub mod anthropic_bridge;
 pub mod catalog;
+pub mod fingerprint;
 pub mod oauth;
 pub mod pool;
 pub mod sse;
 pub mod transform;
+pub mod upstream_error;
 pub mod ws;

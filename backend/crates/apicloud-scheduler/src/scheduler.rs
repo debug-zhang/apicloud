@@ -159,21 +159,27 @@ impl AccountScheduler {
         // Phase 1: Sticky target (Layer 1 response_id > Layer 3 session_hash)
         let preferred_id = req.response_account_id.or(req.sticky_account_id);
         if let Some(target_id) = preferred_id
-            && let Some(target) = eligible.iter().find(|a| a.id == target_id) {
-                let ewma = self.ewma.get(target.id);
-                let escaped = sched_cfg.sticky_escape_enabled
-                    && ewma.samples >= 3
-                    && (ewma.ttft_ms > sched_cfg.sticky_escape_ttft_ms
-                        || ewma.error_rate > sched_cfg.sticky_escape_error_rate);
+            && let Some(target) = eligible.iter().find(|a| a.id == target_id)
+        {
+            let ewma = self.ewma.get(target.id);
+            // Immediate Sticky Escape on consecutive 503/overload (#9183) OR sustained TTFT/error degradation
+            let escaped = sched_cfg.sticky_escape_enabled
+                && (ewma.overload_streak >= 1
+                    || (ewma.samples >= 3
+                        && (ewma.ttft_ms > sched_cfg.sticky_escape_ttft_ms
+                            || ewma.error_rate > sched_cfg.sticky_escape_error_rate)));
 
-                if !escaped
-                    && let Some(acquired) = self
-                        .try_sticky_with_fifo_wait(target, &req.req_id, sched_cfg, &snap.proxies)
-                        .await?
-                    {
-                        return Ok(acquired);
-                    }
+            if !escaped {
+                let eff_conc = ewma
+                    .effective_concurrency(target.concurrency, sched_cfg.adaptive_concurrency_enabled);
+                if let Some(acquired) = self
+                    .try_sticky_with_fifo_wait(target, eff_conc, &req.req_id, sched_cfg, &snap.proxies)
+                    .await?
+                {
+                    return Ok(acquired);
+                }
             }
+        }
 
         // Phase 2: Weighted Top-K Overflow (1 pipelined concurrency read + Efraimidis-Spirakis shuffle + 1 RTT Lua)
         let ids: Vec<i64> = eligible.iter().map(|a| a.id).collect();
@@ -185,7 +191,13 @@ impl AccountScheduler {
         let top_k: Vec<(i64, i32)> = ranked
             .iter()
             .take(sched_cfg.lb_top_k.clamp(1, 8))
-            .map(|a| (a.id, a.concurrency))
+            .map(|a| {
+                let eff = self
+                    .ewma
+                    .get(a.id)
+                    .effective_concurrency(a.concurrency, sched_cfg.adaptive_concurrency_enabled);
+                (a.id, eff)
+            })
             .collect();
 
         let now_ms = Utc::now().timestamp_millis();
@@ -213,6 +225,7 @@ impl AccountScheduler {
     async fn try_sticky_with_fifo_wait(
         &self,
         target: &Arc<AccountSnapshot>,
+        effective_concurrency: i32,
         req_id: &str,
         sched_cfg: &SchedulerSettings,
         proxies: &HashMap<i64, Arc<ProxySnapshot>>,
@@ -228,7 +241,7 @@ impl AccountScheduler {
                 &self.redis,
                 target.id,
                 req_id,
-                target.concurrency,
+                effective_concurrency,
                 900,
                 sched_cfg.sticky_session_max_waiting,
                 now.timestamp(),

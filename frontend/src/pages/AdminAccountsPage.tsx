@@ -71,7 +71,7 @@ export function AdminAccountsPage() {
 
   // OAuth onboarding state
   const [priority, setPriority] = useState('2');
-  const [concurrency, setConcurrency] = useState('6');
+  const [concurrency, setConcurrency] = useState('3');
   const [proxyId, setProxyId] = useState('');
   const [groupId, setGroupId] = useState('');
   const [oauthModal, setOauthModal] = useState<{ url: string; state: string } | null>(null);
@@ -98,6 +98,7 @@ export function AdminAccountsPage() {
   const [editGroupIds, setEditGroupIds] = useState<number[]>([]);
   const [editPause5h, setEditPause5h] = useState('');
   const [editPause7d, setEditPause7d] = useState('');
+  const [editFingerprintMode, setEditFingerprintMode] = useState('');
   const [editBusy, setEditBusy] = useState(false);
 
   // Confirm dialog state
@@ -166,6 +167,7 @@ export function AdminAccountsPage() {
     setEditGroupIds(a.group_ids ?? []);
     setEditPause5h(a.auto_pause_5h_threshold != null ? String(a.auto_pause_5h_threshold) : '');
     setEditPause7d(a.auto_pause_7d_threshold != null ? String(a.auto_pause_7d_threshold) : '');
+    setEditFingerprintMode(a.codex_fingerprint_mode ?? '');
   };
 
   const toggleEditGroup = (gid: number) => {
@@ -203,6 +205,7 @@ export function AdminAccountsPage() {
         group_ids: editGroupIds,
         auto_pause_5h_threshold: parsed5h,
         auto_pause_7d_threshold: parsed7d,
+        codex_fingerprint_mode: editFingerprintMode === '' ? null : editFingerprintMode,
       };
       if (['oauth', 'codex_pat', 'setup_token'].includes(editAcc.auth_type)) {
         payload.codex_cli_only = editCodexOnly;
@@ -299,7 +302,7 @@ export function AdminAccountsPage() {
           code,
           proxy_id: proxyId ? Number(proxyId) : null,
           priority: Number(priority) || 2,
-          concurrency: Number(concurrency) || 6,
+          concurrency: Number(concurrency) || 3,
           group_ids: gid ? [gid] : [],
         }),
       });
@@ -492,7 +495,17 @@ export function AdminAccountsPage() {
                 return (
                   <tr key={a.id} className="hover:bg-[var(--bg-surface-hover)]">
                     <td className="py-3 px-4">
-                      <div className="font-medium">{a.name}</div>
+                      <div className="font-medium flex items-center gap-1.5">
+                        <span>{a.name}</span>
+                        {a.effective_fingerprint_mode && a.effective_fingerprint_mode !== 'off' && (
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] font-mono-num bg-[var(--brand-primary-subtle)] text-[var(--brand-primary)]"
+                            title="该账号已启用独立随机种子设备指纹收敛"
+                          >
+                            FP:{a.effective_fingerprint_mode}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] flex flex-wrap items-center gap-1.5 mt-0.5">
                         <span>
                           {a.auth_type}
@@ -540,9 +553,38 @@ export function AdminAccountsPage() {
                       </div>
                     </td>
                     <td className="py-3 px-4 font-mono-num text-[12px]">
-                      <div>
-                        P{a.priority} · {a.concurrency_active}/{a.concurrency}
+                      <div className="flex items-center gap-1.5">
+                        <span>
+                          P{a.priority} · {a.concurrency_active}/{a.concurrency}
+                        </span>
+                        {a.effective_concurrency != null && a.effective_concurrency < a.concurrency && (
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]"
+                            title="由于连续 503 或高报错率，调度器已自动临时下调该账号有效并发上限"
+                          >
+                            软降载→{a.effective_concurrency}
+                          </span>
+                        )}
                       </div>
+                      {a.health_metrics && (a.health_metrics.samples > 0 || a.health_metrics.rpm_1m > 0) && (
+                        <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5 flex flex-wrap gap-1.5">
+                          <span>{a.health_metrics.rpm_1m} RPM</span>
+                          <span
+                            className={
+                              a.health_metrics.error_rate >= 0.25
+                                ? 'text-[var(--sem-red)] font-medium'
+                                : undefined
+                            }
+                          >
+                            报错 {(a.health_metrics.error_rate * 100).toFixed(0)}%
+                          </span>
+                          {a.health_metrics.overload_count > 0 && (
+                            <span className="text-[var(--sem-amber)]">
+                              503×{a.health_metrics.overload_count}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       {formatMultiplier(a.rate_multiplier) !== '1' && (
                         <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5">
                           倍率 {formatMultiplier(a.rate_multiplier)}x
@@ -814,6 +856,33 @@ export function AdminAccountsPage() {
               </p>
             </div>
 
+            {/* Codex device/session fingerprint convergence */}
+            {['oauth', 'codex_pat', 'setup_token'].includes(editAcc.auth_type) && (
+              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/50 p-4 flex flex-col gap-2">
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    设备指纹收敛策略（防多人共号风控）
+                  </span>
+                  <select
+                    value={editFingerprintMode}
+                    onChange={(e) => setEditFingerprintMode(e.target.value)}
+                    className="g-input text-[13px] bg-[var(--bg-surface)] mt-1"
+                  >
+                    <option value="">
+                      继承全局默认（当前生效：{editAcc.effective_fingerprint_mode ?? 'off'}）
+                    </option>
+                    <option value="off">关闭（off — 原样透传客户端指纹）</option>
+                    <option value="device">仅收敛设备 ID（device — 1 台独立随机设备 + 多会话，推荐）</option>
+                    <option value="session">收敛设备与会话（session — 1 设备 1 会话 + N 线程）</option>
+                    <option value="full">完全收敛（full — 1 设备 1 会话 1 线程）</option>
+                  </select>
+                </label>
+                <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
+                  每个账号独立持久化随机 UUIDv4 种子（绝不依赖自增 ID，避免跨实例撞车），并在 HTTP / WebSocket / client_metadata 全通道保持身份一致。
+                </p>
+              </div>
+            )}
+
             {/* Routing groups multi-select */}
             <div className="flex flex-col gap-1.5">
               <div className="text-[12px] text-[var(--text-secondary)]">绑定路由分组</div>
@@ -1050,7 +1119,7 @@ export function AdminAccountsPage() {
                     <input type="number" min="1" max="100" value={priority} onChange={(e) => setPriority(e.target.value)} className="g-input text-[13px] font-mono-num" />
                   </label>
                   <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                    并发上限
+                    并发上限（推荐 2–4）
                     <input type="number" min="1" max="200" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} className="g-input text-[13px] font-mono-num" />
                   </label>
                 </div>

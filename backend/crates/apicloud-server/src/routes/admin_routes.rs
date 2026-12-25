@@ -9,6 +9,10 @@ use apicloud_core::validation::{
 use apicloud_db::repos::{
     record_audit_log, save_runtime_settings, update_account_codex_extra,
 };
+use apicloud_openai::fingerprint::{
+    CODEX_FINGERPRINT_MODE_KEY, CODEX_FINGERPRINT_SEED_KEY, CodexFingerprintMode,
+    effective_fingerprint_mode, ensure_seed_in_extra, generate_fingerprint_seed,
+};
 use apicloud_openai::oauth::{
     exchange_oauth_code, fetch_subscription_expiry, fetch_wham_usage, generate_pkce_auth_url,
     parse_id_token_claims,
@@ -1914,6 +1918,15 @@ pub async fn list_accounts(
         let raw_thr_7d = a.extra.get("auto_pause_7d_threshold").and_then(|v| v.as_f64());
         let eff_thr_5h = raw_thr_5h.unwrap_or(settings.quota_auto_pause.default_threshold_5h);
         let eff_thr_7d = raw_thr_7d.unwrap_or(settings.quota_auto_pause.default_threshold_7d);
+        let raw_fp_mode = a
+            .extra
+            .get(CODEX_FINGERPRINT_MODE_KEY)
+            .and_then(|v| v.as_str())
+            .and_then(|s| CodexFingerprintMode::parse(Some(s)))
+            .map(CodexFingerprintMode::as_str);
+        let eff_fp_mode = effective_fingerprint_mode(a, &settings.codex_client.default_fingerprint_mode).as_str();
+        let health = state.ewma.get(a.id);
+        let eff_conc = health.effective_concurrency(a.concurrency, settings.scheduler.adaptive_concurrency_enabled);
         let oauth_email = a.credentials.get("email").and_then(|v| v.as_str());
 
         let dto = json!({
@@ -1925,6 +1938,8 @@ pub async fn list_accounts(
             "status": a.status,
             "schedulable": a.schedulable,
             "codex_cli_only": a.codex_cli_only(),
+            "codex_fingerprint_mode": raw_fp_mode,
+            "effective_fingerprint_mode": eff_fp_mode,
             "runtime_status": eval.status,
             "sort_tier": sort_tier,
             "runtime_reason": eval.reason,
@@ -1939,6 +1954,16 @@ pub async fn list_accounts(
             "priority": a.priority,
             "concurrency_active": conc_map.get(&a.id).copied().unwrap_or(0),
             "concurrency": a.concurrency,
+            "effective_concurrency": eff_conc,
+            "health_metrics": {
+                "rpm_1m": health.rpm_1m,
+                "ttft_ms": health.ttft_ms.round() as i64,
+                "error_rate": (health.error_rate * 1000.0).round() / 1000.0,
+                "samples": health.samples,
+                "overload_count": health.overload_count,
+                "overload_streak": health.overload_streak,
+                "effective_concurrency": eff_conc,
+            },
             "rate_multiplier": a.rate_multiplier,
             "proxy_id": a.proxy_id,
             "proxy_name": proxy_name,
@@ -1992,7 +2017,7 @@ fn default_priority() -> i32 {
     2
 }
 fn default_acc_conc() -> i32 {
-    6
+    3
 }
 
 pub async fn create_account(
@@ -2108,6 +2133,9 @@ pub struct UpdateAccountReq {
     /// Tri-state per-account 7d auto-pause threshold (`0` = disabled, `null` = inherit global default).
     #[serde(default, deserialize_with = "deserialize_some")]
     pub auto_pause_7d_threshold: Option<Option<f64>>,
+    /// Tri-state per-account Codex fingerprint convergence mode (`off` | `device` | `session` | `full`, `null` = inherit global default).
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub codex_fingerprint_mode: Option<Option<String>>,
 }
 
 pub async fn update_account(
@@ -2153,6 +2181,25 @@ pub async fn update_account(
                 }
                 None => {
                     obj.remove("auto_pause_7d_threshold");
+                }
+            }
+        }
+        if let Some(fp_mode_opt) = req.codex_fingerprint_mode {
+            match fp_mode_opt {
+                Some(raw_mode) => {
+                    let parsed = CodexFingerprintMode::parse(Some(&raw_mode)).ok_or_else(|| {
+                        AppError::bad_request(
+                            "INVALID_FINGERPRINT_MODE",
+                            "codex_fingerprint_mode must be off, device, session, or full",
+                        )
+                    })?;
+                    obj.insert(CODEX_FINGERPRINT_MODE_KEY.into(), json!(parsed.as_str()));
+                    if parsed.requires_seed() {
+                        ensure_seed_in_extra(obj);
+                    }
+                }
+                None => {
+                    obj.remove(CODEX_FINGERPRINT_MODE_KEY);
                 }
             }
         }
@@ -2282,7 +2329,7 @@ pub async fn reset_account_status(
         return Err(AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found").into());
     }
 
-    state.ewma.record_success(account_id, 100.0);
+    state.ewma.reset_account(account_id);
     state.reload_scheduler_snapshot().await;
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
 
@@ -2414,18 +2461,22 @@ pub async fn openai_oauth_exchange(
     });
     let creds_enc = encrypt_secret(&state.aes_key, &creds.to_string())?;
 
+    let initial_extra = json!({
+        CODEX_FINGERPRINT_SEED_KEY: generate_fingerprint_seed(),
+    });
     let r = sqlx::query(
         r#"
-        INSERT INTO accounts (name, auth_type, credentials_encrypted, proxy_id, priority, concurrency, expires_at, auto_pause_on_expired)
-        VALUES ($1, 'oauth', $2, $3, $4, $5, $6, TRUE)
+        INSERT INTO accounts (name, auth_type, credentials_encrypted, extra, proxy_id, priority, concurrency, expires_at, auto_pause_on_expired)
+        VALUES ($1, 'oauth', $2, $3, $4, $5, $6, $7, TRUE)
         RETURNING id
         "#,
     )
     .bind(req.name.trim())
     .bind(&creds_enc)
+    .bind(&initial_extra)
     .bind(req.proxy_id)
     .bind(req.priority.unwrap_or(2).clamp(1, 100))
-    .bind(req.concurrency.unwrap_or(6).clamp(1, 200))
+    .bind(req.concurrency.unwrap_or(3).clamp(1, 200))
     .bind(sub_exp)
     .fetch_one(&state.db)
     .await

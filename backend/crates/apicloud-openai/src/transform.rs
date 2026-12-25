@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::CODEX_DEFAULTS;
+use crate::fingerprint::{CodexFingerprintIds, apply_fingerprint_body};
 
 /// Extracted ingress metadata from a single parse of an OpenAI request body.
 #[derive(Debug, Clone, Default)]
@@ -69,6 +70,8 @@ pub fn transform_for_codex_oauth(
     is_compact: bool,
     force_tier: Option<&str>,
     derived_cache_key: Option<&str>,
+    responses_lite: bool,
+    fingerprint_ids: Option<&CodexFingerprintIds>,
 ) -> AppResult<Bytes> {
     let Some(obj) = val.as_object_mut() else {
         return Err(AppError::bad_request("INVALID_REQUEST", "Body must be JSON object"));
@@ -79,6 +82,7 @@ pub fn transform_for_codex_oauth(
     if is_compact {
         obj.remove("store");
         obj.remove("stream");
+        obj.remove("parallel_tool_calls");
     } else {
         obj.insert("store".to_string(), Value::Bool(false));
         obj.insert("stream".to_string(), Value::Bool(true));
@@ -123,6 +127,7 @@ pub fn transform_for_codex_oauth(
     }
 
     // Coerce string `input` -> list of user message object; convert role="system" -> role="developer"
+    let mut has_additional_tools = false;
     if let Some(inp) = obj.get_mut("input") {
         if let Some(s) = inp.as_str().map(ToString::to_string) {
             *inp = serde_json::json!([{
@@ -132,11 +137,40 @@ pub fn transform_for_codex_oauth(
             }]);
         } else if let Some(arr) = inp.as_array_mut() {
             for item in arr.iter_mut() {
-                if let Some(m) = item.as_object_mut()
-                    && m.get("role").and_then(|r| r.as_str()) == Some("system") {
+                if let Some(m) = item.as_object_mut() {
+                    if m.get("role").and_then(|r| r.as_str()) == Some("system") {
                         m.insert("role".to_string(), Value::String("developer".to_string()));
                     }
+                    if m.get("type").and_then(|t| t.as_str()) == Some("additional_tools")
+                        && m.get("tools")
+                            .and_then(|t| t.as_array())
+                            .is_some_and(|a| !a.is_empty())
+                    {
+                        has_additional_tools = true;
+                    }
+                }
             }
+        }
+    }
+
+    // Normalize `parallel_tool_calls` (prevents #6147 upstream 400):
+    // - `X-OpenAI-Internal-Codex-Responses-Lite` requires `parallel_tool_calls: false`.
+    // - When neither `tools` nor non-empty `additional_tools` are present, strip `parallel_tool_calls: true`.
+    if !is_compact {
+        let has_tools = obj
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .is_some_and(|a| !a.is_empty())
+            || has_additional_tools;
+        if responses_lite {
+            obj.insert("parallel_tool_calls".to_string(), Value::Bool(false));
+        } else if !has_tools
+            && obj
+                .get("parallel_tool_calls")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        {
+            obj.remove("parallel_tool_calls");
         }
     }
 
@@ -157,34 +191,47 @@ pub fn transform_for_codex_oauth(
 
     // Strip image_generation tool on gpt-5.3-codex-spark (upstream 400s on it)
     if upstream_model.contains("spark")
-        && let Some(tools) = obj.get_mut("tools").and_then(|v| v.as_array_mut()) {
-            tools.retain(|t| t.get("type").and_then(|v| v.as_str()) != Some("image_generation"));
-        }
+        && let Some(tools) = obj.get_mut("tools").and_then(|v| v.as_array_mut())
+    {
+        tools.retain(|t| t.get("type").and_then(|v| v.as_str()) != Some("image_generation"));
+    }
 
     // Derive stable prompt_cache_key when missing
     if !obj.contains_key("prompt_cache_key")
         && let Some(ck) = derived_cache_key
-            && !ck.is_empty() {
-                obj.insert("prompt_cache_key".to_string(), Value::String(ck.to_string()));
-            }
+        && !ck.is_empty()
+    {
+        obj.insert("prompt_cache_key".to_string(), Value::String(ck.to_string()));
+    }
+
+    // Apply converged Codex fingerprint identity to `client_metadata` + matching `prompt_cache_key`
+    if let Some(fp) = fingerprint_ids {
+        apply_fingerprint_body(&mut val, fp);
+    }
 
     let bytes = serde_json::to_vec(&val)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize codex body: {e}")))?;
     Ok(Bytes::from(bytes))
 }
 
-/// Strip `encrypted_content` from reasoning items when retrying after cross-account
-/// `invalid_encrypted_content` error. Returns `(new_body, removed_count)`.
+/// Strip `encrypted_content` from reasoning items (and optionally incompatible `previous_response_id`)
+/// when retrying after cross-account `invalid_encrypted_content` error. Returns `(new_body, removed_count)`.
 pub fn strip_invalid_encrypted_content(body: &[u8]) -> AppResult<(Bytes, usize)> {
     let mut val: Value = serde_json::from_slice(body)
         .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
     let mut removed = 0usize;
-    if let Some(arr) = val.get_mut("input").and_then(|v| v.as_array_mut()) {
-        for item in arr.iter_mut() {
-            if let Some(obj) = item.as_object_mut()
-                && obj.remove("encrypted_content").is_some() {
+    if let Some(obj) = val.as_object_mut() {
+        if obj.remove("previous_response_id").is_some() {
+            removed += 1;
+        }
+        if let Some(arr) = obj.get_mut("input").and_then(|v| v.as_array_mut()) {
+            for item in arr.iter_mut() {
+                if let Some(item_obj) = item.as_object_mut()
+                    && item_obj.remove("encrypted_content").is_some()
+                {
                     removed += 1;
                 }
+            }
         }
     }
     let out = serde_json::to_vec(&val)
@@ -483,17 +530,32 @@ mod tests {
             "input": "hello world",
             "temperature": 0.5,
             "max_output_tokens": 1024,
+            "parallel_tool_calls": true,
             "reasoning": { "effort": "high" }
         });
-        let out = transform_for_codex_oauth(raw, "gpt-6.3-astra", false, None, Some("k1")).unwrap();
+        let out = transform_for_codex_oauth(raw, "gpt-6.3-astra", false, None, Some("k1"), false, None).unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["store"], false);
         assert_eq!(v["stream"], true);
         assert!(v.get("temperature").is_none());
         assert!(v.get("max_output_tokens").is_none());
+        assert!(v.get("parallel_tool_calls").is_none());
         assert!(!v["instructions"].as_str().unwrap().is_empty());
         assert_eq!(v["include"][0], "reasoning.encrypted_content");
         assert_eq!(v["prompt_cache_key"], "k1");
+    }
+
+    #[test]
+    fn test_codex_transform_responses_lite_forces_parallel_tool_calls_false() {
+        let raw = serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "input": "hi",
+            "tools": [{ "type": "function", "name": "shell" }],
+            "parallel_tool_calls": true
+        });
+        let out = transform_for_codex_oauth(raw, "gpt-6.3-astra", false, None, None, true, None).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["parallel_tool_calls"], false);
     }
 
     #[test]

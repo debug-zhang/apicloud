@@ -160,6 +160,9 @@ pub struct SchedulerSettings {
     pub sticky_escape_ttft_ms: f64,
     pub sticky_escape_error_rate: f64,
     pub response_id_ttl_seconds: u64,
+    /// Dynamically throttle concurrency for accounts suffering elevated 503/error rates.
+    #[serde(default = "default_true")]
+    pub adaptive_concurrency_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +182,10 @@ pub struct CodexClientPolicy {
     /// Global override: restrict all OpenAI OAuth accounts to Codex official clients only.
     #[serde(default)]
     pub enforce_codex_cli_only: bool,
+    /// Default Codex device/session fingerprint convergence mode (`off` | `device` | `session` | `full`).
+    /// Explicit opt-in (`off` by default) to avoid unintended upstream quota reclassification.
+    #[serde(default = "default_fingerprint_mode")]
+    pub default_fingerprint_mode: String,
     #[serde(default)]
     pub allow_app_server_clients: bool,
     pub canonical_client_version: String,
@@ -190,6 +197,10 @@ pub struct CodexClientPolicy {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_fingerprint_mode() -> String {
+    "off".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +255,7 @@ impl Default for SchedulerSettings {
             sticky_escape_ttft_ms: 15_000.0,
             sticky_escape_error_rate: 0.5,
             response_id_ttl_seconds: 3600,
+            adaptive_concurrency_enabled: true,
         }
     }
 }
@@ -263,6 +275,7 @@ impl Default for CodexClientPolicy {
         Self {
             enforce_allowed_clients: true,
             enforce_codex_cli_only: false,
+            default_fingerprint_mode: default_fingerprint_mode(),
             allow_app_server_clients: false,
             canonical_client_version: "0.177.3".to_string(),
             canonical_originator: "codex_cli_rs".to_string(),
