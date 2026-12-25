@@ -7,7 +7,7 @@
 #   1..7 = switch to an APICloud model   8 = remove APICloud config (preserves all other sections)
 #
 # Preserves existing mcp_servers, profiles, projects, multiline strings, and other sections in ~/.codex/config.toml.
-# Compatible with macOS bash 3.2+ and Linux.
+# Compatible with macOS bash 3.2+, BSD awk, and Linux.
 
 set -uo pipefail
 
@@ -39,27 +39,32 @@ set -uo pipefail
   warn()  { printf "%b[ WARN ]%b %s\n" "$C_YELLOW" "$C_RESET" "$1"; }
   err()   { printf "%b[ ERR  ]%b %s\n" "$C_RED" "$C_RESET" "$1" >&2; }
 
+  # Probe whether /dev/tty is truly openable (not just readable in container/headless CI)
+  has_usable_tty() {
+    (: < /dev/tty) 2>/dev/null
+  }
+
   # Read interactive input safely even under `bash <(curl ...)`
   read_tty() {
     local prompt="$1"
     local var_name="$2"
     local input_val=""
-    if [ -r /dev/tty ]; then
+    if has_usable_tty; then
       printf "%s" "$prompt" > /dev/tty
       IFS= read -r input_val < /dev/tty || return 1
     else
       printf "%s" "$prompt"
       IFS= read -r input_val || return 1
     fi
-    eval "$var_name=\"\$input_val\""
+    printf -v "$var_name" '%s' "$input_val"
   }
 
-  # Read secret input silently without echoing to terminal (macOS bash 3.2 & Linux safe)
+  # Read secret input silently without echoing to terminal (macOS bash 3.2 & Linux safe; no `read -rs`)
   read_tty_secret() {
     local prompt="$1"
     local var_name="$2"
     local input_val=""
-    if [ -r /dev/tty ]; then
+    if has_usable_tty; then
       printf "%s" "$prompt" > /dev/tty
       stty -echo < /dev/tty 2>/dev/null || true
       IFS= read -r input_val < /dev/tty || {
@@ -71,28 +76,177 @@ set -uo pipefail
       printf "\n" > /dev/tty
     else
       printf "%s" "$prompt"
-      IFS= read -rs input_val || return 1
+      if [ -t 0 ]; then
+        stty -echo 2>/dev/null || true
+        IFS= read -r input_val || {
+          stty echo 2>/dev/null || true
+          printf "\n"
+          return 1
+        }
+        stty echo 2>/dev/null || true
+      else
+        IFS= read -r input_val || return 1
+      fi
       printf "\n"
     fi
-    eval "$var_name=\"\$input_val\""
+    printf -v "$var_name" '%s' "$input_val"
   }
 
-  # Extract existing bearer token from ~/.codex/config.toml if present
-  detect_existing_key() {
-    if [ -f "$CONFIG_FILE" ]; then
-      sed -n 's/^[[:space:]]*experimental_bearer_token[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONFIG_FILE" | head -n 1
+  # Resolve symlink destination so atomic `mv` preserves user dotfiles symlinks (F-052)
+  resolve_config_target() {
+    local path="$1"
+    if [ ! -L "$path" ]; then
+      printf '%s' "$path"
+      return 0
     fi
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$path" <<'PY' 2>/dev/null && return 0
+import os, sys
+print(os.path.realpath(sys.argv[1]), end="")
+PY
+    fi
+    local cur="$path"
+    local depth=0
+    while [ -L "$cur" ] && [ "$depth" -lt 16 ]; do
+      local target
+      target="$(readlink "$cur" 2>/dev/null || true)"
+      [ -z "$target" ] && break
+      case "$target" in
+        /*) cur="$target" ;;
+        *)  cur="$(dirname "$cur")/$target" ;;
+      esac
+      depth=$((depth + 1))
+    done
+    printf '%s' "$cur"
   }
 
-  # Escape a string for safe inclusion inside TOML double quotes
+  # Sanitize API key: take first non-empty line, strip CR/LF/control chars & surrounding whitespace (F-023)
+  sanitize_api_key() {
+    awk '
+      {
+        gsub(/\r/, "")
+        sub(/^[ \t]+/, "")
+        sub(/[ \t]+$/, "")
+        if (length($0) > 0) {
+          # Strip remaining ASCII control chars (0x00-0x1F, 0x7F)
+          out = ""
+          n = length($0)
+          for (i = 1; i <= n; i++) {
+            ch = substr($0, i, 1)
+            if (ch >= " " && ch != "\177") out = out ch
+          }
+          printf "%s", out
+          exit 0
+        }
+      }
+    '
+  }
+
+  # Extract existing bearer token STRICTLY inside [model_providers.OpenAI] (F-051)
+  detect_existing_key() {
+    if [ ! -f "$CONFIG_FILE" ]; then
+      return 0
+    fi
+    awk '
+      function normalize_header_key(line,    i, n, ch, in_dq, in_sq, esc, seg, seg_count, parts) {
+        n = length(line)
+        i = 1
+        while (i <= n && (substr(line, i, 1) == " " || substr(line, i, 1) == "\t")) i++
+        if (i > n || substr(line, i, 1) != "[") return ""
+        i++
+        if (i <= n && substr(line, i, 1) == "[") return ""
+        in_dq = 0; in_sq = 0; esc = 0; seg = ""; seg_count = 0
+        while (i <= n) {
+          ch = substr(line, i, 1)
+          if (in_dq) {
+            if (esc) { seg = seg ch; esc = 0 }
+            else if (ch == "\\") { esc = 1 }
+            else if (ch == "\"") { in_dq = 0 }
+            else { seg = seg ch }
+            i++; continue
+          }
+          if (in_sq) {
+            if (ch == "'\''") { in_sq = 0 }
+            else { seg = seg ch }
+            i++; continue
+          }
+          if (ch == "\"") { in_dq = 1; i++; continue }
+          if (ch == "'\''") { in_sq = 1; i++; continue }
+          if (ch == ".") {
+            gsub(/^[ \t]+|[ \t]+$/, "", seg)
+            seg_count++; parts[seg_count] = seg; seg = ""
+            i++; continue
+          }
+          if (ch == "]") {
+            gsub(/^[ \t]+|[ \t]+$/, "", seg)
+            seg_count++; parts[seg_count] = seg
+            if (seg_count == 2 && parts[1] == "model_providers" && parts[2] == "OpenAI") return "OPENAI"
+            return "OTHER"
+          }
+          seg = seg ch
+          i++
+        }
+        return ""
+      }
+      BEGIN { in_openai = 0 }
+      {
+        h = normalize_header_key($0)
+        if (h == "OPENAI") { in_openai = 1; next }
+        if (h == "OTHER") { in_openai = 0; next }
+        if (in_openai && $0 ~ /^[[:space:]]*experimental_bearer_token[[:space:]]*=[[:space:]]*"/) {
+          val = $0
+          sub(/^[[:space:]]*experimental_bearer_token[[:space:]]*=[[:space:]]*"/, "", val)
+          # Parse up to unescaped closing quote
+          out = ""; esc = 0; n = length(val)
+          for (i = 1; i <= n; i++) {
+            ch = substr(val, i, 1)
+            if (esc) {
+              if (ch == "n") out = out ""
+              else if (ch == "r") out = out ""
+              else if (ch == "t") out = out "\t"
+              else out = out ch
+              esc = 0
+            } else if (ch == "\\") {
+              esc = 1
+            } else if (ch == "\"") {
+              break
+            } else {
+              out = out ch
+            }
+          }
+          print out
+          exit 0
+        }
+      }
+    ' "$CONFIG_FILE"
+  }
+
+  # Escape a string for safe inclusion inside TOML double quotes & curl --config double quotes (F-023)
   toml_escape() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+    awk '
+      BEGIN { first = 1 }
+      {
+        gsub(/\r/, "")
+        gsub(/\\/, "\\\\")
+        gsub(/"/, "\\\"")
+        gsub(/\t/, "\\t")
+        if (!first) printf "\\n"
+        printf "%s", $0
+        first = 0
+      }
+    ' <<EOF
+$1
+EOF
   }
 
   prompt_api_key() {
     local existing_key=""
     if [ -n "${APICLOUD_API_KEY:-}" ]; then
-      SELECTED_KEY="$APICLOUD_API_KEY"
+      SELECTED_KEY="$(printf '%s\n' "$APICLOUD_API_KEY" | sanitize_api_key)"
+      if [ -z "$SELECTED_KEY" ]; then
+        err "环境变量 APICLOUD_API_KEY 内容无效或为空。"
+        return 1
+      fi
       ok "已从环境变量 APICLOUD_API_KEY 读取密钥 (${SELECTED_KEY:0:8}...)"
       return 0
     fi
@@ -113,8 +267,7 @@ set -uo pipefail
       SELECTED_KEY="$input_key"
     fi
 
-    # Trim whitespace
-    SELECTED_KEY="$(printf '%s' "$SELECTED_KEY" | tr -d '[:space:]')"
+    SELECTED_KEY="$(printf '%s\n' "$SELECTED_KEY" | sanitize_api_key)"
     if [ -z "$SELECTED_KEY" ]; then
       err "API Key 不能为空。"
       return 1
@@ -136,6 +289,16 @@ set -uo pipefail
       cp "$CONFIG_FILE" "$LAST_TS_BACKUP"
       chmod 600 "$LAST_TS_BACKUP" 2>/dev/null || true
       info "已备份当前配置至 ${LAST_TS_BACKUP}"
+
+      # UX-16: rotate timestamped backups, keeping only the 5 most recent
+      local idx=0
+      local bfile=""
+      for bfile in $(ls -1t "${CODEX_DIR}"/config.toml.apicloud.*.bak 2>/dev/null || true); do
+        idx=$((idx + 1))
+        if [ "$idx" -gt 5 ]; then
+          rm -f "$bfile" 2>/dev/null || true
+        fi
+      done
     fi
   }
 
@@ -157,25 +320,67 @@ PY
     return 0
   }
 
-  # Multiline-string-aware TOML splitter:
+  # Collapse leading/trailing blank lines and collapse 2+ consecutive blank lines into 1 (UX-06)
+  normalize_blank_lines() {
+    local src="$1"
+    local dst="$2"
+    awk '
+      {
+        if ($0 ~ /^[[:space:]]*$/) {
+          if (seen_non_empty) pending_blank = 1
+        } else {
+          if (pending_blank) {
+            print ""
+            pending_blank = 0
+          }
+          print $0
+          seen_non_empty = 1
+        }
+      }
+    ' "$src" > "$dst"
+  }
+
+  # Multiline-string-aware TOML splitter (BSD awk & GNU awk compatible):
   # Splits CONFIG_FILE into:
-  #   out_top      = preserved top-level lines (excluding APICloud-managed keys & comment)
-  #   out_sections = preserved [sections] (excluding [model_providers.OpenAI])
-  # Safely tracks """ and ''' multiline strings so lines starting with `[` inside
-  # developer_instructions or similar strings are NEVER mistaken for TOML section headers.
+  #   out_top      = preserved top-level lines
+  #   out_sections = preserved [sections] (excluding [model_providers.OpenAI] and all subtables)
+  # mode = "write"   -> always strips APICloud-managed top-level model_provider/model/model_reasoning_effort
+  # mode = "restore" -> preserves user top-level model_provider/model if model_provider is NOT "OpenAI" (F-035)
   strip_apicloud_toml() {
     local src_file="$1"
     local out_top="$2"
     local out_sections="$3"
+    local mode="${4:-write}"
     : > "$out_top"
     : > "$out_sections"
     if [ ! -f "$src_file" ]; then
       return 0
     fi
-    awk -v top_file="$out_top" -v sec_file="$out_sections" '
-      function is_table_header(line,    i, n, ch, is_arr, in_dq1, in_sq1, esc, content_len, rest) {
-        # Character-level TOML table header parser: supports quoted keys containing `[` or `]`,
-        # e.g. `[projects."/Users/me/app/blog/[slug]"]` and `[[array.table]]`.
+
+    # Pre-scan in restore mode: check if top-level defines a non-OpenAI model_provider
+    local preserve_user_model="0"
+    if [ "$mode" = "restore" ]; then
+      preserve_user_model="$(awk '
+        BEGIN { in_sec = 0; found_non_openai = 0 }
+        /^[[:space:]]*\[/ { in_sec = 1 }
+        !in_sec && /^[[:space:]]*model_provider[[:space:]]*=/ {
+          val = $0
+          sub(/^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*/, "", val)
+          sub(/[[:space:]]*(#.*)?$/, "", val)
+          if (val != "\"OpenAI\"" && val != "'\''OpenAI'\''") {
+            found_non_openai = 1
+          }
+        }
+        END { print found_non_openai }
+      ' "$src_file")"
+    fi
+
+    awk -v top_file="$out_top" -v sec_file="$out_sections" -v preserve_model="$preserve_user_model" '
+      function parse_table_header(line, out_parts,    i, n, ch, is_arr, in_dq1, in_sq1, esc, content_len, rest, seg, seg_count, had_quote) {
+        # Character-level TOML table header parser:
+        # Supports quoted keys containing `[`, `]`, `.`, e.g. `[projects."/app/[slug]"]`,
+        # `[model_providers."OpenAI"]`, `["model_providers".OpenAI."sub[1]"]`, and `[[array.table]]`.
+        # Returns segment count (> 0) if valid header, 0 otherwise.
         n = length(line)
         i = 1
         while (i <= n && (substr(line, i, 1) == " " || substr(line, i, 1) == "\t")) i++
@@ -191,24 +396,38 @@ PY
         in_sq1 = 0
         esc = 0
         content_len = 0
+        seg = ""
+        seg_count = 0
+        had_quote = 0
         while (i <= n) {
           ch = substr(line, i, 1)
           if (in_dq1) {
             content_len++
-            if (esc) { esc = 0 }
+            if (esc) { seg = seg ch; esc = 0 }
             else if (ch == "\\") { esc = 1 }
             else if (ch == "\"") { in_dq1 = 0 }
+            else { seg = seg ch }
             i++; continue
           }
           if (in_sq1) {
             content_len++
             if (ch == "'\''") { in_sq1 = 0 }
+            else { seg = seg ch }
             i++; continue
           }
-          if (ch == "\"") { in_dq1 = 1; content_len++; i++; continue }
-          if (ch == "'\''") { in_sq1 = 1; content_len++; i++; continue }
+          if (ch == "\"") { in_dq1 = 1; had_quote = 1; content_len++; i++; continue }
+          if (ch == "'\''") { in_sq1 = 1; had_quote = 1; content_len++; i++; continue }
           if (ch == "#") return 0
           if (ch == "[") return 0
+          if (ch == ".") {
+            if (!had_quote) gsub(/^[ \t]+|[ \t]+$/, "", seg)
+            seg_count++
+            out_parts[seg_count] = seg
+            seg = ""
+            had_quote = 0
+            content_len++
+            i++; continue
+          }
           if (ch == "]") {
             if (content_len == 0) return 0
             if (is_arr) {
@@ -217,16 +436,30 @@ PY
             } else {
               rest = substr(line, i + 1)
             }
-            return (rest ~ /^[[:space:]]*(#.*)?$/) ? 1 : 0
+            if (!(rest ~ /^[[:space:]]*(#.*)?$/)) return 0
+            if (!had_quote) gsub(/^[ \t]+|[ \t]+$/, "", seg)
+            seg_count++
+            out_parts[seg_count] = seg
+            out_parts["is_arr"] = is_arr
+            return seg_count
           }
           if (ch != " " && ch != "\t") content_len++
+          seg = seg ch
           i++
         }
         return 0
       }
-      function scan_toml_line(line, track_brackets,    i, n, ch, tri, in_sq1, in_dq1, esc) {
-        # Single-pass TOML lexical scanner: tracks multiline """ / '\'''\'''\'' strings,
-        # ignores # comments, single-line strings, and updates top-level bracket_depth safely.
+
+      function is_apicloud_openai_table(parts, count) {
+        if (parts["is_arr"] == 1) return 0
+        if (count >= 2 && parts[1] == "model_providers" && parts[2] == "OpenAI") return 1
+        return 0
+      }
+
+      function scan_toml_line(line, track_brackets,    i, n, ch, tri, in_sq1, in_dq1, esc, qrun, close_cnt) {
+        # Single-pass TOML 1.0 lexical scanner:
+        # Correctly handles 4-quote ("""") and 5-quote (""""") closings on multiline strings (F-034),
+        # escaped quotes inside """, # comments, single-line strings, and top-level bracket_depth.
         n = length(line)
         i = 1
         in_sq1 = 0
@@ -239,11 +472,26 @@ PY
           if (in_dq) {
             if (esc) { esc = 0; i++; continue }
             if (ch == "\\") { esc = 1; i++; continue }
-            if (tri == "\"\"\"") { in_dq = 0; i += 3; continue }
+            if (tri == "\"\"\"") {
+              # Count consecutive double quotes (TOML allows 3, 4, or 5 quotes to close """)
+              qrun = 0
+              while (i + qrun <= n && substr(line, i + qrun, 1) == "\"") qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              in_dq = 0
+              i += close_cnt
+              continue
+            }
             i++; continue
           }
           if (in_sq) {
-            if (tri == "'\'''\'''\''") { in_sq = 0; i += 3; continue }
+            if (tri == "'\'''\'''\''") {
+              qrun = 0
+              while (i + qrun <= n && substr(line, i + qrun, 1) == "'\''") qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              in_sq = 0
+              i += close_cnt
+              continue
+            }
             i++; continue
           }
           if (in_dq1) {
@@ -270,6 +518,7 @@ PY
           i++
         }
       }
+
       BEGIN {
         in_section = 0
         skip_openai = 0
@@ -281,21 +530,27 @@ PY
         line = $0
         in_multiline = (in_dq || in_sq)
 
-        if (!in_multiline && bracket_depth == 0 && is_table_header(line)) {
-          in_section = 1
-          if (line ~ /^[[:space:]]*\[[[:space:]]*model_providers\.OpenAI([[:space:]]*\]|\.[^][]+\])[[:space:]]*(#.*)?$/) {
-            skip_openai = 1
-          } else {
-            skip_openai = 0
+        if (!in_multiline && bracket_depth == 0) {
+          delete hdr_parts
+          hdr_cnt = parse_table_header(line, hdr_parts)
+          if (hdr_cnt > 0) {
+            in_section = 1
+            if (is_apicloud_openai_table(hdr_parts, hdr_cnt)) {
+              skip_openai = 1
+            } else {
+              skip_openai = 0
+            }
+            scan_toml_line(line, 0)
+            if (skip_openai == 1) next
           }
-          scan_toml_line(line, 0)
-          if (skip_openai == 1) next
         }
 
         if (skip_openai == 0) {
           if (in_section == 0) {
-            if (!in_multiline && bracket_depth == 0 && (line ~ /^[[:space:]]*(model_provider|model|model_reasoning_effort)[[:space:]]*=/ || line ~ /^# Managed by APICloud/)) {
-              # skip APICloud-managed top-level key
+            is_managed_comment = (line ~ /^# Managed by APICloud \([^)]*\)[[:space:]]*$/)
+            is_managed_key = (preserve_model == "0" && line ~ /^[[:space:]]*(model_provider|model|model_reasoning_effort)[[:space:]]*=/)
+            if (!in_multiline && bracket_depth == 0 && (is_managed_comment || is_managed_key)) {
+              # strip APICloud-managed header/key
             } else {
               print line >> top_file
             }
@@ -319,8 +574,14 @@ PY
 
     backup_existing_config
 
-    local tmp_file="${CONFIG_FILE}.tmp.$$"
-    strip_apicloud_toml "$CONFIG_FILE" "${tmp_file}.top" "${tmp_file}.sections"
+    local target_file
+    target_file="$(resolve_config_target "$CONFIG_FILE")"
+    local target_dir
+    target_dir="$(dirname "$target_file")"
+    mkdir -p "$target_dir"
+
+    local tmp_file="${target_file}.tmp.$$"
+    strip_apicloud_toml "$CONFIG_FILE" "${tmp_file}.top" "${tmp_file}.sections" "write"
 
     {
       printf '# Managed by APICloud (%s)\n' "$APICLOUD_ORIGIN"
@@ -341,7 +602,10 @@ PY
         printf '\n'
         cat "${tmp_file}.sections"
       fi
-    } > "$tmp_file"
+    } > "${tmp_file}.raw"
+
+    normalize_blank_lines "${tmp_file}.raw" "$tmp_file"
+    rm -f "${tmp_file}.raw"
 
     if ! validate_toml_syntax "$tmp_file"; then
       err "生成的 TOML 语法校验未通过，已自动取消写入以保护原配置。"
@@ -349,9 +613,9 @@ PY
       return 1
     fi
 
-    mv "$tmp_file" "$CONFIG_FILE"
+    mv "$tmp_file" "$target_file"
     rm -f "${tmp_file}.top" "${tmp_file}.sections"
-    chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+    chmod 600 "$target_file" 2>/dev/null || true
     ok "已无损合并写入 ${CONFIG_FILE} (model = ${model}，其余配置段已完整保留)"
     return 0
   }
@@ -363,8 +627,10 @@ PY
       return 0
     fi
     info "正在验证 ${APICLOUD_BASE_URL}/models 连通性与 API Key 有效性..."
+    local safe_key
+    safe_key="$(printf '%s\n' "$api_key" | sanitize_api_key)"
     local escaped_header_key
-    escaped_header_key="$(toml_escape "$api_key")"
+    escaped_header_key="$(toml_escape "$safe_key")"
     # Pass Authorization header via stdin (--config -) so the API key never appears in `ps` output.
     # Use official codex_cli_rs User-Agent & originator so strict client gate admits the health probe.
     local http_code
@@ -395,8 +661,10 @@ PY
 
     backup_existing_config
 
-    local tmp_file="${CONFIG_FILE}.restore.$$"
-    strip_apicloud_toml "$CONFIG_FILE" "${tmp_file}.top" "${tmp_file}.sections"
+    local target_file
+    target_file="$(resolve_config_target "$CONFIG_FILE")"
+    local tmp_file="${target_file}.restore.$$"
+    strip_apicloud_toml "$CONFIG_FILE" "${tmp_file}.top" "${tmp_file}.sections" "restore"
 
     {
       if [ -s "${tmp_file}.top" ]; then
@@ -408,7 +676,10 @@ PY
         fi
         cat "${tmp_file}.sections"
       fi
-    } > "$tmp_file"
+    } > "${tmp_file}.raw"
+
+    normalize_blank_lines "${tmp_file}.raw" "$tmp_file"
+    rm -f "${tmp_file}.raw"
 
     # Trim leading/trailing blank lines to check whether any user config remains
     if [ -z "$(tr -d '[:space:]' < "$tmp_file")" ]; then
@@ -423,9 +694,9 @@ PY
       return 1
     fi
 
-    mv "$tmp_file" "$CONFIG_FILE"
+    mv "$tmp_file" "$target_file"
     rm -f "${tmp_file}.top" "${tmp_file}.sections"
-    chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+    chmod 600 "$target_file" 2>/dev/null || true
     ok "已移除 APICloud 配置并完整保留其余用户配置段（MCP / profiles / projects 等）。"
   }
 
