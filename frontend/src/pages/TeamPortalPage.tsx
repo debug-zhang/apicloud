@@ -82,7 +82,7 @@ export function TeamPortalPage({
     members: '团队成员与额度',
     keys: '团队 API Key（掩码只读）',
     logs: '团队调用与异常诊断',
-    pools: '可用号池健康水位（脱敏）',
+    pools: '可用号池健康水位',
   };
 
   return (
@@ -91,7 +91,7 @@ export function TeamPortalPage({
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">{TAB_TITLES[tab]}</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            查看本团队全员额度、掩码 Key、调用诊断与脱敏号池水位（无跨团队数据、无写操作权限）
+            查看本团队全员额度、掩码 Key、调用诊断与号池健康水位（无跨团队数据、无写操作权限）
           </p>
         </div>
         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[12px] font-medium bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]">
@@ -165,7 +165,7 @@ export function TeamPortalPage({
 
             <div className="g-card p-5 flex flex-col gap-3">
               <div className="flex items-center justify-between">
-                <div className="text-[14px] font-semibold">绑定路由池匿名健康速览</div>
+                <div className="text-[14px] font-semibold">绑定路由池健康速览</div>
                 <span className="text-[11px] text-[var(--text-tertiary)]">
                   共 {(poolsRes?.pools ?? []).length} 个路由池
                 </span>
@@ -332,7 +332,7 @@ export function TeamPortalPage({
                   <th className="py-2.5 px-4 font-medium">时间</th>
                   <th className="py-2.5 px-4 font-medium">成员</th>
                   <th className="py-2.5 px-4 font-medium">状态与分类</th>
-                  <th className="py-2.5 px-4 font-medium">脱敏诊断信息</th>
+                  <th className="py-2.5 px-4 font-medium">诊断信息</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">

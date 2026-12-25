@@ -19,7 +19,7 @@ const dict = {
     navTeamMembers: '团队成员',
     navTeamKeys: '团队 Key',
     navTeamLogs: '团队调用与错误',
-    navTeamPools: '号池健康（脱敏）',
+    navTeamPools: '号池健康',
     navAdmin: '管理员控制台',
     navAdminOverview: '全局概览',
     navAdminTeams: '团队与 TL 管理',
