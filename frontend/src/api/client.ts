@@ -1,3 +1,5 @@
+import type { UserProfile } from '../types';
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -14,17 +16,28 @@ export class ApiError extends Error {
 const TOKEN_KEY = 'apicloud_token_v1';
 const SNAP_PREFIX = 'apicloud_snap_v1:';
 const PUBLIC_SNAP_PREFIX = 'apicloud_snap_v1:channel-monitor:';
+const AUTH_SNAPSHOT_KEY = 'auth-me';
+const AUTH_SNAPSHOT_MAX_AGE_MS = 10 * 60_000;
+
 export const SESSION_INVALID_401_CODES = new Set([
   'AUTH_REQUIRED',
   'INVALID_AUTH_SCHEME',
   'INVALID_TOKEN',
   'USER_NOT_FOUND',
-  'USER_DISABLED',
   'HTTP_401',
 ]);
 
+function isSessionInvalidStatusCode(status: number, code: string): boolean {
+  // Backend AuthUser returns HTTP 403 + USER_DISABLED for disabled callers, whereas
+  // admin endpoints operating on a disabled target user return HTTP 400 + USER_DISABLED (CR-F-01).
+  return (
+    (status === 401 && SESSION_INVALID_401_CODES.has(code)) ||
+    (status === 403 && code === 'USER_DISABLED')
+  );
+}
+
 export function isSessionInvalidError(err: unknown): boolean {
-  return err instanceof ApiError && err.status === 401 && SESSION_INVALID_401_CODES.has(err.code);
+  return err instanceof ApiError && isSessionInvalidStatusCode(err.status, err.code);
 }
 
 let unauthorizedHandler: (() => void) | null = null;
@@ -86,7 +99,6 @@ const ERROR_CODE_ZH: Record<string, string> = {
   PROXY_PROBE_RATE_LIMITED: '代理探测过于频繁，请稍后再试',
   INVALID_CREDENTIALS: '邮箱或密码不正确',
   USER_DISABLED: '当前账号已被管理员停用，无法操作',
-  CANNOT_PROMOTE_DISABLED_USER: '不能将已停用的用户设为超级管理员',
   REGISTRATION_DOMAIN_NOT_CONFIGURED: '管理员尚未配置允许注册的企业邮箱域名白名单',
   EMAIL_DOMAIN_NOT_ALLOWED: '该邮箱域名不在允许注册的白名单范围内',
   EMAIL_ALREADY_REGISTERED: '该邮箱已注册过账号，请直接登录',
@@ -95,9 +107,12 @@ const ERROR_CODE_ZH: Record<string, string> = {
   OTP_EXPIRED: '邮箱验证码已过期或已使用，请重新获取',
   OTP_USED: '该验证码已被使用，请重新获取',
   OTP_MAX_ATTEMPTS: '验证码错误次数过多，请重新获取',
+  OTP_COOLDOWN: '验证码发送过于频繁，请 60 秒后再试',
   LOGIN_RATE_LIMITED: '登录尝试过于频繁，请稍后再试',
+  REGISTER_RATE_LIMITED: '注册尝试过于频繁，请稍后再试',
   OTP_RATE_LIMITED: '验证码发送过于频繁，请 60 秒后再试',
-  JOIN_CODE_RATE_LIMITED: '邀请码验证尝试过于频繁，请稍后再试',
+  TEAM_JOIN_RATE_LIMITED: '加入团队或邀请码校验过于频繁，请稍后再试',
+  TEAM_SWITCH_RATE_LIMITED: '切换团队或邀请码校验过于频繁，请稍后再试',
   TEAM_REQUIRED: '请先加入已激活的团队后再创建 API Key',
   TEAM_NOT_FOUND: '目标团队不存在或已被删除',
   ALREADY_IN_TEAM: '您已加入团队，无需重复提交',
@@ -106,9 +121,11 @@ const ERROR_CODE_ZH: Record<string, string> = {
   INVALID_JOIN_CODE: '团队邀请码不正确',
   GROUP_NOT_FOUND: '目标路由分组不存在或已被删除',
   GROUP_NOT_ALLOWED: '所选路由池未分配给当前团队',
+  INVALID_MODEL_ALLOWLIST: '模型白名单配置格式无效',
   INVALID_KEY_NAME: 'API Key 名称长度需在 1–80 个字符之间',
-  INVALID_EXPIRY: '过期时间必须晚于当前时间',
-  INVALID_IP_ACL: 'IP 黑白名单格式无效或超出数量限制',
+  INVALID_EXPIRES_AT: '过期时间必须晚于当前时间',
+  INVALID_IP_ACL: 'IP 黑白名单格式无效',
+  IP_ACL_TOO_LARGE: 'IP 黑白名单条目数超出允许上限',
   IP_ACL_CONFLICT: '同一 IP 不能同时出现在白名单与黑名单中',
   INVALID_SCHEDULER_WEIGHT: '调度权重参数无效，请填写合法的有限非负数值',
   INVALID_QUOTA_THRESHOLD: '配额自动暂停阈值必须在 0–100 之间',
@@ -180,15 +197,17 @@ export async function apiFetch<T>(
     const rec = errObj && typeof errObj === 'object' ? (errObj as Record<string, unknown>) : {};
     const code = String(rec.code || `HTTP_${res.status}`);
     const rawMessage = String(rec.message || (typeof payload === 'string' && payload) || res.statusText);
-    const message = ERROR_CODE_ZH[code] ?? rawMessage;
-    // Compare request token against current stored token so a stale 401 from a previous
-    // account cannot kick out a newly signed-in session (F-050).
+    const message =
+      res.status === 400 && code === 'USER_DISABLED'
+        ? '目标用户处于已停用状态，无法执行此操作'
+        : (ERROR_CODE_ZH[code] ?? rawMessage);
+    // Compare request token against current stored token so a stale 401/403 from a previous
+    // account cannot kick out a newly signed-in session (F-050, CR-F-01).
     if (
-      res.status === 401 &&
       !skipAuth &&
       reqToken !== null &&
       reqToken === getStoredToken() &&
-      SESSION_INVALID_401_CODES.has(code)
+      isSessionInvalidStatusCode(res.status, code)
     ) {
       setStoredToken(null);
       if (unauthorizedHandler && !unauthorizedPending) {
@@ -258,4 +277,23 @@ export function clearPrivateSnapshots(): void {
   } catch {
     // ignore storage failures
   }
+}
+
+interface AuthMeSnapshot {
+  tokenFp: string;
+  profile: UserProfile;
+}
+
+export function loadMatchingAuthSnapshot(): { data: UserProfile; ts: number } | undefined {
+  const fp = getTokenFingerprint();
+  if (!fp) return undefined;
+  const snap = loadSnapshotWithMeta<AuthMeSnapshot>(AUTH_SNAPSHOT_KEY, AUTH_SNAPSHOT_MAX_AGE_MS);
+  if (!snap || snap.data.tokenFp !== fp) return undefined;
+  return { data: snap.data.profile, ts: snap.ts };
+}
+
+export function saveMatchingAuthSnapshot(profile: UserProfile): void {
+  const fp = getTokenFingerprint();
+  if (!fp) return;
+  saveSnapshot<AuthMeSnapshot>(AUTH_SNAPSHOT_KEY, { tokenFp: fp, profile });
 }

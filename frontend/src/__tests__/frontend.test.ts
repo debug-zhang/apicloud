@@ -372,8 +372,24 @@ describe('APICloud Frontend Core Logic', () => {
       expect(formatRelativeTime(new Date(Date.now() + 60_000).toISOString())).toBe('刚刚');
 
       expect(isSessionInvalidError(new ApiError(401, 'INVALID_TOKEN', 'expired'))).toBe(true);
+      expect(isSessionInvalidError(new ApiError(403, 'USER_DISABLED', 'disabled'))).toBe(true);
+      expect(isSessionInvalidError(new ApiError(400, 'USER_DISABLED', 'target disabled'))).toBe(false);
       expect(isSessionInvalidError(new ApiError(401, 'WRONG_PASSWORD', 'wrong'))).toBe(false);
       expect(isSessionInvalidError(new ApiError(503, 'SERVICE_UNAVAILABLE', 'down'))).toBe(false);
+
+      // CR-F-07: URL without userinfo but `@` in path must not be mis-split
+      const pathAt = parseQuickProxyLines('http://1.2.3.4:8080/foo@bar');
+      expect(pathAt.errors).toHaveLength(0);
+      expect(pathAt.valid).toEqual([
+        {
+          name: 'http-1.2.3.4:8080',
+          protocol: 'http',
+          host: '1.2.3.4',
+          port: 8080,
+          username: null,
+          password: null,
+        },
+      ]);
 
       expect(successRateColorClass(0, true)).toContain('--sem-red');
       expect(successRateColorClass(0.96, true)).toContain('--sem-amber');

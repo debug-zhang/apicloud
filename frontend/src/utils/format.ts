@@ -190,12 +190,13 @@ export function parseQuickProxyLines(text: string): {
       }
       protocol = protoLower as ParsedQuickProxy['protocol'];
 
-      // Split userinfo@authority using the LAST `@` so passwords containing `/`, `#`, or `@` are preserved safely.
+      // Anchor authority on the right so URLs without userinfo but with `@` in path (e.g.
+      // `http://1.2.3.4:8080/foo@bar`) are never mis-split, while passwords with `/`, `#`, or `@` remain intact (F-049, CR-F-07).
       let authority = m[2];
-      const atIdx = authority.lastIndexOf('@');
-      if (atIdx !== -1) {
-        const auth = authority.slice(0, atIdx);
-        authority = authority.slice(atIdx + 1);
+      const userinfoAuthority = authority.match(/^(.+)@(\[[^\]]+\]:\d{1,5}|[^/?#@]+:\d{1,5})(?:[/?#].*)?$/);
+      if (userinfoAuthority) {
+        const auth = userinfoAuthority[1];
+        authority = userinfoAuthority[2];
         const colonIdx = auth.indexOf(':');
         if (colonIdx !== -1) {
           const decU = safeDecodeUriComponent(auth.slice(0, colonIdx));

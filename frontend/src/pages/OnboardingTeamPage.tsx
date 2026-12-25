@@ -17,7 +17,7 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const { data: teams = [], isLoading } = useQuery<TeamItem[]>({
+  const { data: teams = [], isLoading, isError, error: loadError, refetch } = useQuery<TeamItem[]>({
     queryKey: ['joinable-teams'],
     queryFn: async () => {
       const res = await apiFetch<{ teams: TeamItem[] }>('/api/v1/teams/joinable');
@@ -73,7 +73,21 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
         </div>
       )}
 
-      {isLoading ? (
+      {isError ? (
+        <div className="g-card p-8 flex flex-col items-center text-center gap-3">
+          <div className="text-[15px] font-semibold text-[var(--text-primary)]">加载可选团队失败</div>
+          <div className="text-[13px] text-[var(--text-secondary)]">
+            {loadError instanceof Error ? loadError.message : '服务暂时不可达，请重试'}
+          </div>
+          <button
+            type="button"
+            onClick={() => refetch()}
+            className="g-btn-tonal px-4 py-1.5 text-[13px] cursor-pointer"
+          >
+            重试
+          </button>
+        </div>
+      ) : isLoading ? (
         <div className="g-card p-8 text-center text-[13px] text-[var(--text-secondary)]">
           正在加载可选团队…
         </div>

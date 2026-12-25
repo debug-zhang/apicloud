@@ -202,7 +202,7 @@ All runtime environment variables are listed in [deploy/.env.example](deploy/.en
 | `JWT_SECRET` | Yes | — | 64-char hex secret (`openssl rand -hex 32`) |
 | `ENCRYPTION_KEY` | Yes | — | 64-char hex AES-256-GCM key for stored tokens & proxy passwords |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Yes | — | Initial super-admin bootstrap account |
-| `TRUST_PROXY_HEADERS` | No | `false` | Trust `X-Forwarded-For` / `X-Forwarded-Host` / `X-Forwarded-Proto` (set `true` only behind trusted Nginx/Cloudflare) |
+| `TRUST_PROXY_HEADERS` | No | `false` | Trust `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-Host` / `X-Forwarded-Proto` (set `true` only behind trusted Nginx/Cloudflare) |
 | `CORS_ALLOWED_ORIGINS` | No | *(empty)* | Optional comma-separated CORS origin allowlist (same-origin works without setting this) |
 | `PUBLIC_BASE_URL` | No | *(empty)* | Optional canonical public base URL for setup script links |
 | `AUTH_EMAIL_VERIFICATION_MODE` | No | `smtp` | `smtp` for real email delivery, `dev_log` for local development |

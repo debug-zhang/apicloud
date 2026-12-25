@@ -239,8 +239,12 @@ pub async fn load_api_key_auth_by_hash(
     let model_allowlist: ModelAllowlist = match serde_json::from_value(r.get("model_allowlist")) {
         Ok(v) => v,
         Err(e) => {
-            error!(api_key_id, error = %e, "Corrupted group model_allowlist JSON; falling back to default");
-            ModelAllowlist::default()
+            // Fail closed on corrupted group model_allowlist JSON (CR-B-05).
+            error!(api_key_id, error = %e, "Corrupted group model_allowlist JSON; failing closed");
+            ModelAllowlist {
+                enabled: true,
+                models: Vec::new(),
+            }
         }
     };
     let codex_manifest: CodexModelsManifestConfig =

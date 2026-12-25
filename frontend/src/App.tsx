@@ -4,11 +4,10 @@ import {
   apiFetch,
   clearPrivateSnapshots,
   getStoredToken,
-  getTokenFingerprint,
   isSessionInvalidError,
-  loadSnapshotWithMeta,
+  loadMatchingAuthSnapshot,
   registerUnauthorizedHandler,
-  saveSnapshot,
+  saveMatchingAuthSnapshot,
   setStoredToken,
   shouldRetryQuery,
 } from './api/client';
@@ -54,22 +53,6 @@ const AdminAccountsPage = lazy(() =>
 const AdminSettingsLogsPage = lazy(() =>
   pageLoaders.adminSettingsLogs().then((m) => ({ default: m.AdminSettingsLogsPage })),
 );
-
-const AUTH_SNAPSHOT_KEY = 'auth-me';
-const AUTH_SNAPSHOT_MAX_AGE_MS = 10 * 60_000;
-
-interface AuthMeSnapshot {
-  tokenFp: string;
-  profile: UserProfile;
-}
-
-export function loadMatchingAuthSnapshot(): { data: UserProfile; ts: number } | undefined {
-  const fp = getTokenFingerprint();
-  if (!fp) return undefined;
-  const snap = loadSnapshotWithMeta<AuthMeSnapshot>(AUTH_SNAPSHOT_KEY, AUTH_SNAPSHOT_MAX_AGE_MS);
-  if (!snap || snap.data.tokenFp !== fp) return undefined;
-  return { data: snap.data.profile, ts: snap.ts };
-}
 
 class PageErrorBoundary extends Component<
   { children: ReactNode; resetKey?: string },
@@ -122,12 +105,6 @@ class PageErrorBoundary extends Component<
     }
     return this.props.children;
   }
-}
-
-export function saveMatchingAuthSnapshot(profile: UserProfile): void {
-  const fp = getTokenFingerprint();
-  if (!fp) return;
-  saveSnapshot<AuthMeSnapshot>(AUTH_SNAPSHOT_KEY, { tokenFp: fp, profile });
 }
 
 const queryClient = new QueryClient({
@@ -250,7 +227,13 @@ function AppContent() {
     return () => registerUnauthorizedHandler(null);
   }, [qc]);
 
-  const { data: user = null, isLoading: authLoading, refetch: refetchMe } = useQuery<UserProfile | null>({
+  const {
+    data: user = null,
+    isLoading: authLoading,
+    isError: authError,
+    error: authErrObj,
+    refetch: refetchMe,
+  } = useQuery<UserProfile | null>({
     queryKey: ['auth-me'],
     queryFn: async () => {
       if (!getStoredToken()) return null;
@@ -352,6 +335,34 @@ function AppContent() {
     if (!user) {
       if (hasToken && authLoading) {
         return <PageSkeleton cards={4} rows={4} />;
+      }
+      if (hasToken && authError) {
+        return (
+          <div className="g-card p-8 max-w-lg mx-auto mt-10 flex flex-col items-center text-center gap-3">
+            <div className="text-[16px] font-semibold text-[var(--text-primary)]">
+              会话校验暂时不可用
+            </div>
+            <div className="text-[13px] text-[var(--text-secondary)]">
+              {authErrObj instanceof Error ? authErrObj.message : '服务端暂时无响应，您的登录态已保留。'}
+            </div>
+            <div className="flex items-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => void refetchMe()}
+                className="g-btn-primary px-4 py-1.5 text-[13px] cursor-pointer"
+              >
+                重试验证
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
+              >
+                退出重新登录
+              </button>
+            </div>
+          </div>
+        );
       }
       return <LoginPage onSuccess={handleAuthSuccess} onGoRegister={() => navigate('register')} />;
     }

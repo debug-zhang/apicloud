@@ -24,6 +24,7 @@ import {
 import { useI18n, type I18nKey } from '../i18n';
 import type { UserProfile } from '../types';
 import { CommandPalette, type CommandItem } from '../components/CommandPalette';
+import { modalStack } from '../components/ModalDialog';
 
 export interface NavItem {
   id: string;
@@ -58,14 +59,21 @@ export function AppShell({
 
   useEffect(() => {
     if (!mobileOpen) return;
+    const token = Symbol('mobile-drawer');
+    modalStack.push(token);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && modalStack[modalStack.length - 1] === token) {
         e.preventDefault();
+        e.stopPropagation();
         setMobileOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      const idx = modalStack.lastIndexOf(token);
+      if (idx !== -1) modalStack.splice(idx, 1);
+    };
   }, [mobileOpen]);
 
   const isAdmin = user?.role === 'admin';

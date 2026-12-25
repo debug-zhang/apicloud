@@ -6,7 +6,7 @@ use apicloud_core::domain::SystemRole;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
-    validate_registration_email,
+    effective_rolling_5h_usage, validate_registration_email,
 };
 use apicloud_redis::cache::{InvalidationEvent, publish_invalidation};
 use apicloud_redis::state::check_ip_rate_limit;
@@ -637,7 +637,11 @@ pub async fn load_user_profile_json(
             "limit_1d": r.get::<Option<rust_decimal::Decimal>, _>("quota_limit_1d"),
             "limit_7d": r.get::<Option<rust_decimal::Decimal>, _>("quota_limit_7d"),
             "limit_total": r.get::<Option<rust_decimal::Decimal>, _>("quota_limit_total"),
-            "usage_5h": r.get::<rust_decimal::Decimal, _>("usage_5h"),
+            "usage_5h": effective_rolling_5h_usage(
+                r.get::<rust_decimal::Decimal, _>("usage_5h"),
+                r.get::<Option<chrono::DateTime<Utc>>, _>("window_5h_start"),
+                now,
+            ),
             "usage_1d": effective_calendar_usage(r.get::<rust_decimal::Decimal, _>("usage_1d"), w1, day_start),
             "usage_7d": effective_calendar_usage(r.get::<rust_decimal::Decimal, _>("usage_7d"), w7, week_start),
             "usage_total": r.get::<rust_decimal::Decimal, _>("usage_total"),

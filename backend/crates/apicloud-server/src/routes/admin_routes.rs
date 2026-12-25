@@ -1,11 +1,11 @@
 use apicloud_core::config::{RegistrationPolicy, RuntimeSettings, SchedulerSettings};
 use apicloud_core::crypto::{derive_hmac_subkey, encrypt_secret, hmac_sha256, mask_api_key};
-use apicloud_core::domain::AccountAuthType;
+use apicloud_core::domain::{AccountAuthType, ModelAllowlist};
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
-    normalize_and_validate_domain, optional_limit_to_redis_micros, safe_pagination,
-    validate_quota_limit,
+    effective_rolling_5h_usage, normalize_and_validate_domain, optional_limit_to_redis_micros,
+    safe_pagination, validate_quota_limit,
 };
 use apicloud_db::repos::{
     record_audit_log, update_account_codex_extra,
@@ -1193,6 +1193,7 @@ pub async fn list_users(
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
+            let w5: Option<DateTime<Utc>> = r.get("window_5h_start");
             let w1: Option<DateTime<Utc>> = r.get("window_1d_start");
             let w7: Option<DateTime<Utc>> = r.get("window_7d_start");
             json!({
@@ -1211,7 +1212,7 @@ pub async fn list_users(
                 "quota_limit_1d": r.get::<Option<Decimal>, _>("quota_limit_1d"),
                 "quota_limit_7d": r.get::<Option<Decimal>, _>("quota_limit_7d"),
                 "quota_limit_total": r.get::<Option<Decimal>, _>("quota_limit_total"),
-                "usage_5h": r.get::<Decimal, _>("usage_5h"),
+                "usage_5h": effective_rolling_5h_usage(r.get::<Decimal, _>("usage_5h"), w5, now),
                 "usage_1d": effective_calendar_usage(r.get::<Decimal, _>("usage_1d"), w1, day_start),
                 "usage_7d": effective_calendar_usage(r.get::<Decimal, _>("usage_7d"), w7, week_start),
                 "usage_total": r.get::<Decimal, _>("usage_total"),
@@ -1912,7 +1913,11 @@ pub async fn list_all_keys(
                 "rate_limit_5h": r.get::<Option<Decimal>, _>("rate_limit_5h"),
                 "rate_limit_1d": r.get::<Option<Decimal>, _>("rate_limit_1d"),
                 "rate_limit_7d": r.get::<Option<Decimal>, _>("rate_limit_7d"),
-                "usage_5h": r.get::<Decimal, _>("usage_5h"),
+                "usage_5h": effective_rolling_5h_usage(
+                    r.get::<Decimal, _>("usage_5h"),
+                    r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+                    now,
+                ),
                 "usage_1d": effective_calendar_usage(r.get::<Decimal, _>("usage_1d"), w1, day_start),
                 "usage_7d": effective_calendar_usage(r.get::<Decimal, _>("usage_7d"), w7, week_start),
                 "window_5h_start": r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
@@ -2204,9 +2209,20 @@ pub async fn update_group(
     let allow_msg: bool = req
         .allow_messages_dispatch
         .unwrap_or_else(|| cur.get("allow_messages_dispatch"));
-    let model_allowlist: serde_json::Value = req
-        .model_allowlist
-        .unwrap_or_else(|| cur.get("model_allowlist"));
+    let model_allowlist: serde_json::Value = match req.model_allowlist {
+        Some(raw) => {
+            // Strictly validate ModelAllowlist schema before persisting so data-plane never fails open/corrupts (CR-B-05).
+            let parsed: ModelAllowlist = serde_json::from_value(raw).map_err(|e| {
+                AppError::bad_request(
+                    "INVALID_MODEL_ALLOWLIST",
+                    format!("model_allowlist must be {{ enabled: bool, models: string[] }}: {e}"),
+                )
+            })?;
+            serde_json::to_value(parsed)
+                .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize model_allowlist: {e}")))?
+        }
+        None => cur.get("model_allowlist"),
+    };
     let req_oauth: bool = req
         .require_oauth_only
         .unwrap_or_else(|| cur.get("require_oauth_only"));

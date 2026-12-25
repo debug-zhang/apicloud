@@ -4,7 +4,8 @@ use apicloud_core::crypto::{
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
-    normalize_and_validate_ip_acl_entry, safe_pagination, validate_quota_limit,
+    effective_rolling_5h_usage, normalize_and_validate_ip_acl_entry, safe_pagination,
+    validate_quota_limit,
 };
 use apicloud_redis::cache::{InvalidationEvent, publish_invalidation};
 use apicloud_redis::state::{check_ip_rate_limit, delete_api_key_quota_cache};
@@ -879,7 +880,11 @@ pub async fn list_member_keys(
                 "rate_limit_5h": r.get::<Option<Decimal>, _>("rate_limit_5h"),
                 "rate_limit_1d": r.get::<Option<Decimal>, _>("rate_limit_1d"),
                 "rate_limit_7d": r.get::<Option<Decimal>, _>("rate_limit_7d"),
-                "usage_5h": r.get::<Decimal, _>("usage_5h"),
+                "usage_5h": effective_rolling_5h_usage(
+                    r.get::<Decimal, _>("usage_5h"),
+                    r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+                    now,
+                ),
                 "usage_1d": effective_calendar_usage(r.get::<Decimal, _>("usage_1d"), w1, day_start),
                 "usage_7d": effective_calendar_usage(r.get::<Decimal, _>("usage_7d"), w7, week_start),
                 "window_5h_start": r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),

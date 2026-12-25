@@ -258,10 +258,13 @@ impl AppState {
             };
             let enc_creds: String = row.get("credentials_encrypted");
             let proxy_id: Option<i64> = row.get("proxy_id");
-            let expected_updated_at: chrono::DateTime<chrono::Utc> = row.get("updated_at");
             let plain_creds = decrypt_secret(&self.aes_key, &enc_creds)?;
             let mut updated_creds: serde_json::Value = serde_json::from_str(&plain_creds)
                 .map_err(|e| apicloud_core::error::AppError::Internal(anyhow::anyhow!("Parse creds: {e}")))?;
+            let old_access_token = updated_creds
+                .get("access_token")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
 
             let Some(rt) = updated_creds
                 .get("refresh_token")
@@ -305,26 +308,32 @@ impl AppState {
             }
 
             let enc = encrypt_secret(&self.aes_key, &updated_creds.to_string())?;
+            // CAS on credentials_encrypted (not updated_at) so concurrent hot-path metadata/cooldown
+            // updates never discard a single-use rotated refresh_token (CR-B-01).
             let res = sqlx::query(
-                "UPDATE accounts SET credentials_encrypted = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL AND updated_at = $3",
+                "UPDATE accounts SET credentials_encrypted = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL AND credentials_encrypted = $3",
             )
             .bind(account_id)
             .bind(&enc)
-            .bind(expected_updated_at)
+            .bind(&enc_creds)
             .execute(&self.db)
             .await
             .map_err(|e| apicloud_core::error::AppError::Database(e.to_string()))?;
             if res.rows_affected() == 0 {
                 warn!(account_id, "OAuth credentials updated concurrently; reloading latest snapshot");
                 self.reload_scheduler_snapshot().await;
-                return Ok(self
+                let latest = self
                     .snapshots
                     .load()
                     .by_id
                     .get(&account_id)
                     .and_then(|a| a.credentials.get("access_token"))
                     .and_then(|v| v.as_str())
-                    .map(ToString::to_string));
+                    .map(ToString::to_string);
+                if latest.is_some() && latest != old_access_token {
+                    return Ok(latest);
+                }
+                return Ok(None);
             }
 
             self.reload_scheduler_snapshot().await;

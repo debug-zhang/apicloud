@@ -178,16 +178,25 @@ pub fn normalize_and_validate_ip_acl_entry(raw: &str) -> AppResult<String> {
     }
 }
 
-/// Match a client IP string against an IP or CIDR rule with canonical IPv4/IPv6 comparison (SEC-09).
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Match a client IP string against an IP or CIDR rule with canonical IPv4/IPv6 comparison (SEC-09, CR-B-09).
 pub fn ip_matches_acl_entry(client_ip: &str, entry: &str) -> bool {
-    let Ok(client) = client_ip.trim().parse::<IpAddr>() else {
+    let Ok(raw_client) = client_ip.trim().parse::<IpAddr>() else {
         return client_ip.trim() == entry.trim();
     };
+    let client = canonical_ip(raw_client);
     let rule = entry.trim();
     if let Some((ip_part, prefix_part)) = rule.split_once('/') {
-        let (Ok(net_ip), Ok(prefix)) = (ip_part.parse::<IpAddr>(), prefix_part.parse::<u8>()) else {
+        let (Ok(raw_net_ip), Ok(prefix)) = (ip_part.parse::<IpAddr>(), prefix_part.parse::<u8>()) else {
             return false;
         };
+        let net_ip = canonical_ip(raw_net_ip);
         match (client, net_ip) {
             (IpAddr::V4(c), IpAddr::V4(n)) if prefix <= 32 => {
                 let mask = if prefix == 0 {
@@ -208,12 +217,7 @@ pub fn ip_matches_acl_entry(client_ip: &str, entry: &str) -> bool {
             _ => false,
         }
     } else if let Ok(target) = rule.parse::<IpAddr>() {
-        match (client, target) {
-            (IpAddr::V4(c), IpAddr::V4(t)) => c == t,
-            (IpAddr::V6(c), IpAddr::V6(t)) => c == t,
-            (IpAddr::V6(c), IpAddr::V4(t)) => c.to_ipv4_mapped() == Some(t),
-            (IpAddr::V4(c), IpAddr::V6(t)) => t.to_ipv4_mapped() == Some(c),
-        }
+        client == canonical_ip(target)
     } else {
         false
     }
@@ -268,6 +272,19 @@ pub fn effective_calendar_usage(
 ) -> Decimal {
     match window_start {
         Some(ws) if ws.timestamp() >= period_start_epoch => usage,
+        _ => Decimal::ZERO,
+    }
+}
+
+/// Returns effective usage for a rolling 5-hour (18000s) window (CR-B-10).
+/// Matches Redis Lua `eff_rolling_5h_usage` so expired 5h windows display `0` immediately.
+pub fn effective_rolling_5h_usage(
+    usage: Decimal,
+    window_start: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Decimal {
+    match window_start {
+        Some(ws) if (now.timestamp() - ws.timestamp()) < 18_000 => usage,
         _ => Decimal::ZERO,
     }
 }
@@ -353,5 +370,17 @@ mod tests {
         assert_eq!(effective_calendar_usage(u, Some(thu_23), mon_00.timestamp()), u);
         assert_eq!(effective_calendar_usage(u, Some(thu_23), next_mon.timestamp()), Decimal::ZERO);
         assert_eq!(effective_calendar_usage(u, None, mon_00.timestamp()), Decimal::ZERO);
+
+        // CR-B-10: rolling 5h window expires after 18000s
+        let within_5h = thu_23 + chrono::Duration::seconds(17_999);
+        let expired_5h = thu_23 + chrono::Duration::seconds(18_000);
+        assert_eq!(effective_rolling_5h_usage(u, Some(thu_23), within_5h), u);
+        assert_eq!(effective_rolling_5h_usage(u, Some(thu_23), expired_5h), Decimal::ZERO);
+        assert_eq!(effective_rolling_5h_usage(u, None, within_5h), Decimal::ZERO);
+
+        // CR-B-09: CIDR matching normalizes IPv4-mapped IPv6 addresses
+        assert!(ip_matches_acl_entry("::ffff:10.0.0.1", "10.0.0.0/8"));
+        assert!(ip_matches_acl_entry("10.0.0.1", "::ffff:10.0.0.1"));
+        assert!(!ip_matches_acl_entry("::ffff:192.168.1.1", "10.0.0.0/8"));
     }
 }

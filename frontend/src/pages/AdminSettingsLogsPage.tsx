@@ -229,10 +229,11 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   };
 
   const saveRuntimeSettings = async () => {
-    const p5 = Number(defaultPause5h);
-    const p7 = Number(defaultPause7d);
+    if (!settings) return;
+    const p5 = defaultPause5h.trim() === '' ? Number.NaN : Number(defaultPause5h);
+    const p7 = defaultPause7d.trim() === '' ? Number.NaN : Number(defaultPause7d);
     if (!Number.isFinite(p5) || p5 < 0 || p5 > 100 || !Number.isFinite(p7) || p7 < 0 || p7 > 100) {
-      toast.error(new Error('全局配额暂停阈值需在 0–100 之间（0 表示关闭该窗口自动暂停）'));
+      toast.error(new Error('全局配额暂停阈值需在 0–100 之间（0 表示关闭该窗口自动暂停，不可留空）'));
       return;
     }
     const wp = weightPriority.trim() === '' ? Number.NaN : Number(weightPriority);
@@ -349,7 +350,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               className="g-input font-mono-num text-[13px]"
             />
           </label>
-          <button type="submit" disabled={savingReg} className="g-btn-primary px-4 py-2 text-[13px] self-start inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
+          <button type="submit" disabled={savingReg || !settings} className="g-btn-primary px-4 py-2 text-[13px] self-start inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
             <Save className="w-4 h-4" /> {savingReg ? '保存中…' : '保存注册域名策略'}
           </button>
         </form>
@@ -462,7 +463,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 pt-2">
-            <button type="button" disabled={savingRuntime} onClick={saveRuntimeSettings} className="g-btn-primary px-4 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+            <button type="button" disabled={savingRuntime || !settings} onClick={saveRuntimeSettings} className="g-btn-primary px-4 py-2 text-[13px] cursor-pointer disabled:opacity-50">
               {savingRuntime ? '保存中…' : '保存并热生效'}
             </button>
             <select

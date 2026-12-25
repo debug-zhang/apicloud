@@ -172,13 +172,12 @@ PY
           }
           if (ch == "\"") { in_dq = 1; i++; continue }
           if (ch == "'\''") { in_sq = 1; i++; continue }
+          if (ch == " " || ch == "\t") { i++; continue }
           if (ch == ".") {
-            gsub(/^[ \t]+|[ \t]+$/, "", seg)
             seg_count++; parts[seg_count] = seg; seg = ""
             i++; continue
           }
           if (ch == "]") {
-            gsub(/^[ \t]+|[ \t]+$/, "", seg)
             seg_count++; parts[seg_count] = seg
             if (seg_count == 2 && parts[1] == "model_providers" && parts[2] == "OpenAI") return "OPENAI"
             return "OTHER"
@@ -419,8 +418,8 @@ PY
           if (ch == "'\''") { in_sq1 = 1; had_quote = 1; content_len++; i++; continue }
           if (ch == "#") return 0
           if (ch == "[") return 0
+          if (ch == " " || ch == "\t") { i++; continue }
           if (ch == ".") {
-            if (!had_quote) gsub(/^[ \t]+|[ \t]+$/, "", seg)
             seg_count++
             out_parts[seg_count] = seg
             seg = ""
@@ -437,13 +436,12 @@ PY
               rest = substr(line, i + 1)
             }
             if (!(rest ~ /^[[:space:]]*(#.*)?$/)) return 0
-            if (!had_quote) gsub(/^[ \t]+|[ \t]+$/, "", seg)
             seg_count++
             out_parts[seg_count] = seg
             out_parts["is_arr"] = is_arr
             return seg_count
           }
-          if (ch != " " && ch != "\t") content_len++
+          content_len++
           seg = seg ch
           i++
         }

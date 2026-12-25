@@ -68,11 +68,11 @@ elseif k_exists == 0 then
     return {'ERR', 'CACHE_MISS', 'key'}
 end
 
--- Helper to compute effective calendar window usage (0 if stored window precedes current boundary)
+-- Helper to compute effective calendar window usage (0 if unset or stored window precedes current boundary)
 local function eff_calendar_usage(hkey, u_field, w_field, boundary_sec)
     local used = tonumber(redis.call('HGET', hkey, u_field) or '0') or 0
     local w_start = tonumber(redis.call('HGET', hkey, w_field) or '0') or 0
-    if w_start > 0 and w_start < boundary_sec then
+    if w_start == 0 or w_start < boundary_sec then
         return 0
     end
     return used

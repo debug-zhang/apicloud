@@ -113,20 +113,26 @@ impl SseFrameInspector {
         }
 
         // Fast-path byte checks before parsing JSON (include reasoning & refusal deltas for accurate FRT #8658)
-        if contains_subslice(payload, b"output_text.delta")
+        let is_delta_payload = contains_subslice(payload, b"output_text.delta")
             || contains_subslice(payload, b"function_call_arguments.delta")
             || contains_subslice(payload, b"reasoning_summary_text.delta")
             || contains_subslice(payload, b"reasoning_text.delta")
             || contains_subslice(payload, b"refusal.delta")
-            || contains_subslice(payload, b"content_part.added")
-            || contains_subslice(payload, b"\"delta\":")
-        {
+            || contains_subslice(payload, b"\"delta\":");
+        if is_delta_payload || contains_subslice(payload, b"content_part.added") {
             self.saw_semantic_output = true;
-            // Approximate raw delta length for fallback billing if stream aborts before terminal usage
-            self.telemetry.streamed_output_bytes = self
-                .telemetry
-                .streamed_output_bytes
-                .saturating_add(payload.len().saturating_sub(48).min(4096));
+            // Only estimate fallback output bytes from actual delta frames (not content_part.added metadata) (CR-B-08).
+            if is_delta_payload {
+                let delta_bytes = serde_json::from_slice::<Value>(payload)
+                    .ok()
+                    .and_then(|v| v.get("delta").and_then(|d| d.as_str()).map(|s| s.len()))
+                    .unwrap_or_else(|| payload.len().saturating_sub(80))
+                    .min(4096);
+                self.telemetry.streamed_output_bytes = self
+                    .telemetry
+                    .streamed_output_bytes
+                    .saturating_add(delta_bytes);
+            }
             // Only parse JSON if this delta also happens to contain usage/error
             if !contains_subslice(payload, b"\"usage\"") && !contains_subslice(payload, b"\"error\"")
             {
@@ -494,6 +500,24 @@ impl ResponsesToChatSseTranslator {
                 }
                 if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
                     frames.push(self.format_chunk(serde_json::json!({ "content": delta }), None, None));
+                }
+            }
+            "response.refusal.delta" => {
+                if !self.sent_role {
+                    self.sent_role = true;
+                    frames.push(self.format_chunk(serde_json::json!({ "role": "assistant" }), None, None));
+                }
+                if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
+                    frames.push(self.format_chunk(serde_json::json!({ "refusal": delta }), None, None));
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if !self.sent_role {
+                    self.sent_role = true;
+                    frames.push(self.format_chunk(serde_json::json!({ "role": "assistant" }), None, None));
+                }
+                if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
+                    frames.push(self.format_chunk(serde_json::json!({ "reasoning_content": delta }), None, None));
                 }
             }
             "response.output_item.added" => {

@@ -523,6 +523,7 @@ pub fn build_router(state: AppState) -> Router {
 
     // Scoped CORS layer (F-039): allow configured origins or local dev origins; never `permissive()` wildcard
     let allowed_origins = state.cfg.cors_allowed_origins.clone();
+    let trust_proxy_headers = state.cfg.trust_proxy_headers;
     let cors_layer = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, parts| {
             let Ok(origin_str) = origin.to_str() else {
@@ -534,11 +535,16 @@ pub fn build_router(state: AppState) -> Router {
                     .iter()
                     .any(|a| a.eq_ignore_ascii_case(trimmed));
             }
-            // Same-origin check against Host / X-Forwarded-Host, plus local dev origins
-            if let Some(host) = parts
-                .headers
-                .get("x-forwarded-host")
-                .or_else(|| parts.headers.get(header::HOST))
+            // Same-origin check: only trust X-Forwarded-Host when trust_proxy_headers is enabled (CR-B-09)
+            let host_header = if trust_proxy_headers {
+                parts
+                    .headers
+                    .get("x-forwarded-host")
+                    .or_else(|| parts.headers.get(header::HOST))
+            } else {
+                parts.headers.get(header::HOST)
+            };
+            if let Some(host) = host_header
                 .and_then(|h| h.to_str().ok())
                 .map(|s| s.split(',').next().unwrap_or("").trim())
                 && !host.is_empty()
@@ -702,6 +708,10 @@ pub async fn bootstrap_initial_admin_and_group(
     .await?;
     if admin_cnt == 0 {
         let email = cfg.admin_email.trim().to_ascii_lowercase();
+        let pw_chars = cfg.admin_password.chars().count();
+        if !(8..=128).contains(&pw_chars) {
+            anyhow::bail!("ADMIN_PASSWORD must be 8-128 characters long");
+        }
         if cfg.admin_password == "Admin123456!" {
             warn!("Bootstrapping initial administrator with default fallback password; configure ADMIN_PASSWORD immediately");
         }

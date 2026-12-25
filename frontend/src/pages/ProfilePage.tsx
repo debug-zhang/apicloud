@@ -1,8 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeftRight, Lock, User } from 'lucide-react';
-import { apiFetch, setStoredToken } from '../api/client';
-import { saveMatchingAuthSnapshot } from '../App';
+import { apiFetch, saveMatchingAuthSnapshot, setStoredToken } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastProvider';
 import type { TeamItem, UserProfile } from '../types';
@@ -56,6 +55,7 @@ export function ProfilePage({ user }: { user: UserProfile }) {
         method: 'PUT',
         body: JSON.stringify({ username: trimmed }),
       });
+      saveMatchingAuthSnapshot(updated);
       qc.setQueryData(['auth-me'], updated);
       qc.invalidateQueries({ queryKey: ['auth-me'] });
       qc.invalidateQueries({ queryKey: ['team-members'] });
@@ -80,6 +80,7 @@ export function ProfilePage({ user }: { user: UserProfile }) {
         }),
       });
       if (res.user) {
+        saveMatchingAuthSnapshot(res.user);
         qc.setQueryData(['auth-me'], res.user);
       }
       qc.invalidateQueries({ queryKey: ['auth-me'] });

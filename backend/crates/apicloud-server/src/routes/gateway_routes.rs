@@ -1003,9 +1003,10 @@ async fn handle_responses_inner(
                         client_alive = false;
                     }
                 }
-                // F-057: bound post-disconnect upstream drain by timeout (180s) & max bytes (64 MiB)
+                // F-057 / CR-B-07: start 180s post-disconnect drain deadline immediately if client already dropped during staged_chunks
                 const MAX_DRAIN_BYTES_AFTER_DISCONNECT: usize = 64 * 1024 * 1024;
-                let mut disconnect_drain_deadline: Option<Instant> = None;
+                let mut disconnect_drain_deadline: Option<Instant> =
+                    (!client_alive).then(|| Instant::now() + std::time::Duration::from_secs(180));
                 let mut disconnect_drained_bytes: usize = 0;
 
                 loop {
@@ -1906,6 +1907,7 @@ async fn run_ws_session(
                             let mut ws_need_ratelimit_failover = false;
                             let mut ws_retry_after: Option<u64> = None;
                             let mut ws_streamed_bytes = 0usize;
+                            let mut turn_completed = false;
 
                             // F-012: enforce first-output timeout before first semantic frame & 120s idle read timeout thereafter
                             let ws_first_timeout = std::time::Duration::from_secs(
@@ -1988,6 +1990,9 @@ async fn run_ws_session(
                                                         "response.completed" | "response.done" | "response.incomplete" | "response.cancelled" | "response.canceled" => {
                                                             is_semantic_frame = true;
                                                             is_terminal = true;
+                                                            if matches!(ev_t, "response.completed" | "response.done") {
+                                                                turn_completed = true;
+                                                            }
                                                             if turn_resp_id.is_none() {
                                                                 turn_resp_id = ev
                                                                     .pointer("/response/id")
@@ -2031,10 +2036,18 @@ async fn run_ws_session(
                                                                 is_overload_err = true;
                                                             }
                                                         }
-                                                        t if t.contains(".delta") || t.contains("content_part.added") => {
+                                                        t if t.contains(".delta") => {
                                                             is_semantic_frame = true;
-                                                            ws_streamed_bytes = ws_streamed_bytes
-                                                                .saturating_add(t_str.len().saturating_sub(48).min(4096));
+                                                            let delta_len = ev
+                                                                .get("delta")
+                                                                .and_then(|d| d.as_str())
+                                                                .map(|s| s.len())
+                                                                .unwrap_or_else(|| t_str.len().saturating_sub(80))
+                                                                .min(4096);
+                                                            ws_streamed_bytes = ws_streamed_bytes.saturating_add(delta_len);
+                                                        }
+                                                        t if t.contains("content_part.added") => {
+                                                            is_semantic_frame = true;
                                                         }
                                                         _ => {}
                                                     }
@@ -2082,7 +2095,7 @@ async fn run_ws_session(
                                 }
                             }
 
-                            if turn_usage.output_tokens == 0 && ws_streamed_bytes > 0 {
+                            if !turn_completed && turn_usage.output_tokens == 0 && ws_streamed_bytes > 0 {
                                 turn_usage.output_tokens = ((ws_streamed_bytes as f64) / 4.0).ceil() as i64;
                             }
 
@@ -2545,7 +2558,7 @@ pub async fn alpha_search(
         .into());
     }
     // F-041 / F-056: enforce global large-body memory budget
-    let body_permit = state.body_budget.try_acquire(raw_body.len())?;
+    let mut body_permit = Some(state.body_budget.try_acquire(raw_body.len())?);
     let started = Instant::now();
     let req_id = format!("src_{}", Uuid::now_v7().simple());
     let (mut guard, sticky_aid, _) =
@@ -2553,7 +2566,7 @@ pub async fn alpha_search(
     let is_codex_client = matches!(client_kind, InboundClientKind::CodexOfficial);
 
     let mut excluded: HashSet<i64> = HashSet::new();
-    for _attempt in 0..2 {
+    for attempt in 0..2 {
         guard.release_current_account().await;
         let sched = match state
             .scheduler
@@ -2633,15 +2646,74 @@ pub async fn alpha_search(
                 continue;
             }
         };
-        drop(body_permit);
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let up_headers = resp.headers().clone();
         let bytes = resp.bytes().await.unwrap_or_default();
         if !status.is_success() {
             let code_u16 = status.as_u16();
-            if code_u16 >= 500 || code_u16 == 429 {
-                state.ewma.record_error(acc.id);
-            }
             let err_text = String::from_utf8_lossy(&bytes);
+            let action = classify_upstream_error(code_u16, &up_headers, &err_text);
+            let should_failover = match &action {
+                UpstreamErrorAction::AccountDeactivated { snippet } => {
+                    let _ = set_account_error(&state.db, acc.id, &format!("Account deactivated: {snippet}")).await;
+                    state.ewma.record_error(acc.id);
+                    true
+                }
+                UpstreamErrorAction::IpNotAuthorized { cooldown_secs, snippet } => {
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(*cooldown_secs as i64),
+                        &format!("proxy_ip_rejected: {snippet}"),
+                    )
+                    .await;
+                    state.ewma.record_error(acc.id);
+                    true
+                }
+                UpstreamErrorAction::CloudflareHtml403 { cooldown_secs } => {
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(*cooldown_secs as i64),
+                        "cloudflare_html_403",
+                    )
+                    .await;
+                    true
+                }
+                UpstreamErrorAction::UsageLimitOrQuota { retry_after_secs } => {
+                    let ra = retry_after_secs
+                        .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
+                        .min(settings.cooldowns.retry_after_max_seconds);
+                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                    state.ewma.record_error(acc.id);
+                    true
+                }
+                UpstreamErrorAction::ServerOverloaded { retry_after_secs } => {
+                    let _ = state.ewma.record_overload(acc.id);
+                    let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
+                        settings.cooldowns.overload_529_default_seconds,
+                        settings.cooldowns.retry_after_max_seconds,
+                    );
+                    let cd = retry_after_secs
+                        .unwrap_or(backoff)
+                        .max(backoff)
+                        .min(settings.cooldowns.retry_after_max_seconds);
+                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                    true
+                }
+                UpstreamErrorAction::OAuthTokenInvalid { .. } => {
+                    state.ewma.record_error(acc.id);
+                    true
+                }
+                _ => false,
+            };
+            if should_failover {
+                state.reload_scheduler_snapshot().await;
+                if attempt == 0 {
+                    excluded.insert(acc.id);
+                    continue;
+                }
+            }
             let app_err = AppError::Api {
                 status: code_u16,
                 code: "UPSTREAM_ERROR".into(),
@@ -2670,8 +2742,9 @@ pub async fn alpha_search(
                 &headers,
             );
             guard.settle_now(0).await;
-            return Ok((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response());
+            return Err(app_err.into());
         }
+        body_permit.take();
 
         // F-041: apply group & peak rate multipliers consistently to web_search_price_per_call
         let now = Utc::now();
@@ -3055,18 +3128,52 @@ async fn proxy_apikey_json_endpoint(
         };
 
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let up_headers = resp.headers().clone();
         let resp_bytes = resp.bytes().await.unwrap_or_default();
         if !status.is_success() {
             let code_u16 = status.as_u16();
-            if (code_u16 >= 500 || code_u16 == 429) && attempt == 0 {
-                state.ewma.record_error(acc.id);
-                excluded.insert(acc.id);
-                continue;
-            }
-            if code_u16 >= 500 || code_u16 == 429 {
-                state.ewma.record_error(acc.id);
-            }
             let err_msg = String::from_utf8_lossy(&resp_bytes);
+            let action = classify_upstream_error(code_u16, &up_headers, &err_msg);
+            let should_failover = match &action {
+                UpstreamErrorAction::AccountDeactivated { snippet } => {
+                    let _ = set_account_error(&state.db, acc.id, &format!("Account deactivated: {snippet}")).await;
+                    state.ewma.record_error(acc.id);
+                    true
+                }
+                UpstreamErrorAction::UsageLimitOrQuota { retry_after_secs } => {
+                    let ra = retry_after_secs
+                        .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
+                        .min(settings.cooldowns.retry_after_max_seconds);
+                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                    state.ewma.record_error(acc.id);
+                    true
+                }
+                UpstreamErrorAction::ServerOverloaded { retry_after_secs } => {
+                    let _ = state.ewma.record_overload(acc.id);
+                    let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
+                        settings.cooldowns.overload_529_default_seconds,
+                        settings.cooldowns.retry_after_max_seconds,
+                    );
+                    let cd = retry_after_secs
+                        .unwrap_or(backoff)
+                        .max(backoff)
+                        .min(settings.cooldowns.retry_after_max_seconds);
+                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                    true
+                }
+                UpstreamErrorAction::OAuthTokenInvalid { .. } => {
+                    state.ewma.record_error(acc.id);
+                    true
+                }
+                _ => false,
+            };
+            if should_failover {
+                state.reload_scheduler_snapshot().await;
+                if attempt == 0 {
+                    excluded.insert(acc.id);
+                    continue;
+                }
+            }
             let app_err = AppError::Api {
                 status: code_u16,
                 code: "UPSTREAM_ERROR".into(),
@@ -3095,7 +3202,7 @@ async fn proxy_apikey_json_endpoint(
                 &headers,
             );
             guard.settle_now(0).await;
-            return Ok((status, [(header::CONTENT_TYPE, "application/json")], resp_bytes).into_response());
+            return Err(app_err.into());
         }
 
         let mut usage = TokenUsage::default();

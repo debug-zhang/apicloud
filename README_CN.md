@@ -202,7 +202,7 @@ print(resp.output_text)
 | `JWT_SECRET` | 是 | — | 64 位十六进制密钥（`openssl rand -hex 32` 生成） |
 | `ENCRYPTION_KEY` | 是 | — | 64 位十六进制 AES-256-GCM 密钥（加密存储的令牌与代理密码） |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | 是 | — | 首次启动自动初始化的超级管理员账号 |
-| `TRUST_PROXY_HEADERS` | 否 | `false` | 是否信任反向代理 `X-Forwarded-*` 请求头（仅在受信任的 Nginx/Cloudflare 后设为 `true`） |
+| `TRUST_PROXY_HEADERS` | 否 | `false` | 是否信任反向代理 `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-Host` / `X-Forwarded-Proto` 请求头（仅在受信任的 Nginx/Cloudflare 后设为 `true`） |
 | `CORS_ALLOWED_ORIGINS` | 否 | *(空)* | 可选跨域 Origin 白名单（逗号分隔；同源访问无需配置） |
 | `PUBLIC_BASE_URL` | 否 | *(空)* | 可选规范公网根地址（用于生成一键配置脚本链接） |
 | `AUTH_EMAIL_VERIFICATION_MODE` | 否 | `smtp` | 邮箱验证模式：`smtp` 真实发信，`dev_log` 本地开发日志输出 |

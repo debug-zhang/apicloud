@@ -67,9 +67,38 @@ impl SettlementBatcher {
     }
 }
 
+const MAX_PENDING_RETRY_ERRORS: usize = 1024;
+
+#[derive(Default)]
+struct RetryBackoff {
+    consecutive_failures: u32,
+    not_before: Option<tokio::time::Instant>,
+}
+
+impl RetryBackoff {
+    fn in_cooldown(&self) -> bool {
+        self.not_before
+            .map(|t| tokio::time::Instant::now() < t)
+            .unwrap_or(false)
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.not_before = None;
+    }
+
+    fn record_failure(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1).min(5);
+        let secs = 1u64 << (self.consecutive_failures - 1); // 1s, 2s, 4s, 8s, 16s
+        self.not_before = Some(tokio::time::Instant::now() + Duration::from_secs(secs.min(15)));
+    }
+}
+
 async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
     let mut usage_buf: Vec<UsageSettlementEvent> = Vec::with_capacity(256);
     let mut err_buf: Vec<OpsErrorLogEvent> = Vec::with_capacity(128);
+    let mut usage_backoff = RetryBackoff::default();
+    let mut err_backoff = RetryBackoff::default();
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -79,14 +108,24 @@ async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
                 match maybe_cmd {
                     Some(BatchCommand::Usage(ev)) => {
                         usage_buf.push(*ev);
-                        if usage_buf.len() >= 256 {
-                            flush_all(&pool, &mut usage_buf, &mut err_buf).await;
+                        if usage_buf.len() > MAX_PENDING_RETRY_USAGE {
+                            let drop_n = usage_buf.len() - MAX_PENDING_RETRY_USAGE;
+                            usage_buf.drain(0..drop_n);
+                            error!(dropped = drop_n, "Usage buffer exceeded retry cap; dropped oldest events");
+                        }
+                        if usage_buf.len() >= 256 && !usage_backoff.in_cooldown() {
+                            flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, false).await;
                         }
                     }
                     Some(BatchCommand::ErrorLog(ev)) => {
                         err_buf.push(*ev);
-                        if err_buf.len() >= 128 {
-                            flush_all(&pool, &mut usage_buf, &mut err_buf).await;
+                        if err_buf.len() > MAX_PENDING_RETRY_ERRORS {
+                            let drop_n = err_buf.len() - MAX_PENDING_RETRY_ERRORS;
+                            err_buf.drain(0..drop_n);
+                            error!(dropped = drop_n, "Error log buffer exceeded retry cap; dropped oldest events");
+                        }
+                        if err_buf.len() >= 128 && !err_backoff.in_cooldown() {
+                            flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, false).await;
                         }
                     }
                     Some(BatchCommand::Flush(ack)) => {
@@ -115,7 +154,7 @@ async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
                                 }
                             }
                         }
-                        flush_all(&pool, &mut usage_buf, &mut err_buf).await;
+                        flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, true).await;
                         for a in pending_acks {
                             let _ = a.send(());
                         }
@@ -135,21 +174,23 @@ async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
                                 }
                             }
                         }
-                        flush_all(&pool, &mut usage_buf, &mut err_buf).await;
+                        flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, true).await;
                         for a in pending_acks {
                             let _ = a.send(());
                         }
                         return;
                     }
                     None => {
-                        flush_all(&pool, &mut usage_buf, &mut err_buf).await;
+                        flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, true).await;
                         return;
                     }
                 }
             }
             _ = ticker.tick() => {
-                if !usage_buf.is_empty() || !err_buf.is_empty() {
-                    flush_all(&pool, &mut usage_buf, &mut err_buf).await;
+                if (!usage_buf.is_empty() && !usage_backoff.in_cooldown())
+                    || (!err_buf.is_empty() && !err_backoff.in_cooldown())
+                {
+                    flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, false).await;
                 }
             }
         }
@@ -160,8 +201,11 @@ async fn flush_all(
     pool: &PgPool,
     usage_buf: &mut Vec<UsageSettlementEvent>,
     err_buf: &mut Vec<OpsErrorLogEvent>,
+    usage_backoff: &mut RetryBackoff,
+    err_backoff: &mut RetryBackoff,
+    force: bool,
 ) {
-    if !usage_buf.is_empty() {
+    if !usage_buf.is_empty() && (force || !usage_backoff.in_cooldown()) {
         let batch = std::mem::take(usage_buf);
         let delays_ms = [50u64, 150, 350];
         let mut last_err = None;
@@ -180,24 +224,54 @@ async fn flush_all(
             }
         }
         if let Some(e) = last_err {
+            usage_backoff.record_failure();
             error!(
                 batch_len = batch.len(),
+                consecutive_failures = usage_backoff.consecutive_failures,
                 error = %e,
-                "Failed to commit usage batch after retries; retaining in bounded retry buffer"
+                "Failed to commit usage batch after retries; retaining in bounded retry buffer with backoff"
             );
-            // Retain failed events for subsequent ticks up to MAX_PENDING_RETRY_USAGE
             let keep = batch.len().min(MAX_PENDING_RETRY_USAGE);
             let skip = batch.len().saturating_sub(keep);
             if skip > 0 {
                 error!(dropped = skip, "Usage retry buffer saturated; dropping oldest events");
             }
             usage_buf.extend(batch.into_iter().skip(skip));
+        } else {
+            usage_backoff.record_success();
         }
     }
-    if !err_buf.is_empty() {
+    if !err_buf.is_empty() && (force || !err_backoff.in_cooldown()) {
         let errs = std::mem::take(err_buf);
-        if let Err(e) = commit_error_batch(pool, errs).await {
-            error!("Failed to commit ops_error_logs batch: {e}");
+        let delays_ms = [50u64, 150];
+        let mut last_err = None;
+        for attempt in 0..=delays_ms.len() {
+            match commit_error_batch(pool, errs.clone()).await {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < delays_ms.len() {
+                        tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            err_backoff.record_failure();
+            error!(
+                batch_len = errs.len(),
+                consecutive_failures = err_backoff.consecutive_failures,
+                error = %e,
+                "Failed to commit ops_error_logs batch after retries; retaining in bounded retry buffer"
+            );
+            let keep = errs.len().min(MAX_PENDING_RETRY_ERRORS);
+            let skip = errs.len().saturating_sub(keep);
+            err_buf.extend(errs.into_iter().skip(skip));
+        } else {
+            err_backoff.record_success();
         }
     }
 }

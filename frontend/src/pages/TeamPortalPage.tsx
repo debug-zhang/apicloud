@@ -113,7 +113,7 @@ export function TeamPortalPage({
   const rawTeamEndpointOptions = usageRes?.filter_options?.endpoints ?? cachedLogEndpoints;
   const teamModelOptions = logModel && !rawTeamModelOptions.includes(logModel) ? [logModel, ...rawTeamModelOptions] : rawTeamModelOptions;
   const teamEndpointOptions = logEndpoint && !rawTeamEndpointOptions.includes(logEndpoint) ? [logEndpoint, ...rawTeamEndpointOptions] : rawTeamEndpointOptions;
-  const { data: errRes } = useQuery<{
+  const { data: errRes, isError: errError, error: errErrObj, refetch: refetchTeamErrors } = useQuery<{
     items: Array<Record<string, unknown>>;
     total?: number;
   }>({
@@ -124,7 +124,7 @@ export function TeamPortalPage({
   });
   const teamErrTotal = errRes?.total ?? (errRes?.items?.length ?? 0);
   const teamErrPages = Math.max(1, Math.ceil(teamErrTotal / ERR_PAGE_SIZE));
-  const { data: poolsRes } = useQuery<{
+  const { data: poolsRes, isLoading: poolsLoading, isError: poolsError, error: poolsErrObj, refetch: refetchPools } = useQuery<{
     pools: Array<{
       group_id: number;
       group_name: string;
@@ -669,7 +669,16 @@ export function TeamPortalPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
-                {(errRes?.items ?? []).length === 0 ? (
+                {errError ? (
+                  <tr>
+                    <td colSpan={4} className="py-6 text-center text-[var(--sem-red)]">
+                      加载团队错误记录失败：{errErrObj instanceof Error ? errErrObj.message : '请重试'}{' '}
+                      <button type="button" onClick={() => refetchTeamErrors()} className="underline ml-2 cursor-pointer">
+                        重试
+                      </button>
+                    </td>
+                  </tr>
+                ) : (errRes?.items ?? []).length === 0 ? (
                   <tr><td colSpan={4} className="py-6 text-center text-[var(--text-secondary)]">无错误记录</td></tr>
                 ) : (
                   (errRes?.items ?? []).map((e) => (
@@ -713,7 +722,25 @@ export function TeamPortalPage({
 
       {tab === 'pools' && (
         <div className="flex flex-col gap-4">
-          {(poolsRes?.pools ?? []).length === 0 ? (
+          {poolsError ? (
+            <div className="g-card p-8 flex flex-col items-center text-center gap-3">
+              <div className="text-[15px] font-semibold text-[var(--text-primary)]">加载号池健康状态失败</div>
+              <div className="text-[13px] text-[var(--text-secondary)]">
+                {poolsErrObj instanceof Error ? poolsErrObj.message : '服务暂时不可达，请重试'}
+              </div>
+              <button
+                type="button"
+                onClick={() => refetchPools()}
+                className="g-btn-tonal px-4 py-1.5 text-[13px] cursor-pointer"
+              >
+                重试
+              </button>
+            </div>
+          ) : poolsLoading ? (
+            <div className="g-card p-8 text-center text-[13px] text-[var(--text-secondary)]">
+              加载路由池健康水位中…
+            </div>
+          ) : (poolsRes?.pools ?? []).length === 0 ? (
             <div className="g-card">
               <EmptyState
                 icon={<Server className="w-5 h-5" />}

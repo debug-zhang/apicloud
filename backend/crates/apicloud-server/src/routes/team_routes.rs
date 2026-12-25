@@ -2,7 +2,7 @@ use apicloud_core::crypto::mask_api_key;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
-    safe_pagination,
+    effective_rolling_5h_usage, safe_pagination,
 };
 use apicloud_redis::state::get_account_concurrency_batch;
 use apicloud_scheduler::quota_pause::evaluate_account_runtime;
@@ -142,7 +142,11 @@ pub async fn team_members(
                 "quota_limit_1d": r.get::<Option<Decimal>, _>("quota_limit_1d"),
                 "quota_limit_7d": r.get::<Option<Decimal>, _>("quota_limit_7d"),
                 "quota_limit_total": r.get::<Option<Decimal>, _>("quota_limit_total"),
-                "usage_5h": r.get::<Decimal, _>("usage_5h"),
+                "usage_5h": effective_rolling_5h_usage(
+                    r.get::<Decimal, _>("usage_5h"),
+                    r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+                    now,
+                ),
                 "usage_1d": effective_calendar_usage(r.get::<Decimal, _>("usage_1d"), w1, day_start),
                 "usage_7d": effective_calendar_usage(r.get::<Decimal, _>("usage_7d"), w7, week_start),
                 "usage_total": r.get::<Decimal, _>("usage_total"),
@@ -217,7 +221,11 @@ pub async fn team_keys(
                 "rate_limit_5h": r.get::<Option<Decimal>, _>("rate_limit_5h"),
                 "rate_limit_1d": r.get::<Option<Decimal>, _>("rate_limit_1d"),
                 "rate_limit_7d": r.get::<Option<Decimal>, _>("rate_limit_7d"),
-                "usage_5h": r.get::<Decimal, _>("usage_5h"),
+                "usage_5h": effective_rolling_5h_usage(
+                    r.get::<Decimal, _>("usage_5h"),
+                    r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+                    now,
+                ),
                 "usage_1d": effective_calendar_usage(r.get::<Decimal, _>("usage_1d"), w1, day_start),
                 "usage_7d": effective_calendar_usage(r.get::<Decimal, _>("usage_7d"), w7, week_start),
                 "window_5h_start": r.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
