@@ -192,10 +192,16 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             管理 OpenAI 路由池与倍率（软删除后支持同名重建）
           </p>
         </div>
-        <form onSubmit={createGroup} className="g-card p-5 flex flex-wrap gap-3">
-          <input required value={gName} onChange={(e) => setGName(e.target.value)} placeholder="分组名称（如 Codex-Pro-Pool）" className="g-input text-[13px] flex-1 min-w-[200px]" />
-          <input value={gMult} onChange={(e) => setGMult(e.target.value)} placeholder="倍率 1.0" className="g-input text-[13px] font-mono-num w-28" />
-          <button type="submit" className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1 cursor-pointer">
+        <form onSubmit={createGroup} className="g-card p-5 grid grid-cols-1 sm:grid-cols-[1fr_140px_auto] gap-3 items-end">
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            分组名称
+            <input required value={gName} onChange={(e) => setGName(e.target.value)} placeholder="如 Codex-Pro-Pool" className="g-input text-[13px]" />
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            计费倍率
+            <input type="number" step="0.1" min="0.1" value={gMult} onChange={(e) => setGMult(e.target.value)} placeholder="1.0" className="g-input text-[13px] font-mono-num" />
+          </label>
+          <button type="submit" className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1 cursor-pointer justify-center whitespace-nowrap">
             <Plus className="w-4 h-4" /> 新建分组
           </button>
         </form>
@@ -203,7 +209,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
           <table className="w-full text-left border-collapse text-[13px]">
             <thead>
               <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th className="py-2.5 px-4 font-medium">ID / 名称</th>
+                <th className="py-2.5 px-4 font-medium">分组名称</th>
                 <th className="py-2.5 px-4 font-medium">计费倍率</th>
                 <th className="py-2.5 px-4 font-medium">绑定账号数</th>
                 <th className="py-2.5 px-4 font-medium text-right">操作</th>
@@ -212,8 +218,8 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             <tbody className="divide-y divide-[var(--border-hairline)]">
               {groups.map((g) => (
                 <tr key={g.id} className="hover:bg-[var(--bg-surface-hover)]">
-                  <td className="py-3 px-4 font-medium">#{g.id} {g.name}</td>
-                  <td className="py-3 px-4 font-mono-num">{g.rate_multiplier}x</td>
+                  <td className="py-3 px-4 font-medium">{g.name}</td>
+                  <td className="py-3 px-4 font-mono-num">{Number(g.rate_multiplier)}x</td>
                   <td className="py-3 px-4 font-mono-num">{g.account_count ?? 0}</td>
                   <td className="py-3 px-4 text-right">
                     <button
