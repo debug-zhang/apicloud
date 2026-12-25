@@ -125,7 +125,7 @@ model = "${model}"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
-name = "APICloud"
+name = "OpenAI"
 base_url = "${APICLOUD_BASE_URL}"
 wire_api = "responses"
 experimental_bearer_token = "${escaped_key}"

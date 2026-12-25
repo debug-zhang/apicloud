@@ -28,7 +28,7 @@ model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
-name = "APICloud"
+name = "OpenAI"
 base_url = "${apiBaseUrl}"
 wire_api = "responses"
 experimental_bearer_token = "${effectiveKey}"`;
