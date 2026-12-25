@@ -2152,7 +2152,7 @@ pub async fn embeddings(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
-    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/embeddings", "/v1/embeddings", true).await
+    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/embeddings", "/v1/embeddings", true, false).await
 }
 
 pub async fn images_generations(
@@ -2160,15 +2160,7 @@ pub async fn images_generations(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
-    let (snap, _) = authenticate_gateway_key(&state, &headers, true).await?;
-    if !snap.group.allow_image_generation {
-        return Err(AppError::forbidden(
-            "IMAGE_GENERATION_DISABLED",
-            "Image generation is disabled for this routing group",
-        )
-        .into());
-    }
-    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/images/generations", "/v1/images/generations", false).await
+    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/images/generations", "/v1/images/generations", false, true).await
 }
 
 pub async fn images_edits(
@@ -2176,15 +2168,7 @@ pub async fn images_edits(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
-    let (snap, _) = authenticate_gateway_key(&state, &headers, true).await?;
-    if !snap.group.allow_image_generation {
-        return Err(AppError::forbidden(
-            "IMAGE_GENERATION_DISABLED",
-            "Image edits are disabled for this routing group",
-        )
-        .into());
-    }
-    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/images/edits", "/v1/images/edits", false).await
+    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/images/edits", "/v1/images/edits", false, true).await
 }
 
 pub async fn alpha_search(
@@ -2326,12 +2310,20 @@ async fn proxy_apikey_json_endpoint(
     inbound_ep: &str,
     upstream_suffix: &str,
     apikey_only: bool,
+    require_image_gen: bool,
 ) -> ApiResult<Response> {
     let started = Instant::now();
     let req_id = format!("req_{}", Uuid::now_v7().simple());
     let settings = state.settings.load();
     let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    if require_image_gen && !snap.group.allow_image_generation {
+        return Err(AppError::forbidden(
+            "IMAGE_GENERATION_DISABLED",
+            "Image generation is disabled for this routing group",
+        )
+        .into());
+    }
     let _permit = state.body_budget.try_acquire(raw_body.len())?;
 
     let model = serde_json::from_slice::<Value>(&raw_body)
@@ -2397,6 +2389,42 @@ async fn proxy_apikey_json_endpoint(
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let resp_bytes = resp.bytes().await.unwrap_or_default();
+    if !status.is_success() {
+        let code_u16 = status.as_u16();
+        if code_u16 >= 500 || code_u16 == 429 {
+            state.ewma.record_error(acc.id);
+        }
+        let err_msg = String::from_utf8_lossy(&resp_bytes).chars().take(500).collect::<String>();
+        let app_err = AppError::Api {
+            status: code_u16,
+            code: "UPSTREAM_ERROR".into(),
+            error_type: "upstream_error".into(),
+            message: err_msg,
+            phase: ErrorPhase::Upstream,
+            category: if code_u16 < 500 {
+                ErrorCategory::InvalidRequest
+            } else {
+                ErrorCategory::Upstream5xx
+            },
+            retry_after: None,
+        };
+        record_gateway_error(
+            &state,
+            &req_id,
+            &snap,
+            Some(acc.id),
+            acc.proxy_id,
+            Some(&model),
+            inbound_ep,
+            &app_err,
+            Some(code_u16 as i32),
+            started,
+            &client_ip,
+            &headers,
+        );
+        return Ok((status, [(header::CONTENT_TYPE, "application/json")], resp_bytes).into_response());
+    }
+
     let mut usage = TokenUsage::default();
     if let Ok(v) = serde_json::from_slice::<Value>(&resp_bytes) {
         extract_usage_from_value(v.get("usage"), &mut usage);

@@ -172,7 +172,7 @@ pub async fn team_keys(
                k.window_5h_start, k.window_1d_start, k.window_7d_start,
                k.last_used_at, k.created_at
         FROM api_keys k
-        JOIN team_members tm ON tm.user_id = k.user_id AND tm.team_id = $1
+        JOIN team_members tm ON tm.user_id = k.user_id AND tm.team_id = $1 AND tm.join_status = 'active'
         JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
         JOIN groups g ON g.id = k.group_id
         WHERE k.deleted_at IS NULL

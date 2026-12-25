@@ -48,10 +48,11 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
   const diffSec = Math.floor((Date.now() - ts) / 1000);
-  if (diffSec < 60) return `${Math.max(0, diffSec)}s ago`;
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return `${Math.floor(diffSec / 86400)}d ago`;
+  if (diffSec < 10) return '刚刚';
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86400)} 天前`;
 }
 
 export function parseLimit(val: string | number | null | undefined): number | null {

@@ -12,6 +12,7 @@
   --bg-surface-alt: #f1f3f4;
   --bg-surface-hover: #f8f9fa;
   --border-hairline: #e8eaed;
+  --border-subtle: #dadce0;
   --border-strong: #dadce0;
 
   --text-primary: #202124;
@@ -20,6 +21,7 @@
 
   --brand-primary: #1a73e8;
   --brand-primary-hover: #1557b0;
+  --brand-primary-subtle: #e8f0fe;
   --brand-pill-bg: #e8f0fe;
   --brand-pill-text: #1967d2;
 
@@ -60,6 +62,7 @@
   --bg-surface-alt: #282a2c;
   --bg-surface-hover: #2d2f31;
   --border-hairline: #3c4043;
+  --border-subtle: #5f6368;
   --border-strong: #5f6368;
 
   --text-primary: #e8eaed;
@@ -68,6 +71,7 @@
 
   --brand-primary: #8ab4f8;
   --brand-primary-hover: #aecbfa;
+  --brand-primary-subtle: rgba(138, 180, 248, 0.16);
   --brand-pill-bg: rgba(138, 180, 248, 0.16);
   --brand-pill-text: #8ab4f8;
 

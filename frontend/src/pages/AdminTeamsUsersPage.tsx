@@ -284,6 +284,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
               <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                 <th className="py-2.5 px-4 font-medium">团队</th>
                 <th className="py-2.5 px-4 font-medium">入队策略</th>
+                <th className="py-2.5 px-4 font-medium">默认路由池</th>
                 <th className="py-2.5 px-4 font-medium">默认 1d / 7d 额度</th>
                 <th className="py-2.5 px-4 font-medium">成员 / TL / 待审批</th>
                 <th className="py-2.5 px-4 font-medium text-right">操作</th>
@@ -303,6 +304,20 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                             ? '邀请码'
                             : '已关闭'}
                     </span>
+                  </td>
+                  <td className="py-3 px-4 text-[12px]">
+                    {t.default_group_name ? (
+                      <span className="px-2 py-0.5 rounded-md bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)] font-medium">
+                        {t.default_group_name}
+                      </span>
+                    ) : (
+                      <span
+                        className="px-2 py-0.5 rounded-md bg-[var(--sem-red-bg)] text-[var(--sem-red)] font-medium"
+                        title="默认路由池未配置或已被删除，成员将无法创建 API Key"
+                      >
+                        未分配（请编辑）
+                      </span>
+                    )}
                   </td>
                   <td className="py-3 px-4 font-mono-num text-[12px]">
                     1d: {formatQuotaUsd(t.default_quota_1d)} · 7d: {formatQuotaUsd(t.default_quota_7d)}

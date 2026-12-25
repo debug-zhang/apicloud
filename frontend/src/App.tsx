@@ -250,6 +250,19 @@ function AppContent() {
     return <StatusPage />;
   };
 
+  // Sync address bar URL back to `/` when an unauthorized role navigates directly to `/admin/*` or `/team/*`
+  useEffect(() => {
+    if (!user) return;
+    const isAdminRoute = route.startsWith('admin-');
+    const isTeamRoute = route.startsWith('team-');
+    const canAdmin = user.role === 'admin';
+    const canTeam = Boolean(user.team && (user.team.team_role === 'tl' || user.role === 'admin'));
+    if ((isAdminRoute && !canAdmin) || (isTeamRoute && !canTeam)) {
+      window.history.replaceState(null, '', '/');
+      setRoute('status');
+    }
+  }, [route, user]);
+
   return (
     <I18nContext.Provider value={i18nValue}>
       <AppShell

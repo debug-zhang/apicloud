@@ -369,11 +369,16 @@ pub async fn load_scheduler_pool_data(
         proxies.insert(p.id, p);
     }
 
-    let ag_rows: Vec<(i64, i64)> =
-        sqlx::query_as("SELECT account_id, group_id FROM account_groups")
-            .fetch_all(pool)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+    let ag_rows: Vec<(i64, i64)> = sqlx::query_as(
+        r#"
+        SELECT ag.account_id, ag.group_id
+        FROM account_groups ag
+        JOIN groups g ON g.id = ag.group_id AND g.deleted_at IS NULL
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
     let mut groups_by_acc: HashMap<i64, Vec<i64>> = HashMap::new();
     for (aid, gid) in ag_rows {
         groups_by_acc.entry(aid).or_default().push(gid);

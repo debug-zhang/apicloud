@@ -98,6 +98,12 @@ impl UpstreamClientPool {
         self.clients.retain(|k, _| k.account_id != account_id);
     }
 
+    /// Evict all pooled clients using a specific proxy (e.g., immediately after proxy config/password changes).
+    pub fn evict_proxy(&self, proxy_id: i64) {
+        self.clients.retain(|k, _| k.proxy_id != Some(proxy_id));
+        self.h2_fallbacks.remove(&proxy_id);
+    }
+
     /// Record an HTTP/2 stream/protocol error on a proxy; trips H2 -> H1 fallback if threshold met.
     pub fn record_proxy_h2_error(&self, proxy_id: i64, cfg: &TransportCooldownSettings) {
         let now = Instant::now();

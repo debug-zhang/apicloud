@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Activity, DollarSign, Eye, KeyRound, Server, Users } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { AccountStatusBadge } from '../components/AccountStatusBadge';
+import { EmptyState } from '../components/EmptyState';
 import { KpiCard } from '../components/KpiCard';
 import { QuotaBar } from '../components/QuotaBar';
 import type { ApiKeyItem } from '../types';
@@ -125,6 +126,7 @@ export function TeamPortalPage({
           <KpiCard
             label="24h 实扣额度"
             value={formatUsd(String((overview.last_24h as Record<string, unknown>)?.actual_cost ?? '0'))}
+            subtext="含倍率折算实扣"
             icon={<DollarSign className="w-4 h-4" />}
             accent="gray"
           />
@@ -259,9 +261,17 @@ export function TeamPortalPage({
               团队错误诊断（最近 30 条）
             </div>
             <table className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  <th className="py-2.5 px-4 font-medium">时间</th>
+                  <th className="py-2.5 px-4 font-medium">成员</th>
+                  <th className="py-2.5 px-4 font-medium">状态与分类</th>
+                  <th className="py-2.5 px-4 font-medium">脱敏诊断信息</th>
+                </tr>
+              </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
                 {(errRes?.items ?? []).length === 0 ? (
-                  <tr><td className="py-6 text-center text-[var(--text-secondary)]">无错误记录</td></tr>
+                  <tr><td colSpan={4} className="py-6 text-center text-[var(--text-secondary)]">无错误记录</td></tr>
                 ) : (
                   (errRes?.items ?? []).map((e) => (
                     <tr key={String(e.id)}>
@@ -280,40 +290,50 @@ export function TeamPortalPage({
 
       {tab === 'pools' && (
         <div className="flex flex-col gap-4">
-          {(poolsRes?.pools ?? []).map((pool) => (
-            <div key={pool.group_id} className="g-card overflow-hidden">
-              <div className="px-5 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between">
-                <div className="font-semibold text-[14px] flex items-center gap-2">
-                  <Server className="w-4 h-4 text-[var(--brand-primary)]" />
-                  {pool.group_name}
-                </div>
-                <span className="text-[12px] font-mono-num text-[var(--text-secondary)]">
-                  倍率 {pool.rate_multiplier}x · {pool.nodes.length} 个匿名节点
-                </span>
-              </div>
-              {pool.nodes.length === 0 ? (
-                <div className="px-5 py-8 text-center text-[13px] text-[var(--text-secondary)]">
-                  该路由池暂未分配活跃上游节点
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-4">
-                  {pool.nodes.map((n) => (
-                    <div key={n.alias} className="rounded-xl border border-[var(--border-hairline)] p-3 flex flex-col gap-2">
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono-num font-semibold text-[13px]">{n.alias}</span>
-                        <AccountStatusBadge status={n.runtime_status} />
-                      </div>
-                      <div className="text-[12px] font-mono-num text-[var(--text-secondary)] flex justify-between">
-                        <span>5h: {n.usage_5h_percent != null ? `${n.usage_5h_percent.toFixed(0)}%` : '—'}</span>
-                        <span>7d: {n.usage_7d_percent != null ? `${n.usage_7d_percent.toFixed(0)}%` : '—'}</span>
-                        <span>并发: {n.concurrency_active}/{n.concurrency_limit}</span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+          {(poolsRes?.pools ?? []).length === 0 ? (
+            <div className="g-card">
+              <EmptyState
+                icon={<Server className="w-5 h-5" />}
+                title="当前团队暂未分配可用路由池"
+                description="请联系超级管理员在「团队与 TL 管理」中为本团队绑定默认路由分组并分配活跃 OpenAI 账号。"
+              />
             </div>
-          ))}
+          ) : (
+            (poolsRes?.pools ?? []).map((pool) => (
+              <div key={pool.group_id} className="g-card overflow-hidden">
+                <div className="px-5 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between">
+                  <div className="font-semibold text-[14px] flex items-center gap-2">
+                    <Server className="w-4 h-4 text-[var(--brand-primary)]" />
+                    {pool.group_name}
+                  </div>
+                  <span className="text-[12px] font-mono-num text-[var(--text-secondary)]">
+                    倍率 {Number(pool.rate_multiplier)}x · {pool.nodes.length} 个匿名节点
+                  </span>
+                </div>
+                {pool.nodes.length === 0 ? (
+                  <div className="px-5 py-8 text-center text-[13px] text-[var(--text-secondary)]">
+                    该路由池暂未分配活跃上游节点
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-4">
+                    {pool.nodes.map((n) => (
+                      <div key={n.alias} className="rounded-xl border border-[var(--border-hairline)] p-3 flex flex-col gap-2">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono-num font-semibold text-[13px]">{n.alias}</span>
+                          <AccountStatusBadge status={n.runtime_status} />
+                        </div>
+                        <div className="text-[12px] font-mono-num text-[var(--text-secondary)] flex justify-between">
+                          <span>5h: {n.usage_5h_percent != null ? `${n.usage_5h_percent.toFixed(0)}%` : '—'}</span>
+                          <span>7d: {n.usage_7d_percent != null ? `${n.usage_7d_percent.toFixed(0)}%` : '—'}</span>
+                          <span>并发: {n.concurrency_active}/{n.concurrency_limit}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
         </div>
       )}
     </div>

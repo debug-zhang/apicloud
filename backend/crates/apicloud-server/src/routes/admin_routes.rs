@@ -149,11 +149,15 @@ pub async fn list_teams(
         SELECT t.id, t.name, t.slug, t.description, t.status, t.join_policy,
                t.inherit_default_quota_on_open_join,
                t.default_quota_5h, t.default_quota_1d, t.default_quota_7d, t.default_quota_total,
-               t.default_concurrency, t.default_rpm_limit, t.default_group_id, t.created_at,
+               t.default_concurrency, t.default_rpm_limit, t.default_group_id,
+               g.name AS default_group_name,
+               t.created_at,
                (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id AND tm.join_status = 'active') AS member_count,
                (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id AND tm.join_status = 'pending') AS pending_count,
                (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id AND tm.team_role = 'tl') AS tl_count
-        FROM teams t WHERE t.deleted_at IS NULL
+        FROM teams t
+        LEFT JOIN groups g ON g.id = t.default_group_id AND g.deleted_at IS NULL
+        WHERE t.deleted_at IS NULL
         ORDER BY t.id ASC
         "#,
     )
@@ -179,6 +183,7 @@ pub async fn list_teams(
                 "default_concurrency": r.get::<i32, _>("default_concurrency"),
                 "default_rpm_limit": r.get::<Option<i32>, _>("default_rpm_limit"),
                 "default_group_id": r.get::<Option<i64>, _>("default_group_id"),
+                "default_group_name": r.get::<Option<String>, _>("default_group_name"),
                 "member_count": r.get::<i64, _>("member_count"),
                 "pending_count": r.get::<i64, _>("pending_count"),
                 "tl_count": r.get::<i64, _>("tl_count"),
@@ -447,6 +452,7 @@ pub async fn update_team(
             FROM team_members tm
             WHERE tm.user_id = u.id
               AND tm.team_id = $1
+              AND tm.join_status = 'active'
               AND u.deleted_at IS NULL
             RETURNING u.id, u.quota_limit_5h, u.quota_limit_total
             "#,
@@ -485,6 +491,8 @@ pub async fn update_team(
             )
             .await;
         }
+    }
+    if !synced_members.is_empty() || req.default_group_id.is_some() {
         state.caches.invalidate_all_auth();
         let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
     }
@@ -1517,12 +1525,41 @@ pub async fn delete_group(
     Path(group_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    sqlx::query("UPDATE groups SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL")
-        .bind(group_id)
-        .execute(&state.db)
+    let mut tx = state
+        .db
+        .begin()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query("UPDATE groups SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL")
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    // Cascade-clean join tables and dangling team default_group_id so zero ghost group badges remain
+    sqlx::query("DELETE FROM account_groups WHERE group_id = $1")
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query("DELETE FROM team_groups WHERE group_id = $1")
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query("UPDATE teams SET default_group_id = NULL, updated_at = now() WHERE default_group_id = $1")
+        .bind(group_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    state.reload_scheduler_snapshot().await;
     state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
     let _ = record_audit_log(
         &state.db,
@@ -1665,12 +1702,55 @@ fn default_fallback() -> String {
     "none".to_string()
 }
 
+/// Reject loopback, private RFC1918, link-local, and cloud metadata addresses to prevent SSRF.
+fn validate_proxy_host_ssrf(host: &str) -> Result<(), AppError> {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "metadata.google.internal"
+    {
+        return Err(AppError::bad_request(
+            "FORBIDDEN_PROXY_HOST",
+            "Proxy host cannot point to loopback or internal metadata addresses",
+        ));
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        let forbidden = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                    || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+            }
+        };
+        if forbidden {
+            return Err(AppError::bad_request(
+                "FORBIDDEN_PROXY_HOST",
+                "Proxy host cannot point to private, loopback, or link-local IP ranges",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_proxy(
     State(state): State<AppState>,
     user: AuthUser,
     Json(req): Json<CreateProxyReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    validate_proxy_host_ssrf(&req.host)?;
     let pw_enc = match req.password.as_deref().filter(|s| !s.is_empty()) {
         Some(p) => Some(encrypt_secret(&state.aes_key, p)?),
         None => None,
@@ -1760,6 +1840,7 @@ pub async fn update_proxy(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| cur.get("host"));
+    validate_proxy_host_ssrf(&host)?;
     let port = req
         .port
         .map(|p| p.clamp(1, 65535))
@@ -1809,6 +1890,8 @@ pub async fn update_proxy(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
+    state.http_pool.evict_proxy(proxy_id);
+    state.ws_pool.evict_proxy(proxy_id);
     state.reload_scheduler_snapshot().await;
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
 
@@ -1843,14 +1926,15 @@ pub async fn probe_proxy(
         .get(&proxy_id)
         .cloned()
         .ok_or_else(|| AppError::not_found("PROXY_NOT_FOUND", "Proxy not found"))?;
+    validate_proxy_host_ssrf(&proxy.host)?;
 
     let proxy_url = proxy.to_proxy_url();
     let wreq_proxy = wreq::Proxy::all(&proxy_url)
         .map_err(|e| AppError::bad_request("INVALID_PROXY_URL", format!("Invalid proxy URL: {e}")))?;
     let client = wreq::Client::builder()
         .proxy(wreq_proxy)
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .timeout(std::time::Duration::from_secs(12))
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(8))
         .build()
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Build probe client failed: {e}")))?;
 
@@ -1865,62 +1949,67 @@ pub async fn probe_proxy(
     let mut probe_ok = false;
     let mut latency_ms: i32 = 0;
 
-    // Primary lightweight IP intelligence probe (ip-api.com: returns hosting/proxy/mobile + ASN/ISP)
-    if let Ok(resp) = client
-        .get("http://ip-api.com/json/?fields=status,message,countryCode,regionName,city,isp,org,as,hosting,proxy,mobile,query")
-        .send()
-        .await
+    // Primary HTTPS IP intelligence probe (ipwho.is over TLS)
+    if let Ok(resp) = client.get("https://ipwho.is/").send().await
         && resp.status().is_success()
         && let Ok(v) = resp.json::<serde_json::Value>().await
-        && v.get("status").and_then(|s| s.as_str()) == Some("success")
+        && v.get("success").and_then(|b| b.as_bool()).unwrap_or(false)
     {
         probe_ok = true;
         latency_ms = started.elapsed().as_millis() as i32;
-        exit_ip = v.get("query").and_then(|s| s.as_str()).map(ToString::to_string);
-        country_code = v.get("countryCode").and_then(|s| s.as_str()).unwrap_or("").to_string();
-        city = v
-            .get("city")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| v.get("regionName").and_then(|s| s.as_str()))
-            .unwrap_or("")
-            .to_string();
-        let asn = v.get("as").and_then(|s| s.as_str()).unwrap_or("").split_whitespace().next().unwrap_or("");
-        let isp = v.get("isp").and_then(|s| s.as_str()).unwrap_or("");
-        asn_isp = if !asn.is_empty() && !isp.is_empty() {
-            format!("{asn} {isp}")
-        } else if !isp.is_empty() {
-            isp.to_string()
-        } else {
-            asn.to_string()
+        exit_ip = v.get("ip").and_then(|s| s.as_str()).map(ToString::to_string);
+        country_code = v.get("country_code").and_then(|s| s.as_str()).unwrap_or("").to_string();
+        city = v.get("city").and_then(|s| s.as_str()).unwrap_or("").to_string();
+        let isp = v.pointer("/connection/isp").and_then(|s| s.as_str()).unwrap_or("");
+        let asn_num = v.pointer("/connection/asn").and_then(|n| n.as_i64());
+        asn_isp = match asn_num {
+            Some(n) if !isp.is_empty() => format!("AS{n} {isp}"),
+            Some(n) => format!("AS{n}"),
+            None => isp.to_string(),
         };
-        is_hosting = v.get("hosting").and_then(|b| b.as_bool()).unwrap_or(false);
-        is_proxy_flag = v.get("proxy").and_then(|b| b.as_bool()).unwrap_or(false);
-        is_mobile = v.get("mobile").and_then(|b| b.as_bool()).unwrap_or(false);
+        let conn_type = v
+            .pointer("/connection/type")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        is_hosting = conn_type.contains("hosting") || conn_type.contains("datacenter");
+        is_mobile = conn_type.contains("mobile") || conn_type.contains("cellular");
     }
 
-    // Fallback to ipwho.is if ip-api.com failed
+    // Fallback to ip-api.com if ipwho.is unavailable
     if !probe_ok {
         let fb_start = std::time::Instant::now();
-        if let Ok(resp) = client.get("https://ipwho.is/").send().await
+        if let Ok(resp) = client
+            .get("http://ip-api.com/json/?fields=status,message,countryCode,regionName,city,isp,org,as,hosting,proxy,mobile,query")
+            .send()
+            .await
             && resp.status().is_success()
             && let Ok(v) = resp.json::<serde_json::Value>().await
-            && v.get("success").and_then(|b| b.as_bool()).unwrap_or(false)
+            && v.get("status").and_then(|s| s.as_str()) == Some("success")
         {
             probe_ok = true;
             latency_ms = fb_start.elapsed().as_millis() as i32;
-            exit_ip = v.get("ip").and_then(|s| s.as_str()).map(ToString::to_string);
-            country_code = v.get("country_code").and_then(|s| s.as_str()).unwrap_or("").to_string();
-            city = v.get("city").and_then(|s| s.as_str()).unwrap_or("").to_string();
-            let isp = v.pointer("/connection/isp").and_then(|s| s.as_str()).unwrap_or("");
-            let asn_num = v.pointer("/connection/asn").and_then(|n| n.as_i64());
-            asn_isp = match asn_num {
-                Some(n) if !isp.is_empty() => format!("AS{n} {isp}"),
-                Some(n) => format!("AS{n}"),
-                None => isp.to_string(),
+            exit_ip = v.get("query").and_then(|s| s.as_str()).map(ToString::to_string);
+            country_code = v.get("countryCode").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            city = v
+                .get("city")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.get("regionName").and_then(|s| s.as_str()))
+                .unwrap_or("")
+                .to_string();
+            let asn = v.get("as").and_then(|s| s.as_str()).unwrap_or("").split_whitespace().next().unwrap_or("");
+            let isp = v.get("isp").and_then(|s| s.as_str()).unwrap_or("");
+            asn_isp = if !asn.is_empty() && !isp.is_empty() {
+                format!("{asn} {isp}")
+            } else if !isp.is_empty() {
+                isp.to_string()
+            } else {
+                asn.to_string()
             };
-            let conn_type = v.pointer("/connection/type").and_then(|s| s.as_str()).unwrap_or("").to_ascii_lowercase();
-            is_hosting = conn_type.contains("hosting") || conn_type.contains("datacenter");
+            is_hosting = v.get("hosting").and_then(|b| b.as_bool()).unwrap_or(false);
+            is_proxy_flag = v.get("proxy").and_then(|b| b.as_bool()).unwrap_or(false);
+            is_mobile = v.get("mobile").and_then(|b| b.as_bool()).unwrap_or(false);
         }
     }
 
@@ -2056,11 +2145,27 @@ pub async fn delete_proxy(
     Path(proxy_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let (bound_cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM accounts WHERE proxy_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(proxy_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if bound_cnt > 0 {
+        return Err(AppError::conflict(
+            "PROXY_IN_USE",
+            format!("仍有 {bound_cnt} 个活跃 OpenAI 账号绑定此代理，请先在账号池切换其代理后再删除"),
+        )
+        .into());
+    }
     sqlx::query("UPDATE proxies SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1")
         .bind(proxy_id)
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+    state.http_pool.evict_proxy(proxy_id);
+    state.ws_pool.evict_proxy(proxy_id);
     state.reload_scheduler_snapshot().await;
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
     let _ = record_audit_log(

@@ -340,11 +340,11 @@ export function AdminAccountsPage() {
 
   return (
     <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
+        <div className="flex-1 min-w-0">
           <h1 className="text-[22px] font-semibold tracking-tight">OpenAI 账号池管理</h1>
-          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            统一采用 OAuth PKCE 授权接入（三层健康排序：正常/配额暂停 › 异常/冷却 › 停用），支持单独配置配额暂停阈值、状态重置与代理防呆锁
+          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5 truncate">
+            统一 OAuth PKCE 接入，支持配额自动暂停线、指纹收敛、状态重置与代理防呆锁
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -506,13 +506,15 @@ export function AdminAccountsPage() {
                           </span>
                         )}
                       </div>
-                      <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] flex flex-wrap items-center gap-1.5 mt-0.5">
-                        <span>
-                          {a.auth_type}
-                          {a.plan_type ? ` · ${a.plan_type}` : ''}
-                        </span>
-                        {a.email && <span className="truncate max-w-[180px]" title={a.email}>· {a.email}</span>}
+                      <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] mt-0.5">
+                        {a.auth_type}
+                        {a.plan_type ? ` · ${a.plan_type}` : ''}
                       </div>
+                      {a.email && (
+                        <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] truncate max-w-[200px]" title={a.email}>
+                          {a.email}
+                        </div>
+                      )}
                       {(a.group_ids ?? []).length > 0 && (
                         <div className="flex flex-wrap gap-1 mt-1">
                           {a.group_ids.map((gid) => (
@@ -617,7 +619,7 @@ export function AdminAccountsPage() {
                       <select
                         value={a.proxy_id ? String(a.proxy_id) : ''}
                         onChange={(e) => changeProxyWithLock(a, e.target.value)}
-                        className="g-input py-1 px-2 text-[12px]"
+                        className="g-input py-1 px-2 text-[12px] min-w-[185px]"
                       >
                         <option value="">直连</option>
                         {proxies.map((p) => (
@@ -707,7 +709,7 @@ export function AdminAccountsPage() {
         </table>
       </div>
 
-      {/* Edit Account Modal */}
+      {/* Edit Account Modal — M3 3-part Dialog (sticky header + scrollable body + sticky footer) */}
       {editAcc && (
         <div
           role="dialog"
@@ -718,11 +720,11 @@ export function AdminAccountsPage() {
         >
           <form
             onSubmit={saveAccountEdit}
-            className="g-card w-full max-w-xl p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
+            className="g-card w-full max-w-xl flex flex-col max-h-[85vh] overflow-hidden"
             style={{ boxShadow: 'var(--shadow-popover)' }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 text-[17px] font-semibold">
                 <SlidersHorizontal className="w-5 h-5 text-[var(--brand-primary)]" />
                 编辑账号配置
@@ -737,6 +739,8 @@ export function AdminAccountsPage() {
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            <div className="px-6 py-4 flex-1 overflow-y-auto flex flex-col gap-4">
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
@@ -817,7 +821,12 @@ export function AdminAccountsPage() {
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  5h 窗口暂停线（%）
+                  <span className="flex items-center justify-between gap-1">
+                    <span>5h 窗口暂停线（%）</span>
+                    <span className="text-[11px] font-mono-num text-[var(--text-tertiary)]">
+                      全局: {formatThresholdTag(null, editAcc.effective_pause_5h_threshold)}
+                    </span>
+                  </span>
                   <input
                     type="number"
                     min="0"
@@ -825,12 +834,17 @@ export function AdminAccountsPage() {
                     step="1"
                     value={editPause5h}
                     onChange={(e) => setEditPause5h(e.target.value)}
-                    placeholder={`留空继承全局（当前 ${formatThresholdTag(null, editAcc.effective_pause_5h_threshold)}）`}
+                    placeholder="留空继承全局，0 不暂停"
                     className="g-input text-[13px] font-mono-num bg-[var(--bg-surface)]"
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  7d 窗口暂停线（%）
+                  <span className="flex items-center justify-between gap-1">
+                    <span>7d 窗口暂停线（%）</span>
+                    <span className="text-[11px] font-mono-num text-[var(--text-tertiary)]">
+                      全局: {formatThresholdTag(null, editAcc.effective_pause_7d_threshold)}
+                    </span>
+                  </span>
                   <input
                     type="number"
                     min="0"
@@ -838,7 +852,7 @@ export function AdminAccountsPage() {
                     step="1"
                     value={editPause7d}
                     onChange={(e) => setEditPause7d(e.target.value)}
-                    placeholder={`留空继承全局（当前 ${formatThresholdTag(null, editAcc.effective_pause_7d_threshold)}）`}
+                    placeholder="留空继承全局，0 不暂停"
                     className="g-input text-[13px] font-mono-num bg-[var(--bg-surface)]"
                   />
                 </label>
@@ -938,7 +952,9 @@ export function AdminAccountsPage() {
               )}
             </div>
 
-            <div className="flex justify-end gap-2 pt-2">
+            </div>
+
+            <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] flex justify-end gap-2 shrink-0 bg-[var(--bg-surface)]">
               <button
                 type="button"
                 disabled={editBusy}

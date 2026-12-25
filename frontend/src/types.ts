@@ -143,6 +143,7 @@ export interface TeamItem {
   default_quota_total?: string | null;
   default_concurrency?: number;
   default_group_id?: number | null;
+  default_group_name?: string | null;
   member_count?: number;
   pending_count?: number;
   tl_count?: number;

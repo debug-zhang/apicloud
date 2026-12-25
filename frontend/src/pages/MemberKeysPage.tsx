@@ -37,7 +37,7 @@ export function MemberKeysPage({
     },
   });
 
-  const { data: groups = [] } = useQuery<GroupItem[]>({
+  const { data: groups = [], isLoading: groupsLoading } = useQuery<GroupItem[]>({
     queryKey: ['member-groups'],
     queryFn: async () => {
       const res = await apiFetch<{ groups: GroupItem[] }>('/api/v1/me/groups');
@@ -181,16 +181,19 @@ export function MemberKeysPage({
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
             绑定路由池
             <select
+              disabled={groupsLoading || groups.length === 0}
               value={groupId || (groups[0]?.id ? String(groups[0].id) : '')}
               onChange={(e) => setGroupId(e.target.value)}
-              className="g-input text-[13px]"
+              className="g-input text-[13px] disabled:opacity-60"
             >
-              {groups.length === 0 ? (
+              {groupsLoading ? (
                 <option value="">加载路由池…</option>
+              ) : groups.length === 0 ? (
+                <option value="">暂无可用路由池（请联系管理员）</option>
               ) : (
                 groups.map((g) => (
                   <option key={g.id} value={g.id}>
-                    {g.name} ({g.rate_multiplier}x)
+                    {g.name} ({Number(g.rate_multiplier)}x)
                   </option>
                 ))
               )}
@@ -226,6 +229,10 @@ export function MemberKeysPage({
             <div className="text-[13px] text-[var(--sem-red)] bg-[var(--sem-red-bg)] px-3 py-1.5 rounded-lg">
               {error}
             </div>
+          ) : !groupsLoading && groups.length === 0 ? (
+            <span className="text-[12px] text-[var(--sem-amber)]">
+              所在团队暂未分配可用路由池，请联系管理员在「团队与 TL 管理」中配置默认路由池
+            </span>
           ) : (
             <span className="text-[12px] text-[var(--text-tertiary)]">
               子限额仅约束该 Key，所有 Key 仍受个人总限额统一管控
@@ -233,7 +240,7 @@ export function MemberKeysPage({
           )}
           <button
             type="submit"
-            disabled={creating}
+            disabled={creating || groupsLoading || groups.length === 0}
             className="g-btn-primary px-5 py-2 text-[13px] inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer shrink-0"
           >
             <Plus className="w-4 h-4" />

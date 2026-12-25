@@ -142,19 +142,24 @@ impl UpstreamWsPool {
         }
 
         let resp = req.send().await.map_err(|e| {
+            let status_hint = e
+                .status()
+                .map(|s| format!(" (HTTP {})", s.as_u16()))
+                .unwrap_or_default();
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "UPSTREAM_WS_DIAL_FAILED",
-                format!("Upstream WebSocket dial failed: {e}"),
+                format!("Upstream WebSocket dial failed{status_hint}: {e}"),
                 Some(10),
             )
         })?;
 
+        let up_status = resp.status();
         let ws = resp.into_websocket().await.map_err(|e| {
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "UPSTREAM_WS_UPGRADE_FAILED",
-                format!("Upstream WebSocket upgrade failed: {e}"),
+                format!("Upstream WebSocket upgrade failed (HTTP {}): {e}", up_status.as_u16()),
                 Some(10),
             )
         })?;
@@ -238,5 +243,9 @@ impl UpstreamWsPool {
 
     pub fn evict_account(&self, account_id: i64) {
         self.idle.retain(|k, _| k.account_id != account_id);
+    }
+
+    pub fn evict_proxy(&self, proxy_id: i64) {
+        self.idle.retain(|k, _| k.proxy_id != Some(proxy_id));
     }
 }

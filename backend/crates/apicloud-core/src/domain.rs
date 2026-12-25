@@ -100,19 +100,15 @@ pub enum AccountRuntimeStatus {
 }
 
 impl AccountRuntimeStatus {
-    /// 3-tier display sort group matching srecloud panel ops conventions:
-    /// Tier 0: Active / QuotaPaused / RateLimited / Overloaded / TempUnschedulable
-    /// Tier 1: Manually Paused / InactiveOrExpired
-    /// Tier 2: Error (pinned to bottom)
+    /// 3-tier display sort group matching UI & ops conventions:
+    /// Tier 0: Active / QuotaPaused (healthy accounts)
+    /// Tier 1: TempUnschedulable / RateLimited / Overloaded / Error (degraded / cooling)
+    /// Tier 2: Manually Paused / InactiveOrExpired (disabled)
     pub fn sort_tier(&self) -> u8 {
         match self {
-            Self::Active
-            | Self::QuotaPaused
-            | Self::RateLimited
-            | Self::Overloaded
-            | Self::TempUnschedulable => 0,
-            Self::Paused | Self::InactiveOrExpired => 1,
-            Self::Error => 2,
+            Self::Active | Self::QuotaPaused => 0,
+            Self::TempUnschedulable | Self::RateLimited | Self::Overloaded | Self::Error => 1,
+            Self::Paused | Self::InactiveOrExpired => 2,
         }
     }
 }

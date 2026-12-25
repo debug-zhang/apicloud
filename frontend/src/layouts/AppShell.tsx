@@ -2,7 +2,6 @@ import { useState, type ReactNode } from 'react';
 import {
   Activity,
   BarChart3,
-  Globe,
   KeyRound,
   Layers,
   LayoutDashboard,
@@ -52,7 +51,7 @@ export function AppShell({
   onToggleDark,
   children,
 }: AppShellProps) {
-  const { t, locale, setLocale } = useI18n();
+  const { t } = useI18n();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const isAdmin = user?.role === 'admin';
@@ -269,15 +268,6 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setLocale(locale === 'zh-CN' ? 'en-US' : 'zh-CN')}
-              className="p-2 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] inline-flex items-center gap-1 text-[12px] cursor-pointer"
-              title="切换语言"
-            >
-              <Globe className="w-4 h-4" />
-              <span className="font-mono-num">{locale === 'zh-CN' ? '中' : 'EN'}</span>
-            </button>
             <button
               type="button"
               onClick={onToggleDark}

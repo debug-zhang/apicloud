@@ -45,12 +45,14 @@ export function LoginPage({ onSuccess, onGoRegister }: LoginPageProps) {
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
           <div className="flex flex-col gap-1.5">
-            <label className="text-[12px] font-medium text-[var(--text-secondary)]">邮箱</label>
+            <label htmlFor="login-email" className="text-[12px] font-medium text-[var(--text-secondary)]">邮箱</label>
             <div className="relative">
               <Mail className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
+                id="login-email"
                 type="email"
                 required
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="name@company.com"
@@ -60,12 +62,14 @@ export function LoginPage({ onSuccess, onGoRegister }: LoginPageProps) {
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <label className="text-[12px] font-medium text-[var(--text-secondary)]">密码</label>
+            <label htmlFor="login-password" className="text-[12px] font-medium text-[var(--text-secondary)]">密码</label>
             <div className="relative">
               <Lock className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
+                id="login-password"
                 type="password"
                 required
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"

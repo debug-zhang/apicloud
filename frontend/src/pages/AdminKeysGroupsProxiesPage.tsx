@@ -273,20 +273,25 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     setProbeAllBusy(true);
     let okCount = 0;
     let failCount = 0;
+    // Bounded concurrency queue (max 3 concurrent probes) to avoid upstream rate-limits and FD spikes
+    const concurrency = 3;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < proxies.length) {
+        const p = proxies[cursor++];
+        setProbingProxyIds((prev) => (prev.includes(p.id) ? prev : [...prev, p.id]));
+        try {
+          await apiFetch(`/api/v1/admin/proxies/${p.id}/probe`, { method: 'POST' });
+          okCount += 1;
+        } catch {
+          failCount += 1;
+        } finally {
+          setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
+        }
+      }
+    };
     try {
-      await Promise.all(
-        proxies.map(async (p) => {
-          setProbingProxyIds((prev) => (prev.includes(p.id) ? prev : [...prev, p.id]));
-          try {
-            await apiFetch(`/api/v1/admin/proxies/${p.id}/probe`, { method: 'POST' });
-            okCount += 1;
-          } catch {
-            failCount += 1;
-          } finally {
-            setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
-          }
-        }),
-      );
+      await Promise.all(Array.from({ length: Math.min(concurrency, proxies.length) }, () => worker()));
       qc.invalidateQueries({ queryKey: ['admin-proxies'] });
       if (failCount === 0) {
         toast.success(`已完成全部 ${okCount} 个代理的出口 IP 画像检测`);
@@ -730,11 +735,11 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
 
   return (
     <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
+        <div className="flex-1 min-w-0">
           <h1 className="text-[22px] font-semibold tracking-tight">静态代理与出口 IP 管理</h1>
-          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            每条出口代理建议绑定不超过 5 个 OpenAI 账号；支持一键探测真实出口 IP、住宅/机房画像与 OpenAI 边缘连通性，切勿频繁变更已绑定账号的出口 IP
+          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5 truncate">
+            单代理建议绑定 ≤5 个账号；支持一键探测出口 IP、住宅/机房画像与 OpenAI 连通性
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -808,34 +813,57 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                     <td className="py-3 px-4 font-medium">{p.name}</td>
                     <td className="py-3 px-4 font-mono-num text-[12px]">{p.protocol}://{p.host}:{p.port}</td>
                     <td className="py-3 px-4">
-                      {grade ? (
-                        <div className="flex flex-col gap-0.5">
-                          <div className="flex items-center gap-1.5 font-mono-num text-[12px]">
-                            <span
-                              className={`px-1.5 py-0.5 rounded font-semibold text-[11px] ${gradeStyle}`}
-                              title={`质量评分 ${p.last_quality_score ?? 0}/100`}
-                            >
-                              {grade} · {p.last_quality_score ?? 0}
-                            </span>
-                            {p.last_exit_ip && <span>{p.last_exit_ip}</span>}
-                            {p.last_latency_ms != null && p.last_latency_ms > 0 && (
-                              <span className="text-[11px] text-[var(--text-tertiary)]">
-                                {p.last_latency_ms}ms
+                      {grade ? (() => {
+                        const geoParts = (p.last_geo ?? '').split(' · ').filter(Boolean);
+                        const riskBadges = geoParts.filter((seg) =>
+                          ['住宅/ISP', 'DC/机房', 'Proxy/VPN', 'Mobile', 'OpenAI受限'].includes(seg),
+                        );
+                        const geoText = geoParts
+                          .filter((seg) => !riskBadges.includes(seg))
+                          .join(' · ');
+                        return (
+                          <div className="flex flex-col gap-1">
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono-num text-[12px]">
+                              <span
+                                className={`px-1.5 py-0.5 rounded font-semibold text-[11px] ${gradeStyle}`}
+                                title={`质量评分 ${p.last_quality_score ?? 0}/100`}
+                              >
+                                {grade} · {p.last_quality_score ?? 0}
                               </span>
+                              {riskBadges.map((b) => (
+                                <span
+                                  key={b}
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                    b === '住宅/ISP' || b === 'Mobile'
+                                      ? 'bg-[var(--sem-green-bg)] text-[var(--sem-green)]'
+                                      : b === 'DC/机房'
+                                        ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]'
+                                        : 'bg-[var(--sem-red-bg)] text-[var(--sem-red)]'
+                                  }`}
+                                >
+                                  {b}
+                                </span>
+                              ))}
+                              {p.last_exit_ip && <span>{p.last_exit_ip}</span>}
+                              {p.last_latency_ms != null && p.last_latency_ms > 0 && (
+                                <span className="text-[11px] text-[var(--text-tertiary)]">
+                                  {p.last_latency_ms}ms
+                                </span>
+                              )}
+                            </div>
+                            {geoText && (
+                              <div className="text-[11px] text-[var(--text-secondary)] max-w-[280px] truncate" title={p.last_geo ?? ''}>
+                                {geoText}
+                              </div>
+                            )}
+                            {p.last_checked_at && (
+                              <div className="text-[10px] text-[var(--text-tertiary)]">
+                                检测于 {formatRelativeTime(p.last_checked_at)}
+                              </div>
                             )}
                           </div>
-                          {p.last_geo && (
-                            <div className="text-[11px] text-[var(--text-secondary)] max-w-[280px] truncate" title={p.last_geo}>
-                              {p.last_geo}
-                            </div>
-                          )}
-                          {p.last_checked_at && (
-                            <div className="text-[10px] text-[var(--text-tertiary)]">
-                              检测于 {formatRelativeTime(p.last_checked_at)}
-                            </div>
-                          )}
-                        </div>
-                      ) : (
+                        );
+                      })() : (
                         <span className="text-[12px] text-[var(--text-tertiary)]">未检测（点击右侧检测）</span>
                       )}
                     </td>
