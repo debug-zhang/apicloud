@@ -23,6 +23,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const [q7, setQ7] = useState('');
   const [conc, setConc] = useState('5');
   const [editTeam, setEditTeam] = useState<TeamItem | null>(null);
+  const [tName, setTName] = useState('');
+  const [tDefaultGroupId, setTDefaultGroupId] = useState('');
   const [tQ1, setTQ1] = useState('');
   const [tQ7, setTQ7] = useState('');
   const [tConc, setTConc] = useState('5');
@@ -80,6 +82,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
 
   const openTeamQuotaModal = (t: TeamItem) => {
     setEditTeam(t);
+    setTName(t.name);
+    setTDefaultGroupId(t.default_group_id ? String(t.default_group_id) : '');
     setTQ1(t.default_quota_1d != null && t.default_quota_1d !== '' ? String(Number(t.default_quota_1d)) : '');
     setTQ7(t.default_quota_7d != null && t.default_quota_7d !== '' ? String(Number(t.default_quota_7d)) : '');
     setTConc(String(t.default_concurrency ?? 5));
@@ -90,11 +94,18 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const saveTeamQuota = async (e: FormEvent) => {
     e.preventDefault();
     if (!editTeam) return;
+    const trimmedName = tName.trim();
+    if (!trimmedName) {
+      toast.error(new Error('团队名称不能为空'));
+      return;
+    }
     setTSaving(true);
     try {
       const res = await apiFetch<{ synced_member_count?: number }>(`/api/v1/admin/teams/${editTeam.id}`, {
         method: 'PUT',
         body: JSON.stringify({
+          name: trimmedName,
+          default_group_id: tDefaultGroupId ? Number(tDefaultGroupId) : undefined,
           join_policy: tJoinPolicy,
           default_quota_1d: tQ1.trim() === '' ? null : tQ1.trim(),
           default_quota_7d: tQ7.trim() === '' ? null : tQ7.trim(),
@@ -107,12 +118,12 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
       const synced = res.synced_member_count ?? 0;
       toast.success(
         tSyncMembers
-          ? `已更新团队「${editTeam.name}」默认额度，并同步至 ${synced} 名现有成员`
-          : `已更新团队「${editTeam.name}」默认额度（仅影响新入队成员）`,
+          ? `已更新团队「${trimmedName}」配置与默认额度，并同步至 ${synced} 名现有成员`
+          : `已更新团队「${trimmedName}」配置与默认额度（仅影响新入队成员）`,
       );
       setEditTeam(null);
     } catch (ex) {
-      toast.error(ex, '更新团队额度失败');
+      toast.error(ex, '更新团队配置失败');
     } finally {
       setTSaving(false);
     }
@@ -309,7 +320,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                         onClick={() => openTeamQuotaModal(t)}
                         className="g-btn-outline px-2.5 py-1 text-[12px] cursor-pointer"
                       >
-                        调额
+                        编辑 / 调额
                       </button>
                       <button
                         type="button"
@@ -342,7 +353,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-[16px] font-semibold">调整团队额度 — {editTeam.name}</h2>
+                <h2 className="text-[16px] font-semibold">编辑团队与额度 — {editTeam.name}</h2>
                 <button
                   type="button"
                   aria-label="关闭"
@@ -354,6 +365,30 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  团队名称
+                  <input
+                    required
+                    value={tName}
+                    onChange={(e) => setTName(e.target.value)}
+                    className="g-input text-[13px]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  默认路由池
+                  <select
+                    value={tDefaultGroupId}
+                    onChange={(e) => setTDefaultGroupId(e.target.value)}
+                    className="g-input text-[13px]"
+                  >
+                    <option value="">未指定</option>
+                    {groups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                   默认 1d 日限额 (USD)
                   <input

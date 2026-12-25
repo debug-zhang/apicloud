@@ -405,7 +405,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/groups",
             get(admin_routes::list_groups).post(admin_routes::create_group),
         )
-        .route("/api/v1/admin/groups/{id}", delete(admin_routes::delete_group))
+        .route(
+            "/api/v1/admin/groups/{id}",
+            put(admin_routes::update_group).delete(admin_routes::delete_group),
+        )
         .route(
             "/api/v1/admin/scheduler/simulate",
             post(admin_routes::simulate_scheduler),

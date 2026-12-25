@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Globe, ListPlus, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Check, Globe, ListPlus, Pencil, Plus, RotateCcw, Search, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
 import { QuotaBar } from '../components/QuotaBar';
 import { useToast } from '../components/ToastProvider';
-import type { ApiKeyItem, GroupItem, ProxyItem } from '../types';
+import type { AccountItem, ApiKeyItem, GroupItem, ProxyItem } from '../types';
 import {
   formatRelativeTime,
   parseLimit,
@@ -20,6 +21,15 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
   const toast = useToast();
   const [gName, setGName] = useState('');
   const [gMult, setGMult] = useState('1.0');
+  const [editGroup, setEditGroup] = useState<GroupItem | null>(null);
+  const [egName, setEgName] = useState('');
+  const [egDesc, setEgDesc] = useState('');
+  const [egMult, setEgMult] = useState('1');
+  const [egStatus, setEgStatus] = useState<'active' | 'disabled'>('active');
+  const [egRpm, setEgRpm] = useState('');
+  const [egAccountIds, setEgAccountIds] = useState<number[]>([]);
+  const [egAccSearch, setEgAccSearch] = useState('');
+  const [egSaving, setEgSaving] = useState(false);
   const [proxyModalOpen, setProxyModalOpen] = useState(false);
   const [proxyTab, setProxyTab] = useState<'quick' | 'standard'>('quick');
   const [quickText, setQuickText] = useState('');
@@ -55,6 +65,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     setConfirmState(null);
     setProxyModalOpen(false);
     setEditProxy(null);
+    setEditGroup(null);
   }, [mode]);
 
   const { data: keys = [] } = useQuery<ApiKeyItem[]>({
@@ -68,6 +79,26 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
     enabled: mode === 'groups',
   });
+
+  const { data: accounts = [] } = useQuery<AccountItem[]>({
+    queryKey: ['admin-accounts'],
+    queryFn: async () => (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts')).accounts ?? [],
+    enabled: mode === 'groups',
+  });
+
+  const accountNameMap = useMemo(() => {
+    const m = new Map<number, AccountItem>();
+    for (const a of accounts) m.set(a.id, a);
+    return m;
+  }, [accounts]);
+
+  const filteredModalAccounts = useMemo(() => {
+    const q = egAccSearch.trim().toLowerCase();
+    if (!q) return accounts;
+    return accounts.filter((a) =>
+      [a.name, a.email ?? '', a.plan_type ?? '', a.proxy_name ?? ''].join(' ').toLowerCase().includes(q),
+    );
+  }, [accounts, egAccSearch]);
 
   const { data: proxies = [] } = useQuery<ProxyItem[]>({
     queryKey: ['admin-proxies'],
@@ -100,6 +131,53 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
       toast.success('路由分组创建成功');
     } catch (ex) {
       toast.error(ex, '创建路由分组失败');
+    }
+  };
+
+  const openEditGroupModal = (g: GroupItem) => {
+    setEditGroup(g);
+    setEgName(g.name);
+    setEgDesc(g.description ?? '');
+    setEgMult(String(Number(g.rate_multiplier)));
+    setEgStatus(g.status === 'disabled' ? 'disabled' : 'active');
+    setEgRpm(g.rpm_limit != null ? String(g.rpm_limit) : '');
+    setEgAccountIds(g.account_ids ?? []);
+    setEgAccSearch('');
+  };
+
+  const toggleGroupAccount = (aid: number) => {
+    setEgAccountIds((prev) => (prev.includes(aid) ? prev.filter((id) => id !== aid) : [...prev, aid]));
+  };
+
+  const handleUpdateGroup = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editGroup) return;
+    const trimmedName = egName.trim();
+    if (!trimmedName) {
+      toast.error(new Error('分组名称不能为空'));
+      return;
+    }
+    setEgSaving(true);
+    try {
+      await apiFetch(`/api/v1/admin/groups/${editGroup.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: trimmedName,
+          description: egDesc.trim(),
+          status: egStatus,
+          rate_multiplier: egMult.trim() || '1',
+          rpm_limit: egRpm.trim() === '' ? null : Number(egRpm),
+          account_ids: egAccountIds,
+        }),
+      });
+      setEditGroup(null);
+      qc.invalidateQueries({ queryKey: ['admin-groups'] });
+      qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      toast.success(`已更新路由分组「${trimmedName}」（已绑定 ${egAccountIds.length} 个账号）`);
+    } catch (ex) {
+      toast.error(ex, '更新路由分组失败');
+    } finally {
+      setEgSaving(false);
     }
   };
 
@@ -308,43 +386,287 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             <thead>
               <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                 <th className="py-2.5 px-4 font-medium">分组名称</th>
-                <th className="py-2.5 px-4 font-medium">计费倍率</th>
-                <th className="py-2.5 px-4 font-medium">绑定账号数</th>
+                <th className="py-2.5 px-4 font-medium">状态 / 倍率</th>
+                <th className="py-2.5 px-4 font-medium">绑定账号</th>
                 <th className="py-2.5 px-4 font-medium text-right">操作</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {groups.map((g) => (
-                <tr key={g.id} className="hover:bg-[var(--bg-surface-hover)]">
-                  <td className="py-3 px-4 font-medium">{g.name}</td>
-                  <td className="py-3 px-4 font-mono-num">{Number(g.rate_multiplier)}x</td>
-                  <td className="py-3 px-4 font-mono-num">{g.account_count ?? 0}</td>
-                  <td className="py-3 px-4 text-right">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setConfirmState({
-                          title: '删除路由分组',
-                          description: `确认删除路由分组「${g.name}」？`,
-                          confirmLabel: '确认删除',
-                          danger: true,
-                          onConfirm: async () => {
-                            await apiFetch(`/api/v1/admin/groups/${g.id}`, { method: 'DELETE' });
-                            qc.invalidateQueries({ queryKey: ['admin-groups'] });
-                            toast.success(`已删除路由分组「${g.name}」`);
-                          },
-                        })
-                      }
-                      className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {groups.map((g) => {
+                const boundIds = g.account_ids ?? [];
+                return (
+                  <tr key={g.id} className="hover:bg-[var(--bg-surface-hover)]">
+                    <td className="py-3 px-4">
+                      <div className="font-medium">{g.name}</div>
+                      {g.description && (
+                        <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5">{g.description}</div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 font-mono-num text-[12px]">
+                      <div className="inline-flex items-center gap-2">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] ${
+                            g.status === 'disabled'
+                              ? 'bg-[var(--sem-red-bg)] text-[var(--sem-red)]'
+                              : 'bg-[var(--sem-green-bg)] text-[var(--sem-green)]'
+                          }`}
+                        >
+                          {g.status === 'disabled' ? '已停用' : '启用中'}
+                        </span>
+                        <span>{Number(g.rate_multiplier)}x</span>
+                        {g.rpm_limit ? (
+                          <span className="text-[11px] text-[var(--text-tertiary)]">· {g.rpm_limit} RPM</span>
+                        ) : null}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono-num text-[12px] text-[var(--text-secondary)] mr-1">
+                          {boundIds.length || g.account_count || 0} 个
+                        </span>
+                        {boundIds.slice(0, 6).map((aid) => {
+                          const acc = accountNameMap.get(aid);
+                          return (
+                            <span
+                              key={aid}
+                              className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
+                            >
+                              {acc ? acc.name : `账号 #${aid}`}
+                            </span>
+                          );
+                        })}
+                        {boundIds.length > 6 && (
+                          <span className="text-[11px] text-[var(--text-tertiary)]">+{boundIds.length - 6}</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => openEditGroupModal(g)}
+                        aria-label={`编辑分组 ${g.name}`}
+                        title="编辑分组与绑定账号"
+                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer mr-0.5"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`删除分组 ${g.name}`}
+                        title="删除分组"
+                        onClick={() =>
+                          setConfirmState({
+                            title: '删除路由分组',
+                            description: `确认删除路由分组「${g.name}」？`,
+                            confirmLabel: '确认删除',
+                            danger: true,
+                            onConfirm: async () => {
+                              await apiFetch(`/api/v1/admin/groups/${g.id}`, { method: 'DELETE' });
+                              qc.invalidateQueries({ queryKey: ['admin-groups'] });
+                              toast.success(`已删除路由分组「${g.name}」`);
+                            },
+                          })
+                        }
+                        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
+
+        {editGroup && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="编辑路由分组"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            onClick={() => !egSaving && setEditGroup(null)}
+          >
+            <form
+              onSubmit={handleUpdateGroup}
+              className="g-card w-full max-w-xl p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
+              style={{ boxShadow: 'var(--shadow-popover)' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[17px] font-semibold">
+                  <SlidersHorizontal className="w-5 h-5 text-[var(--brand-primary)]" />
+                  编辑路由分组 — {editGroup.name}
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭"
+                  disabled={egSaving}
+                  onClick={() => setEditGroup(null)}
+                  className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  分组名称
+                  <input
+                    required
+                    value={egName}
+                    onChange={(e) => setEgName(e.target.value)}
+                    className="g-input text-[13px]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  分组状态
+                  <select
+                    value={egStatus}
+                    onChange={(e) => setEgStatus(e.target.value as 'active' | 'disabled')}
+                    className="g-input text-[13px]"
+                  >
+                    <option value="active">正常启用 (active)</option>
+                    <option value="disabled">停用 (disabled)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  计费倍率
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    value={egMult}
+                    onChange={(e) => setEgMult(e.target.value)}
+                    className="g-input text-[13px] font-mono-num"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  RPM 限流（留空不限）
+                  <input
+                    type="number"
+                    min="1"
+                    value={egRpm}
+                    onChange={(e) => setEgRpm(e.target.value)}
+                    placeholder="不限"
+                    className="g-input text-[13px] font-mono-num"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  分组备注（可选）
+                  <input
+                    value={egDesc}
+                    onChange={(e) => setEgDesc(e.target.value)}
+                    placeholder="用途说明"
+                    className="g-input text-[13px]"
+                  />
+                </label>
+              </div>
+
+              {/* Account membership picker */}
+              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/40 p-4 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[13px] font-semibold">
+                    绑定 OpenAI 账号（已选 {egAccountIds.length} / {accounts.length}）
+                  </div>
+                  <div className="flex items-center gap-2 text-[12px]">
+                    <button
+                      type="button"
+                      onClick={() => setEgAccountIds(accounts.map((a) => a.id))}
+                      className="text-[var(--brand-primary)] hover:underline cursor-pointer"
+                    >
+                      全选
+                    </button>
+                    <span className="text-[var(--text-tertiary)]">·</span>
+                    <button
+                      type="button"
+                      onClick={() => setEgAccountIds([])}
+                      className="text-[var(--text-secondary)] hover:underline cursor-pointer"
+                    >
+                      清空
+                    </button>
+                  </div>
+                </div>
+                {accounts.length > 4 && (
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      value={egAccSearch}
+                      onChange={(e) => setEgAccSearch(e.target.value)}
+                      placeholder="按账号名称、邮箱或代理筛选…"
+                      className="g-input w-full pl-8 py-1.5 text-[12px] bg-[var(--bg-surface)]"
+                    />
+                  </div>
+                )}
+                {accounts.length === 0 ? (
+                  <div className="text-[12px] text-[var(--text-tertiary)] py-3 text-center">
+                    暂无 OpenAI 账号，请先在「OpenAI 账号池」页面接入账号
+                  </div>
+                ) : (
+                  <div className="max-h-60 overflow-y-auto flex flex-col gap-1.5 pr-1">
+                    {filteredModalAccounts.map((acc) => {
+                      const checked = egAccountIds.includes(acc.id);
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => toggleGroupAccount(acc.id)}
+                          className={`w-full text-left px-3 py-2 rounded-lg border flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                            checked
+                              ? 'bg-[var(--brand-primary-subtle)] border-[var(--brand-primary)]/50'
+                              : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] hover:bg-[var(--bg-surface-hover)]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                                checked
+                                  ? 'bg-[var(--brand-primary)] border-[var(--brand-primary)] text-white'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                              }`}
+                            >
+                              {checked && <Check className="w-3 h-3" />}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-[13px] font-medium truncate">{acc.name}</div>
+                              <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] truncate">
+                                {acc.plan_type || acc.auth_type}
+                                {acc.email ? ` · ${acc.email}` : ''}
+                                {acc.proxy_name ? ` · ${acc.proxy_name}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <AccountStatusBadge status={acc.runtime_status} />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={egSaving}
+                  onClick={() => setEditGroup(null)}
+                  className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={egSaving}
+                  className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50"
+                >
+                  {egSaving ? '保存中…' : '保存修改'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
         {confirmDialogEl}
       </div>
     );

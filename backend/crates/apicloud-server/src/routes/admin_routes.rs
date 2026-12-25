@@ -324,6 +324,7 @@ pub async fn create_team(
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateTeamReq {
+    pub name: Option<String>,
     pub join_policy: Option<String>,
     pub default_group_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_some")]
@@ -345,7 +346,7 @@ pub async fn update_team(
     user.require_admin()?;
     let cur = sqlx::query(
         r#"
-        SELECT join_policy, default_group_id, default_quota_1d, default_quota_7d, default_concurrency
+        SELECT name, join_policy, default_group_id, default_quota_1d, default_quota_7d, default_concurrency
         FROM teams
         WHERE id = $1 AND deleted_at IS NULL
         "#,
@@ -356,6 +357,13 @@ pub async fn update_team(
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::not_found("TEAM_NOT_FOUND", "Team not found"))?;
 
+    let name: String = match req.name.as_deref().map(str::trim) {
+        Some(n) if !n.is_empty() => n.to_string(),
+        Some(_) => {
+            return Err(AppError::bad_request("INVALID_TEAM_NAME", "Team name cannot be empty").into());
+        }
+        None => cur.get("name"),
+    };
     let join_policy = match req.join_policy.as_deref() {
         Some(p @ ("open" | "approval" | "join_code" | "closed")) => p.to_string(),
         Some(_) => {
@@ -390,16 +398,18 @@ pub async fn update_team(
     sqlx::query(
         r#"
         UPDATE teams SET
-            join_policy = $2,
-            default_group_id = $3,
-            default_quota_1d = $4,
-            default_quota_7d = $5,
-            default_concurrency = $6,
+            name = $2,
+            join_policy = $3,
+            default_group_id = $4,
+            default_quota_1d = $5,
+            default_quota_7d = $6,
+            default_concurrency = $7,
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
         "#,
     )
     .bind(team_id)
+    .bind(&name)
     .bind(&join_policy)
     .bind(default_group_id)
     .bind(q1)
@@ -408,6 +418,17 @@ pub async fn update_team(
     .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if let Some(gid) = default_group_id {
+        sqlx::query(
+            "INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(team_id)
+        .bind(gid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    }
 
     let mut synced_members: Vec<(i64, Option<Decimal>, Option<Decimal>)> = Vec::new();
     if req.sync_existing_members {
@@ -1203,7 +1224,8 @@ pub async fn list_groups(
                g.allow_image_generation, g.allow_alpha_search, g.allow_messages_dispatch,
                g.force_openai_fast, g.force_openai_ultrafast, g.free_openai_fast,
                g.require_oauth_only, g.policy_rev, g.created_at,
-               (SELECT COUNT(*) FROM account_groups ag JOIN accounts a ON a.id = ag.account_id AND a.deleted_at IS NULL WHERE ag.group_id = g.id) AS account_count
+               (SELECT COUNT(*) FROM account_groups ag JOIN accounts a ON a.id = ag.account_id AND a.deleted_at IS NULL WHERE ag.group_id = g.id) AS account_count,
+               COALESCE((SELECT array_agg(ag.account_id ORDER BY ag.account_id) FROM account_groups ag JOIN accounts a ON a.id = ag.account_id AND a.deleted_at IS NULL WHERE ag.group_id = g.id), ARRAY[]::BIGINT[]) AS account_ids
         FROM groups g WHERE g.deleted_at IS NULL
         ORDER BY g.sort_order ASC, g.id ASC
         "#,
@@ -1237,6 +1259,7 @@ pub async fn list_groups(
                 "free_openai_fast": r.get::<bool, _>("free_openai_fast"),
                 "require_oauth_only": r.get::<bool, _>("require_oauth_only"),
                 "account_count": r.get::<i64, _>("account_count"),
+                "account_ids": r.get::<Vec<i64>, _>("account_ids"),
                 "created_at": r.get::<DateTime<Utc>, _>("created_at"),
             })
         })
@@ -1302,6 +1325,185 @@ pub async fn create_group(
     )
     .await;
     Ok(Json(json!({ "id": id })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateGroupReq {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub rate_multiplier: Option<Decimal>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub rpm_limit: Option<Option<i32>>,
+    pub long_context_pricing_enabled: Option<bool>,
+    pub allow_image_generation: Option<bool>,
+    pub allow_alpha_search: Option<bool>,
+    pub allow_messages_dispatch: Option<bool>,
+    pub require_oauth_only: Option<bool>,
+    /// When present, replaces the exact set of OpenAI accounts bound to this routing group.
+    pub account_ids: Option<Vec<i64>>,
+}
+
+pub async fn update_group(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(group_id): Path<i64>,
+    Json(req): Json<UpdateGroupReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let cur = sqlx::query(
+        r#"
+        SELECT name, description, status, rate_multiplier, rpm_limit,
+               long_context_pricing_enabled, allow_image_generation,
+               allow_alpha_search, allow_messages_dispatch, require_oauth_only
+        FROM groups
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(group_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("GROUP_NOT_FOUND", "Group not found"))?;
+
+    let name: String = match req.name.as_deref().map(str::trim) {
+        Some(n) if !n.is_empty() => n.to_string(),
+        Some(_) => {
+            return Err(AppError::bad_request("INVALID_GROUP_NAME", "Group name cannot be empty").into());
+        }
+        None => cur.get("name"),
+    };
+    let description: String = req
+        .description
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| cur.get("description"));
+    let status: String = match req.status.as_deref() {
+        Some(s @ ("active" | "disabled")) => s.to_string(),
+        Some(_) => {
+            return Err(AppError::bad_request("INVALID_STATUS", "status must be active or disabled").into());
+        }
+        None => cur.get("status"),
+    };
+    let rate_multiplier: Decimal = match req.rate_multiplier {
+        Some(m) if m >= Decimal::ZERO => m,
+        Some(_) => {
+            return Err(AppError::bad_request("INVALID_MULTIPLIER", "rate_multiplier must be >= 0").into());
+        }
+        None => cur.get("rate_multiplier"),
+    };
+    let rpm_limit: Option<i32> = match req.rpm_limit {
+        Some(Some(v)) if v > 0 => Some(v),
+        Some(_) => None,
+        None => cur.get("rpm_limit"),
+    };
+    let long_ctx: bool = req
+        .long_context_pricing_enabled
+        .unwrap_or_else(|| cur.get("long_context_pricing_enabled"));
+    let allow_img: bool = req
+        .allow_image_generation
+        .unwrap_or_else(|| cur.get("allow_image_generation"));
+    let allow_search: bool = req
+        .allow_alpha_search
+        .unwrap_or_else(|| cur.get("allow_alpha_search"));
+    let allow_msg: bool = req
+        .allow_messages_dispatch
+        .unwrap_or_else(|| cur.get("allow_messages_dispatch"));
+    let req_oauth: bool = req
+        .require_oauth_only
+        .unwrap_or_else(|| cur.get("require_oauth_only"));
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query(
+        r#"
+        UPDATE groups SET
+            name = $2,
+            description = $3,
+            status = $4,
+            rate_multiplier = $5,
+            rpm_limit = $6,
+            long_context_pricing_enabled = $7,
+            allow_image_generation = $8,
+            allow_alpha_search = $9,
+            allow_messages_dispatch = $10,
+            require_oauth_only = $11,
+            policy_rev = policy_rev + 1,
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(group_id)
+    .bind(&name)
+    .bind(&description)
+    .bind(&status)
+    .bind(rate_multiplier)
+    .bind(rpm_limit)
+    .bind(long_ctx)
+    .bind(allow_img)
+    .bind(allow_search)
+    .bind(allow_msg)
+    .bind(req_oauth)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if let Some(account_ids) = &req.account_ids {
+        sqlx::query("DELETE FROM account_groups WHERE group_id = $1")
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        for aid in account_ids {
+            sqlx::query(
+                r#"
+                INSERT INTO account_groups (account_id, group_id)
+                SELECT id, $2 FROM accounts WHERE id = $1 AND deleted_at IS NULL
+                ON CONFLICT DO NOTHING
+                "#,
+            )
+            .bind(*aid)
+            .bind(group_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    state.reload_scheduler_snapshot().await;
+    state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "group.update",
+        "group",
+        Some(&group_id.to_string()),
+        json!({
+            "name": name,
+            "status": status,
+            "rate_multiplier": rate_multiplier,
+            "rpm_limit": rpm_limit,
+            "account_ids": req.account_ids,
+        }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "updated": true })))
 }
 
 pub async fn delete_group(

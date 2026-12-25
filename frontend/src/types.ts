@@ -205,7 +205,9 @@ export interface GroupItem {
   description: string;
   rate_multiplier: string;
   status?: string;
+  rpm_limit?: number | null;
   account_count?: number;
+  account_ids?: number[];
 }
 
 export interface ProxyItem {
