@@ -81,7 +81,7 @@ export function AppShell({
   if (isTeamLead) {
     sections.push({
       titleKey: 'navTeam',
-      badge: 'RO',
+      badge: '只读',
       items: [
         { id: 'team-overview', labelKey: 'navTeamOverview', sectionKey: 'navTeam', icon: <LayoutDashboard className="w-4 h-4" /> },
         { id: 'team-members', labelKey: 'navTeamMembers', sectionKey: 'navTeam', icon: <Users className="w-4 h-4" /> },

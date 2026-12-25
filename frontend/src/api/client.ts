@@ -33,6 +33,35 @@ export function setStoredToken(token: string | null): void {
   }
 }
 
+const ERROR_CODE_ZH: Record<string, string> = {
+  FORBIDDEN_PROXY_HOST: '代理主机不能指向本机回环、私网、CGNAT 或内网元数据地址',
+  INVALID_PROXY_PORT: '代理端口必须在 1–65535 之间',
+  INVALID_PROXY_PROTOCOL: '代理协议仅支持 http、https、socks5 或 socks5h',
+  PROXY_HOST_DNS_TIMEOUT: '代理域名 DNS 解析超时，请检查域名是否可正常解析',
+  PROXY_HOST_UNRESOLVABLE: '代理域名无法解析出公网 IP 地址',
+  PROXY_IN_USE: '该代理仍绑定有活跃账号，请先解除账号绑定后再删除',
+  INVALID_CREDENTIALS: '邮箱或密码不正确',
+  USER_DISABLED: '当前账号已被管理员停用，无法登录',
+  EMAIL_DOMAIN_NOT_ALLOWED: '该邮箱域名不在允许注册的白名单范围内',
+  EMAIL_ALREADY_REGISTERED: '该邮箱已注册过账号，请直接登录',
+  OTP_REQUIRED: '请先获取 6 位邮箱验证码',
+  OTP_INVALID: '邮箱验证码不正确，请重新核对',
+  OTP_EXPIRED: '邮箱验证码已过期或已使用，请重新获取',
+  OTP_USED: '该验证码已被使用，请重新获取',
+  OTP_MAX_ATTEMPTS: '验证码错误次数过多，请重新获取',
+  LOGIN_RATE_LIMITED: '登录尝试过于频繁，请稍后再试',
+  OTP_RATE_LIMITED: '验证码发送过于频繁，请 60 秒后再试',
+  TEAM_REQUIRED: '请先加入已激活的团队后再创建 API Key',
+  TEAM_NOT_FOUND: '目标团队不存在或已被删除',
+  ALREADY_IN_TEAM: '您已加入团队，无需重复提交',
+  GROUP_NOT_FOUND: '目标路由分组不存在或已被删除',
+  GROUP_NOT_ALLOWED: '所选路由池未分配给当前团队',
+  INVALID_KEY_NAME: 'API Key 名称长度需在 1–80 个字符之间',
+  WEAK_PASSWORD: '新密码长度需在 8–128 个字符之间',
+  WRONG_PASSWORD: '当前密码不正确',
+  SMTP_NOT_CONFIGURED: '系统暂未配置发信服务，请联系管理员',
+};
+
 export async function apiFetch<T>(
   path: string,
   options: RequestInit & { skipAuth?: boolean } = {},
@@ -60,7 +89,8 @@ export async function apiFetch<T>(
         : null;
     const rec = errObj && typeof errObj === 'object' ? (errObj as Record<string, unknown>) : {};
     const code = String(rec.code || `HTTP_${res.status}`);
-    const message = String(rec.message || (typeof payload === 'string' && payload) || res.statusText);
+    const rawMessage = String(rec.message || (typeof payload === 'string' && payload) || res.statusText);
+    const message = ERROR_CODE_ZH[code] ?? rawMessage;
     if (res.status === 401 && !options.skipAuth) {
       setStoredToken(null);
     }

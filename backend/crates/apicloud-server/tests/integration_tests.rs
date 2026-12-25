@@ -819,6 +819,20 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     let (mock_url_1, hits_1) = spawn_mock_openai(true).await;
     let (mock_url_2, hits_2) = spawn_mock_openai(false).await;
 
+    // Proxy port bounds guard: out-of-range port must return 400 INVALID_PROXY_PORT
+    for bad_port in [0, 70000] {
+        let (st, bad_p) = req_json(
+            &app,
+            Method::POST,
+            "/api/v1/admin/proxies",
+            Some(&admin_tok),
+            Some(json!({ "name": "proxy-bad-port", "protocol": "http", "host": "203.0.113.10", "port": bad_port })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "port={bad_port} body={bad_p}");
+        assert_eq!(bad_p["error"]["code"], "INVALID_PROXY_PORT");
+    }
+
     // SSRF guard: loopback, IPv4-mapped IPv6, CGNAT, and internal service names must be rejected
     for forbidden_host in ["127.0.0.1", "::ffff:127.0.0.1", "100.64.1.1", "redis"] {
         let (st, blocked_proxy) = req_json(
@@ -1118,6 +1132,42 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{lookup}");
+
+    // 4i. Deleting a team must NEVER unban a disabled member!
+    let (st, dis_res) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{carol_id}/quota"),
+        Some(&admin_tok),
+        Some(json!({ "status": "disabled" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dis_res}");
+
+    let (st, del_team_res) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/admin/teams/{team_a_id}"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_team_res}");
+
+    let (st, carol_login) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "email": "carol@corp.test", "password": "UserPassword123!" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "Disabled user was unbanned after team deletion: {carol_login}"
+    );
+    assert_eq!(carol_login["error"]["code"], "USER_DISABLED");
 
     // Graceful shutdown drains batcher cleanly
     state.batcher.shutdown().await;

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
 interface ModalDialogProps {
@@ -14,7 +14,8 @@ interface ModalDialogProps {
 }
 
 /**
- * Unified Material 3 three-part Dialog: sticky header, scrollable body, sticky footer.
+ * Unified Material 3 three-part Dialog: sticky header, scrollable body, sticky footer,
+ * with Escape-key dismissal and focus restoration.
  */
 export function ModalDialog({
   open,
@@ -27,6 +28,26 @@ export function ModalDialog({
   footer,
   children,
 }: ModalDialogProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const prevActive = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      prevActive?.focus?.();
+    };
+  }, [open, busy, onClose]);
+
   if (!open) return null;
 
   return (
@@ -38,7 +59,9 @@ export function ModalDialog({
       onClick={() => !busy && onClose()}
     >
       <div
-        className={`g-card w-full ${maxWidth} flex flex-col max-h-[85vh] overflow-hidden`}
+        ref={dialogRef}
+        tabIndex={-1}
+        className={`g-card w-full ${maxWidth} flex flex-col max-h-[85vh] overflow-hidden outline-none`}
         style={{ boxShadow: 'var(--shadow-popover)' }}
         onClick={(e) => e.stopPropagation()}
       >

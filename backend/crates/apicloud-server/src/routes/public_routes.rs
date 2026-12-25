@@ -614,13 +614,19 @@ const CODEX_SETUP_SCRIPT_TEMPLATE: &str =
 
 /// `GET /codex-apicloud-setup.sh` — dynamically serves the macOS/Linux Codex CLI one-click setup script
 /// with the current deployment's origin and `/v1` base URL injected.
-pub async fn serve_codex_setup_script(headers: HeaderMap) -> impl IntoResponse {
-    let raw_host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("").trim())
-        .unwrap_or("localhost:8080");
+pub async fn serve_codex_setup_script(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let trust = state.cfg.trust_proxy_headers;
+    let raw_host = if trust {
+        headers.get("x-forwarded-host").or_else(|| headers.get(header::HOST))
+    } else {
+        headers.get(header::HOST)
+    }
+    .and_then(|v| v.to_str().ok())
+    .map(|s| s.split(',').next().unwrap_or("").trim())
+    .unwrap_or("localhost:8080");
 
     // Strict allowlist to prevent shell injection via spoofed Host headers
     let safe_host = if !raw_host.is_empty()
@@ -634,10 +640,14 @@ pub async fn serve_codex_setup_script(headers: HeaderMap) -> impl IntoResponse {
         "localhost:8080"
     };
 
-    let raw_proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase());
+    let raw_proto = if trust {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase())
+    } else {
+        None
+    };
 
     let proto = match raw_proto.as_deref() {
         Some("http") => "http",

@@ -34,7 +34,7 @@ export function ProfilePage({ user }: { user: UserProfile }) {
   return (
     <div className="max-w-xl flex flex-col gap-6">
       <div>
-        <h1 className="text-[22px] font-semibold tracking-tight">个人账号设置</h1>
+        <h1 className="text-[22px] font-semibold tracking-tight">个人设置</h1>
         <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
           查看当前身份信息与所属团队，支持自主更新登录密码
         </p>

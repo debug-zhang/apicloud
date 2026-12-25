@@ -149,19 +149,23 @@ curl -fsS http://127.0.0.1:8080/health
 ### Codex CLI (`~/.codex/config.toml`)
 
 ```toml
-model_provider = "apicloud"
+model_provider = "OpenAI"
 model = "gpt-6.3-astra"
+model_reasoning_effort = "high"
 
-[model_providers.apicloud]
-name = "APICloud"
+[model_providers.OpenAI]
 base_url = "https://your-team-apicloud.example/v1"
-env_key = "APICLOUD_API_KEY"
+experimental_bearer_token = "sk-your-generated-key"
+model_catalog_url = "https://your-team-apicloud.example/v1/models"
+name = "OpenAI"
+requires_openai_auth = false
 wire_api = "responses"
 ```
 
+Or run the built-in one-click setup script (macOS / Linux) to merge into `~/.codex/config.toml` non-destructively (preserves MCP servers & profiles, prompts for API key silently without saving to shell history, supports 1–7 model switch and 8 restore):
+
 ```bash
-export APICLOUD_API_KEY="sk-your-generated-key"
-codex
+bash <(curl --noproxy '*' -fsSL https://your-team-apicloud.example/codex-apicloud-setup.sh)
 ```
 
 ### OpenAI SDK (Python)
@@ -198,7 +202,9 @@ All runtime environment variables are listed in [deploy/.env.example](deploy/.en
 | `JWT_SECRET` | Yes | — | 64-char hex secret (`openssl rand -hex 32`) |
 | `ENCRYPTION_KEY` | Yes | — | 64-char hex AES-256-GCM key for stored tokens & proxy passwords |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Yes | — | Initial super-admin bootstrap account |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` | No | `587` | Optional SMTP server for registration & password-reset OTP |
+| `TRUST_PROXY_HEADERS` | No | `false` | Trust `X-Forwarded-For` / `X-Forwarded-Host` / `X-Forwarded-Proto` (enabled in `deploy/docker-compose.yml` behind Nginx/Cloudflare) |
+| `AUTH_EMAIL_VERIFICATION_MODE` | No | `dev_log` | `smtp` for real email delivery, `dev_log` for local development |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` | No | `587` | Optional SMTP server for registration OTP verification |
 
 > **Security Note**: Allowed organization email domains are **never** hardcoded or stored in `.env`. They are managed exclusively by Admins in **Admin → Settings & Scheduling** and persisted in PostgreSQL.
 
@@ -218,7 +224,7 @@ apicloud/
 │   │   └── apicloud-server/      # Axum 0.8 gateway, RBAC APIs, micro-batcher, E2E integration tests
 │   └── migrations/               # Embedded SQL migrations
 ├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite + Vitest
-├── deploy/                       # Multi-stage BuildKit Dockerfile & Docker Compose stacks
+├── deploy/                       # Self-build Dockerfile, CI Dockerfile.prebuilt & Docker Compose stacks
 └── .github/workflows/            # Automated GHCR linux/amd64 container builds
 ```
 

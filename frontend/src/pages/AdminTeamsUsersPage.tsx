@@ -88,7 +88,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
     setTQ7(t.default_quota_7d != null && t.default_quota_7d !== '' ? String(Number(t.default_quota_7d)) : '');
     setTConc(String(t.default_concurrency ?? 5));
     setTJoinPolicy(t.join_policy);
-    setTSyncMembers(true);
+    setTSyncMembers(false);
   };
 
   const saveTeamQuota = async (e: FormEvent) => {
@@ -453,7 +453,9 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                 <div>
                   <div className="text-[13px] font-medium">同步应用到该团队现有成员</div>
                   <div className="text-[11px] text-[var(--text-secondary)]">
-                    开启后将实时覆盖本团队全部现有成员的 1d / 7d 限额与并发上限；关闭则仅对后续新入队成员生效。
+                    {tSyncMembers
+                      ? `警告：保存后将覆盖本团队现有 ${editTeam.member_count ?? 0} 名成员的自定义 1d / 7d 限额与并发上限。`
+                      : '默认关闭（仅影响后续新入队成员，保留现有成员自定义额度）。'}
                   </div>
                 </div>
                 <Switch checked={tSyncMembers} onChange={setTSyncMembers} ariaLabel="同步应用到现有成员" />

@@ -303,7 +303,7 @@ export function MemberKeysPage({
                             : 'bg-[var(--sem-gray-bg)] text-[var(--sem-gray)]'
                         }`}
                       >
-                        {k.status}
+                        {k.status === 'active' ? '正常' : '已停用'}
                       </span>
                     </td>
                     <td className="py-3 px-4">

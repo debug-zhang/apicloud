@@ -149,19 +149,23 @@ curl -fsS http://127.0.0.1:8080/health
 ### Codex CLI（`~/.codex/config.toml`）
 
 ```toml
-model_provider = "apicloud"
+model_provider = "OpenAI"
 model = "gpt-6.3-astra"
+model_reasoning_effort = "high"
 
-[model_providers.apicloud]
-name = "APICloud"
+[model_providers.OpenAI]
 base_url = "https://your-team-apicloud.example/v1"
-env_key = "APICLOUD_API_KEY"
+experimental_bearer_token = "sk-your-generated-key"
+model_catalog_url = "https://your-team-apicloud.example/v1/models"
+name = "OpenAI"
+requires_openai_auth = false
 wire_api = "responses"
 ```
 
+或直接运行内置的一键配置脚本（macOS / Linux），无损合并写入 `~/.codex/config.toml`（保留已有 MCP、profiles 等其他配置，隐藏输入密钥不留命令历史，支持 1–7 切换模型与 8 一键还原）：
+
 ```bash
-export APICLOUD_API_KEY="sk-your-generated-key"
-codex
+bash <(curl --noproxy '*' -fsSL https://your-team-apicloud.example/codex-apicloud-setup.sh)
 ```
 
 ### OpenAI SDK（Python）
@@ -198,7 +202,9 @@ print(resp.output_text)
 | `JWT_SECRET` | 是 | — | 64 位十六进制密钥（`openssl rand -hex 32` 生成） |
 | `ENCRYPTION_KEY` | 是 | — | 64 位十六进制 AES-256-GCM 密钥（加密存储的令牌与代理密码） |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | 是 | — | 首次启动自动初始化的超级管理员账号 |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` | 否 | `587` | 可选 SMTP 配置（用于注册与密码重置验证码发信） |
+| `TRUST_PROXY_HEADERS` | 否 | `false` | 是否信任反向代理 `X-Forwarded-*` 请求头（`deploy/docker-compose.yml` 中默认开启） |
+| `AUTH_EMAIL_VERIFICATION_MODE` | 否 | `dev_log` | 邮箱验证模式：`smtp` 真实发信，`dev_log` 本地开发日志输出 |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` | 否 | `587` | 可选 SMTP 配置（用于注册验证码发信） |
 
 > **安全说明**：允许注册的组织邮箱域名**绝不**硬编码或存放在 `.env` 中，统一由超级管理员在后台 **系统设置与调度** 中配置并持久化写入 PostgreSQL。
 
@@ -218,7 +224,7 @@ apicloud/
 │   │   └── apicloud-server/      # Axum 0.8 网关、三级 RBAC API、微批落库与全栈 E2E 测试
 │   └── migrations/               # 内嵌 SQL 数据库迁移脚本
 ├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite + Vitest
-├── deploy/                       # BuildKit 多阶段 Dockerfile 与 Docker Compose 部署模板
+├── deploy/                       # 本地自建 Dockerfile、CI 打包用 Dockerfile.prebuilt 与 Docker Compose 模板
 └── .github/workflows/            # GitHub Actions 自动构建推送 GHCR 镜像
 ```
 

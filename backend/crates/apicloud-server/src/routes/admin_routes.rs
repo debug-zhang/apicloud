@@ -569,14 +569,22 @@ pub async fn delete_team(
         return Err(AppError::not_found("TEAM_NOT_FOUND", "Team not found").into());
     }
 
-    // Release members so they are not trapped in a deleted ghost team
+    // Release active/pending members so they are not trapped in a deleted ghost team,
+    // while strictly preserving `disabled` status for banned users.
     sqlx::query(
         r#"
         UPDATE users u
-        SET status = CASE WHEN u.role = 'member' THEN 'pending_team' ELSE u.status END,
+        SET status = CASE
+                WHEN u.status = 'disabled' THEN 'disabled'
+                WHEN u.role = 'member' THEN 'pending_team'
+                ELSE u.status
+            END,
             updated_at = now()
         FROM team_members tm
-        WHERE tm.user_id = u.id AND tm.team_id = $1 AND u.deleted_at IS NULL
+        WHERE tm.user_id = u.id
+          AND tm.team_id = $1
+          AND u.deleted_at IS NULL
+          AND u.status <> 'disabled'
         "#,
     )
     .bind(team_id)
@@ -1871,6 +1879,13 @@ pub async fn create_proxy(
     Json(req): Json<CreateProxyReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    if !(1..=65535).contains(&req.port) {
+        return Err(AppError::bad_request(
+            "INVALID_PROXY_PORT",
+            "Proxy port must be between 1 and 65535",
+        )
+        .into());
+    }
     validate_proxy_host_ssrf(&req.host, req.port as u16).await?;
     let pw_enc = match req.password.as_deref().filter(|s| !s.is_empty()) {
         Some(p) => Some(encrypt_secret(&state.aes_key, p)?),
@@ -1961,10 +1976,17 @@ pub async fn update_proxy(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| cur.get("host"));
-    let port = req
-        .port
-        .map(|p| p.clamp(1, 65535))
-        .unwrap_or_else(|| cur.get("port"));
+    let port = match req.port {
+        Some(p) if (1..=65535).contains(&p) => p,
+        Some(_) => {
+            return Err(AppError::bad_request(
+                "INVALID_PROXY_PORT",
+                "Proxy port must be between 1 and 65535",
+            )
+            .into());
+        }
+        None => cur.get("port"),
+    };
     validate_proxy_host_ssrf(&host, port as u16).await?;
     let username: Option<String> = match req.username {
         Some(v) => v.and_then(|s| {

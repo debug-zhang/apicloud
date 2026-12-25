@@ -158,7 +158,7 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
               value={verificationCode}
               onChange={(e) => setVerificationCode(e.target.value)}
               placeholder="输入 6 位数字验证码"
-              className="g-input font-mono-num tracking-widest"
+              className={`g-input font-mono-num ${verificationCode ? 'tracking-widest' : ''}`}
             />
           </div>
 

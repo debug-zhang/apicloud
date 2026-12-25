@@ -14,7 +14,9 @@ export function QuotaBar({ label, used, limit, compact = false }: QuotaBarProps)
   const pct = Math.round(ratio * 100);
 
   let barColor = 'bg-[var(--brand-primary)]';
-  if (isBlocked || ratio >= 0.95) {
+  if (isBlocked) {
+    barColor = 'bg-[var(--sem-gray)]/40';
+  } else if (ratio >= 0.95) {
     barColor = 'bg-[var(--sem-red)]';
   } else if (ratio >= 0.8) {
     barColor = 'bg-[var(--sem-amber)]';
@@ -29,7 +31,7 @@ export function QuotaBar({ label, used, limit, compact = false }: QuotaBarProps)
         {!isUnlimited && (
           <div
             className={`h-full rounded-full transition-all duration-300 ${barColor}`}
-            style={{ width: `${Math.min(100, pct)}%` }}
+            style={{ width: `${isBlocked ? 100 : Math.min(100, pct)}%` }}
           />
         )}
         {/* Subtle 80% warning tick mark */}
@@ -42,11 +44,17 @@ export function QuotaBar({ label, used, limit, compact = false }: QuotaBarProps)
         )}
       </div>
       <span className="font-mono-num text-right text-[var(--text-secondary)] whitespace-nowrap">
-        {formatUsd(used)}
-        <span className="text-[var(--text-tertiary)]">
-          {' / '}
-          {isUnlimited ? '∞' : isBlocked ? '$0' : formatUsd(limit)}
-        </span>
+        {isBlocked ? (
+          <span className="text-[var(--text-tertiary)]">已封禁 ($0)</span>
+        ) : (
+          <>
+            {formatUsd(used)}
+            <span className="text-[var(--text-tertiary)]">
+              {' / '}
+              {isUnlimited ? '∞' : formatUsd(limit)}
+            </span>
+          </>
+        )}
       </span>
     </div>
   );

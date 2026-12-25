@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy, Terminal } from 'lucide-react';
+import { AlertCircle, Check, Copy, Terminal } from 'lucide-react';
 import { ModalDialog } from './ModalDialog';
 
 interface CodexConfigModalProps {
@@ -36,9 +36,8 @@ requires_openai_auth = false
 wire_api = "responses"`;
 
   const setupScriptUrl = `${origin}/codex-apicloud-setup.sh`;
-  const oneClickScriptCmd = hasConcreteKey
-    ? `APICLOUD_API_KEY="${effectiveKey}" bash <(curl --noproxy '*' -fsSL ${setupScriptUrl})`
-    : `bash <(curl --noproxy '*' -fsSL ${setupScriptUrl})`;
+  // Never inline plaintext API key in shell command so it stays out of ~/.zsh_history
+  const oneClickScriptCmd = `bash <(curl --noproxy '*' -fsSL ${setupScriptUrl})`;
 
   const copyText = async (id: string, text: string) => {
     try {
@@ -68,11 +67,18 @@ wire_api = "responses"`;
         </button>
       }
     >
-      <p className="text-[13px] text-[var(--text-secondary)]">
-        {hasConcreteKey
-          ? '已自动将新生成的 API Key 填充至以下配置中，可直接复制写入本地配置或运行一键配置脚本。'
-          : '可将下方配置写入本地 ~/.codex/config.toml，或直接运行一键配置脚本交互式选择模型与备份恢复。'}
-      </p>
+      {hasConcreteKey ? (
+        <p className="text-[13px] text-[var(--text-secondary)]">
+          已自动将新生成的 API Key 填充至下方配置文件，可直接复制写入本地；或运行一键配置脚本按提示隐藏粘贴密钥（不会写入 shell 历史）。
+        </p>
+      ) : (
+        <div className="rounded-xl border border-[var(--sem-red)]/30 bg-[var(--sem-red-bg)] px-3.5 py-2.5 flex items-start gap-2 text-[12px] text-[var(--sem-red)]">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            API Key 明文仅在创建时展示一次。请将下方占位符 <code className="font-mono-num font-semibold">sk-your-apicloud-key</code> 替换为您自行保存的真实密钥，直接复制占位符会触发 401 鉴权失败。
+          </span>
+        </div>
+      )}
 
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between text-[12px] font-medium text-[var(--text-secondary)]">
@@ -107,7 +113,7 @@ wire_api = "responses"`;
           {oneClickScriptCmd}
         </pre>
         <p className="text-[12px] text-[var(--text-tertiary)]">
-          运行后按菜单交互操作：1–7 切换 APICloud 模型（默认 gpt-6.3-astra），8 一键恢复原始配置备份，写入后自动检测连通性。
+          支持无损合并现有 ~/.codex/config.toml（保留 MCP、profiles 等其他配置），交互隐藏输入密钥不留命令历史：1–7 切换模型，8 恢复原始备份。
         </p>
       </div>
     </ModalDialog>

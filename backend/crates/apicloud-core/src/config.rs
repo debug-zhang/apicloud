@@ -108,7 +108,7 @@ impl BootstrapConfig {
             api_key_prefix: env::var("API_KEY_PREFIX").unwrap_or_else(|_| "sk-".to_string()),
             trust_proxy_headers: env::var("TRUST_PROXY_HEADERS")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
-                .unwrap_or(true),
+                .unwrap_or(false),
         })
     }
 }

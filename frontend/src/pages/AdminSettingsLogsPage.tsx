@@ -382,7 +382,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   return (
     <div className="flex flex-col gap-5">
       <div className="flex items-center justify-between gap-3">
-        <h1 className="text-[22px] font-semibold tracking-tight">全局调用、错误与审计日志</h1>
+        <h1 className="text-[22px] font-semibold tracking-tight">全局日志与审计</h1>
         <div className="inline-flex rounded-full bg-[var(--bg-surface-alt)] p-0.5 border border-[var(--border-hairline)]">
           {(['usage', 'errors', 'audit'] as const).map((t) => (
             <button
@@ -508,9 +508,23 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                   <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">{String(a.actor_email ?? '')}</td>
                   <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">{String(a.action ?? '')} ({String(a.target_type ?? '')}:{String(a.target_id ?? '')})</td>
                   <td className="py-2.5 px-4 font-mono-num text-[11px] text-[var(--text-secondary)] max-w-md">
-                    <div className="break-all whitespace-pre-wrap leading-relaxed">
-                      {JSON.stringify(a.detail ?? {}, null, 0).replace(/,/g, ', ').replace(/:/g, ': ')}
-                    </div>
+                    {a.detail && typeof a.detail === 'object' && !Array.isArray(a.detail) ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {Object.entries(a.detail as Record<string, unknown>).map(([k, v]) => (
+                          <span
+                            key={k}
+                            className="inline-flex items-baseline gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] break-words"
+                          >
+                            <span className="text-[var(--text-tertiary)]">{k}:</span>
+                            <span className="text-[var(--text-primary)]">
+                              {typeof v === 'object' ? JSON.stringify(v) : String(v ?? '—')}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="break-words">{String(a.detail ?? '—')}</span>
+                    )}
                   </td>
                 </tr>
                 ))

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Codex APICloud Setup — configuration manager (macOS / Linux)
+# Codex APICloud Setup — non-destructive configuration manager (macOS / Linux)
 #
 # Run:  bash <(curl --noproxy '*' -fsSL __APICLOUD_ORIGIN__/codex-apicloud-setup.sh)
 #
 # After launch, pick a menu item:
 #   1..7 = switch to an APICloud model   8 = restore default config
 #
-# Backup/restore, and validation logic are built in; compatible with macOS bash 3.2+ and Linux.
+# Preserves existing mcp_servers, profiles, projects, and other sections in ~/.codex/config.toml.
+# Compatible with macOS bash 3.2+ and Linux.
 
 set -uo pipefail
 
@@ -53,6 +54,29 @@ set -uo pipefail
     eval "$var_name=\"\$input_val\""
   }
 
+  # Read secret input silently without echoing to terminal (macOS bash 3.2 & Linux safe)
+  read_tty_secret() {
+    local prompt="$1"
+    local var_name="$2"
+    local input_val=""
+    if [ -r /dev/tty ]; then
+      printf "%s" "$prompt" > /dev/tty
+      stty -echo < /dev/tty 2>/dev/null || true
+      IFS= read -r input_val < /dev/tty || {
+        stty echo < /dev/tty 2>/dev/null || true
+        printf "\n" > /dev/tty
+        return 1
+      }
+      stty echo < /dev/tty 2>/dev/null || true
+      printf "\n" > /dev/tty
+    else
+      printf "%s" "$prompt"
+      IFS= read -rs input_val || return 1
+      printf "\n"
+    fi
+    eval "$var_name=\"\$input_val\""
+  }
+
   # Extract existing bearer token from ~/.codex/config.toml if present
   detect_existing_key() {
     if [ -f "$CONFIG_FILE" ]; then
@@ -77,7 +101,7 @@ set -uo pipefail
     if [ -n "$existing_key" ] && [ "$existing_key" != "sk-your-apicloud-key" ]; then
       local masked="${existing_key:0:10}..."
       local input_key=""
-      read_tty "请输入 APICloud API Key (直接回车沿用当前 ${masked}): " input_key || return 1
+      read_tty_secret "请输入 APICloud API Key (直接回车沿用当前 ${masked}，输入不可见): " input_key || return 1
       if [ -z "$input_key" ]; then
         SELECTED_KEY="$existing_key"
         return 0
@@ -85,7 +109,7 @@ set -uo pipefail
       SELECTED_KEY="$input_key"
     else
       local input_key=""
-      read_tty "请输入 APICloud API Key (sk-...): " input_key || return 1
+      read_tty_secret "请输入 APICloud API Key (sk-...，输入不可见): " input_key || return 1
       SELECTED_KEY="$input_key"
     fi
 
@@ -101,15 +125,22 @@ set -uo pipefail
   backup_existing_config() {
     mkdir -p "$CODEX_DIR"
     if [ -f "$CONFIG_FILE" ]; then
-      # Preserve the very first non-APICloud config as the canonical restore point
+      # 1. Preserve the very first config as canonical restore point
       if [ ! -f "$BACKUP_FILE" ]; then
         cp "$CONFIG_FILE" "$BACKUP_FILE"
         chmod 600 "$BACKUP_FILE" 2>/dev/null || true
-        info "已备份原始配置至 ${BACKUP_FILE}"
+        info "已保存原始恢复点至 ${BACKUP_FILE}"
       fi
+      # 2. Always create a timestamped snapshot before every write
+      local ts_bak="${CODEX_DIR}/config.toml.apicloud.$(date +%Y%m%d-%H%M%S).bak"
+      cp "$CONFIG_FILE" "$ts_bak"
+      chmod 600 "$ts_bak" 2>/dev/null || true
+      info "已备份当前配置至 ${ts_bak}"
     fi
   }
 
+  # Non-destructively merge APICloud top-level keys & [model_providers.OpenAI] section,
+  # preserving all user-defined sections ([mcp_servers.*], [profiles.*], [projects.*], etc.).
   write_apicloud_config() {
     local model="$1"
     local api_key="$2"
@@ -118,22 +149,66 @@ set -uo pipefail
 
     backup_existing_config
 
-    cat > "$CONFIG_FILE" <<TOML
-# Managed by APICloud (${APICLOUD_ORIGIN})
-model_provider = "OpenAI"
-model = "${model}"
-model_reasoning_effort = "high"
+    local tmp_file="${CONFIG_FILE}.tmp.$$"
+    if [ -f "$CONFIG_FILE" ]; then
+      awk '
+        BEGIN { in_section = 0; skip_openai = 0 }
+        /^[[:space:]]*\[/ {
+          in_section = 1
+          if ($0 ~ /^[[:space:]]*\[model_providers\.OpenAI\][[:space:]]*(#.*)?$/) {
+            skip_openai = 1
+            next
+          } else {
+            skip_openai = 0
+          }
+        }
+        skip_openai == 1 { next }
+        in_section == 0 && $0 ~ /^[[:space:]]*(model_provider|model|model_reasoning_effort)[[:space:]]*=/ { next }
+        in_section == 0 && $0 ~ /^# Managed by APICloud/ { next }
+        { print }
+      ' "$CONFIG_FILE" > "${tmp_file}.rest"
+    else
+      : > "${tmp_file}.rest"
+    fi
 
-[model_providers.OpenAI]
-base_url = "${APICLOUD_BASE_URL}"
-experimental_bearer_token = "${escaped_key}"
-model_catalog_url = "${APICLOUD_BASE_URL}/models"
-name = "OpenAI"
-requires_openai_auth = false
-wire_api = "responses"
-TOML
+    # Separate preserved top-level lines (before first [section]) from preserved sections
+    awk '
+      BEGIN { seen = 0 }
+      /^[[:space:]]*\[/ { seen = 1 }
+      seen == 0 { print }
+    ' "${tmp_file}.rest" > "${tmp_file}.top"
+
+    awk '
+      BEGIN { seen = 0 }
+      /^[[:space:]]*\[/ { seen = 1 }
+      seen == 1 { print }
+    ' "${tmp_file}.rest" > "${tmp_file}.sections"
+
+    {
+      printf '# Managed by APICloud (%s)\n' "$APICLOUD_ORIGIN"
+      printf 'model_provider = "OpenAI"\n'
+      printf 'model = "%s"\n' "$model"
+      printf 'model_reasoning_effort = "high"\n'
+      if [ -s "${tmp_file}.top" ]; then
+        cat "${tmp_file}.top"
+      fi
+      printf '\n[model_providers.OpenAI]\n'
+      printf 'base_url = "%s"\n' "$APICLOUD_BASE_URL"
+      printf 'experimental_bearer_token = "%s"\n' "$escaped_key"
+      printf 'model_catalog_url = "%s/models"\n' "$APICLOUD_BASE_URL"
+      printf 'name = "OpenAI"\n'
+      printf 'requires_openai_auth = false\n'
+      printf 'wire_api = "responses"\n'
+      if [ -s "${tmp_file}.sections" ]; then
+        printf '\n'
+        cat "${tmp_file}.sections"
+      fi
+    } > "$tmp_file"
+
+    mv "$tmp_file" "$CONFIG_FILE"
+    rm -f "${tmp_file}.rest" "${tmp_file}.top" "${tmp_file}.sections"
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
-    ok "已写入 ${CONFIG_FILE} (model = ${model})"
+    ok "已无损合并写入 ${CONFIG_FILE} (model = ${model}，其余配置段已完整保留)"
   }
 
   validate_connection() {
@@ -143,12 +218,15 @@ TOML
       return 0
     fi
     info "正在验证 ${APICLOUD_BASE_URL}/models 连通性与 API Key 有效性..."
+    local escaped_header_key
+    escaped_header_key="$(toml_escape "$api_key")"
+    # Pass Authorization header via stdin (--config -) so the API key never appears in `ps` output
     local http_code
-    http_code="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' \
-      --connect-timeout 6 --max-time 12 \
-      -H "Authorization: Bearer ${api_key}" \
-      -H "User-Agent: codex-cli/0.1.0" \
-      "${APICLOUD_BASE_URL}/models" 2>/dev/null || echo "000")"
+    http_code="$(printf 'header = "Authorization: Bearer %s"\nheader = "User-Agent: codex-cli/0.1.0"\n' "$escaped_header_key" \
+      | curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' \
+        --connect-timeout 6 --max-time 12 \
+        --config - \
+        "${APICLOUD_BASE_URL}/models" 2>/dev/null || echo "000")"
 
     if [ "$http_code" = "200" ]; then
       ok "连通性校验通过 (HTTP 200)，现在可直接运行 codex 开始使用。"
@@ -164,7 +242,7 @@ TOML
       cp "$BACKUP_FILE" "$CONFIG_FILE"
       chmod 600 "$CONFIG_FILE" 2>/dev/null || true
       rm -f "$BACKUP_FILE"
-      ok "已从备份还原原始 ${CONFIG_FILE}。"
+      ok "已从原始恢复点还原 ${CONFIG_FILE}。"
     elif [ -f "$CONFIG_FILE" ]; then
       if grep -q "Managed by APICloud\|base_url = \"${APICLOUD_BASE_URL}\"" "$CONFIG_FILE" 2>/dev/null; then
         rm -f "$CONFIG_FILE"
