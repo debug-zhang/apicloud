@@ -211,5 +211,6 @@ export interface ProxyItem {
   port: number;
   username?: string | null;
   status: string;
+  max_accounts?: number;
   account_count?: number;
 }

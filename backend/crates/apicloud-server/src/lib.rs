@@ -414,7 +414,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/proxies",
             get(admin_routes::list_proxies).post(admin_routes::create_proxy),
         )
-        .route("/api/v1/admin/proxies/{id}", delete(admin_routes::delete_proxy))
+        .route(
+            "/api/v1/admin/proxies/{id}",
+            put(admin_routes::update_proxy).delete(admin_routes::delete_proxy),
+        )
         .route(
             "/api/v1/admin/accounts",
             get(admin_routes::list_accounts).post(admin_routes::create_account),

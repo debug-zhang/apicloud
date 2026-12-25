@@ -30,6 +30,16 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
   const [pPort, setPPort] = useState('8080');
   const [pUser, setPUser] = useState('');
   const [pPass, setPPass] = useState('');
+  const [pMaxAccounts, setPMaxAccounts] = useState('5');
+  const [editProxy, setEditProxy] = useState<ProxyItem | null>(null);
+  const [eName, setEName] = useState('');
+  const [eProto, setEProto] = useState('http');
+  const [eHost, setEHost] = useState('');
+  const [ePort, setEPort] = useState('8080');
+  const [eUser, setEUser] = useState('');
+  const [ePass, setEPass] = useState('');
+  const [eMaxAccounts, setEMaxAccounts] = useState('5');
+  const [eSaving, setESaving] = useState(false);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -44,6 +54,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
   useEffect(() => {
     setConfirmState(null);
     setProxyModalOpen(false);
+    setEditProxy(null);
   }, [mode]);
 
   const { data: keys = [] } = useQuery<ApiKeyItem[]>({
@@ -104,17 +115,57 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
           port: Number(pPort) || 8080,
           username: pUser.trim() || null,
           password: pPass || null,
+          max_accounts: Number(pMaxAccounts) || 5,
         }),
       });
       setPName('');
       setPHost('');
       setPUser('');
       setPPass('');
+      setPMaxAccounts('5');
       setProxyModalOpen(false);
       qc.invalidateQueries({ queryKey: ['admin-proxies'] });
       toast.success('静态出口代理已添加');
     } catch (ex) {
       toast.error(ex, '添加代理失败');
+    }
+  };
+
+  const openEditProxyModal = (p: ProxyItem) => {
+    setEditProxy(p);
+    setEName(p.name);
+    setEProto(p.protocol);
+    setEHost(p.host);
+    setEPort(String(p.port));
+    setEUser(p.username ?? '');
+    setEPass('');
+    setEMaxAccounts(String(p.max_accounts ?? 5));
+  };
+
+  const handleUpdateProxy = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editProxy) return;
+    setESaving(true);
+    try {
+      await apiFetch(`/api/v1/admin/proxies/${editProxy.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: eName.trim(),
+          protocol: eProto,
+          host: eHost.trim(),
+          port: Number(ePort) || 8080,
+          username: eUser.trim() || null,
+          password: ePass || undefined,
+          max_accounts: Number(eMaxAccounts) || 5,
+        }),
+      });
+      setEditProxy(null);
+      qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+      toast.success(`已更新代理「${eName.trim()}」`);
+    } catch (ex) {
+      toast.error(ex, '更新代理失败');
+    } finally {
+      setESaving(false);
     }
   };
 
@@ -355,7 +406,8 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             ) : (
               proxies.map((p) => {
                 const cnt = p.account_count ?? 0;
-                const highDensity = cnt > 5;
+                const maxAcc = p.max_accounts ?? 5;
+                const highDensity = cnt > maxAcc;
                 return (
                   <tr key={p.id} className="hover:bg-[var(--bg-surface-hover)]">
                     <td className="py-3 px-4 font-medium">{p.name}</td>
@@ -363,30 +415,39 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                     <td className="py-3 px-4">
                       <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-mono-num ${highDensity ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] font-semibold' : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'}`}>
                         {highDensity && <AlertTriangle className="w-3.5 h-3.5" />}
-                        {cnt} / 5 账号
+                        {cnt} / {maxAcc} 账号
                       </span>
                     </td>
-                    <td className="py-3 px-4 text-right">
-                      <button
-                        type="button"
-                        aria-label="删除代理"
-                        onClick={() =>
-                          setConfirmState({
-                            title: '删除出口代理',
-                            description: `确认删除代理「${p.name}」？请确保无在线账号依赖此代理。`,
-                            confirmLabel: '确认删除',
-                            danger: true,
-                            onConfirm: async () => {
-                              await apiFetch(`/api/v1/admin/proxies/${p.id}`, { method: 'DELETE' });
-                              qc.invalidateQueries({ queryKey: ['admin-proxies'] });
-                              toast.success(`已删除代理「${p.name}」`);
-                            },
-                          })
-                        }
-                        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditProxyModal(p)}
+                          className="g-btn-outline px-2.5 py-1 text-[12px] cursor-pointer"
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="删除代理"
+                          onClick={() =>
+                            setConfirmState({
+                              title: '删除出口代理',
+                              description: `确认删除代理「${p.name}」？请确保无在线账号依赖此代理。`,
+                              confirmLabel: '确认删除',
+                              danger: true,
+                              onConfirm: async () => {
+                                await apiFetch(`/api/v1/admin/proxies/${p.id}`, { method: 'DELETE' });
+                                qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+                                toast.success(`已删除代理「${p.name}」`);
+                              },
+                            })
+                          }
+                          className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -523,6 +584,10 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                     密码（可选）
                     <input type="password" autoComplete="new-password" value={pPass} onChange={(e) => setPPass(e.target.value)} placeholder="鉴权密码" className="g-input text-[13px]" />
                   </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] sm:col-span-2">
+                    绑定账号密度上限（默认 5，超过自动预警）
+                    <input type="number" min="1" max="100" value={pMaxAccounts} onChange={(e) => setPMaxAccounts(e.target.value)} className="g-input text-[13px] font-mono-num" />
+                  </label>
                 </div>
                 <div className="flex items-center justify-end gap-2 pt-2">
                   <button type="button" onClick={() => setProxyModalOpen(false)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
@@ -535,6 +600,79 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
               </form>
             )}
           </div>
+        </div>
+      )}
+
+      {editProxy && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="编辑出口代理"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => !eSaving && setEditProxy(null)}
+        >
+          <form
+            onSubmit={handleUpdateProxy}
+            className="g-card w-full max-w-lg p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
+            style={{ boxShadow: 'var(--shadow-popover)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[17px] font-semibold">编辑代理 — {editProxy.name}</h2>
+              <button
+                type="button"
+                aria-label="关闭"
+                disabled={eSaving}
+                onClick={() => setEditProxy(null)}
+                className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                代理名称
+                <input required value={eName} onChange={(e) => setEName(e.target.value)} className="g-input text-[13px]" />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                协议
+                <select value={eProto} onChange={(e) => setEProto(e.target.value)} className="g-input text-[13px]">
+                  <option value="http">HTTP</option>
+                  <option value="https">HTTPS</option>
+                  <option value="socks5">SOCKS5</option>
+                  <option value="socks5h">SOCKS5H</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                Host / IP
+                <input required value={eHost} onChange={(e) => setEHost(e.target.value)} className="g-input text-[13px] font-mono-num" />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                端口
+                <input required type="number" min="1" max="65535" value={ePort} onChange={(e) => setEPort(e.target.value)} className="g-input text-[13px] font-mono-num" />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                用户名（可选）
+                <input autoComplete="off" value={eUser} onChange={(e) => setEUser(e.target.value)} placeholder="留空表示无用户名" className="g-input text-[13px]" />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                新密码（留空保持原密码）
+                <input type="password" autoComplete="new-password" value={ePass} onChange={(e) => setEPass(e.target.value)} placeholder="留空不修改" className="g-input text-[13px]" />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] sm:col-span-2">
+                绑定账号密度上限（1–100，超过自动高亮预警）
+                <input required type="number" min="1" max="100" value={eMaxAccounts} onChange={(e) => setEMaxAccounts(e.target.value)} className="g-input text-[13px] font-mono-num" />
+              </label>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button type="button" disabled={eSaving} onClick={() => setEditProxy(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
+                取消
+              </button>
+              <button type="submit" disabled={eSaving} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+                {eSaving ? '保存中…' : '保存修改'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

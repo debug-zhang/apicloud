@@ -1377,6 +1377,7 @@ pub async fn list_proxies(
     let rows = sqlx::query(
         r#"
         SELECT p.id, p.name, p.protocol, p.host, p.port, p.username, p.status,
+               p.max_accounts,
                p.expires_at, p.expiry_warn_days, p.fallback_mode, p.backup_proxy_id,
                p.last_exit_ip, p.last_geo, p.last_latency_ms, p.last_quality_grade,
                p.last_quality_score, p.last_checked_at, p.created_at,
@@ -1393,6 +1394,7 @@ pub async fn list_proxies(
         .into_iter()
         .map(|r| {
             let acc_cnt: i64 = r.get("account_count");
+            let max_acc: i32 = r.get("max_accounts");
             json!({
                 "id": r.get::<i64, _>("id"),
                 "name": r.get::<String, _>("name"),
@@ -1401,6 +1403,7 @@ pub async fn list_proxies(
                 "port": r.get::<i32, _>("port"),
                 "username": r.get::<Option<String>, _>("username"),
                 "status": r.get::<String, _>("status"),
+                "max_accounts": max_acc,
                 "expires_at": r.get::<Option<DateTime<Utc>>, _>("expires_at"),
                 "expiry_warn_days": r.get::<i32, _>("expiry_warn_days"),
                 "fallback_mode": r.get::<String, _>("fallback_mode"),
@@ -1412,7 +1415,7 @@ pub async fn list_proxies(
                 "last_quality_score": r.get::<Option<i32>, _>("last_quality_score"),
                 "last_checked_at": r.get::<Option<DateTime<Utc>>, _>("last_checked_at"),
                 "account_count": acc_cnt,
-                "over_capacity_warning": acc_cnt > 5,
+                "over_capacity_warning": acc_cnt > i64::from(max_acc),
             })
         })
         .collect();
@@ -1428,10 +1431,24 @@ pub struct CreateProxyReq {
     pub port: i32,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub max_accounts: Option<i32>,
     pub expires_at: Option<DateTime<Utc>>,
     pub backup_proxy_id: Option<i64>,
     #[serde(default = "default_fallback")]
     pub fallback_mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProxyReq {
+    pub name: Option<String>,
+    pub protocol: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub username: Option<Option<String>>,
+    pub password: Option<String>,
+    pub clear_password: Option<bool>,
+    pub max_accounts: Option<i32>,
 }
 
 fn default_proto() -> String {
@@ -1451,10 +1468,11 @@ pub async fn create_proxy(
         Some(p) => Some(encrypt_secret(&state.aes_key, p)?),
         None => None,
     };
+    let max_accounts = req.max_accounts.unwrap_or(5).clamp(1, 100);
     let r = sqlx::query(
         r#"
-        INSERT INTO proxies (name, protocol, host, port, username, password_encrypted, expires_at, fallback_mode, backup_proxy_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        INSERT INTO proxies (name, protocol, host, port, username, password_encrypted, max_accounts, expires_at, fallback_mode, backup_proxy_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING id
         "#,
     )
@@ -1464,6 +1482,7 @@ pub async fn create_proxy(
     .bind(req.port)
     .bind(&req.username)
     .bind(&pw_enc)
+    .bind(max_accounts)
     .bind(req.expires_at)
     .bind(&req.fallback_mode)
     .bind(req.backup_proxy_id)
@@ -1481,11 +1500,125 @@ pub async fn create_proxy(
         "proxy.create",
         "proxy",
         Some(&id.to_string()),
-        json!({ "name": req.name.trim(), "protocol": req.protocol, "host": req.host.trim(), "port": req.port }),
+        json!({ "name": req.name.trim(), "protocol": req.protocol, "host": req.host.trim(), "port": req.port, "max_accounts": max_accounts }),
         None,
     )
     .await;
     Ok(Json(json!({ "id": id })))
+}
+
+pub async fn update_proxy(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(proxy_id): Path<i64>,
+    Json(req): Json<UpdateProxyReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let cur = sqlx::query(
+        r#"
+        SELECT name, protocol, host, port, username, password_encrypted, max_accounts
+        FROM proxies
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(proxy_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("PROXY_NOT_FOUND", "Proxy not found"))?;
+
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| cur.get("name"));
+    let protocol = match req.protocol.as_deref() {
+        Some(p @ ("http" | "https" | "socks5" | "socks5h")) => p.to_string(),
+        Some(_) => {
+            return Err(AppError::bad_request(
+                "INVALID_PROXY_PROTOCOL",
+                "Protocol must be http, https, socks5, or socks5h",
+            )
+            .into());
+        }
+        None => cur.get("protocol"),
+    };
+    let host = req
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| cur.get("host"));
+    let port = req
+        .port
+        .map(|p| p.clamp(1, 65535))
+        .unwrap_or_else(|| cur.get("port"));
+    let username: Option<String> = match req.username {
+        Some(v) => v.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }),
+        None => cur.get("username"),
+    };
+    let pw_enc: Option<String> = if req.clear_password.unwrap_or(false) {
+        None
+    } else if let Some(p) = req.password.as_deref().filter(|s| !s.is_empty()) {
+        Some(encrypt_secret(&state.aes_key, p)?)
+    } else {
+        cur.get("password_encrypted")
+    };
+    let max_accounts = req
+        .max_accounts
+        .map(|m| m.clamp(1, 100))
+        .unwrap_or_else(|| cur.get("max_accounts"));
+
+    sqlx::query(
+        r#"
+        UPDATE proxies SET
+            name = $2,
+            protocol = $3,
+            host = $4,
+            port = $5,
+            username = $6,
+            password_encrypted = $7,
+            max_accounts = $8,
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(proxy_id)
+    .bind(&name)
+    .bind(&protocol)
+    .bind(&host)
+    .bind(port)
+    .bind(&username)
+    .bind(&pw_enc)
+    .bind(max_accounts)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    state.reload_scheduler_snapshot().await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "proxy.update",
+        "proxy",
+        Some(&proxy_id.to_string()),
+        json!({ "name": name, "protocol": protocol, "host": host, "port": port, "max_accounts": max_accounts }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "updated": true })))
 }
 
 pub async fn delete_proxy(
