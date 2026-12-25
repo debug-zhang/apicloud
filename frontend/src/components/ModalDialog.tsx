@@ -1,0 +1,73 @@
+import type { ReactNode } from 'react';
+import { X } from 'lucide-react';
+
+interface ModalDialogProps {
+  open: boolean;
+  onClose: () => void;
+  title: ReactNode;
+  icon?: ReactNode;
+  ariaLabel: string;
+  maxWidth?: string;
+  busy?: boolean;
+  footer?: ReactNode;
+  children: ReactNode;
+}
+
+/**
+ * Unified Material 3 three-part Dialog: sticky header, scrollable body, sticky footer.
+ */
+export function ModalDialog({
+  open,
+  onClose,
+  title,
+  icon,
+  ariaLabel,
+  maxWidth = 'max-w-2xl',
+  busy = false,
+  footer,
+  children,
+}: ModalDialogProps) {
+  if (!open) return null;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={ariaLabel}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      onClick={() => !busy && onClose()}
+    >
+      <div
+        className={`g-card w-full ${maxWidth} flex flex-col max-h-[85vh] overflow-hidden`}
+        style={{ boxShadow: 'var(--shadow-popover)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2 text-[17px] font-semibold min-w-0">
+            {icon}
+            <span className="truncate">{title}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭"
+            disabled={busy}
+            onClick={onClose}
+            className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer shrink-0 disabled:opacity-50"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="px-6 py-5 overflow-y-auto flex-1 flex flex-col gap-4">
+          {children}
+        </div>
+
+        {footer && (
+          <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-end gap-2 shrink-0">
+            {footer}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

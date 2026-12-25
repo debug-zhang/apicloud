@@ -37,7 +37,7 @@ export function TeamPortalPage({
   const { data: membersRes } = useQuery<{ members: Array<Record<string, unknown>> }>({
     queryKey: ['team-members', teamId],
     queryFn: () => apiFetch(`/api/v1/team/${teamId}/members`),
-    enabled: tab === 'members',
+    enabled: tab === 'members' || tab === 'overview',
   });
   const { data: keysRes } = useQuery<{ keys: ApiKeyItem[] }>({
     queryKey: ['team-keys', teamId],
@@ -74,7 +74,7 @@ export function TeamPortalPage({
   }>({
     queryKey: ['team-pools', teamId],
     queryFn: () => apiFetch(`/api/v1/team/${teamId}/pools`),
-    enabled: tab === 'pools',
+    enabled: tab === 'pools' || tab === 'overview',
   });
 
   const TAB_TITLES: Record<typeof tab, string> = {
@@ -101,35 +101,101 @@ export function TeamPortalPage({
       </div>
 
       {tab === 'overview' && overview && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <KpiCard
-            label="团队活跃成员"
-            value={String(overview.member_count ?? 0)}
-            subtext={String((overview.team as Record<string, unknown>)?.name ?? '')}
-            icon={<Users className="w-4 h-4" />}
-            accent="blue"
-          />
-          <KpiCard
-            label="24h 团队请求"
-            value={formatCompactNumber(Number((overview.last_24h as Record<string, unknown>)?.requests ?? 0))}
-            subtext={`错误 ${formatCompactNumber(Number((overview.last_24h as Record<string, unknown>)?.errors ?? 0))}`}
-            icon={<Activity className="w-4 h-4" />}
-            accent="green"
-          />
-          <KpiCard
-            label="24h 总 Tokens"
-            value={formatCompactNumber(Number((overview.last_24h as Record<string, unknown>)?.total_tokens ?? 0))}
-            subtext={`真实 ${formatCompactNumber(Number((overview.last_24h as Record<string, unknown>)?.real_tokens ?? 0))}`}
-            icon={<KeyRound className="w-4 h-4" />}
-            accent="amber"
-          />
-          <KpiCard
-            label="24h 实扣额度"
-            value={formatUsd(String((overview.last_24h as Record<string, unknown>)?.actual_cost ?? '0'))}
-            subtext="含倍率折算实扣"
-            icon={<DollarSign className="w-4 h-4" />}
-            accent="gray"
-          />
+        <div className="flex flex-col gap-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <KpiCard
+              label="团队活跃成员"
+              value={String(overview.member_count ?? 0)}
+              subtext={String((overview.team as Record<string, unknown>)?.name ?? '')}
+              icon={<Users className="w-4 h-4" />}
+              accent="blue"
+            />
+            <KpiCard
+              label="24h 团队请求"
+              value={formatCompactNumber(Number((overview.last_24h as Record<string, unknown>)?.requests ?? 0))}
+              subtext={`错误 ${formatCompactNumber(Number((overview.last_24h as Record<string, unknown>)?.errors ?? 0))}`}
+              icon={<Activity className="w-4 h-4" />}
+              accent="green"
+            />
+            <KpiCard
+              label="24h 总 Tokens"
+              value={formatCompactNumber(Number((overview.last_24h as Record<string, unknown>)?.total_tokens ?? 0))}
+              subtext={`真实 ${formatCompactNumber(Number((overview.last_24h as Record<string, unknown>)?.real_tokens ?? 0))}`}
+              icon={<KeyRound className="w-4 h-4" />}
+              accent="amber"
+            />
+            <KpiCard
+              label="24h 实扣额度"
+              value={formatUsd(String((overview.last_24h as Record<string, unknown>)?.actual_cost ?? '0'))}
+              subtext="含倍率折算实扣"
+              icon={<DollarSign className="w-4 h-4" />}
+              accent="gray"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="g-card p-5 flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <div className="text-[14px] font-semibold">团队成员 7d 额度消耗排行</div>
+                <span className="text-[11px] text-[var(--text-tertiary)]">
+                  共 {(membersRes?.members ?? []).length} 人
+                </span>
+              </div>
+              {(membersRes?.members ?? []).length === 0 ? (
+                <div className="text-[12px] text-[var(--text-tertiary)] py-6 text-center">暂无团队成员数据</div>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  {[...(membersRes?.members ?? [])]
+                    .sort((a, b) => toNum(b.usage_7d as string) - toNum(a.usage_7d as string))
+                    .slice(0, 6)
+                    .map((m) => (
+                      <div key={String(m.user_id)} className="flex items-center justify-between gap-3 py-1.5 border-b border-[var(--border-hairline)] last:border-b-0">
+                        <div className="min-w-0">
+                          <div className="text-[13px] font-medium truncate">{String(m.username ?? '')}</div>
+                          <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] truncate">{String(m.email ?? '')}</div>
+                        </div>
+                        <div className="w-44 shrink-0">
+                          <QuotaBar compact label="7d" used={toNum(m.usage_7d as string)} limit={parseLimit(m.quota_limit_7d as string | null)} />
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+
+            <div className="g-card p-5 flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <div className="text-[14px] font-semibold">绑定路由池匿名健康速览</div>
+                <span className="text-[11px] text-[var(--text-tertiary)]">
+                  共 {(poolsRes?.pools ?? []).length} 个路由池
+                </span>
+              </div>
+              {(poolsRes?.pools ?? []).length === 0 ? (
+                <div className="text-[12px] text-[var(--text-tertiary)] py-6 text-center">暂未分配可用路由池</div>
+              ) : (
+                <div className="flex flex-col gap-3">
+                  {(poolsRes?.pools ?? []).map((p) => (
+                    <div key={p.group_id} className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/50 p-3 flex flex-col gap-2">
+                      <div className="flex items-center justify-between text-[13px]">
+                        <span className="font-medium">{p.group_name}</span>
+                        <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
+                          {Number(p.rate_multiplier)}x · {p.nodes.length} 节点
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {p.nodes.map((n) => (
+                          <div key={n.alias} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11px]">
+                            <span className="font-mono-num">{n.alias}</span>
+                            <AccountStatusBadge status={n.runtime_status} />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
 

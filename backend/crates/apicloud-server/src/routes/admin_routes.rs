@@ -385,7 +385,23 @@ pub async fn update_team(
         }
         None => cur.get("join_policy"),
     };
-    let default_group_id: Option<i64> = req.default_group_id.or_else(|| cur.get("default_group_id"));
+    let prev_default_group_id: Option<i64> = cur.get("default_group_id");
+    let default_group_id: Option<i64> = req.default_group_id.or(prev_default_group_id);
+    if let Some(gid) = req.default_group_id {
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL")
+                .bind(gid)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        if exists.is_none() {
+            return Err(AppError::bad_request(
+                "GROUP_NOT_FOUND",
+                "Target default routing group does not exist or has been deleted",
+            )
+            .into());
+        }
+    }
     let q1 = match req.default_quota_1d {
         Some(v) => validate_quota_limit(v)?,
         None => cur.get("default_quota_1d"),
@@ -430,6 +446,13 @@ pub async fn update_team(
     .map_err(|e| AppError::Database(e.to_string()))?;
 
     if let Some(gid) = default_group_id {
+        if req.default_group_id.is_some() && prev_default_group_id != Some(gid) {
+            sqlx::query("DELETE FROM team_groups WHERE team_id = $1")
+                .bind(team_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
         sqlx::query(
             "INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
@@ -529,11 +552,54 @@ pub async fn delete_team(
     Path(team_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    sqlx::query("UPDATE teams SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL")
-        .bind(team_id)
-        .execute(&state.db)
+    let mut tx = state
+        .db
+        .begin()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let res = sqlx::query(
+        "UPDATE teams SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(team_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("TEAM_NOT_FOUND", "Team not found").into());
+    }
+
+    // Release members so they are not trapped in a deleted ghost team
+    sqlx::query(
+        r#"
+        UPDATE users u
+        SET status = CASE WHEN u.role = 'member' THEN 'pending_team' ELSE u.status END,
+            updated_at = now()
+        FROM team_members tm
+        WHERE tm.user_id = u.id AND tm.team_id = $1 AND u.deleted_at IS NULL
+        "#,
+    )
+    .bind(team_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query("DELETE FROM team_members WHERE team_id = $1")
+        .bind(team_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query("DELETE FROM team_groups WHERE team_id = $1")
+        .bind(team_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
     state.caches.invalidate_all_auth();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
     let _ = record_audit_log(
@@ -1702,12 +1768,47 @@ fn default_fallback() -> String {
     "none".to_string()
 }
 
-/// Reject loopback, private RFC1918, link-local, and cloud metadata addresses to prevent SSRF.
-fn validate_proxy_host_ssrf(host: &str) -> Result<(), AppError> {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+fn is_forbidden_proxy_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64; // 100.64.0.0/10 (RFC 6598)
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_proxy_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+/// Reject loopback, private RFC1918, CGNAT, link-local, IPv4-mapped IPv6, internal hostnames,
+/// and DNS names resolving to any non-public IP range to prevent SSRF.
+async fn validate_proxy_host_ssrf(host: &str, port: u16) -> Result<(), AppError> {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if h.is_empty()
         || h == "localhost"
         || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
         || h == "metadata.google.internal"
     {
         return Err(AppError::bad_request(
@@ -1716,30 +1817,50 @@ fn validate_proxy_host_ssrf(host: &str) -> Result<(), AppError> {
         ));
     }
     if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        let forbidden = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-            }
-            std::net::IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
-                    || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
-            }
-        };
-        if forbidden {
+        if is_forbidden_proxy_ip(ip) {
             return Err(AppError::bad_request(
                 "FORBIDDEN_PROXY_HOST",
-                "Proxy host cannot point to private, loopback, or link-local IP ranges",
+                "Proxy host cannot point to private, loopback, CGNAT, or link-local IP ranges",
             ));
         }
+        return Ok(());
+    }
+    // Single-label hostnames (e.g. "redis", "postgres") are internal container/LAN services
+    if !h.contains('.') {
+        return Err(AppError::bad_request(
+            "FORBIDDEN_PROXY_HOST",
+            "Proxy host must be a public IP address or fully-qualified domain name",
+        ));
+    }
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((h.as_str(), port)),
+    )
+    .await
+    .map_err(|_| {
+        AppError::bad_request("PROXY_HOST_DNS_TIMEOUT", "Proxy host DNS resolution timed out")
+    })?
+    .map_err(|_| {
+        AppError::bad_request(
+            "PROXY_HOST_UNRESOLVABLE",
+            "Proxy host domain could not be resolved",
+        )
+    })?;
+    let mut count = 0usize;
+    for addr in resolved {
+        count += 1;
+        if is_forbidden_proxy_ip(addr.ip()) {
+            return Err(AppError::bad_request(
+                "FORBIDDEN_PROXY_HOST",
+                "Proxy host domain resolves to a private, loopback, or link-local IP address",
+            ));
+        }
+    }
+    if count == 0 {
+        return Err(AppError::bad_request(
+            "PROXY_HOST_UNRESOLVABLE",
+            "Proxy host domain returned no IP addresses",
+        ));
     }
     Ok(())
 }
@@ -1750,7 +1871,7 @@ pub async fn create_proxy(
     Json(req): Json<CreateProxyReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    validate_proxy_host_ssrf(&req.host)?;
+    validate_proxy_host_ssrf(&req.host, req.port as u16).await?;
     let pw_enc = match req.password.as_deref().filter(|s| !s.is_empty()) {
         Some(p) => Some(encrypt_secret(&state.aes_key, p)?),
         None => None,
@@ -1840,11 +1961,11 @@ pub async fn update_proxy(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| cur.get("host"));
-    validate_proxy_host_ssrf(&host)?;
     let port = req
         .port
         .map(|p| p.clamp(1, 65535))
         .unwrap_or_else(|| cur.get("port"));
+    validate_proxy_host_ssrf(&host, port as u16).await?;
     let username: Option<String> = match req.username {
         Some(v) => v.and_then(|s| {
             let t = s.trim();
@@ -1926,7 +2047,7 @@ pub async fn probe_proxy(
         .get(&proxy_id)
         .cloned()
         .ok_or_else(|| AppError::not_found("PROXY_NOT_FOUND", "Proxy not found"))?;
-    validate_proxy_host_ssrf(&proxy.host)?;
+    validate_proxy_host_ssrf(&proxy.host, proxy.port as u16).await?;
 
     let proxy_url = proxy.to_proxy_url();
     let wreq_proxy = wreq::Proxy::all(&proxy_url)

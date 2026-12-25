@@ -80,17 +80,17 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     if (sch.weight_load != null) setWeightLoad(String(sch.weight_load));
   }, [settings]);
 
-  const { data: usageLogs } = useQuery<{ items: Array<Record<string, unknown>> }>({
+  const { data: usageLogs, isLoading: usageLoading } = useQuery<{ items: Array<Record<string, unknown>> }>({
     queryKey: ['admin-usage'],
     queryFn: () => apiFetch('/api/v1/admin/usage?page=1&page_size=50'),
     enabled: mode === 'logs' && logTab === 'usage',
   });
-  const { data: errLogs } = useQuery<{ items: Array<Record<string, unknown>> }>({
+  const { data: errLogs, isLoading: errLoading } = useQuery<{ items: Array<Record<string, unknown>> }>({
     queryKey: ['admin-errors'],
     queryFn: () => apiFetch('/api/v1/admin/errors?page=1&page_size=50'),
     enabled: mode === 'logs' && logTab === 'errors',
   });
-  const { data: auditLogs } = useQuery<{ items: Array<Record<string, unknown>> }>({
+  const { data: auditLogs, isLoading: auditLoading } = useQuery<{ items: Array<Record<string, unknown>> }>({
     queryKey: ['admin-audit'],
     queryFn: () => apiFetch('/api/v1/admin/audit-logs?page=1&page_size=50'),
     enabled: mode === 'logs' && logTab === 'audit',
@@ -189,7 +189,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     return (
       <div className="flex flex-col gap-6 max-w-4xl">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">系统设置与流量调度</h1>
+          <h1 className="text-[22px] font-semibold tracking-tight">系统设置与调度</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
             全站唯一配置中心（PostgreSQL <code className="font-mono-num px-1 py-0.5 rounded bg-[var(--bg-surface-alt)]">settings</code> 表持久化 + Redis Pub/Sub 集群实时热同步）
           </p>
@@ -413,7 +413,13 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {(usageLogs?.items ?? []).length === 0 ? (
+              {usageLoading ? (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-[var(--text-secondary)]">
+                    加载调用记录中…
+                  </td>
+                </tr>
+              ) : (usageLogs?.items ?? []).length === 0 ? (
                 <tr>
                   <td colSpan={6}>
                     <EmptyState icon={<FileText className="w-5 h-5" />} title="暂无调用记录" description="当团队成员通过 Codex CLI 或 OpenAI SDK 发起调用后，账单与 Token 明细会实时汇总于此。" />
@@ -446,7 +452,13 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {(errLogs?.items ?? []).length === 0 ? (
+              {errLoading ? (
+                <tr>
+                  <td colSpan={4} className="py-10 text-center text-[var(--text-secondary)]">
+                    加载异常诊断中…
+                  </td>
+                </tr>
+              ) : (errLogs?.items ?? []).length === 0 ? (
                 <tr>
                   <td colSpan={4}>
                     <EmptyState icon={<FileText className="w-5 h-5" />} title="暂无异常记录" description="网关与上游当前运行平稳，无错误事件。" />
@@ -477,7 +489,20 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {(auditLogs?.items ?? []).map((a) => (
+              {auditLoading ? (
+                <tr>
+                  <td colSpan={4} className="py-10 text-center text-[var(--text-secondary)]">
+                    加载审计日志中…
+                  </td>
+                </tr>
+              ) : (auditLogs?.items ?? []).length === 0 ? (
+                <tr>
+                  <td colSpan={4}>
+                    <EmptyState icon={<FileText className="w-5 h-5" />} title="暂无审计日志" description="管理员变更记录将自动归档展示于此。" />
+                  </td>
+                </tr>
+              ) : (
+                (auditLogs?.items ?? []).map((a) => (
                 <tr key={String(a.id)}>
                   <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">{formatRelativeTime(String(a.created_at ?? ''))}</td>
                   <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">{String(a.actor_email ?? '')}</td>
@@ -488,7 +513,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                     </div>
                   </td>
                 </tr>
-              ))}
+                ))
+              )}
             </tbody>
           </table>
         )}

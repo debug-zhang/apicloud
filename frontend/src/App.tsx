@@ -74,15 +74,7 @@ function resolveRouteFromLocation(): string {
 function AppContent() {
   const qc = useQueryClient();
   const [route, setRoute] = useState<string>(() => resolveRouteFromLocation());
-  const [locale, setLocale] = useState<Locale>(() => {
-    try {
-      const saved = localStorage.getItem('apicloud_locale_v1');
-      if (saved === 'en-US' || saved === 'zh-CN') return saved;
-    } catch {
-      // ignore
-    }
-    return 'zh-CN';
-  });
+  const [locale, setLocale] = useState<Locale>('zh-CN');
   const [dark, setDark] = useState<boolean>(() => {
     try {
       return localStorage.getItem('apicloud_theme_v1') === 'dark';
@@ -250,9 +242,15 @@ function AppContent() {
     return <StatusPage />;
   };
 
-  // Sync address bar URL back to `/` when an unauthorized role navigates directly to `/admin/*` or `/team/*`
+  // Sync address bar URL when an unauthenticated or unauthorized user visits protected routes
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      if (!hasToken && route !== 'status' && route !== 'login' && route !== 'register') {
+        window.history.replaceState(null, '', '/login');
+        setRoute('login');
+      }
+      return;
+    }
     const isAdminRoute = route.startsWith('admin-');
     const isTeamRoute = route.startsWith('team-');
     const canAdmin = user.role === 'admin';
@@ -261,7 +259,7 @@ function AppContent() {
       window.history.replaceState(null, '', '/');
       setRoute('status');
     }
-  }, [route, user]);
+  }, [hasToken, route, user]);
 
   return (
     <I18nContext.Provider value={i18nValue}>

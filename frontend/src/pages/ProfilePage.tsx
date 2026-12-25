@@ -70,23 +70,33 @@ export function ProfilePage({ user }: { user: UserProfile }) {
           <Lock className="w-4 h-4 text-[var(--brand-primary)]" />
           修改登录密码
         </div>
-        <input
-          type="password"
-          required
-          value={currentPassword}
-          onChange={(e) => setCurrentPassword(e.target.value)}
-          placeholder="当前密码"
-          className="g-input text-[13px]"
-        />
-        <input
-          type="password"
-          required
-          minLength={8}
-          value={newPassword}
-          onChange={(e) => setNewPassword(e.target.value)}
-          placeholder="新密码（至少 8 位）"
-          className="g-input text-[13px]"
-        />
+        <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+          当前密码
+          <input
+            id="profile-current-password"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+            placeholder="输入当前登录密码"
+            className="g-input text-[13px]"
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+          新密码（至少 8 位）
+          <input
+            id="profile-new-password"
+            type="password"
+            autoComplete="new-password"
+            required
+            minLength={8}
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            placeholder="输入新密码（至少 8 位）"
+            className="g-input text-[13px]"
+          />
+        </label>
         {msg && (
           <div
             className={`text-[13px] px-3 py-2 rounded-lg ${

@@ -6,7 +6,8 @@ on:
     paths:
       - "backend/**"
       - "frontend/**"
-      - "deploy/Dockerfile"
+      - "deploy/Dockerfile*"
+      - ".github/workflows/docker-publish.yml"
   release:
     types: [published]
   workflow_dispatch:
@@ -21,10 +22,59 @@ permissions:
 
 jobs:
   docker:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install native build dependencies (clang, lld, brotli)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libclang-dev lld perl pkg-config brotli
+
+      - name: Set up pnpm & Node 24
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Build & pre-compress frontend
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+          find dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' -o -name '*.json' \) \
+            -exec sh -c 'gzip -k -9 "$1" && brotli -k -9 "$1"' _ {} \;
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & incremental target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Build Rust release binary (incremental + lld)
+        working-directory: backend
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          cargo build --release --locked --bin apicloud
+
+      - name: Stage prebuilt artifacts
+        run: |
+          mkdir -p prebuilt
+          cp backend/target/release/apicloud prebuilt/apicloud
+          cp -r frontend/dist prebuilt/static
+          ls -lh prebuilt/apicloud
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -47,11 +97,11 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
-      - name: Build and push linux/amd64 image
+      - name: Package & push minimal linux/amd64 image
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: deploy/Dockerfile
+          file: deploy/Dockerfile.prebuilt
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}

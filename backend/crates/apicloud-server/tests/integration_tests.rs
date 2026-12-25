@@ -819,17 +819,19 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     let (mock_url_1, hits_1) = spawn_mock_openai(true).await;
     let (mock_url_2, hits_2) = spawn_mock_openai(false).await;
 
-    // SSRF guard: loopback / private proxy hosts must be rejected
-    let (st, blocked_proxy) = req_json(
-        &app,
-        Method::POST,
-        "/api/v1/admin/proxies",
-        Some(&admin_tok),
-        Some(json!({ "name": "proxy-loopback", "protocol": "http", "host": "127.0.0.1", "port": 19999 })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{blocked_proxy}");
-    assert_eq!(blocked_proxy["error"]["code"], "FORBIDDEN_PROXY_HOST");
+    // SSRF guard: loopback, IPv4-mapped IPv6, CGNAT, and internal service names must be rejected
+    for forbidden_host in ["127.0.0.1", "::ffff:127.0.0.1", "100.64.1.1", "redis"] {
+        let (st, blocked_proxy) = req_json(
+            &app,
+            Method::POST,
+            "/api/v1/admin/proxies",
+            Some(&admin_tok),
+            Some(json!({ "name": "proxy-ssrf", "protocol": "http", "host": forbidden_host, "port": 19999 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "host={forbidden_host} body={blocked_proxy}");
+        assert_eq!(blocked_proxy["error"]["code"], "FORBIDDEN_PROXY_HOST");
+    }
 
     let (st, p1) = req_json(
         &app,

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Activity, Clock, Cpu, RefreshCw, Sparkles, Zap } from 'lucide-react';
 import { apiFetch, loadSnapshot, saveSnapshot } from '../api/client';
 import { KpiCard } from '../components/KpiCard';
@@ -24,6 +24,7 @@ export function StatusPage() {
       return res;
     },
     initialData: () => loadSnapshot<ChannelMonitorResponse>(snapKey),
+    placeholderData: keepPreviousData,
     refetchInterval: 30_000,
     refetchIntervalInBackground: false,
     retry: 1,

@@ -258,7 +258,13 @@ pub async fn register(
         &state.aes_key,
         &format!("{email}:register:{}", req.verification_code.trim()),
     );
-    if stored_hash != expected_hash {
+    let hashes_match = stored_hash.len() == expected_hash.len()
+        && stored_hash
+            .iter()
+            .zip(expected_hash.iter())
+            .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
+            == 0;
+    if !hashes_match {
         let _ = sqlx::query("UPDATE email_verifications SET attempts = attempts + 1 WHERE id = $1")
             .bind(vid)
             .execute(&state.db)
@@ -481,7 +487,7 @@ pub async fn load_user_profile_json(
                u.window_5h_start, u.window_1d_start, u.window_7d_start,
                u.concurrency_limit, u.rpm_limit, u.last_login_at, u.created_at,
                tm.team_id, tm.team_role, tm.join_status,
-               t.name AS team_name, t.slug AS team_slug, t.default_group_id
+               t.id AS active_team_id, t.name AS team_name, t.slug AS team_slug, t.default_group_id
         FROM users u
         LEFT JOIN team_members tm ON tm.user_id = u.id
         LEFT JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL
@@ -493,7 +499,7 @@ pub async fn load_user_profile_json(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let team = r.get::<Option<i64>, _>("team_id").map(|tid| TeamMembershipDto {
+    let team = r.get::<Option<i64>, _>("active_team_id").map(|tid| TeamMembershipDto {
         team_id: tid,
         team_name: r.get::<Option<String>, _>("team_name").unwrap_or_default(),
         team_slug: r.get::<Option<String>, _>("team_slug").unwrap_or_default(),

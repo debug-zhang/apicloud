@@ -437,9 +437,9 @@ export function AdminAccountsPage() {
             <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
               <th className="py-2.5 px-4 font-medium">账号 / 套餐 / 分组</th>
               <th className="py-2.5 px-4 font-medium">实时状态</th>
-              <th className="py-2.5 px-4 font-medium">5h / 7d 配额水位与暂停线</th>
-              <th className="py-2.5 px-4 font-medium">优先级 / 并发</th>
-              <th className="py-2.5 px-4 font-medium">仅 Codex 客户端</th>
+              <th className="py-2.5 px-4 font-medium whitespace-nowrap">5h / 7d 配额水位与暂停线</th>
+              <th className="py-2.5 px-4 font-medium whitespace-nowrap">优先级 / 并发</th>
+              <th className="py-2.5 px-4 font-medium whitespace-nowrap">仅 Codex</th>
               <th className="py-2.5 px-4 font-medium">出口代理（防呆锁）</th>
               <th className="py-2.5 px-4 font-medium text-right">操作</th>
             </tr>
@@ -515,16 +515,18 @@ export function AdminAccountsPage() {
                           {a.email}
                         </div>
                       )}
-                      {(a.group_ids ?? []).length > 0 && (
+                      {(a.group_ids ?? []).filter((gid) => groupNameMap.has(gid)).length > 0 && (
                         <div className="flex flex-wrap gap-1 mt-1">
-                          {a.group_ids.map((gid) => (
-                            <span
-                              key={gid}
-                              className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
-                            >
-                              {groupNameMap.get(gid) ?? `分组 ${gid}`}
-                            </span>
-                          ))}
+                          {(a.group_ids ?? [])
+                            .filter((gid) => groupNameMap.has(gid))
+                            .map((gid) => (
+                              <span
+                                key={gid}
+                                className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
+                              >
+                                {groupNameMap.get(gid)}
+                              </span>
+                            ))}
                         </div>
                       )}
                     </td>
@@ -545,7 +547,7 @@ export function AdminAccountsPage() {
                         {a.usage_7d_percent != null ? `${a.usage_7d_percent.toFixed(0)}%` : '—'}
                       </div>
                       <div
-                        className={`text-[11px] mt-0.5 ${
+                        className={`text-[11px] mt-0.5 whitespace-nowrap ${
                           hasCustomThreshold ? 'text-[var(--brand-primary)]' : 'text-[var(--text-tertiary)]'
                         }`}
                         title={hasCustomThreshold ? '已配置账号级配额暂停阈值' : '继承全局默认配额暂停阈值'}

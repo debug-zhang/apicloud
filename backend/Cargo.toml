@@ -79,7 +79,7 @@ apicloud-scheduler = { path = "crates/apicloud-scheduler" }
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = true
 opt-level = 3
 panic = "abort"

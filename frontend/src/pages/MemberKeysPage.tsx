@@ -25,6 +25,7 @@ export function MemberKeysPage({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [newPlainKey, setNewPlainKey] = useState<string | null>(null);
+  const [newPlainKeyId, setNewPlainKeyId] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ApiKeyItem | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -51,7 +52,7 @@ export function MemberKeysPage({
     setCreating(true);
     setError(null);
     try {
-      const res = await apiFetch<{ key: string }>('/api/v1/me/keys', {
+      const res = await apiFetch<{ id?: number; key: string }>('/api/v1/me/keys', {
         method: 'POST',
         body: JSON.stringify({
           name: name.trim(),
@@ -61,6 +62,7 @@ export function MemberKeysPage({
         }),
       });
       setNewPlainKey(res.key);
+      setNewPlainKeyId(res.id ?? null);
       setName('');
       setLimit1d('');
       setLimit7d('');
@@ -77,6 +79,10 @@ export function MemberKeysPage({
     setDeleting(true);
     try {
       await apiFetch(`/api/v1/me/keys/${deleteTarget.id}`, { method: 'DELETE' });
+      if (newPlainKeyId != null && deleteTarget.id === newPlainKeyId) {
+        setNewPlainKey(null);
+        setNewPlainKeyId(null);
+      }
       qc.invalidateQueries({ queryKey: ['member-keys'] });
       toast.success(`已吊销并删除 API Key「${deleteTarget.name}」`);
       setDeleteTarget(null);

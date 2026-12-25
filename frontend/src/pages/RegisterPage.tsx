@@ -111,12 +111,14 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-3.5">
           <div className="flex flex-col gap-1">
-            <label className="text-[12px] font-medium text-[var(--text-secondary)]">企业邮箱</label>
+            <label htmlFor="reg-email" className="text-[12px] font-medium text-[var(--text-secondary)]">企业邮箱</label>
             <div className="flex gap-2">
               <div className="relative flex-1">
                 <Mail className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
+                  id="reg-email"
                   type="email"
+                  autoComplete="email"
                   required
                   disabled={!registrationOpen}
                   value={email}
@@ -144,9 +146,12 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
           )}
 
           <div className="flex flex-col gap-1">
-            <label className="text-[12px] font-medium text-[var(--text-secondary)]">6 位邮箱验证码</label>
+            <label htmlFor="reg-otp" className="text-[12px] font-medium text-[var(--text-secondary)]">6 位邮箱验证码</label>
             <input
+              id="reg-otp"
               type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
               required
               disabled={!registrationOpen}
               maxLength={6}
@@ -158,11 +163,13 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
           </div>
 
           <div className="flex flex-col gap-1">
-            <label className="text-[12px] font-medium text-[var(--text-secondary)]">显示名称（可选）</label>
+            <label htmlFor="reg-username" className="text-[12px] font-medium text-[var(--text-secondary)]">显示名称（可选）</label>
             <div className="relative">
               <User className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
+                id="reg-username"
                 type="text"
+                autoComplete="name"
                 disabled={!registrationOpen}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
@@ -173,11 +180,13 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
           </div>
 
           <div className="flex flex-col gap-1">
-            <label className="text-[12px] font-medium text-[var(--text-secondary)]">设置密码（至少 8 位）</label>
+            <label htmlFor="reg-password" className="text-[12px] font-medium text-[var(--text-secondary)]">设置密码（至少 8 位）</label>
             <div className="relative">
               <Lock className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
+                id="reg-password"
                 type="password"
+                autoComplete="new-password"
                 required
                 minLength={8}
                 disabled={!registrationOpen}

@@ -363,22 +363,23 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
           >
             <form
               onSubmit={saveTeamQuota}
-              className="g-card w-full max-w-md p-6 flex flex-col gap-4"
+              className="g-card w-full max-w-lg flex flex-col max-h-[85vh] overflow-hidden"
               style={{ boxShadow: 'var(--shadow-popover)' }}
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-[16px] font-semibold">编辑团队与额度 — {editTeam.name}</h2>
+              <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
+                <h2 className="text-[16px] font-semibold truncate">编辑团队与额度 — {editTeam.name}</h2>
                 <button
                   type="button"
                   aria-label="关闭"
                   disabled={tSaving}
                   onClick={() => setEditTeam(null)}
-                  className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
+                  className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
+              <div className="px-6 py-5 overflow-y-auto flex-1 flex flex-col gap-4">
               <div className="grid grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                   团队名称
@@ -457,7 +458,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                 </div>
                 <Switch checked={tSyncMembers} onChange={setTSyncMembers} ariaLabel="同步应用到现有成员" />
               </div>
-              <div className="flex items-center justify-end gap-2 pt-1">
+              </div>
+              <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-end gap-2 shrink-0">
                 <button type="button" disabled={tSaving} onClick={() => setEditTeam(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
                   取消
                 </button>

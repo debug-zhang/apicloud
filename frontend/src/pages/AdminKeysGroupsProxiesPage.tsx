@@ -519,6 +519,8 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                             onConfirm: async () => {
                               await apiFetch(`/api/v1/admin/groups/${g.id}`, { method: 'DELETE' });
                               qc.invalidateQueries({ queryKey: ['admin-groups'] });
+                              qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+                              qc.invalidateQueries({ queryKey: ['admin-teams'] });
                               toast.success(`已删除路由分组「${g.name}」`);
                             },
                           })
@@ -545,25 +547,26 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
           >
             <form
               onSubmit={handleUpdateGroup}
-              className="g-card w-full max-w-xl p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
+              className="g-card w-full max-w-2xl flex flex-col max-h-[85vh] overflow-hidden"
               style={{ boxShadow: 'var(--shadow-popover)' }}
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[17px] font-semibold">
-                  <SlidersHorizontal className="w-5 h-5 text-[var(--brand-primary)]" />
-                  编辑路由分组 — {editGroup.name}
+              <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2 text-[17px] font-semibold min-w-0">
+                  <SlidersHorizontal className="w-5 h-5 text-[var(--brand-primary)] shrink-0" />
+                  <span className="truncate">编辑路由分组 — {editGroup.name}</span>
                 </div>
                 <button
                   type="button"
                   aria-label="关闭"
                   disabled={egSaving}
                   onClick={() => setEditGroup(null)}
-                  className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
+                  className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
+              <div className="px-6 py-5 overflow-y-auto flex-1 flex flex-col gap-4">
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
@@ -691,19 +694,29 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                               <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] truncate">
                                 {acc.plan_type || acc.auth_type}
                                 {acc.email ? ` · ${acc.email}` : ''}
-                                {acc.proxy_name ? ` · ${acc.proxy_name}` : ''}
                               </div>
                             </div>
                           </div>
-                          <AccountStatusBadge status={acc.runtime_status} />
+                          <div className="flex items-center gap-2 shrink-0">
+                            {acc.proxy_name && (
+                              <span
+                                className="hidden sm:inline-flex max-w-[140px] truncate px-2 py-0.5 rounded-md text-[10px] font-mono-num bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
+                                title={acc.proxy_name}
+                              >
+                                {acc.proxy_name}
+                              </span>
+                            )}
+                            <AccountStatusBadge status={acc.runtime_status} />
+                          </div>
                         </button>
                       );
                     })}
                   </div>
                 )}
               </div>
+              </div>
 
-              <div className="flex items-center justify-end gap-2 pt-1">
+              <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-end gap-2 shrink-0">
                 <button
                   type="button"
                   disabled={egSaving}
