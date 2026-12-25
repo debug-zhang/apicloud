@@ -1,5 +1,6 @@
-import { useQuery } from '@tanstack/react-query';
-import { Activity, DollarSign, Eye, KeyRound, Server, Users } from 'lucide-react';
+import { useState } from 'react';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { Activity, ChevronLeft, ChevronRight, DollarSign, Eye, KeyRound, RefreshCw, RotateCcw, Server, Users } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import { EmptyState } from '../components/EmptyState';
@@ -47,10 +48,35 @@ export function TeamPortalPage({
     },
     enabled: tab === 'keys',
   });
-  const { data: usageRes } = useQuery<{ items: Array<Record<string, unknown>> }>({
-    queryKey: ['team-usage', teamId],
-    queryFn: () => apiFetch(`/api/v1/team/${teamId}/usage?page=1&page_size=50`),
+  const [logUserQ, setLogUserQ] = useState('');
+  const [logKeyName, setLogKeyName] = useState('');
+  const [logModel, setLogModel] = useState('');
+  const [logStream, setLogStream] = useState<'all' | 'true' | 'false'>('all');
+  const [logRange, setLogRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
+  const [logPage, setLogPage] = useState(1);
+
+  const buildTeamUsageParams = () => {
+    const p = new URLSearchParams();
+    p.set('page', String(logPage));
+    p.set('page_size', '30');
+    if (logRange !== 'all') p.set('range', logRange);
+    if (logUserQ.trim()) p.set('user_q', logUserQ.trim());
+    if (logKeyName.trim()) p.set('api_key_name', logKeyName.trim());
+    if (logModel.trim()) p.set('model', logModel.trim());
+    if (logStream !== 'all') p.set('stream', logStream);
+    return p.toString();
+  };
+
+  const {
+    data: usageRes,
+    isLoading: usageLoading,
+    isFetching: usageFetching,
+    refetch: refetchTeamUsage,
+  } = useQuery<{ items: Array<Record<string, unknown>>; total?: number }>({
+    queryKey: ['team-usage', teamId, logPage, logRange, logUserQ.trim(), logKeyName.trim(), logModel.trim(), logStream],
+    queryFn: () => apiFetch(`/api/v1/team/${teamId}/usage?${buildTeamUsageParams()}`),
     enabled: tab === 'logs',
+    placeholderData: keepPreviousData,
   });
   const { data: errRes } = useQuery<{ items: Array<Record<string, unknown>> }>({
     queryKey: ['team-errors', teamId],
@@ -342,44 +368,177 @@ export function TeamPortalPage({
         </div>
       )}
 
-      {tab === 'logs' && (
+      {tab === 'logs' && (() => {
+        const teamLogTotal = usageRes?.total ?? (usageRes?.items?.length ?? 0);
+        const teamLogPages = Math.max(1, Math.ceil(teamLogTotal / 30));
+        return (
         <div className="flex flex-col gap-4">
+          <div className="g-card p-4 flex flex-col gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                成员（邮箱/展示名）
+                <input
+                  value={logUserQ}
+                  onChange={(e) => { setLogUserQ(e.target.value); setLogPage(1); }}
+                  placeholder="按邮箱或名称搜索…"
+                  className="g-input text-[13px]"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                API 密钥名称
+                <input
+                  value={logKeyName}
+                  onChange={(e) => { setLogKeyName(e.target.value); setLogPage(1); }}
+                  placeholder="按密钥名称搜索…"
+                  className="g-input text-[13px]"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                模型
+                <input
+                  value={logModel}
+                  onChange={(e) => { setLogModel(e.target.value); setLogPage(1); }}
+                  placeholder="如 gpt-6.3-astra"
+                  className="g-input text-[13px]"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                请求类型
+                <select
+                  value={logStream}
+                  onChange={(e) => { setLogStream(e.target.value as 'all' | 'true' | 'false'); setLogPage(1); }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="all">全部类型</option>
+                  <option value="true">流式</option>
+                  <option value="false">非流式</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                时间范围
+                <select
+                  value={logRange}
+                  onChange={(e) => { setLogRange(e.target.value as 'all' | '24h' | '7d' | '30d'); setLogPage(1); }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="24h">最近 24 小时</option>
+                  <option value="7d">最近 7 天</option>
+                  <option value="30d">最近 30 天</option>
+                  <option value="all">全部时间</option>
+                </select>
+              </label>
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
+                共 {teamLogTotal} 条调用记录
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => refetchTeamUsage()}
+                  className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${usageFetching ? 'animate-spin' : ''}`} />
+                  刷新
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLogUserQ(''); setLogKeyName(''); setLogModel('');
+                    setLogStream('all'); setLogRange('7d'); setLogPage(1);
+                  }}
+                  className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  重置
+                </button>
+              </div>
+            </div>
+          </div>
+
           <div className="g-card overflow-x-auto">
             <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold">
-              团队调用明细（最近 50 条）
+              团队调用明细
             </div>
             <table className="w-full text-left border-collapse text-[13px]">
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                   <th className="py-2 px-4 font-medium">时间</th>
                   <th className="py-2 px-4 font-medium">成员</th>
-                  <th className="py-2 px-4 font-medium">模型</th>
-                  <th className="py-2 px-4 font-medium text-right">总 Tokens</th>
-                  <th className="py-2 px-4 font-medium text-right">耗时</th>
+                  <th className="py-2 px-4 font-medium">API 密钥</th>
+                  <th className="py-2 px-4 font-medium">模型 / 类型</th>
+                  <th className="py-2 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
+                  <th className="py-2 px-4 font-medium text-right">TTFT / 耗时</th>
                   <th className="py-2 px-4 font-medium text-right">实扣</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
-                {(usageRes?.items ?? []).length === 0 ? (
+                {usageLoading ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
-                      暂无团队调用记录
+                    <td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">
+                      加载团队调用记录中…
+                    </td>
+                  </tr>
+                ) : (usageRes?.items ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">
+                      未找到匹配的团队调用记录
                     </td>
                   </tr>
                 ) : (
                   (usageRes?.items ?? []).map((it) => (
-                    <tr key={String(it.id)}>
-                      <td className="py-2 px-4 text-[12px] text-[var(--text-secondary)]">{formatRelativeTime(String(it.created_at ?? ''))}</td>
-                      <td className="py-2 px-4 font-mono-num text-[12px]">{String(it.user_email ?? '')}</td>
-                      <td className="py-2 px-4 font-mono-num">{String(it.model ?? '')}</td>
-                      <td className="py-2 px-4 font-mono-num text-right">{formatCompactNumber(Number(it.total_tokens ?? 0))}</td>
-                      <td className="py-2 px-4 font-mono-num text-right text-[12px]">{formatDurationMs(Number(it.duration_ms ?? 0))}</td>
-                      <td className="py-2 px-4 font-mono-num text-right">{formatUsd(String(it.actual_cost ?? '0'), 4)}</td>
+                    <tr key={String(it.id)} className="hover:bg-[var(--bg-surface-hover)]">
+                      <td className="py-2 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">{formatRelativeTime(String(it.created_at ?? ''))}</td>
+                      <td className="py-2 px-4 text-[12px]">
+                        <div className="font-medium">{String(it.username ?? '')}</div>
+                        <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">{String(it.user_email ?? '')}</div>
+                      </td>
+                      <td className="py-2 px-4 text-[12px] whitespace-nowrap">{String(it.api_key_name ?? `#${it.api_key_id ?? ''}`)}</td>
+                      <td className="py-2 px-4 font-mono-num whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <span>{String(it.model ?? '')}</span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                            {it.stream ? '流式' : '非流式'}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-2 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
+                        {formatCompactNumber(Number(it.input_tokens ?? 0))} /{' '}
+                        <span className="text-[var(--sem-green)]">{formatCompactNumber(Number(it.cache_read_tokens ?? 0))}</span> /{' '}
+                        {formatCompactNumber(Number(it.output_tokens ?? 0))}
+                      </td>
+                      <td className="py-2 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
+                        {formatDurationMs(it.first_token_ms ? Number(it.first_token_ms) : null)} / {formatDurationMs(Number(it.duration_ms ?? 0))}
+                      </td>
+                      <td className="py-2 px-4 font-mono-num text-right font-medium whitespace-nowrap">{formatUsd(String(it.actual_cost ?? '0'), 4)}</td>
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
+            {teamLogPages > 1 && (
+              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+                <span className="font-mono-num">第 {logPage} / {teamLogPages} 页（共 {teamLogTotal} 条）</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={logPage <= 1}
+                    onClick={() => setLogPage((p) => Math.max(1, p - 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={logPage >= teamLogPages}
+                    onClick={() => setLogPage((p) => Math.min(teamLogPages, p + 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    下一页 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="g-card overflow-x-auto">
@@ -412,7 +571,8 @@ export function TeamPortalPage({
             </table>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {tab === 'pools' && (
         <div className="flex flex-col gap-4">

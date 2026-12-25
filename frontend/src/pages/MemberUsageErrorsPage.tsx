@@ -1,15 +1,51 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { ChevronLeft, ChevronRight, RefreshCw, RotateCcw, Search } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import type { ApiKeyItem } from '../types';
 import { formatCompactNumber, formatDurationMs, formatRelativeTime, formatUsd } from '../utils/format';
+
+const PAGE_SIZE = 30;
 
 export function MemberUsageErrorsPage() {
   const [tab, setTab] = useState<'usage' | 'errors'>('usage');
 
-  const { data: usageData, isLoading: loadingUsage } = useQuery<{ items: Array<Record<string, unknown>> }>({
-    queryKey: ['member-usage'],
-    queryFn: () => apiFetch('/api/v1/me/usage?page=1&page_size=50'),
+  // Filter states for usage tab
+  const [apiKeyId, setApiKeyId] = useState('');
+  const [model, setModel] = useState('');
+  const [endpoint, setEndpoint] = useState('');
+  const [stream, setStream] = useState<'all' | 'true' | 'false'>('all');
+  const [range, setRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
+  const [page, setPage] = useState(1);
+
+  const { data: myKeys = [] } = useQuery<ApiKeyItem[]>({
+    queryKey: ['member-keys'],
+    queryFn: async () => (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys')).keys ?? [],
     enabled: tab === 'usage',
+  });
+
+  const buildUsageParams = () => {
+    const p = new URLSearchParams();
+    p.set('page', String(page));
+    p.set('page_size', String(PAGE_SIZE));
+    if (range !== 'all') p.set('range', range);
+    if (apiKeyId) p.set('api_key_id', apiKeyId);
+    if (model.trim()) p.set('model', model.trim());
+    if (endpoint.trim()) p.set('endpoint', endpoint.trim());
+    if (stream !== 'all') p.set('stream', stream);
+    return p.toString();
+  };
+
+  const {
+    data: usageData,
+    isLoading: loadingUsage,
+    isFetching: fetchingUsage,
+    refetch: refetchUsage,
+  } = useQuery<{ items: Array<Record<string, unknown>>; total?: number }>({
+    queryKey: ['member-usage', page, range, apiKeyId, model.trim(), endpoint.trim(), stream],
+    queryFn: () => apiFetch(`/api/v1/me/usage?${buildUsageParams()}`),
+    enabled: tab === 'usage',
+    placeholderData: keepPreviousData,
   });
 
   const { data: errData, isLoading: loadingErr } = useQuery<{ items: Array<Record<string, unknown>> }>({
@@ -18,9 +54,21 @@ export function MemberUsageErrorsPage() {
     enabled: tab === 'errors',
   });
 
+  const resetFilters = () => {
+    setApiKeyId('');
+    setModel('');
+    setEndpoint('');
+    setStream('all');
+    setRange('7d');
+    setPage(1);
+  };
+
+  const total = usageData?.total ?? (usageData?.items?.length ?? 0);
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
   return (
     <div className="flex flex-col gap-5">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">调用明细与错误诊断</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
@@ -50,52 +98,194 @@ export function MemberUsageErrorsPage() {
       </div>
 
       {tab === 'usage' ? (
-        <div className="g-card overflow-x-auto">
-          <table className="w-full text-left border-collapse text-[13px]">
-            <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th className="py-2.5 px-4 font-medium">时间</th>
-                <th className="py-2.5 px-4 font-medium">模型</th>
-                <th className="py-2.5 px-4 font-medium">端点</th>
-                <th className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
-                <th className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
-                <th className="py-2.5 px-4 font-medium text-right">实扣额度</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-hairline)]">
-              {loadingUsage ? (
-                <tr><td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">加载中…</td></tr>
-              ) : (usageData?.items ?? []).length === 0 ? (
-                <tr><td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">暂无调用记录</td></tr>
-              ) : (
-                (usageData?.items ?? []).map((item) => (
-                  <tr key={String(item.id)} className="hover:bg-[var(--bg-surface-hover)]">
-                    <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)]">
-                      {formatRelativeTime(String(item.created_at ?? ''))}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num font-medium">{String(item.model ?? '')}</td>
-                    <td className="py-2.5 px-4 font-mono-num text-[12px] text-[var(--text-secondary)]">
-                      {String(item.endpoint ?? '')}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num text-right text-[12px]">
-                      {formatCompactNumber(Number(item.input_tokens ?? 0))} /{' '}
-                      <span className="text-[var(--sem-green)]">
-                        {formatCompactNumber(Number(item.cache_read_tokens ?? 0))}
-                      </span>{' '}
-                      / {formatCompactNumber(Number(item.output_tokens ?? 0))}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num text-right text-[12px] text-[var(--text-secondary)]">
-                      {formatDurationMs(item.first_token_ms ? Number(item.first_token_ms) : null)} /{' '}
-                      {formatDurationMs(Number(item.duration_ms ?? 0))}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num text-right font-medium">
-                      {formatUsd(String(item.actual_cost ?? '0'), 4)}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+        <div className="flex flex-col gap-4">
+          <div className="g-card p-4 flex flex-col gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                API 密钥
+                <select
+                  value={apiKeyId}
+                  onChange={(e) => {
+                    setApiKeyId(e.target.value);
+                    setPage(1);
+                  }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="">全部 API 密钥</option>
+                  {myKeys.map((k) => (
+                    <option key={k.id} value={k.id}>
+                      {k.name} ({k.masked_key})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                模型
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    value={model}
+                    onChange={(e) => {
+                      setModel(e.target.value);
+                      setPage(1);
+                    }}
+                    placeholder="如 gpt-6.3-astra"
+                    className="g-input w-full pl-8 text-[13px]"
+                  />
+                </div>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                端点
+                <input
+                  value={endpoint}
+                  onChange={(e) => {
+                    setEndpoint(e.target.value);
+                    setPage(1);
+                  }}
+                  placeholder="如 /v1/responses"
+                  className="g-input text-[13px]"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                请求类型
+                <select
+                  value={stream}
+                  onChange={(e) => {
+                    setStream(e.target.value as 'all' | 'true' | 'false');
+                    setPage(1);
+                  }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="all">全部类型</option>
+                  <option value="true">流式 (SSE/WS)</option>
+                  <option value="false">非流式</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                时间范围
+                <select
+                  value={range}
+                  onChange={(e) => {
+                    setRange(e.target.value as 'all' | '24h' | '7d' | '30d');
+                    setPage(1);
+                  }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="24h">最近 24 小时</option>
+                  <option value="7d">最近 7 天</option>
+                  <option value="30d">最近 30 天</option>
+                  <option value="all">全部时间</option>
+                </select>
+              </label>
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
+                共 {total} 条记录
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => refetchUsage()}
+                  className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${fetchingUsage ? 'animate-spin' : ''}`} />
+                  刷新
+                </button>
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  重置
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="g-card overflow-x-auto">
+            <table className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  <th className="py-2.5 px-4 font-medium">时间</th>
+                  <th className="py-2.5 px-4 font-medium">API 密钥</th>
+                  <th className="py-2.5 px-4 font-medium">模型</th>
+                  <th className="py-2.5 px-4 font-medium">端点 / 类型</th>
+                  <th className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
+                  <th className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
+                  <th className="py-2.5 px-4 font-medium text-right">实扣额度</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {loadingUsage ? (
+                  <tr><td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">加载中…</td></tr>
+                ) : (usageData?.items ?? []).length === 0 ? (
+                  <tr><td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">未找到匹配的调用记录</td></tr>
+                ) : (
+                  (usageData?.items ?? []).map((item) => (
+                    <tr key={String(item.id)} className="hover:bg-[var(--bg-surface-hover)]">
+                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                        {formatRelativeTime(String(item.created_at ?? ''))}
+                      </td>
+                      <td className="py-2.5 px-4 text-[12px] font-medium whitespace-nowrap">
+                        {String(item.api_key_name ?? `#${item.api_key_id ?? ''}`)}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num font-medium whitespace-nowrap">
+                        {String(item.model ?? '')}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <span>{String(item.endpoint ?? '')}</span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                            {item.stream ? '流式' : '非流式'}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
+                        {formatCompactNumber(Number(item.input_tokens ?? 0))} /{' '}
+                        <span className="text-[var(--sem-green)]">
+                          {formatCompactNumber(Number(item.cache_read_tokens ?? 0))}
+                        </span>{' '}
+                        / {formatCompactNumber(Number(item.output_tokens ?? 0))}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                        {formatDurationMs(item.first_token_ms ? Number(item.first_token_ms) : null)} /{' '}
+                        {formatDurationMs(Number(item.duration_ms ?? 0))}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">
+                        {formatUsd(String(item.actual_cost ?? '0'), 4)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+            {totalPages > 1 && (
+              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+                <span className="font-mono-num">
+                  第 {page} / {totalPages} 页（共 {total} 条）
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={page <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={page >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    下一页 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       ) : (
         <div className="g-card overflow-x-auto">

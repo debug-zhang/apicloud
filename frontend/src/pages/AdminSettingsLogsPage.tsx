@@ -1,12 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { FileText, Mail, Save, Sliders } from 'lucide-react';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ChevronLeft, ChevronRight, FileText, Mail, RefreshCw, RotateCcw, Save, Sliders } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
 import type { GroupItem } from '../types';
-import { formatCompactNumber, formatRelativeTime, formatUsd } from '../utils/format';
+import { formatCompactNumber, formatDurationMs, formatRelativeTime, formatUsd } from '../utils/format';
 
 interface SimAccount {
   account_id: number;
@@ -35,6 +35,15 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [simResult, setSimResult] = useState<SimAccount[] | null>(null);
   const [simBusy, setSimBusy] = useState(false);
   const [logTab, setLogTab] = useState<'usage' | 'errors' | 'audit'>('usage');
+  // Admin usage filters
+  const [fUserQ, setFUserQ] = useState('');
+  const [fKeyName, setFKeyName] = useState('');
+  const [fModel, setFModel] = useState('');
+  const [fAccountQ, setFAccountQ] = useState('');
+  const [fGroupId, setFGroupId] = useState('');
+  const [fStream, setFStream] = useState<'all' | 'true' | 'false'>('all');
+  const [fRange, setFRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
+  const [fPage, setFPage] = useState(1);
 
   const { data: settings } = useQuery<Record<string, unknown>>({
     queryKey: ['admin-settings'],
@@ -45,7 +54,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const { data: groups = [] } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
     queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
-    enabled: mode === 'settings',
+    enabled: mode === 'settings' || (mode === 'logs' && logTab === 'usage'),
   });
 
   useEffect(() => {
@@ -80,10 +89,40 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     if (sch.weight_load != null) setWeightLoad(String(sch.weight_load));
   }, [settings]);
 
-  const { data: usageLogs, isLoading: usageLoading } = useQuery<{ items: Array<Record<string, unknown>> }>({
-    queryKey: ['admin-usage'],
-    queryFn: () => apiFetch('/api/v1/admin/usage?page=1&page_size=50'),
+  const buildAdminUsageParams = () => {
+    const p = new URLSearchParams();
+    p.set('page', String(fPage));
+    p.set('page_size', '30');
+    if (fRange !== 'all') p.set('range', fRange);
+    if (fUserQ.trim()) p.set('user_q', fUserQ.trim());
+    if (fKeyName.trim()) p.set('api_key_name', fKeyName.trim());
+    if (fModel.trim()) p.set('model', fModel.trim());
+    if (fAccountQ.trim()) p.set('account_q', fAccountQ.trim());
+    if (fGroupId) p.set('group_id', fGroupId);
+    if (fStream !== 'all') p.set('stream', fStream);
+    return p.toString();
+  };
+
+  const {
+    data: usageLogs,
+    isLoading: usageLoading,
+    isFetching: usageFetching,
+    refetch: refetchAdminUsage,
+  } = useQuery<{ items: Array<Record<string, unknown>>; total?: number }>({
+    queryKey: [
+      'admin-usage',
+      fPage,
+      fRange,
+      fUserQ.trim(),
+      fKeyName.trim(),
+      fModel.trim(),
+      fAccountQ.trim(),
+      fGroupId,
+      fStream,
+    ],
+    queryFn: () => apiFetch(`/api/v1/admin/usage?${buildAdminUsageParams()}`),
     enabled: mode === 'logs' && logTab === 'usage',
+    placeholderData: keepPreviousData,
   });
   const { data: errLogs, isLoading: errLoading } = useQuery<{ items: Array<Record<string, unknown>> }>({
     queryKey: ['admin-errors'],
@@ -399,47 +438,205 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         </div>
       </div>
 
+      {logTab === 'usage' && (
+        <div className="g-card p-4 flex flex-col gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              用户
+              <input
+                value={fUserQ}
+                onChange={(e) => { setFUserQ(e.target.value); setFPage(1); }}
+                placeholder="按邮箱或展示名搜索…"
+                className="g-input text-[13px]"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              API 密钥
+              <input
+                value={fKeyName}
+                onChange={(e) => { setFKeyName(e.target.value); setFPage(1); }}
+                placeholder="按名称搜索 API 密钥…"
+                className="g-input text-[13px]"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              模型
+              <input
+                value={fModel}
+                onChange={(e) => { setFModel(e.target.value); setFPage(1); }}
+                placeholder="如 gpt-6.3-astra"
+                className="g-input text-[13px]"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              上游账号
+              <input
+                value={fAccountQ}
+                onChange={(e) => { setFAccountQ(e.target.value); setFPage(1); }}
+                placeholder="按名称搜索账号…"
+                className="g-input text-[13px]"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              路由分组
+              <select
+                value={fGroupId}
+                onChange={(e) => { setFGroupId(e.target.value); setFPage(1); }}
+                className="g-input text-[13px]"
+              >
+                <option value="">全部分组</option>
+                {groups.map((g) => (
+                  <option key={g.id} value={g.id}>{g.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              请求类型
+              <select
+                value={fStream}
+                onChange={(e) => { setFStream(e.target.value as 'all' | 'true' | 'false'); setFPage(1); }}
+                className="g-input text-[13px]"
+              >
+                <option value="all">全部类型</option>
+                <option value="true">流式</option>
+                <option value="false">非流式</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              时间范围
+              <select
+                value={fRange}
+                onChange={(e) => { setFRange(e.target.value as 'all' | '24h' | '7d' | '30d'); setFPage(1); }}
+                className="g-input text-[13px]"
+              >
+                <option value="24h">最近 24 小时</option>
+                <option value="7d">最近 7 天</option>
+                <option value="30d">最近 30 天</option>
+                <option value="all">全部时间</option>
+              </select>
+            </label>
+            <div className="flex items-end justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => refetchAdminUsage()}
+                className="g-btn-outline px-3 py-2 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${usageFetching ? 'animate-spin' : ''}`} />
+                刷新
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFUserQ(''); setFKeyName(''); setFModel(''); setFAccountQ('');
+                  setFGroupId(''); setFStream('all'); setFRange('7d'); setFPage(1);
+                }}
+                className="g-btn-outline px-3 py-2 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                重置
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="g-card overflow-x-auto">
-        {logTab === 'usage' && (
+        {logTab === 'usage' && (() => {
+          const adminTotal = usageLogs?.total ?? (usageLogs?.items?.length ?? 0);
+          const adminPages = Math.max(1, Math.ceil(adminTotal / 30));
+          return (
+          <>
           <table className="w-full text-left border-collapse text-[13px]">
             <thead>
               <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                 <th className="py-2.5 px-4 font-medium">时间</th>
                 <th className="py-2.5 px-4 font-medium">用户</th>
-                <th className="py-2.5 px-4 font-medium">账号</th>
-                <th className="py-2.5 px-4 font-medium">模型</th>
-                <th className="py-2.5 px-4 font-medium text-right">Tokens</th>
+                <th className="py-2.5 px-4 font-medium">API 密钥</th>
+                <th className="py-2.5 px-4 font-medium">账号 / 分组</th>
+                <th className="py-2.5 px-4 font-medium">模型 / 类型</th>
+                <th className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
+                <th className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
                 <th className="py-2.5 px-4 font-medium text-right">实扣</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
               {usageLoading ? (
                 <tr>
-                  <td colSpan={6} className="py-10 text-center text-[var(--text-secondary)]">
+                  <td colSpan={8} className="py-10 text-center text-[var(--text-secondary)]">
                     加载调用记录中…
                   </td>
                 </tr>
               ) : (usageLogs?.items ?? []).length === 0 ? (
                 <tr>
-                  <td colSpan={6}>
-                    <EmptyState icon={<FileText className="w-5 h-5" />} title="暂无调用记录" description="当团队成员通过 Codex CLI 或 OpenAI SDK 发起调用后，账单与 Token 明细会实时汇总于此。" />
+                  <td colSpan={8}>
+                    <EmptyState icon={<FileText className="w-5 h-5" />} title="暂无匹配的调用记录" description="请调整上方筛选条件，或等待团队成员发起新请求。" />
                   </td>
                 </tr>
               ) : (
                 (usageLogs?.items ?? []).map((it) => (
-                  <tr key={String(it.id)}>
+                  <tr key={String(it.id)} className="hover:bg-[var(--bg-surface-hover)]">
                     <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">{formatRelativeTime(String(it.created_at ?? ''))}</td>
-                    <td className="py-2.5 px-4 font-mono-num text-[12px]">{String(it.user_email ?? '')}</td>
-                    <td className="py-2.5 px-4 text-[12px]">{String(it.account_name ?? it.account_id ?? '')}</td>
-                    <td className="py-2.5 px-4 font-mono-num">{String(it.model ?? '')}</td>
-                    <td className="py-2.5 px-4 font-mono-num text-right">{formatCompactNumber(Number(it.total_tokens ?? 0))}</td>
-                    <td className="py-2.5 px-4 font-mono-num text-right">{formatUsd(String(it.actual_cost ?? '0'), 4)}</td>
+                    <td className="py-2.5 px-4 text-[12px]">
+                      <div className="font-medium">{String(it.username ?? '')}</div>
+                      <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">{String(it.user_email ?? '')}</div>
+                    </td>
+                    <td className="py-2.5 px-4 text-[12px] whitespace-nowrap">{String(it.api_key_name ?? `#${it.api_key_id ?? ''}`)}</td>
+                    <td className="py-2.5 px-4 text-[12px]">
+                      <div>{String(it.account_name ?? it.account_id ?? '')}</div>
+                      {Boolean(it.group_name) && (
+                        <span className="inline-block mt-0.5 px-1.5 py-0.2 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                          {String(it.group_name)}
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono-num whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <span>{String(it.model ?? '')}</span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                          {it.stream ? '流式' : '非流式'}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
+                      {formatCompactNumber(Number(it.input_tokens ?? 0))} /{' '}
+                      <span className="text-[var(--sem-green)]">{formatCompactNumber(Number(it.cache_read_tokens ?? 0))}</span> /{' '}
+                      {formatCompactNumber(Number(it.output_tokens ?? 0))}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono-num text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                      {formatDurationMs(it.first_token_ms ? Number(it.first_token_ms) : null)} / {formatDurationMs(Number(it.duration_ms ?? 0))}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">{formatUsd(String(it.actual_cost ?? '0'), 4)}</td>
                   </tr>
                 ))
               )}
             </tbody>
           </table>
-        )}
+          {adminPages > 1 && (
+            <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+              <span className="font-mono-num">第 {fPage} / {adminPages} 页（共 {adminTotal} 条）</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={fPage <= 1}
+                  onClick={() => setFPage((p) => Math.max(1, p - 1))}
+                  className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                </button>
+                <button
+                  type="button"
+                  disabled={fPage >= adminPages}
+                  onClick={() => setFPage((p) => Math.min(adminPages, p + 1))}
+                  className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                >
+                  下一页 <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+          </>
+          );
+        })()}
 
         {logTab === 'errors' && (
           <table className="w-full text-left border-collapse text-[13px]">

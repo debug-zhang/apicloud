@@ -606,6 +606,30 @@ pub struct PageQuery {
     #[serde(default = "default_page_size")]
     pub page_size: i64,
     pub range: Option<String>,
+    pub model: Option<String>,
+    pub endpoint: Option<String>,
+    pub stream: Option<bool>,
+    pub api_key_id: Option<i64>,
+    pub api_key_name: Option<String>,
+    pub user_q: Option<String>,
+    pub account_q: Option<String>,
+    pub group_id: Option<i64>,
+}
+
+pub fn normalize_opt_like(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.replace('%', "\\%").replace('_', "\\_")))
+}
+
+pub fn range_to_interval_days(range: Option<&str>) -> Option<i32> {
+    match range.map(str::trim) {
+        Some("24h") | Some("1d") => Some(1),
+        Some("7d") => Some(7),
+        Some("30d") => Some(30),
+        Some("90d") => Some(90),
+        _ => None,
+    }
 }
 
 fn default_page() -> i64 {
@@ -624,18 +648,64 @@ pub async fn list_member_usage(
     let limit = q.page_size.clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let rows = sqlx::query(
+    let model_like = normalize_opt_like(q.model.as_deref());
+    let endpoint_like = normalize_opt_like(q.endpoint.as_deref());
+    let key_name_like = normalize_opt_like(q.api_key_name.as_deref());
+    let since_days = range_to_interval_days(q.range.as_deref());
+
+    let (total,): (i64,) = sqlx::query_as(
         r#"
-        SELECT id, request_id, api_key_id, model, inbound_endpoint, stream,
-               input_tokens, output_tokens, cache_read_tokens, total_tokens,
-               actual_cost, duration_ms, first_token_ms, created_at
-        FROM usage_logs
-        WHERE user_id = $1
-        ORDER BY created_at DESC
-        LIMIT $2 OFFSET $3
+        SELECT COUNT(*)::bigint
+        FROM usage_logs l
+        LEFT JOIN api_keys k ON k.id = l.api_key_id
+        WHERE l.user_id = $1
+          AND ($2::bigint IS NULL OR l.api_key_id = $2)
+          AND ($3::text IS NULL OR k.name ILIKE $3 ESCAPE '\')
+          AND ($4::text IS NULL OR l.model ILIKE $4 ESCAPE '\')
+          AND ($5::text IS NULL OR l.inbound_endpoint ILIKE $5 ESCAPE '\')
+          AND ($6::bool IS NULL OR l.stream = $6)
+          AND ($7::int IS NULL OR l.created_at >= now() - ($7 || ' days')::interval)
         "#,
     )
     .bind(user.user_id)
+    .bind(q.api_key_id)
+    .bind(&key_name_like)
+    .bind(&model_like)
+    .bind(&endpoint_like)
+    .bind(q.stream)
+    .bind(since_days)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT l.id, l.request_id, l.api_key_id, k.name AS api_key_name,
+               l.group_id, g.name AS group_name,
+               l.model, l.inbound_endpoint, l.stream,
+               l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
+               l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
+        FROM usage_logs l
+        LEFT JOIN api_keys k ON k.id = l.api_key_id
+        LEFT JOIN groups g ON g.id = l.group_id
+        WHERE l.user_id = $1
+          AND ($2::bigint IS NULL OR l.api_key_id = $2)
+          AND ($3::text IS NULL OR k.name ILIKE $3 ESCAPE '\')
+          AND ($4::text IS NULL OR l.model ILIKE $4 ESCAPE '\')
+          AND ($5::text IS NULL OR l.inbound_endpoint ILIKE $5 ESCAPE '\')
+          AND ($6::bool IS NULL OR l.stream = $6)
+          AND ($7::int IS NULL OR l.created_at >= now() - ($7 || ' days')::interval)
+        ORDER BY l.created_at DESC
+        LIMIT $8 OFFSET $9
+        "#,
+    )
+    .bind(user.user_id)
+    .bind(q.api_key_id)
+    .bind(&key_name_like)
+    .bind(&model_like)
+    .bind(&endpoint_like)
+    .bind(q.stream)
+    .bind(since_days)
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
@@ -649,6 +719,9 @@ pub async fn list_member_usage(
                 "id": r.get::<uuid::Uuid, _>("id"),
                 "request_id": r.get::<String, _>("request_id"),
                 "api_key_id": r.get::<i64, _>("api_key_id"),
+                "api_key_name": r.get::<Option<String>, _>("api_key_name"),
+                "group_id": r.get::<i64, _>("group_id"),
+                "group_name": r.get::<Option<String>, _>("group_name"),
                 "model": r.get::<String, _>("model"),
                 "endpoint": r.get::<String, _>("inbound_endpoint"),
                 "stream": r.get::<bool, _>("stream"),
@@ -664,7 +737,7 @@ pub async fn list_member_usage(
         })
         .collect();
 
-    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+    Ok(Json(json!({ "items": items, "total": total, "page": page, "page_size": limit })))
 }
 
 /// Strictly sanitized member error logs (zero account/proxy/upstream leakage).

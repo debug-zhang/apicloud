@@ -236,20 +236,68 @@ pub async fn team_usage_logs(
     let limit = q.page_size.clamp(1, 100);
     let offset = (page - 1) * limit;
 
+    let user_like = crate::routes::member_routes::normalize_opt_like(q.user_q.as_deref());
+    let key_like = crate::routes::member_routes::normalize_opt_like(q.api_key_name.as_deref());
+    let model_like = crate::routes::member_routes::normalize_opt_like(q.model.as_deref());
+    let endpoint_like = crate::routes::member_routes::normalize_opt_like(q.endpoint.as_deref());
+    let since_days = crate::routes::member_routes::range_to_interval_days(q.range.as_deref());
+
+    let (total,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)::bigint
+        FROM usage_logs l
+        LEFT JOIN users u ON u.id = l.user_id
+        LEFT JOIN api_keys k ON k.id = l.api_key_id
+        WHERE l.team_id = $1
+          AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
+          AND ($3::text IS NULL OR k.name ILIKE $3 ESCAPE '\')
+          AND ($4::text IS NULL OR l.model ILIKE $4 ESCAPE '\')
+          AND ($5::text IS NULL OR l.inbound_endpoint ILIKE $5 ESCAPE '\')
+          AND ($6::bool IS NULL OR l.stream = $6)
+          AND ($7::int IS NULL OR l.created_at >= now() - ($7 || ' days')::interval)
+        "#,
+    )
+    .bind(team_id)
+    .bind(&user_like)
+    .bind(&key_like)
+    .bind(&model_like)
+    .bind(&endpoint_like)
+    .bind(q.stream)
+    .bind(since_days)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
     let rows = sqlx::query(
         r#"
-        SELECT l.id, l.request_id, l.user_id, u.email AS user_email, l.api_key_id,
+        SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username,
+               l.api_key_id, k.name AS api_key_name,
+               l.group_id, g.name AS group_name,
                l.model, l.inbound_endpoint, l.stream,
                l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
                l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
         FROM usage_logs l
         LEFT JOIN users u ON u.id = l.user_id
+        LEFT JOIN api_keys k ON k.id = l.api_key_id
+        LEFT JOIN groups g ON g.id = l.group_id
         WHERE l.team_id = $1
+          AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
+          AND ($3::text IS NULL OR k.name ILIKE $3 ESCAPE '\')
+          AND ($4::text IS NULL OR l.model ILIKE $4 ESCAPE '\')
+          AND ($5::text IS NULL OR l.inbound_endpoint ILIKE $5 ESCAPE '\')
+          AND ($6::bool IS NULL OR l.stream = $6)
+          AND ($7::int IS NULL OR l.created_at >= now() - ($7 || ' days')::interval)
         ORDER BY l.created_at DESC
-        LIMIT $2 OFFSET $3
+        LIMIT $8 OFFSET $9
         "#,
     )
     .bind(team_id)
+    .bind(&user_like)
+    .bind(&key_like)
+    .bind(&model_like)
+    .bind(&endpoint_like)
+    .bind(q.stream)
+    .bind(since_days)
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
@@ -264,7 +312,11 @@ pub async fn team_usage_logs(
                 "request_id": r.get::<String, _>("request_id"),
                 "user_id": r.get::<i64, _>("user_id"),
                 "user_email": r.get::<Option<String>, _>("user_email"),
+                "username": r.get::<Option<String>, _>("username"),
                 "api_key_id": r.get::<i64, _>("api_key_id"),
+                "api_key_name": r.get::<Option<String>, _>("api_key_name"),
+                "group_id": r.get::<i64, _>("group_id"),
+                "group_name": r.get::<Option<String>, _>("group_name"),
                 "model": r.get::<String, _>("model"),
                 "endpoint": r.get::<String, _>("inbound_endpoint"),
                 "stream": r.get::<bool, _>("stream"),
@@ -280,7 +332,7 @@ pub async fn team_usage_logs(
         })
         .collect();
 
-    Ok(Json(json!({ "readonly": true, "items": items, "page": page, "page_size": limit })))
+    Ok(Json(json!({ "readonly": true, "items": items, "total": total, "page": page, "page_size": limit })))
 }
 
 pub async fn team_error_logs(

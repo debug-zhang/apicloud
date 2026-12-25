@@ -3162,20 +3162,76 @@ pub async fn list_admin_usage(
     let limit = q.page_size.clamp(1, 100);
     let offset = (page - 1) * limit;
 
+    let user_like = crate::routes::member_routes::normalize_opt_like(q.user_q.as_deref());
+    let key_like = crate::routes::member_routes::normalize_opt_like(q.api_key_name.as_deref());
+    let model_like = crate::routes::member_routes::normalize_opt_like(q.model.as_deref());
+    let account_like = crate::routes::member_routes::normalize_opt_like(q.account_q.as_deref());
+    let endpoint_like = crate::routes::member_routes::normalize_opt_like(q.endpoint.as_deref());
+    let since_days = crate::routes::member_routes::range_to_interval_days(q.range.as_deref());
+
+    let (total,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)::bigint
+        FROM usage_logs l
+        LEFT JOIN users u ON u.id = l.user_id
+        LEFT JOIN api_keys k ON k.id = l.api_key_id
+        LEFT JOIN accounts a ON a.id = l.account_id
+        WHERE ($1::text IS NULL OR u.email ILIKE $1 ESCAPE '\' OR u.username ILIKE $1 ESCAPE '\')
+          AND ($2::text IS NULL OR k.name ILIKE $2 ESCAPE '\')
+          AND ($3::text IS NULL OR l.model ILIKE $3 ESCAPE '\')
+          AND ($4::text IS NULL OR a.name ILIKE $4 ESCAPE '\')
+          AND ($5::bigint IS NULL OR l.group_id = $5)
+          AND ($6::text IS NULL OR l.inbound_endpoint ILIKE $6 ESCAPE '\')
+          AND ($7::bool IS NULL OR l.stream = $7)
+          AND ($8::int IS NULL OR l.created_at >= now() - ($8 || ' days')::interval)
+        "#,
+    )
+    .bind(&user_like)
+    .bind(&key_like)
+    .bind(&model_like)
+    .bind(&account_like)
+    .bind(q.group_id)
+    .bind(&endpoint_like)
+    .bind(q.stream)
+    .bind(since_days)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
     let rows = sqlx::query(
         r#"
-        SELECT l.id, l.request_id, l.user_id, u.email AS user_email, l.team_id,
-               l.api_key_id, l.account_id, a.name AS account_name, l.group_id,
+        SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username, l.team_id,
+               l.api_key_id, k.name AS api_key_name,
+               l.account_id, a.name AS account_name,
+               l.group_id, g.name AS group_name,
                l.model, l.inbound_endpoint, l.stream,
                l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
                l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
         FROM usage_logs l
         LEFT JOIN users u ON u.id = l.user_id
+        LEFT JOIN api_keys k ON k.id = l.api_key_id
         LEFT JOIN accounts a ON a.id = l.account_id
+        LEFT JOIN groups g ON g.id = l.group_id
+        WHERE ($1::text IS NULL OR u.email ILIKE $1 ESCAPE '\' OR u.username ILIKE $1 ESCAPE '\')
+          AND ($2::text IS NULL OR k.name ILIKE $2 ESCAPE '\')
+          AND ($3::text IS NULL OR l.model ILIKE $3 ESCAPE '\')
+          AND ($4::text IS NULL OR a.name ILIKE $4 ESCAPE '\')
+          AND ($5::bigint IS NULL OR l.group_id = $5)
+          AND ($6::text IS NULL OR l.inbound_endpoint ILIKE $6 ESCAPE '\')
+          AND ($7::bool IS NULL OR l.stream = $7)
+          AND ($8::int IS NULL OR l.created_at >= now() - ($8 || ' days')::interval)
         ORDER BY l.created_at DESC
-        LIMIT $1 OFFSET $2
+        LIMIT $9 OFFSET $10
         "#,
     )
+    .bind(&user_like)
+    .bind(&key_like)
+    .bind(&model_like)
+    .bind(&account_like)
+    .bind(q.group_id)
+    .bind(&endpoint_like)
+    .bind(q.stream)
+    .bind(since_days)
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
@@ -3190,11 +3246,14 @@ pub async fn list_admin_usage(
                 "request_id": r.get::<String, _>("request_id"),
                 "user_id": r.get::<i64, _>("user_id"),
                 "user_email": r.get::<Option<String>, _>("user_email"),
+                "username": r.get::<Option<String>, _>("username"),
                 "team_id": r.get::<Option<i64>, _>("team_id"),
                 "api_key_id": r.get::<i64, _>("api_key_id"),
+                "api_key_name": r.get::<Option<String>, _>("api_key_name"),
                 "account_id": r.get::<i64, _>("account_id"),
                 "account_name": r.get::<Option<String>, _>("account_name"),
                 "group_id": r.get::<i64, _>("group_id"),
+                "group_name": r.get::<Option<String>, _>("group_name"),
                 "model": r.get::<String, _>("model"),
                 "endpoint": r.get::<String, _>("inbound_endpoint"),
                 "stream": r.get::<bool, _>("stream"),
@@ -3209,7 +3268,7 @@ pub async fn list_admin_usage(
             })
         })
         .collect();
-    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+    Ok(Json(json!({ "items": items, "total": total, "page": page, "page_size": limit })))
 }
 
 pub async fn list_admin_errors(
