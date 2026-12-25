@@ -30,22 +30,19 @@ pub async fn team_overview(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_team_lead_or_admin(&state, &user, team_id).await?;
 
-    let team = sqlx::query("SELECT id, name, slug, description, join_policy FROM teams WHERE id = $1 AND deleted_at IS NULL")
-        .bind(team_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .ok_or_else(|| AppError::not_found("TEAM_NOT_FOUND", "Team not found"))?;
+    let team_fut = sqlx::query(
+        "SELECT id, name, slug, description, join_policy FROM teams WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(team_id)
+    .fetch_optional(&state.db);
 
-    let (member_count,): (i64,) = sqlx::query_as(
+    let member_cnt_fut = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM team_members WHERE team_id = $1 AND join_status = 'active'",
     )
     .bind(team_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_one(&state.db);
 
-    let stats_24h = sqlx::query(
+    let stats_fut = sqlx::query(
         r#"
         SELECT COUNT(*) AS requests,
                COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
@@ -56,17 +53,19 @@ pub async fn team_overview(
         "#,
     )
     .bind(team_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_one(&state.db);
 
-    let (errors_24h,): (i64,) = sqlx::query_as(
+    let errors_fut = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM ops_error_logs WHERE team_id = $1 AND created_at >= now() - interval '24 hours'",
     )
     .bind(team_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_one(&state.db);
+
+    let (team_opt, member_count, stats_24h, errors_24h) =
+        tokio::try_join!(team_fut, member_cnt_fut, stats_fut, errors_fut)
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let team = team_opt.ok_or_else(|| AppError::not_found("TEAM_NOT_FOUND", "Team not found"))?;
 
     Ok(Json(json!({
         "team": {
@@ -242,7 +241,7 @@ pub async fn team_usage_logs(
     let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
     let since_days = crate::routes::member_routes::range_to_interval_days(q.range.as_deref());
 
-    let (total,): (i64,) = sqlx::query_as(
+    let count_fut = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT COUNT(*)::bigint
         FROM usage_logs l
@@ -268,11 +267,9 @@ pub async fn team_usage_logs(
     .bind(&endpoint_exact)
     .bind(q.stream)
     .bind(since_days)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_one(&state.db);
 
-    let rows = sqlx::query(
+    let rows_fut = sqlx::query(
         r#"
         SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username,
                l.api_key_id, k.name AS api_key_name,
@@ -308,9 +305,44 @@ pub async fn team_usage_logs(
     .bind(since_days)
     .bind(limit)
     .bind(offset)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_all(&state.db);
+
+    let filter_opts_fut = async {
+        if page != 1 {
+            return Ok::<Option<serde_json::Value>, sqlx::Error>(None);
+        }
+        let cache_key = format!("team:{team_id}:{since_days:?}");
+        if let Some(cached) = state.filter_options_l1.get(&cache_key) {
+            return Ok(Some(cached));
+        }
+        let models_fut = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY model ASC LIMIT 100",
+        )
+        .bind(team_id)
+        .bind(since_days)
+        .fetch_all(&state.db);
+        let endpoints_fut = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
+        )
+        .bind(team_id)
+        .bind(since_days)
+        .fetch_all(&state.db);
+        let (models_res, endpoints_res) = tokio::join!(models_fut, endpoints_fut);
+        match (models_res, endpoints_res) {
+            (Ok(models), Ok(endpoints)) => {
+                let opts = json!({ "models": models, "endpoints": endpoints });
+                state.filter_options_l1.insert(cache_key, opts.clone());
+                Ok(Some(opts))
+            }
+            (models_res, endpoints_res) => Ok(Some(json!({
+                "models": models_res.unwrap_or_default(),
+                "endpoints": endpoints_res.unwrap_or_default(),
+            }))),
+        }
+    };
+
+    let (total, rows, filter_options) = tokio::try_join!(count_fut, rows_fut, filter_opts_fut)
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let items: Vec<serde_json::Value> = rows
         .into_iter()
@@ -339,30 +371,6 @@ pub async fn team_usage_logs(
             })
         })
         .collect();
-
-    let filter_options = if page == 1 {
-        let models: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY model ASC LIMIT 100",
-        )
-        .bind(team_id)
-        .bind(since_days)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-
-        let endpoints: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
-        )
-        .bind(team_id)
-        .bind(since_days)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-
-        Some(json!({ "models": models, "endpoints": endpoints }))
-    } else {
-        None
-    };
 
     let mut resp = json!({
         "readonly": true,

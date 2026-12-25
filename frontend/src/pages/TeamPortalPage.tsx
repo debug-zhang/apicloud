@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Activity, ChevronLeft, ChevronRight, DollarSign, Eye, KeyRound, RefreshCw, RotateCcw, Server, Users } from 'lucide-react';
 import { apiFetch } from '../api/client';
@@ -42,12 +42,13 @@ export function TeamPortalPage({
   });
   const { data: keysRes, isLoading: keysLoading } = useQuery<{ keys: ApiKeyItem[] }>({
     queryKey: ['team-keys', teamId],
-    queryFn: async () => {
-      const r = await apiFetch<{ keys: ApiKeyItem[] }>(`/api/v1/team/${teamId}/keys`);
-      return { keys: sortApiKeysByUsage(r.keys ?? []) };
-    },
+    queryFn: () => apiFetch<{ keys: ApiKeyItem[] }>(`/api/v1/team/${teamId}/keys`),
     enabled: tab === 'keys' || tab === 'logs',
   });
+  const sortedTeamKeys = useMemo(
+    () => sortApiKeysByUsage(keysRes?.keys ?? []),
+    [keysRes?.keys],
+  );
   const [logUserId, setLogUserId] = useState('');
   const [logKeyId, setLogKeyId] = useState('');
   const [logModel, setLogModel] = useState('');
@@ -359,14 +360,14 @@ export function TeamPortalPage({
                     加载团队 Key 中…
                   </td>
                 </tr>
-              ) : (keysRes?.keys ?? []).length === 0 ? (
+              ) : sortedTeamKeys.length === 0 ? (
                 <tr>
                   <td colSpan={5}>
                     <EmptyState icon={<KeyRound className="w-5 h-5" />} title="暂无团队 API Key" description="成员创建 API Key 后，其掩码与消耗水位将汇总展示于此。" />
                   </td>
                 </tr>
               ) : (
-                (keysRes?.keys ?? []).map((k) => (
+                sortedTeamKeys.map((k) => (
                 <tr key={k.id} className="hover:bg-[var(--bg-surface-hover)]">
                   <td className="py-3 px-4">
                     <div className="font-medium">{k.username}</div>
@@ -424,7 +425,7 @@ export function TeamPortalPage({
                   className="g-input text-[13px]"
                 >
                   <option value="">全部 API 密钥</option>
-                  {(keysRes?.keys ?? []).map((k) => (
+                  {sortedTeamKeys.map((k) => (
                     <option key={k.id} value={k.id}>
                       {k.name} ({k.masked_key})
                     </option>

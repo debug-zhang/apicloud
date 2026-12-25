@@ -9,8 +9,9 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { apiFetch } from '../api/client';
+import { apiFetch, getStoredToken } from '../api/client';
 import { KpiCard } from '../components/KpiCard';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { QuotaBar } from '../components/QuotaBar';
 import type { UserProfile } from '../types';
 import { formatCompactNumber, formatDurationMs, formatUsd, parseLimit, toNum } from '../utils/format';
@@ -54,12 +55,13 @@ export function MemberDashboardPage({
   const { data, isLoading } = useQuery<DashboardResponse>({
     queryKey: ['member-dashboard'],
     queryFn: () => apiFetch<DashboardResponse>('/api/v1/me/dashboard'),
-    refetchInterval: 60_000,
+    enabled: Boolean(getStoredToken()),
+    refetchInterval: () => (getStoredToken() ? 60_000 : false),
     refetchIntervalInBackground: false,
   });
 
   if (isLoading || !data) {
-    return <div className="g-card p-8 text-center text-[13px] text-[var(--text-secondary)]">正在加载个人概览…</div>;
+    return <PageSkeleton cards={4} rows={4} />;
   }
 
   const { profile, today, total, daily_usage, model_stats } = data;

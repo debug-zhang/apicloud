@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, KeyRound, Plus, Terminal, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../api/client';
@@ -8,6 +8,7 @@ import { QuotaBar } from '../components/QuotaBar';
 import { useToast } from '../components/ToastProvider';
 import type { ApiKeyItem, GroupItem, UserProfile } from '../types';
 import { formatRelativeTime, parseLimit, sortApiKeysByUsage, toNum } from '../utils/format';
+import { META_STALE_TIME } from '../utils/prefetch';
 
 export function MemberKeysPage({
   user,
@@ -30,13 +31,14 @@ export function MemberKeysPage({
   const [deleteTarget, setDeleteTarget] = useState<ApiKeyItem | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const { data: keys = [], isLoading } = useQuery<ApiKeyItem[]>({
+  const { data: rawKeys = [], isLoading } = useQuery<ApiKeyItem[]>({
     queryKey: ['member-keys'],
     queryFn: async () => {
       const res = await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys');
-      return sortApiKeysByUsage(res.keys ?? []);
+      return res.keys ?? [];
     },
   });
+  const keys = useMemo(() => sortApiKeysByUsage(rawKeys), [rawKeys]);
 
   const { data: groups = [], isLoading: groupsLoading } = useQuery<GroupItem[]>({
     queryKey: ['member-groups'],
@@ -44,6 +46,7 @@ export function MemberKeysPage({
       const res = await apiFetch<{ groups: GroupItem[] }>('/api/v1/me/groups');
       return res.groups ?? [];
     },
+    staleTime: META_STALE_TIME,
   });
 
   const handleCreate = async (e: FormEvent) => {

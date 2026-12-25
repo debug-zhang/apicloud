@@ -128,21 +128,28 @@ impl FromRequestParts<AppState> for AuthUser {
             })?;
         let user = verify_jwt(&state.jwt_secret, token).map_err(HttpError)?;
 
-        // Verify user is still not disabled/deleted
-        let status: Option<(String, String)> = sqlx::query_as(
-            "SELECT status, role FROM users WHERE id = $1 AND deleted_at IS NULL",
-        )
-        .bind(user.user_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| HttpError(AppError::Database(e.to_string())))?;
+        // Verify user is still not disabled/deleted (with short 12s L1 cache invalidated on AuthAll)
+        let (st, role_str) = if let Some(cached) = state.caches.user_status_l1.get(&user.user_id) {
+            cached
+        } else {
+            let status: Option<(String, String)> = sqlx::query_as(
+                "SELECT status, role FROM users WHERE id = $1 AND deleted_at IS NULL",
+            )
+            .bind(user.user_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| HttpError(AppError::Database(e.to_string())))?;
 
-        let Some((st, role_str)) = status else {
-            return Err(HttpError(AppError::unauthorized(
-                "USER_NOT_FOUND",
-                "User account no longer exists",
-            )));
+            let Some(pair) = status else {
+                return Err(HttpError(AppError::unauthorized(
+                    "USER_NOT_FOUND",
+                    "User account no longer exists",
+                )));
+            };
+            state.caches.user_status_l1.insert(user.user_id, pair.clone());
+            pair
         };
+
         if st == "disabled" {
             return Err(HttpError(AppError::forbidden(
                 "USER_DISABLED",

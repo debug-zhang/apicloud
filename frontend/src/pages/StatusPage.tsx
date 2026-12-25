@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Activity, Clock, Cpu, RefreshCw, Sparkles, Zap } from 'lucide-react';
-import { apiFetch, loadSnapshot, saveSnapshot } from '../api/client';
+import { apiFetch, loadSnapshotWithMeta, saveSnapshot } from '../api/client';
 import { KpiCard } from '../components/KpiCard';
 import { PulseMatrix } from '../components/PulseMatrix';
 import type { ChannelMonitorResponse } from '../types';
@@ -12,6 +12,10 @@ const RANGES = ['3h', '12h', '24h', '3d'] as const;
 export function StatusPage() {
   const [range, setRange] = useState<(typeof RANGES)[number]>('3h');
   const snapKey = `channel-monitor:${range}`;
+  const snapMeta = useMemo(
+    () => loadSnapshotWithMeta<ChannelMonitorResponse>(snapKey),
+    [snapKey],
+  );
 
   const { data, error, isFetching, refetch } = useQuery<ChannelMonitorResponse, Error>({
     queryKey: ['channel-monitor', range],
@@ -23,11 +27,11 @@ export function StatusPage() {
       saveSnapshot(snapKey, res);
       return res;
     },
-    initialData: () => loadSnapshot<ChannelMonitorResponse>(snapKey),
+    initialData: snapMeta?.data,
+    initialDataUpdatedAt: snapMeta?.ts,
     placeholderData: keepPreviousData,
     refetchInterval: 30_000,
     refetchIntervalInBackground: false,
-    retry: 1,
   });
 
   const kpis = data?.kpis;

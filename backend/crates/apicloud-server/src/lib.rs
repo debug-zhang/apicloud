@@ -167,6 +167,10 @@ pub async fn init_app_state(
         models_l1: AppState::build_models_l1(),
         models_sf: Arc::new(DashMap::new()),
         oauth_states: AppState::build_oauth_states(),
+        channel_monitor_l1: AppState::build_channel_monitor_l1(),
+        channel_monitor_sf: AppState::build_channel_monitor_sf(),
+        filter_options_l1: AppState::build_filter_options_l1(),
+        account_usage_l1: AppState::build_account_usage_l1(),
     };
 
     if spawn_background_tasks {
@@ -499,14 +503,54 @@ pub fn build_router(state: AppState) -> Router {
     let static_dir = Path::new(&state.cfg.static_dir);
     let index_file = static_dir.join("index.html");
     if index_file.exists() {
+        let assets_dir = static_dir.join("assets");
+        let assets_service = ServeDir::new(assets_dir)
+            .precompressed_br()
+            .precompressed_gzip();
         let serve = ServeDir::new(static_dir)
             .precompressed_br()
             .precompressed_gzip()
             .fallback(ServeFile::new(index_file));
-        router = router.fallback_service(serve);
+        let static_router = Router::new()
+            .nest_service("/assets", assets_service)
+            .fallback_service(serve)
+            .layer(axum::middleware::from_fn(static_cache_control_middleware));
+        router = router.fallback_service(static_router);
     }
 
     router
+}
+
+async fn static_cache_control_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let is_cacheable_method =
+        *req.method() == axum::http::Method::GET || *req.method() == axum::http::Method::HEAD;
+    let path = req.uri().path().to_string();
+    let mut res = next.run(req).await;
+    let status = res.status();
+    if is_cacheable_method
+        && (status == StatusCode::OK || status == StatusCode::NOT_MODIFIED)
+        && !res.headers().contains_key(axum::http::header::CACHE_CONTROL)
+    {
+        let is_html = res
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+            .unwrap_or(false);
+        let value = if path.starts_with("/assets/") && !is_html {
+            axum::http::HeaderValue::from_static("public, max-age=31536000, immutable")
+        } else if (path == "/favicon.svg" || path == "/favicon.ico") && !is_html {
+            axum::http::HeaderValue::from_static("public, max-age=86400")
+        } else {
+            axum::http::HeaderValue::from_static("no-cache")
+        };
+        res.headers_mut()
+            .insert(axum::http::header::CACHE_CONTROL, value);
+    }
+    res
 }
 
 async fn api_not_found_handler() -> (StatusCode, Json<serde_json::Value>) {
@@ -592,4 +636,95 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("Shutdown signal received, draining in-flight requests and micro-batcher...");
+}
+
+#[cfg(test)]
+mod static_cache_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn static_cache_control_headers_match_asset_types() {
+        let tmp = std::env::temp_dir().join(format!("apicloud-static-test-{}", uuid::Uuid::new_v4()));
+        let assets = tmp.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html><html></html>").unwrap();
+        std::fs::write(tmp.join("favicon.svg"), "<svg/>").unwrap();
+        std::fs::write(assets.join("app-1234.js"), "console.log(1);").unwrap();
+
+        let assets_service = ServeDir::new(&assets)
+            .precompressed_br()
+            .precompressed_gzip();
+        let serve = ServeDir::new(&tmp)
+            .precompressed_br()
+            .precompressed_gzip()
+            .fallback(ServeFile::new(tmp.join("index.html")));
+        let app = Router::new()
+            .nest_service("/assets", assets_service)
+            .fallback_service(serve)
+            .layer(axum::middleware::from_fn(static_cache_control_middleware));
+
+        let r_asset = app
+            .clone()
+            .oneshot(Request::builder().uri("/assets/app-1234.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_asset.status(), StatusCode::OK);
+        assert_eq!(
+            r_asset.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        let r_missing_asset = app
+            .clone()
+            .oneshot(Request::builder().uri("/assets/nonexistent-hash.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            r_missing_asset.status(),
+            StatusCode::NOT_FOUND,
+            "Missing /assets/* file must 404 instead of SPA fallback with immutable HTML"
+        );
+        assert!(
+            r_missing_asset.headers().get(axum::http::header::CACHE_CONTROL).is_none(),
+            "404 missing asset must not receive immutable Cache-Control"
+        );
+
+        let r_fav = app
+            .clone()
+            .oneshot(Request::builder().uri("/favicon.svg").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_fav.status(), StatusCode::OK);
+        assert_eq!(
+            r_fav.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=86400")
+        );
+
+        let r_root = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_root.status(), StatusCode::OK);
+        assert_eq!(
+            r_root.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        let r_spa = app
+            .clone()
+            .oneshot(Request::builder().uri("/admin/accounts").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_spa.status(), StatusCode::OK);
+        assert_eq!(
+            r_spa.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

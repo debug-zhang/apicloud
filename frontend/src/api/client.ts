@@ -12,6 +12,39 @@ export class ApiError extends Error {
 }
 
 const TOKEN_KEY = 'apicloud_token_v1';
+const SNAP_PREFIX = 'apicloud_snap_v1:';
+const PUBLIC_SNAP_PREFIX = 'apicloud_snap_v1:channel-monitor:';
+const SESSION_INVALID_401_CODES = new Set([
+  'AUTH_REQUIRED',
+  'INVALID_AUTH_SCHEME',
+  'INVALID_TOKEN',
+  'USER_NOT_FOUND',
+  'HTTP_401',
+]);
+
+let unauthorizedHandler: (() => void) | null = null;
+let unauthorizedPending = false;
+
+export function registerUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (
+    error instanceof ApiError &&
+    (error.status === 401 || error.status === 403 || error.status === 404)
+  ) {
+    return false;
+  }
+  return failureCount < 1;
+}
+
+export function getTokenFingerprint(token: string | null = getStoredToken()): string | null {
+  if (!token) return null;
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  return `${trimmed.length}:${trimmed.slice(-16)}`;
+}
 
 export function getStoredToken(): string | null {
   try {
@@ -101,8 +134,18 @@ export async function apiFetch<T>(
     const code = String(rec.code || `HTTP_${res.status}`);
     const rawMessage = String(rec.message || (typeof payload === 'string' && payload) || res.statusText);
     const message = ERROR_CODE_ZH[code] ?? rawMessage;
-    if (res.status === 401 && !options.skipAuth) {
+    if (res.status === 401 && !options.skipAuth && SESSION_INVALID_401_CODES.has(code)) {
       setStoredToken(null);
+      if (unauthorizedHandler && !unauthorizedPending) {
+        unauthorizedPending = true;
+        try {
+          unauthorizedHandler();
+        } finally {
+          queueMicrotask(() => {
+            unauthorizedPending = false;
+          });
+        }
+      }
     }
     throw new ApiError(res.status, code, message, payload);
   }
@@ -113,7 +156,7 @@ export async function apiFetch<T>(
 export function saveSnapshot<T>(key: string, data: T): void {
   try {
     localStorage.setItem(
-      `apicloud_snap_v1:${key}`,
+      `${SNAP_PREFIX}${key}`,
       JSON.stringify({ ts: Date.now(), data }),
     );
   } catch {
@@ -121,14 +164,39 @@ export function saveSnapshot<T>(key: string, data: T): void {
   }
 }
 
-export function loadSnapshot<T>(key: string, maxAgeMs = 120_000): T | undefined {
+export function loadSnapshotWithMeta<T>(
+  key: string,
+  maxAgeMs = 120_000,
+): { data: T; ts: number } | undefined {
   try {
-    const raw = localStorage.getItem(`apicloud_snap_v1:${key}`);
+    const raw = localStorage.getItem(`${SNAP_PREFIX}${key}`);
     if (!raw) return undefined;
-    const parsed = JSON.parse(raw) as { ts: number; data: T };
+    const parsed = JSON.parse(raw) as { ts?: unknown; data?: T };
+    if (typeof parsed.ts !== 'number' || parsed.data === undefined) return undefined;
     if (Date.now() - parsed.ts > maxAgeMs) return undefined;
-    return parsed.data;
+    return { data: parsed.data, ts: parsed.ts };
   } catch {
     return undefined;
+  }
+}
+
+export function loadSnapshot<T>(key: string, maxAgeMs = 120_000): T | undefined {
+  return loadSnapshotWithMeta<T>(key, maxAgeMs)?.data;
+}
+
+export function clearPrivateSnapshots(): void {
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(SNAP_PREFIX) && !k.startsWith(PUBLIC_SNAP_PREFIX)) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage failures
   }
 }

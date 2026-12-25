@@ -18,11 +18,13 @@ import { apiFetch } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
 import { ModalDialog } from '../components/ModalDialog';
+import { TableRowsSkeleton } from '../components/PageSkeleton';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
 import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import type { AccountItem, GroupItem, ProxyItem } from '../types';
 import { sortAccountsByHealth } from '../utils/format';
+import { META_STALE_TIME } from '../utils/prefetch';
 
 function extractOAuthCode(raw: string): string {
   const trimmed = raw.trim();
@@ -112,20 +114,22 @@ export function AdminAccountsPage() {
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
-  const { data: accounts = [] } = useQuery<AccountItem[]>({
+  const { data: rawAccounts = [], isLoading: accountsLoading } = useQuery<AccountItem[]>({
     queryKey: ['admin-accounts'],
     queryFn: async () =>
-      sortAccountsByHealth(
-        (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts')).accounts ?? [],
-      ),
+      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts')).accounts ?? [],
+    staleTime: 30_000,
   });
+  const accounts = useMemo(() => sortAccountsByHealth(rawAccounts), [rawAccounts]);
   const { data: groups = [] } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
     queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
+    staleTime: META_STALE_TIME,
   });
   const { data: proxies = [] } = useQuery<ProxyItem[]>({
     queryKey: ['admin-proxies'],
     queryFn: async () => (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies')).proxies ?? [],
+    staleTime: META_STALE_TIME,
   });
 
   const groupNameMap = useMemo(() => {
@@ -236,13 +240,19 @@ export function AdminAccountsPage() {
     let okCount = 0;
     let failCount = 0;
     try {
+      const queue = [...targets];
+      const concurrency = Math.min(3, queue.length);
       await Promise.all(
-        targets.map(async (acc) => {
-          try {
-            await apiFetch(`/api/v1/admin/accounts/${acc.id}/quota/refresh`, { method: 'POST' });
-            okCount += 1;
-          } catch {
-            failCount += 1;
+        Array.from({ length: concurrency }, async () => {
+          while (queue.length > 0) {
+            const acc = queue.shift();
+            if (!acc) break;
+            try {
+              await apiFetch(`/api/v1/admin/accounts/${acc.id}/quota/refresh`, { method: 'POST' });
+              okCount += 1;
+            } catch {
+              failCount += 1;
+            }
           }
         }),
       );
@@ -446,7 +456,9 @@ export function AdminAccountsPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-hairline)]">
-            {accounts.length === 0 ? (
+            {accountsLoading ? (
+              <TableRowsSkeleton cols={7} rows={5} />
+            ) : accounts.length === 0 ? (
               <tr>
                 <td colSpan={7}>
                   <EmptyState

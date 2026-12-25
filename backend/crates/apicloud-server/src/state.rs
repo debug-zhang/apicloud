@@ -54,6 +54,14 @@ pub struct AppState {
     pub models_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
     /// OAuth PKCE transient state map: state -> (code_verifier, redirect_uri, expires_at)
     pub oauth_states: Cache<String, (String, String)>,
+    /// Short-TTL cache for `/api/v1/public/channel-monitor` keyed by range + curated models
+    pub channel_monitor_l1: Cache<String, serde_json::Value>,
+    /// Bounded singleflight locks for channel-monitor cache population
+    pub channel_monitor_sf: Cache<String, Arc<Mutex<()>>>,
+    /// Short-TTL cache for usage log filter options (`models` / `endpoints`) keyed by scope + range
+    pub filter_options_l1: Cache<String, serde_json::Value>,
+    /// Short-TTL cache for per-account cumulative usage summary on `/api/v1/admin/accounts`
+    pub account_usage_l1: Cache<(), Arc<std::collections::HashMap<i64, serde_json::Value>>>,
 }
 
 impl AppState {
@@ -74,6 +82,8 @@ impl AppState {
             Ok(s) => {
                 (self.log_reloader)(&s.log_level);
                 self.settings.store(Arc::new(s));
+                self.channel_monitor_l1.invalidate_all();
+                self.channel_monitor_sf.invalidate_all();
                 info!("Runtime settings reloaded from PostgreSQL");
             }
             Err(e) => warn!("Failed to reload runtime settings: {e}"),
@@ -83,6 +93,7 @@ impl AppState {
     pub async fn reload_pricing_overrides(&self) {
         if let Ok(overrides) = load_model_pricing_overrides(&self.db).await {
             self.pricing.apply_db_overrides(overrides);
+            self.channel_monitor_l1.invalidate_all();
         }
     }
 
@@ -153,7 +164,9 @@ impl AppState {
             .unwrap_or(false);
         debug!(account_id, lock_acquired = locked, "Starting OAuth token refresh");
         if !locked {
-            // Another worker is refreshing this account; poll briefly (up to 3.5s) until token rotates.
+            // Another worker is refreshing this account; wait briefly (up to 3.5s) until token rotates.
+            // Check in-memory snapshot first (populated by Redis PubSub), falling back to a lightweight
+            // single-row `updated_at` probe before triggering a full snapshot reload.
             let prev_tok = self
                 .snapshots
                 .load()
@@ -162,10 +175,18 @@ impl AppState {
                 .and_then(|a| a.credentials.get("access_token"))
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
+            let initial_updated_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                "SELECT updated_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
+            )
+            .bind(account_id)
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten();
+
             for _ in 0..10 {
                 tokio::time::sleep(Duration::from_millis(350)).await;
-                self.reload_scheduler_snapshot().await;
-                let fresh_tok = self
+                let mem_tok = self
                     .snapshots
                     .load()
                     .by_id
@@ -173,8 +194,31 @@ impl AppState {
                     .and_then(|a| a.credentials.get("access_token"))
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string);
-                if fresh_tok.is_some() && fresh_tok != prev_tok {
-                    return Ok(fresh_tok);
+                if mem_tok.is_some() && mem_tok != prev_tok {
+                    return Ok(mem_tok);
+                }
+
+                let cur_updated_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                    "SELECT updated_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
+                )
+                .bind(account_id)
+                .fetch_optional(&self.db)
+                .await
+                .ok()
+                .flatten();
+                if cur_updated_at.is_some() && cur_updated_at != initial_updated_at {
+                    self.reload_scheduler_snapshot().await;
+                    let fresh_tok = self
+                        .snapshots
+                        .load()
+                        .by_id
+                        .get(&account_id)
+                        .and_then(|a| a.credentials.get("access_token"))
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string);
+                    if fresh_tok.is_some() && fresh_tok != prev_tok {
+                        return Ok(fresh_tok);
+                    }
                 }
             }
             return Ok(self
@@ -255,6 +299,34 @@ impl AppState {
         Cache::builder()
             .max_capacity(1024)
             .time_to_live(Duration::from_secs(1800))
+            .build()
+    }
+
+    pub fn build_channel_monitor_l1() -> Cache<String, serde_json::Value> {
+        Cache::builder()
+            .max_capacity(32)
+            .time_to_live(Duration::from_secs(12))
+            .build()
+    }
+
+    pub fn build_channel_monitor_sf() -> Cache<String, Arc<Mutex<()>>> {
+        Cache::builder()
+            .max_capacity(64)
+            .time_to_live(Duration::from_secs(300))
+            .build()
+    }
+
+    pub fn build_filter_options_l1() -> Cache<String, serde_json::Value> {
+        Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(60))
+            .build()
+    }
+
+    pub fn build_account_usage_l1() -> Cache<(), Arc<std::collections::HashMap<i64, serde_json::Value>>> {
+        Cache::builder()
+            .max_capacity(4)
+            .time_to_live(Duration::from_secs(20))
             .build()
     }
 }

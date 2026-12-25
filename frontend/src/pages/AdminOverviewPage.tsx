@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
 import { Activity, AlertTriangle, DollarSign, KeyRound, Server, ShieldCheck, Users } from 'lucide-react';
-import { apiFetch } from '../api/client';
+import { apiFetch, getStoredToken } from '../api/client';
 import { KpiCard } from '../components/KpiCard';
+import { PageSkeleton } from '../components/PageSkeleton';
 import { formatCompactNumber, formatDurationMs, formatUsd } from '../utils/format';
 
 interface AdminOverviewData {
@@ -31,12 +32,13 @@ export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }
   const { data } = useQuery<AdminOverviewData>({
     queryKey: ['admin-overview'],
     queryFn: () => apiFetch<AdminOverviewData>('/api/v1/admin/overview'),
-    refetchInterval: 30_000,
+    enabled: Boolean(getStoredToken()),
+    refetchInterval: () => (getStoredToken() ? 30_000 : false),
     refetchIntervalInBackground: false,
   });
 
   if (!data) {
-    return <div className="g-card p-8 text-center text-[13px] text-[var(--text-secondary)]">正在加载全局概览…</div>;
+    return <PageSkeleton cards={4} rows={3} />;
   }
 
   const { counts, last_24h } = data;

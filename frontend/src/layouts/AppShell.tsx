@@ -36,6 +36,7 @@ interface AppShellProps {
   user: UserProfile | null;
   route: string;
   onNavigate: (r: string) => void;
+  onPrefetch?: (r: string) => void;
   onLogout: () => void;
   dark: boolean;
   onToggleDark: () => void;
@@ -46,6 +47,7 @@ export function AppShell({
   user,
   route,
   onNavigate,
+  onPrefetch,
   onLogout,
   dark,
   onToggleDark,
@@ -160,6 +162,8 @@ export function AppShell({
                 <button
                   key={item.id}
                   type="button"
+                  onMouseEnter={() => onPrefetch?.(item.id)}
+                  onFocus={() => onPrefetch?.(item.id)}
                   onClick={() => {
                     onNavigate(item.id);
                     setMobileOpen(false);

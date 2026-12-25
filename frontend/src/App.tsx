@@ -1,32 +1,87 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiFetch, getStoredToken, setStoredToken } from './api/client';
+import {
+  apiFetch,
+  clearPrivateSnapshots,
+  getStoredToken,
+  getTokenFingerprint,
+  loadSnapshotWithMeta,
+  registerUnauthorizedHandler,
+  saveSnapshot,
+  setStoredToken,
+  shouldRetryQuery,
+} from './api/client';
 import { CodexConfigModal } from './components/CodexConfigModal';
+import { PageSkeleton } from './components/PageSkeleton';
 import { ToastProvider } from './components/ToastProvider';
 import { I18nContext, translate, type Locale } from './i18n';
 import { AppShell } from './layouts/AppShell';
-import { AdminAccountsPage } from './pages/AdminAccountsPage';
-import { AdminKeysGroupsProxiesPage } from './pages/AdminKeysGroupsProxiesPage';
-import { AdminOverviewPage } from './pages/AdminOverviewPage';
-import { AdminSettingsLogsPage } from './pages/AdminSettingsLogsPage';
-import { AdminTeamsUsersPage } from './pages/AdminTeamsUsersPage';
-import { LoginPage } from './pages/LoginPage';
-import { MemberDashboardPage } from './pages/MemberDashboardPage';
-import { MemberKeysPage } from './pages/MemberKeysPage';
-import { MemberUsageErrorsPage } from './pages/MemberUsageErrorsPage';
-import { OnboardingTeamPage } from './pages/OnboardingTeamPage';
-import { ProfilePage } from './pages/ProfilePage';
-import { RegisterPage } from './pages/RegisterPage';
-import { StatusPage } from './pages/StatusPage';
-import { TeamPortalPage } from './pages/TeamPortalPage';
 import type { UserProfile } from './types';
+import { pageLoaders, prefetchRouteData } from './utils/prefetch';
+
+const StatusPage = lazy(() => pageLoaders.status().then((m) => ({ default: m.StatusPage })));
+const LoginPage = lazy(() => pageLoaders.login().then((m) => ({ default: m.LoginPage })));
+const RegisterPage = lazy(() => pageLoaders.register().then((m) => ({ default: m.RegisterPage })));
+const OnboardingTeamPage = lazy(() =>
+  pageLoaders.onboarding().then((m) => ({ default: m.OnboardingTeamPage })),
+);
+const MemberDashboardPage = lazy(() =>
+  pageLoaders.memberDashboard().then((m) => ({ default: m.MemberDashboardPage })),
+);
+const MemberKeysPage = lazy(() =>
+  pageLoaders.memberKeys().then((m) => ({ default: m.MemberKeysPage })),
+);
+const MemberUsageErrorsPage = lazy(() =>
+  pageLoaders.memberUsage().then((m) => ({ default: m.MemberUsageErrorsPage })),
+);
+const ProfilePage = lazy(() => pageLoaders.profile().then((m) => ({ default: m.ProfilePage })));
+const TeamPortalPage = lazy(() =>
+  pageLoaders.teamPortal().then((m) => ({ default: m.TeamPortalPage })),
+);
+const AdminOverviewPage = lazy(() =>
+  pageLoaders.adminOverview().then((m) => ({ default: m.AdminOverviewPage })),
+);
+const AdminTeamsUsersPage = lazy(() =>
+  pageLoaders.adminTeamsUsers().then((m) => ({ default: m.AdminTeamsUsersPage })),
+);
+const AdminKeysGroupsProxiesPage = lazy(() =>
+  pageLoaders.adminKeysGroupsProxies().then((m) => ({ default: m.AdminKeysGroupsProxiesPage })),
+);
+const AdminAccountsPage = lazy(() =>
+  pageLoaders.adminAccounts().then((m) => ({ default: m.AdminAccountsPage })),
+);
+const AdminSettingsLogsPage = lazy(() =>
+  pageLoaders.adminSettingsLogs().then((m) => ({ default: m.AdminSettingsLogsPage })),
+);
+
+const AUTH_SNAPSHOT_KEY = 'auth-me';
+const AUTH_SNAPSHOT_MAX_AGE_MS = 10 * 60_000;
+
+interface AuthMeSnapshot {
+  tokenFp: string;
+  profile: UserProfile;
+}
+
+export function loadMatchingAuthSnapshot(): { data: UserProfile; ts: number } | undefined {
+  const fp = getTokenFingerprint();
+  if (!fp) return undefined;
+  const snap = loadSnapshotWithMeta<AuthMeSnapshot>(AUTH_SNAPSHOT_KEY, AUTH_SNAPSHOT_MAX_AGE_MS);
+  if (!snap || snap.data.tokenFp !== fp) return undefined;
+  return { data: snap.data.profile, ts: snap.ts };
+}
+
+function saveMatchingAuthSnapshot(profile: UserProfile): void {
+  const fp = getTokenFingerprint();
+  if (!fp) return;
+  saveSnapshot<AuthMeSnapshot>(AUTH_SNAPSHOT_KEY, { tokenFp: fp, profile });
+}
 
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 15_000,
       refetchOnWindowFocus: false,
-      retry: 1,
+      retry: shouldRetryQuery,
     },
   },
 });
@@ -60,6 +115,8 @@ const PATH_TO_ROUTE: Record<string, string> = Object.fromEntries(
   Object.entries(ROUTE_TO_PATH).map(([r, p]) => [p, r]),
 );
 
+const PUBLIC_ROUTES = new Set(['status', 'login', 'register']);
+
 function resolveRouteFromLocation(): string {
   const hash = window.location.hash.replace(/^#\/?/, '');
   if (hash && ROUTE_TO_PATH[hash]) {
@@ -74,6 +131,9 @@ function resolveRouteFromLocation(): string {
 function AppContent() {
   const qc = useQueryClient();
   const [route, setRoute] = useState<string>(() => resolveRouteFromLocation());
+  const routeRef = useRef(route);
+  routeRef.current = route;
+
   const [locale, setLocale] = useState<Locale>('zh-CN');
   const [dark, setDark] = useState<boolean>(() => {
     try {
@@ -107,44 +167,97 @@ function AppContent() {
     }
   }, [dark]);
 
-  const navigate = (next: string) => {
+  const navigate = useCallback((next: string) => {
     const targetPath = ROUTE_TO_PATH[next] ?? '/';
     setRoute(next);
     if (window.location.pathname !== targetPath || window.location.hash) {
       window.history.pushState(null, '', targetPath);
     }
-  };
+  }, []);
 
   const hasToken = Boolean(getStoredToken());
+
+  // Global 401 handler: immediately clears auth cache & stops polling storms
+  useEffect(() => {
+    registerUnauthorizedHandler(() => {
+      clearPrivateSnapshots();
+      void qc.cancelQueries({
+        predicate: (q) => q.queryKey[0] !== 'channel-monitor',
+      });
+      qc.setQueryData(['auth-me'], null);
+      qc.removeQueries({
+        predicate: (q) => q.queryKey[0] !== 'channel-monitor' && q.queryKey[0] !== 'auth-me',
+      });
+      if (!PUBLIC_ROUTES.has(routeRef.current)) {
+        window.history.replaceState(null, '', '/login');
+        setRoute('login');
+      }
+    });
+    return () => registerUnauthorizedHandler(null);
+  }, [qc]);
+
   const { data: user = null, isLoading: authLoading, refetch: refetchMe } = useQuery<UserProfile | null>({
     queryKey: ['auth-me'],
     queryFn: async () => {
       if (!getStoredToken()) return null;
       try {
-        return await apiFetch<UserProfile>('/api/v1/auth/me');
+        const profile = await apiFetch<UserProfile>('/api/v1/auth/me');
+        saveMatchingAuthSnapshot(profile);
+        return profile;
       } catch {
         setStoredToken(null);
+        clearPrivateSnapshots();
         qc.setQueryData(['auth-me'], null);
         return null;
       }
     },
     enabled: hasToken,
+    // Evaluate dynamically so clearing token/snapshots on logout never resurrects stale user state
+    initialData: () => loadMatchingAuthSnapshot()?.data,
+    // Always treat cached auth snapshot as stale (ts = 0) so fresh session validation runs immediately
+    initialDataUpdatedAt: () => (loadMatchingAuthSnapshot() ? 0 : undefined),
+    staleTime: 30_000,
   });
 
+  // Boot-time parallel prefetch: start target route JS chunk + API in parallel with /api/v1/auth/me
+  const bootedRef = useRef(false);
+  useEffect(() => {
+    if (bootedRef.current) return;
+    bootedRef.current = true;
+    prefetchRouteData(qc, route, loadMatchingAuthSnapshot()?.data ?? null);
+  }, [qc, route]);
+
+  const handlePrefetch = useCallback(
+    (targetRoute: string) => {
+      prefetchRouteData(qc, targetRoute, user);
+    },
+    [qc, user],
+  );
+
   const handleAuthSuccess = (profile: UserProfile) => {
+    saveMatchingAuthSnapshot(profile);
     qc.setQueryData(['auth-me'], profile);
     if (profile.role === 'admin') {
+      prefetchRouteData(qc, 'admin-overview', profile);
       navigate('admin-overview');
     } else if (!profile.team || profile.team.join_status !== 'active') {
       navigate('onboarding');
     } else {
+      prefetchRouteData(qc, 'me-dashboard', profile);
       navigate('me-dashboard');
     }
   };
 
   const handleLogout = () => {
     setStoredToken(null);
-    qc.clear();
+    clearPrivateSnapshots();
+    void qc.cancelQueries({
+      predicate: (q) => q.queryKey[0] !== 'channel-monitor',
+    });
+    qc.setQueryData(['auth-me'], null);
+    qc.removeQueries({
+      predicate: (q) => q.queryKey[0] !== 'channel-monitor' && q.queryKey[0] !== 'auth-me',
+    });
     navigate('status');
   };
 
@@ -169,12 +282,7 @@ function AppContent() {
 
     if (!user) {
       if (hasToken && authLoading) {
-        return (
-          <div className="flex flex-col items-center justify-center min-h-[55vh] gap-3">
-            <img src="/favicon.svg" alt="APICloud" className="w-10 h-10 rounded-xl animate-pulse" />
-            <div className="text-[13px] text-[var(--text-secondary)]">正在加载工作台…</div>
-          </div>
-        );
+        return <PageSkeleton cards={4} rows={4} />;
       }
       return <LoginPage onSuccess={handleAuthSuccess} onGoRegister={() => navigate('register')} />;
     }
@@ -185,6 +293,7 @@ function AppContent() {
           user={user}
           onJoined={async (updatedProfile) => {
             if (updatedProfile) {
+              saveMatchingAuthSnapshot(updatedProfile);
               qc.setQueryData(['auth-me'], updatedProfile);
               if (updatedProfile.team?.join_status === 'active') {
                 navigate('me-dashboard');
@@ -245,7 +354,7 @@ function AppContent() {
   // Sync address bar URL when an unauthenticated or unauthorized user visits protected routes
   useEffect(() => {
     if (!user) {
-      if (!hasToken && route !== 'status' && route !== 'login' && route !== 'register') {
+      if (!hasToken && !PUBLIC_ROUTES.has(route)) {
         window.history.replaceState(null, '', '/login');
         setRoute('login');
       }
@@ -267,11 +376,12 @@ function AppContent() {
         user={user}
         route={route}
         onNavigate={navigate}
+        onPrefetch={handlePrefetch}
         onLogout={handleLogout}
         dark={dark}
         onToggleDark={() => setDark((d) => !d)}
       >
-        {renderPage()}
+        <Suspense fallback={<PageSkeleton cards={4} rows={4} />}>{renderPage()}</Suspense>
       </AppShell>
       <CodexConfigModal
         open={codexModal.open}

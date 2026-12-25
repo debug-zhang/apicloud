@@ -1,5 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import teamPortalSource from '../pages/TeamPortalPage.tsx?raw';
+import {
+  ApiError,
+  apiFetch,
+  clearPrivateSnapshots,
+  getStoredToken,
+  getTokenFingerprint,
+  loadSnapshotWithMeta,
+  registerUnauthorizedHandler,
+  saveSnapshot,
+  setStoredToken,
+  shouldRetryQuery,
+} from '../api/client';
 import { deriveErrorViewState } from '../components/PulseMatrix';
 import {
   parseQuickProxyLines,
@@ -155,5 +167,96 @@ describe('APICloud Frontend Core Logic', () => {
       { name: 'us-res-1', protocol: 'https', host: 'proxy.example.com', port: 443, username: 'alice', password: 's@cret' },
       { name: 'http-10.0.0.5:3128', protocol: 'http', host: '10.0.0.5', port: 3128, username: 'bob', password: 'pw123' },
     ]);
+  });
+
+  it('skips React Query retries for 401/403/404 and retries once for transient errors', () => {
+    expect(shouldRetryQuery(0, new ApiError(401, 'INVALID_TOKEN', 'expired'))).toBe(false);
+    expect(shouldRetryQuery(0, new ApiError(403, 'FORBIDDEN', 'denied'))).toBe(false);
+    expect(shouldRetryQuery(0, new ApiError(404, 'NOT_FOUND', 'missing'))).toBe(false);
+    expect(shouldRetryQuery(0, new ApiError(502, 'BAD_GATEWAY', 'upstream'))).toBe(true);
+    expect(shouldRetryQuery(1, new ApiError(502, 'BAD_GATEWAY', 'upstream'))).toBe(false);
+    expect(shouldRetryQuery(0, new Error('network'))).toBe(true);
+  });
+
+  it('tracks snapshot timestamps, clears only private snapshots, and triggers 401 handler', async () => {
+    const store = new Map<string, string>();
+    const mockStorage = {
+      get length() {
+        return store.size;
+      },
+      key: (i: number) => Array.from(store.keys())[i] ?? null,
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      clear: () => {
+        store.clear();
+      },
+    };
+    vi.stubGlobal('localStorage', mockStorage);
+
+    try {
+      const sampleTok = 'eyJhbGciOiJIUzI1NiJ9.payload.sig1234567890';
+      setStoredToken(sampleTok);
+      expect(getTokenFingerprint()).toBe(`${sampleTok.length}:${sampleTok.slice(-16)}`);
+      saveSnapshot('channel-monitor:3h', { range: '3h' });
+      saveSnapshot('auth-me', { profile: { id: 1 } });
+
+      const meta = loadSnapshotWithMeta<{ range: string }>('channel-monitor:3h', 60_000);
+      expect(meta?.data).toEqual({ range: '3h' });
+      expect(typeof meta?.ts).toBe('number');
+
+      clearPrivateSnapshots();
+      expect(loadSnapshotWithMeta('channel-monitor:3h', 60_000)?.data).toEqual({ range: '3h' });
+      expect(loadSnapshotWithMeta('auth-me', 60_000)).toBeUndefined();
+
+      const on401 = vi.fn();
+      registerUnauthorizedHandler(on401);
+
+      // Non-session 401 (e.g. WRONG_PASSWORD during password change) must NOT kick user out
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ error: { code: 'WRONG_PASSWORD', message: 'wrong pw' } }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      );
+      await expect(apiFetch('/api/v1/auth/password', { method: 'PUT' })).rejects.toMatchObject({
+        status: 401,
+        code: 'WRONG_PASSWORD',
+      });
+      expect(getStoredToken()).toBe(sampleTok);
+      expect(on401).not.toHaveBeenCalled();
+
+      // Session-invalid 401 (INVALID_TOKEN) must clear token and trigger handler
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ error: { code: 'INVALID_TOKEN', message: 'expired' } }), {
+            status: 401,
+            headers: { 'content-type': 'application/json' },
+          }),
+        ),
+      );
+
+      await expect(apiFetch('/api/v1/me/dashboard')).rejects.toMatchObject({ status: 401 });
+      expect(getStoredToken()).toBeNull();
+      expect(on401).toHaveBeenCalledTimes(1);
+
+      // Clearing token + private snapshots prevents auth-me snapshot resurrection on logout
+      saveSnapshot('auth-me', { tokenFp: `${sampleTok.length}:${sampleTok.slice(-16)}`, profile: { id: 1 } });
+      setStoredToken(null);
+      clearPrivateSnapshots();
+      expect(getTokenFingerprint()).toBeNull();
+      expect(loadSnapshotWithMeta('auth-me', 60_000)).toBeUndefined();
+    } finally {
+      registerUnauthorizedHandler(null);
+      vi.unstubAllGlobals();
+    }
   });
 });

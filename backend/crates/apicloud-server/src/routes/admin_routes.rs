@@ -50,29 +50,43 @@ pub async fn admin_overview(
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
 
-    let (users_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE deleted_at IS NULL")
-        .fetch_one(&state.db)
-        .await
+    let counts_fut = sqlx::query(
+        r#"
+        SELECT
+            (SELECT COUNT(*) FROM users WHERE deleted_at IS NULL)::bigint AS users_cnt,
+            (SELECT COUNT(*) FROM teams WHERE deleted_at IS NULL)::bigint AS teams_cnt,
+            (SELECT COUNT(*) FROM api_keys WHERE deleted_at IS NULL)::bigint AS keys_cnt,
+            (SELECT COUNT(*) FROM groups WHERE deleted_at IS NULL)::bigint AS groups_cnt,
+            (SELECT COUNT(*) FROM proxies WHERE deleted_at IS NULL)::bigint AS proxies_cnt
+        "#,
+    )
+    .fetch_one(&state.db);
+
+    let stats_fut = sqlx::query(
+        r#"
+        SELECT COUNT(*) AS requests,
+               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+               COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost,
+               COALESCE(AVG(first_token_ms)::float8, 0) AS avg_ttft_ms
+        FROM usage_logs WHERE created_at >= now() - interval '24 hours'
+        "#,
+    )
+    .fetch_one(&state.db);
+
+    let errors_fut = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM ops_error_logs WHERE created_at >= now() - interval '24 hours'",
+    )
+    .fetch_one(&state.db);
+
+    let (counts_row, stats_24h, errors_24h) = tokio::try_join!(counts_fut, stats_fut, errors_fut)
         .map_err(|e| AppError::Database(e.to_string()))?;
-    let (teams_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM teams WHERE deleted_at IS NULL")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-    let (keys_cnt,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE deleted_at IS NULL")
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-    let (groups_cnt,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM groups WHERE deleted_at IS NULL")
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-    let (proxies_cnt,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM proxies WHERE deleted_at IS NULL")
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let users_cnt: i64 = counts_row.get("users_cnt");
+    let teams_cnt: i64 = counts_row.get("teams_cnt");
+    let keys_cnt: i64 = counts_row.get("keys_cnt");
+    let groups_cnt: i64 = counts_row.get("groups_cnt");
+    let proxies_cnt: i64 = counts_row.get("proxies_cnt");
 
     let snap = state.snapshots.load();
     let settings = state.settings.load();
@@ -89,27 +103,6 @@ pub async fn admin_overview(
             _ => {}
         }
     }
-
-    let stats_24h = sqlx::query(
-        r#"
-        SELECT COUNT(*) AS requests,
-               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-               COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
-               COALESCE(SUM(actual_cost), 0) AS actual_cost,
-               COALESCE(AVG(first_token_ms)::float8, 0) AS avg_ttft_ms
-        FROM usage_logs WHERE created_at >= now() - interval '24 hours'
-        "#,
-    )
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let (errors_24h,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM ops_error_logs WHERE created_at >= now() - interval '24 hours'",
-    )
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
 
     Ok(Json(json!({
         "counts": {
@@ -878,6 +871,8 @@ pub async fn approve_team_member(
         tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+        state.caches.invalidate_all_auth();
+        let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
     }
 
     Ok(Json(json!({ "approved": true })))
@@ -2834,41 +2829,62 @@ pub async fn list_accounts(
     let now = Utc::now();
 
     let ids: Vec<i64> = snap.accounts.iter().map(|a| a.id).collect();
-    let conc_map = get_account_concurrency_batch(&state.redis, &ids, now.timestamp())
-        .await
-        .unwrap_or_default();
+    let conc_fut = async {
+        get_account_concurrency_batch(&state.redis, &ids, now.timestamp())
+            .await
+            .unwrap_or_default()
+    };
 
-    // All-time local relay cumulative tokens per account (for side-by-side local vs upstream view!)
-    let usage_rows = sqlx::query(
-        r#"
-        SELECT account_id,
-               COUNT(*) AS requests,
-               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-               COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
-               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-               COALESCE(SUM(total_cost), 0) AS total_cost
-        FROM usage_logs
-        GROUP BY account_id
-        "#,
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+    // Cached (20s TTL) bounded 90-day local relay tokens per account, fetched in parallel with Redis concurrency
+    let usage_fut = async {
+        if let Some(cached) = state.account_usage_l1.get(&()) {
+            return cached;
+        }
+        let usage_res = sqlx::query(
+            r#"
+            SELECT account_id,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+                   COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                   COALESCE(SUM(total_cost), 0) AS total_cost
+            FROM usage_logs
+            WHERE created_at >= now() - interval '90 days'
+            GROUP BY account_id
+            "#,
+        )
+        .fetch_all(&state.db)
+        .await;
 
-    let mut usage_map: HashMap<i64, serde_json::Value> = HashMap::new();
-    for r in usage_rows {
-        let aid: i64 = r.get("account_id");
-        usage_map.insert(
-            aid,
-            json!({
-                "requests": r.get::<i64, _>("requests"),
-                "total_tokens": r.get::<i64, _>("total_tokens"),
-                "real_tokens": r.get::<i64, _>("real_tokens"),
-                "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
-                "total_cost": r.get::<Decimal, _>("total_cost"),
-            }),
-        );
-    }
+        match usage_res {
+            Ok(usage_rows) => {
+                let mut map: HashMap<i64, serde_json::Value> =
+                    HashMap::with_capacity(usage_rows.len());
+                for r in usage_rows {
+                    let aid: i64 = r.get("account_id");
+                    map.insert(
+                        aid,
+                        json!({
+                            "requests": r.get::<i64, _>("requests"),
+                            "total_tokens": r.get::<i64, _>("total_tokens"),
+                            "real_tokens": r.get::<i64, _>("real_tokens"),
+                            "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
+                            "total_cost": r.get::<Decimal, _>("total_cost"),
+                        }),
+                    );
+                }
+                let arc_map = Arc::new(map);
+                state.account_usage_l1.insert((), arc_map.clone());
+                arc_map
+            }
+            Err(e) => {
+                tracing::warn!("Failed to aggregate account usage summary: {e}");
+                Arc::new(HashMap::new())
+            }
+        }
+    };
+
+    let (conc_map, usage_map) = tokio::join!(conc_fut, usage_fut);
 
     let mut items: Vec<(u8, f64, String, serde_json::Value)> = Vec::with_capacity(snap.accounts.len());
     for a in &snap.accounts {
@@ -3576,6 +3592,8 @@ pub async fn update_admin_settings(
     save_runtime_settings(&state.db, &next, Some(user.user_id)).await?;
     (state.log_reloader)(&next.log_level);
     state.settings.store(Arc::new(next.clone()));
+    state.channel_monitor_l1.invalidate_all();
+    state.channel_monitor_sf.invalidate_all();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Settings).await;
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
@@ -3664,7 +3682,7 @@ pub async fn list_admin_usage(
     let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
     let since_days = crate::routes::member_routes::range_to_interval_days(q.range.as_deref());
 
-    let (total,): (i64,) = sqlx::query_as(
+    let count_fut = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT COUNT(*)::bigint
         FROM usage_logs l
@@ -3695,11 +3713,9 @@ pub async fn list_admin_usage(
     .bind(&endpoint_exact)
     .bind(q.stream)
     .bind(since_days)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_one(&state.db);
 
-    let rows = sqlx::query(
+    let rows_fut = sqlx::query(
         r#"
         SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username, l.team_id,
                l.api_key_id, k.name AS api_key_name,
@@ -3741,9 +3757,42 @@ pub async fn list_admin_usage(
     .bind(since_days)
     .bind(limit)
     .bind(offset)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_all(&state.db);
+
+    let filter_opts_fut = async {
+        if page != 1 {
+            return Ok::<Option<serde_json::Value>, sqlx::Error>(None);
+        }
+        let cache_key = format!("admin:{since_days:?}");
+        if let Some(cached) = state.filter_options_l1.get(&cache_key) {
+            return Ok(Some(cached));
+        }
+        let models_fut = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT model FROM usage_logs WHERE ($1::int IS NULL OR created_at >= now() - ($1 || ' days')::interval) ORDER BY model ASC LIMIT 100",
+        )
+        .bind(since_days)
+        .fetch_all(&state.db);
+        let endpoints_fut = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE ($1::int IS NULL OR created_at >= now() - ($1 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
+        )
+        .bind(since_days)
+        .fetch_all(&state.db);
+        let (models_res, endpoints_res) = tokio::join!(models_fut, endpoints_fut);
+        match (models_res, endpoints_res) {
+            (Ok(models), Ok(endpoints)) => {
+                let opts = json!({ "models": models, "endpoints": endpoints });
+                state.filter_options_l1.insert(cache_key, opts.clone());
+                Ok(Some(opts))
+            }
+            (models_res, endpoints_res) => Ok(Some(json!({
+                "models": models_res.unwrap_or_default(),
+                "endpoints": endpoints_res.unwrap_or_default(),
+            }))),
+        }
+    };
+
+    let (total, rows, filter_options) = tokio::try_join!(count_fut, rows_fut, filter_opts_fut)
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let items: Vec<serde_json::Value> = rows
         .into_iter()
@@ -3775,27 +3824,6 @@ pub async fn list_admin_usage(
             })
         })
         .collect();
-    let filter_options = if page == 1 {
-        let models: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT model FROM usage_logs WHERE ($1::int IS NULL OR created_at >= now() - ($1 || ' days')::interval) ORDER BY model ASC LIMIT 100",
-        )
-        .bind(since_days)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-
-        let endpoints: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE ($1::int IS NULL OR created_at >= now() - ($1 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
-        )
-        .bind(since_days)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-
-        Some(json!({ "models": models, "endpoints": endpoints }))
-    } else {
-        None
-    };
 
     let mut resp = json!({
         "items": items,

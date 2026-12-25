@@ -36,7 +36,7 @@ fn default_range() -> String {
 pub async fn get_channel_monitor(
     State(state): State<AppState>,
     Query(q): Query<ChannelMonitorQuery>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<impl IntoResponse> {
     let settings = state.settings.load();
     if !settings.public_status_enabled {
         return Err(AppError::forbidden("PUBLIC_STATUS_DISABLED", "Public status page is disabled").into());
@@ -49,52 +49,46 @@ pub async fn get_channel_monitor(
             _ => ("3h", 3 * 3600, 5 * 60, 36),
         };
 
+    let curated = &settings.curated_monitor_models;
+    let cache_key = format!("{resolved_range}:{}", curated.join(","));
+
+    if let Some(cached) = state.channel_monitor_l1.get(&cache_key) {
+        return Ok((
+            [(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=15, stale-while-revalidate=30"),
+            )],
+            Json(cached),
+        ));
+    }
+
+    let sf_lock = state
+        .channel_monitor_sf
+        .get_with(cache_key.clone(), || {
+            std::sync::Arc::new(tokio::sync::Mutex::new(()))
+        });
+    let _guard = sf_lock.lock().await;
+
+    if let Some(cached) = state.channel_monitor_l1.get(&cache_key) {
+        return Ok((
+            [(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=15, stale-while-revalidate=30"),
+            )],
+            Json(cached),
+        ));
+    }
+
     let now = Utc::now();
     let since = now - Duration::seconds(window_secs);
-    let curated = &settings.curated_monitor_models;
+    let now_bucket = now.timestamp() / bucket_secs;
+    let start_bucket = now_bucket - (bucket_count as i64) + 1;
 
-    // Fetch aggregated stats per curated model & bucket
-    let rows = sqlx::query(
-        r#"
-        SELECT model,
-               floor(extract(epoch from created_at) / $2)::bigint AS bucket_idx,
-               COUNT(*) AS reqs,
-               COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0)::bigint AS total_tokens,
-               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-               COALESCE(SUM(input_tokens + cache_read_tokens), 0)::bigint AS total_in_tokens,
-               COALESCE(AVG(first_token_ms)::float8, 0) AS avg_ttft_ms,
-               COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY first_token_ms), 0)::float8 AS p50_ttft_ms,
-               COALESCE(percentile_cont(0.9) WITHIN GROUP (ORDER BY first_token_ms), 0)::float8 AS p90_ttft_ms
-        FROM usage_logs
-        WHERE created_at >= $1 AND model = ANY($3)
-        GROUP BY 1, 2
-        "#,
-    )
-    .bind(since)
-    .bind(bucket_secs as f64)
-    .bind(curated)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    type BucketStats = (i64, i64, i64, i64, f64, f64, f64);
+    let mut succ_map: HashMap<(String, i64), BucketStats> = HashMap::new();
+    let mut err_map: HashMap<(String, i64), i64> = HashMap::new();
 
-    let err_rows = sqlx::query(
-        r#"
-        SELECT model,
-               floor(extract(epoch from created_at) / $2)::bigint AS bucket_idx,
-               COUNT(*) AS errs
-        FROM ops_error_logs
-        WHERE created_at >= $1 AND model = ANY($3)
-        GROUP BY 1, 2
-        "#,
-    )
-    .bind(since)
-    .bind(bucket_secs as f64)
-    .bind(curated)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let err_cat_rows = sqlx::query(
+    let err_cat_fut = sqlx::query(
         r#"
         SELECT COALESCE(model, 'unknown') AS model, error_category, status_code,
                COUNT(*) AS cnt, MAX(user_safe_message) AS sample_msg
@@ -107,37 +101,118 @@ pub async fn get_channel_monitor(
     )
     .bind(since)
     .bind(curated)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_all(&state.db);
 
-    let now_bucket = now.timestamp() / bucket_secs;
-    let start_bucket = now_bucket - (bucket_count as i64) + 1;
+    let err_cat_rows = if resolved_range == "3d" {
+        let since_hour_ts = since.timestamp() - since.timestamp().rem_euclid(3600);
+        let since_hour = DateTime::from_timestamp(since_hour_ts, 0).unwrap_or(since);
+        let rollup_fut = sqlx::query(
+            r#"
+            SELECT model,
+                   floor(extract(epoch from hour_bucket) / $2)::bigint AS bucket_idx,
+                   GREATEST(COALESCE(SUM(request_count - error_count), 0), 0)::bigint AS reqs,
+                   COALESCE(SUM(error_count), 0)::bigint AS errs,
+                   COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0)::bigint AS total_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                   COALESCE(SUM(input_tokens + cache_read_tokens), 0)::bigint AS total_in_tokens,
+                   COALESCE(SUM(ttft_sum_ms)::float8 / NULLIF(SUM(ttft_count), 0), 0)::float8 AS avg_ttft_ms
+            FROM usage_rollups_hourly
+            WHERE hour_bucket >= $1 AND model = ANY($3)
+            GROUP BY 1, 2
+            "#,
+        )
+        .bind(since_hour)
+        .bind(bucket_secs as f64)
+        .bind(curated)
+        .fetch_all(&state.db);
 
-    type BucketStats = (i64, i64, i64, i64, f64, f64, f64);
-    // Index bucket data: (model, bucket_idx) -> stats
-    let mut succ_map: HashMap<(String, i64), BucketStats> = HashMap::new();
-    for r in rows {
-        succ_map.insert(
-            (r.get("model"), r.get("bucket_idx")),
-            (
-                r.get("reqs"),
-                r.get("total_tokens"),
-                r.get("cache_read_tokens"),
-                r.get("total_in_tokens"),
-                r.get("avg_ttft_ms"),
-                r.get("p50_ttft_ms"),
-                r.get("p90_ttft_ms"),
-            ),
-        );
-    }
-    let mut err_map: HashMap<(String, i64), i64> = HashMap::new();
-    for r in err_rows {
-        let m: Option<String> = r.get("model");
-        if let Some(model) = m {
-            err_map.insert((model, r.get("bucket_idx")), r.get("errs"));
+        let (rollup_rows, err_cat_rows) = tokio::try_join!(rollup_fut, err_cat_fut)
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        for r in rollup_rows {
+            let model: String = r.get("model");
+            let b_idx: i64 = r.get("bucket_idx");
+            let avg_t: f64 = r.get("avg_ttft_ms");
+            succ_map.insert(
+                (model.clone(), b_idx),
+                (
+                    r.get("reqs"),
+                    r.get("total_tokens"),
+                    r.get("cache_read_tokens"),
+                    r.get("total_in_tokens"),
+                    avg_t,
+                    avg_t,
+                    avg_t,
+                ),
+            );
+            let errs: i64 = r.get("errs");
+            if errs > 0 {
+                err_map.insert((model, b_idx), errs);
+            }
         }
-    }
+        err_cat_rows
+    } else {
+        let rows_fut = sqlx::query(
+            r#"
+            SELECT model,
+                   floor(extract(epoch from created_at) / $2)::bigint AS bucket_idx,
+                   COUNT(*) AS reqs,
+                   COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0)::bigint AS total_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                   COALESCE(SUM(input_tokens + cache_read_tokens), 0)::bigint AS total_in_tokens,
+                   COALESCE(AVG(first_token_ms)::float8, 0) AS avg_ttft_ms,
+                   COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY first_token_ms), 0)::float8 AS p50_ttft_ms,
+                   COALESCE(percentile_cont(0.9) WITHIN GROUP (ORDER BY first_token_ms), 0)::float8 AS p90_ttft_ms
+            FROM usage_logs
+            WHERE created_at >= $1 AND model = ANY($3)
+            GROUP BY 1, 2
+            "#,
+        )
+        .bind(since)
+        .bind(bucket_secs as f64)
+        .bind(curated)
+        .fetch_all(&state.db);
+
+        let err_rows_fut = sqlx::query(
+            r#"
+            SELECT model,
+                   floor(extract(epoch from created_at) / $2)::bigint AS bucket_idx,
+                   COUNT(*) AS errs
+            FROM ops_error_logs
+            WHERE created_at >= $1 AND model = ANY($3)
+            GROUP BY 1, 2
+            "#,
+        )
+        .bind(since)
+        .bind(bucket_secs as f64)
+        .bind(curated)
+        .fetch_all(&state.db);
+
+        let (rows, err_rows, err_cat_rows) = tokio::try_join!(rows_fut, err_rows_fut, err_cat_fut)
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        for r in rows {
+            succ_map.insert(
+                (r.get("model"), r.get("bucket_idx")),
+                (
+                    r.get("reqs"),
+                    r.get("total_tokens"),
+                    r.get("cache_read_tokens"),
+                    r.get("total_in_tokens"),
+                    r.get("avg_ttft_ms"),
+                    r.get("p50_ttft_ms"),
+                    r.get("p90_ttft_ms"),
+                ),
+            );
+        }
+        for r in err_rows {
+            let m: Option<String> = r.get("model");
+            if let Some(model) = m {
+                err_map.insert((model, r.get("bucket_idx")), r.get("errs"));
+            }
+        }
+        err_cat_rows
+    };
 
     let mut total_success = 0i64;
     let mut total_errors = 0i64;
@@ -300,7 +375,7 @@ pub async fn get_channel_monitor(
         })
         .collect();
 
-    Ok(Json(json!({
+    let payload = json!({
         "range": resolved_range,
         "observed_at": now.to_rfc3339(),
         "kpis": {
@@ -319,7 +394,16 @@ pub async fn get_channel_monitor(
         "models": model_rows_json,
         "errors": errors_breakdown,
         "pricing": pricing_json,
-    })))
+    });
+    state.channel_monitor_l1.insert(cache_key, payload.clone());
+
+    Ok((
+        [(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=15, stale-while-revalidate=30"),
+        )],
+        Json(payload),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -361,75 +445,55 @@ pub async fn build_key_usage_payload(
     snap: &apicloud_core::domain::ApiKeyAuthSnapshot,
     days: i64,
 ) -> Result<serde_json::Value, AppError> {
-    let u_row = sqlx::query(
-        r#"
-        SELECT quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total,
-               usage_5h, usage_1d, usage_7d, usage_total,
-               window_5h_start, window_1d_start, window_7d_start
-        FROM users WHERE id = $1
-        "#,
-    )
-    .bind(snap.user_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let k_row = sqlx::query(
-        r#"
-        SELECT quota_limit, quota_used, rate_limit_5h, rate_limit_1d, rate_limit_7d,
-               usage_5h, usage_1d, usage_7d, window_5h_start, window_1d_start, window_7d_start
-        FROM api_keys WHERE id = $1
-        "#,
-    )
-    .bind(snap.api_key_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
     let today_start_dt = DateTime::<Utc>::from_timestamp(
         business_day_midnight_epoch(Utc::now(), state.cfg.timezone),
         0,
     )
     .unwrap_or_else(Utc::now);
 
-    let today_row = sqlx::query(
+    let uk_fut = sqlx::query(
         r#"
-        SELECT COUNT(*) AS requests,
-               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
-               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
-               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-               COALESCE(SUM(total_cost), 0) AS cost,
-               COALESCE(SUM(actual_cost), 0) AS actual_cost,
-               COALESCE(AVG(duration_ms)::float8, 0) AS avg_duration_ms
+        SELECT u.quota_limit_5h, u.quota_limit_1d, u.quota_limit_7d, u.quota_limit_total,
+               u.usage_5h AS u_usage_5h, u.usage_1d AS u_usage_1d, u.usage_7d AS u_usage_7d, u.usage_total,
+               u.window_5h_start AS u_window_5h_start, u.window_1d_start AS u_window_1d_start, u.window_7d_start AS u_window_7d_start,
+               k.quota_limit, k.quota_used, k.rate_limit_5h, k.rate_limit_1d, k.rate_limit_7d,
+               k.usage_5h AS k_usage_5h, k.usage_1d AS k_usage_1d, k.usage_7d AS k_usage_7d,
+               k.window_5h_start AS k_window_5h_start, k.window_1d_start AS k_window_1d_start, k.window_7d_start AS k_window_7d_start
+        FROM api_keys k
+        JOIN users u ON u.id = k.user_id
+        WHERE k.id = $1 AND u.id = $2
+        "#,
+    )
+    .bind(snap.api_key_id)
+    .bind(snap.user_id)
+    .fetch_one(&state.db);
+
+    let agg_fut = sqlx::query(
+        r#"
+        SELECT COUNT(*) FILTER (WHERE created_at >= $2)::bigint AS today_requests,
+               COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS today_input_tokens,
+               COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS today_output_tokens,
+               COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS today_cache_read_tokens,
+               COALESCE(SUM(total_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS today_total_tokens,
+               COALESCE(SUM(total_cost) FILTER (WHERE created_at >= $2), 0) AS today_cost,
+               COALESCE(SUM(actual_cost) FILTER (WHERE created_at >= $2), 0) AS today_actual_cost,
+               COALESCE(AVG(duration_ms) FILTER (WHERE created_at >= $2)::float8, 0) AS avg_duration_ms,
+               COUNT(*)::bigint AS total_requests,
+               COALESCE(SUM(input_tokens), 0)::bigint AS total_input_tokens,
+               COALESCE(SUM(output_tokens), 0)::bigint AS total_output_tokens,
+               COALESCE(SUM(cache_read_tokens), 0)::bigint AS total_cache_read_tokens,
+               COALESCE(SUM(total_tokens), 0)::bigint AS total_total_tokens,
+               COALESCE(SUM(total_cost), 0) AS total_cost,
+               COALESCE(SUM(actual_cost), 0) AS total_actual_cost
         FROM usage_logs
-        WHERE api_key_id = $1 AND created_at >= $2
+        WHERE api_key_id = $1
         "#,
     )
     .bind(snap.api_key_id)
     .bind(today_start_dt)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_one(&state.db);
 
-    let total_row = sqlx::query(
-        r#"
-        SELECT COUNT(*) AS requests,
-               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
-               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
-               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-               COALESCE(SUM(total_cost), 0) AS cost,
-               COALESCE(SUM(actual_cost), 0) AS actual_cost
-        FROM usage_logs WHERE api_key_id = $1
-        "#,
-    )
-    .bind(snap.api_key_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let daily_rows = sqlx::query(
+    let daily_fut = sqlx::query(
         r#"
         SELECT to_char(date_trunc('day', created_at AT TIME ZONE $3), 'YYYY-MM-DD') AS day,
                COUNT(*) AS requests,
@@ -447,11 +511,9 @@ pub async fn build_key_usage_payload(
     .bind(snap.api_key_id)
     .bind(days)
     .bind(state.cfg.timezone.name())
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_all(&state.db);
 
-    let model_rows = sqlx::query(
+    let model_fut = sqlx::query(
         r#"
         SELECT model,
                COUNT(*) AS requests,
@@ -468,11 +530,9 @@ pub async fn build_key_usage_payload(
     )
     .bind(snap.api_key_id)
     .bind(days)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_all(&state.db);
 
-    let err_rows = sqlx::query(
+    let err_fut = sqlx::query(
         r#"
         SELECT id, request_id, model, endpoint, status_code,
                user_safe_category, user_safe_message, duration_ms, created_at
@@ -483,9 +543,11 @@ pub async fn build_key_usage_payload(
     )
     .bind(snap.api_key_id)
     .bind(days)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_all(&state.db);
+
+    let (uk_row, agg_row, daily_rows, model_rows, err_rows) =
+        tokio::try_join!(uk_fut, agg_fut, daily_fut, model_fut, err_fut)
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
     let now = Utc::now();
     let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone);
@@ -543,10 +605,10 @@ pub async fn build_key_usage_payload(
     let now_eff = Utc::now();
     let day_start = business_day_midnight_epoch(now_eff, state.cfg.timezone);
     let week_start = business_week_monday_midnight_epoch(now_eff, state.cfg.timezone);
-    let uw1: Option<DateTime<Utc>> = u_row.get("window_1d_start");
-    let uw7: Option<DateTime<Utc>> = u_row.get("window_7d_start");
-    let kw1: Option<DateTime<Utc>> = k_row.get("window_1d_start");
-    let kw7: Option<DateTime<Utc>> = k_row.get("window_7d_start");
+    let uw1: Option<DateTime<Utc>> = uk_row.get("u_window_1d_start");
+    let uw7: Option<DateTime<Utc>> = uk_row.get("u_window_7d_start");
+    let kw1: Option<DateTime<Utc>> = uk_row.get("k_window_1d_start");
+    let kw7: Option<DateTime<Utc>> = uk_row.get("k_window_7d_start");
 
     Ok(json!({
         "mode": "quota_limited",
@@ -558,51 +620,51 @@ pub async fn build_key_usage_payload(
         "unit": "USD",
         "effective_rate_multiplier": eff_mult,
         "user_quota": {
-            "limit_5h": u_row.get::<Option<Decimal>, _>("quota_limit_5h"),
-            "limit_1d": u_row.get::<Option<Decimal>, _>("quota_limit_1d"),
-            "limit_7d": u_row.get::<Option<Decimal>, _>("quota_limit_7d"),
-            "limit_total": u_row.get::<Option<Decimal>, _>("quota_limit_total"),
-            "usage_5h": u_row.get::<Decimal, _>("usage_5h"),
-            "usage_1d": effective_calendar_usage(u_row.get::<Decimal, _>("usage_1d"), uw1, day_start),
-            "usage_7d": effective_calendar_usage(u_row.get::<Decimal, _>("usage_7d"), uw7, week_start),
-            "usage_total": u_row.get::<Decimal, _>("usage_total"),
-            "window_5h_start": u_row.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+            "limit_5h": uk_row.get::<Option<Decimal>, _>("quota_limit_5h"),
+            "limit_1d": uk_row.get::<Option<Decimal>, _>("quota_limit_1d"),
+            "limit_7d": uk_row.get::<Option<Decimal>, _>("quota_limit_7d"),
+            "limit_total": uk_row.get::<Option<Decimal>, _>("quota_limit_total"),
+            "usage_5h": uk_row.get::<Decimal, _>("u_usage_5h"),
+            "usage_1d": effective_calendar_usage(uk_row.get::<Decimal, _>("u_usage_1d"), uw1, day_start),
+            "usage_7d": effective_calendar_usage(uk_row.get::<Decimal, _>("u_usage_7d"), uw7, week_start),
+            "usage_total": uk_row.get::<Decimal, _>("usage_total"),
+            "window_5h_start": uk_row.get::<Option<DateTime<Utc>>, _>("u_window_5h_start"),
             "window_1d_start": uw1,
             "window_7d_start": uw7,
         },
         "key_quota": {
-            "quota_limit": k_row.get::<Option<Decimal>, _>("quota_limit"),
-            "quota_used": k_row.get::<Decimal, _>("quota_used"),
-            "limit_5h": k_row.get::<Option<Decimal>, _>("rate_limit_5h"),
-            "limit_1d": k_row.get::<Option<Decimal>, _>("rate_limit_1d"),
-            "limit_7d": k_row.get::<Option<Decimal>, _>("rate_limit_7d"),
-            "usage_5h": k_row.get::<Decimal, _>("usage_5h"),
-            "usage_1d": effective_calendar_usage(k_row.get::<Decimal, _>("usage_1d"), kw1, day_start),
-            "usage_7d": effective_calendar_usage(k_row.get::<Decimal, _>("usage_7d"), kw7, week_start),
-            "window_5h_start": k_row.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+            "quota_limit": uk_row.get::<Option<Decimal>, _>("quota_limit"),
+            "quota_used": uk_row.get::<Decimal, _>("quota_used"),
+            "limit_5h": uk_row.get::<Option<Decimal>, _>("rate_limit_5h"),
+            "limit_1d": uk_row.get::<Option<Decimal>, _>("rate_limit_1d"),
+            "limit_7d": uk_row.get::<Option<Decimal>, _>("rate_limit_7d"),
+            "usage_5h": uk_row.get::<Decimal, _>("k_usage_5h"),
+            "usage_1d": effective_calendar_usage(uk_row.get::<Decimal, _>("k_usage_1d"), kw1, day_start),
+            "usage_7d": effective_calendar_usage(uk_row.get::<Decimal, _>("k_usage_7d"), kw7, week_start),
+            "window_5h_start": uk_row.get::<Option<DateTime<Utc>>, _>("k_window_5h_start"),
             "window_1d_start": kw1,
             "window_7d_start": kw7,
         },
         "usage": {
             "today": {
-                "requests": today_row.get::<i64, _>("requests"),
-                "input_tokens": today_row.get::<i64, _>("input_tokens"),
-                "output_tokens": today_row.get::<i64, _>("output_tokens"),
-                "cache_read_tokens": today_row.get::<i64, _>("cache_read_tokens"),
-                "total_tokens": today_row.get::<i64, _>("total_tokens"),
-                "cost": today_row.get::<Decimal, _>("cost"),
-                "actual_cost": today_row.get::<Decimal, _>("actual_cost"),
+                "requests": agg_row.get::<i64, _>("today_requests"),
+                "input_tokens": agg_row.get::<i64, _>("today_input_tokens"),
+                "output_tokens": agg_row.get::<i64, _>("today_output_tokens"),
+                "cache_read_tokens": agg_row.get::<i64, _>("today_cache_read_tokens"),
+                "total_tokens": agg_row.get::<i64, _>("today_total_tokens"),
+                "cost": agg_row.get::<Decimal, _>("today_cost"),
+                "actual_cost": agg_row.get::<Decimal, _>("today_actual_cost"),
             },
             "total": {
-                "requests": total_row.get::<i64, _>("requests"),
-                "input_tokens": total_row.get::<i64, _>("input_tokens"),
-                "output_tokens": total_row.get::<i64, _>("output_tokens"),
-                "cache_read_tokens": total_row.get::<i64, _>("cache_read_tokens"),
-                "total_tokens": total_row.get::<i64, _>("total_tokens"),
-                "cost": total_row.get::<Decimal, _>("cost"),
-                "actual_cost": total_row.get::<Decimal, _>("actual_cost"),
+                "requests": agg_row.get::<i64, _>("total_requests"),
+                "input_tokens": agg_row.get::<i64, _>("total_input_tokens"),
+                "output_tokens": agg_row.get::<i64, _>("total_output_tokens"),
+                "cache_read_tokens": agg_row.get::<i64, _>("total_cache_read_tokens"),
+                "total_tokens": agg_row.get::<i64, _>("total_total_tokens"),
+                "cost": agg_row.get::<Decimal, _>("total_cost"),
+                "actual_cost": agg_row.get::<Decimal, _>("total_actual_cost"),
             },
-            "average_duration_ms": today_row.get::<f64, _>("avg_duration_ms"),
+            "average_duration_ms": agg_row.get::<f64, _>("avg_duration_ms"),
         },
         "daily_usage": daily,
         "model_stats": models,

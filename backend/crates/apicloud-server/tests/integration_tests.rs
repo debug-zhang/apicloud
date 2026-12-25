@@ -1475,6 +1475,142 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         "Deleted user must not appear in /api/v1/admin/users"
     );
 
+    // 4o. P0/P1 performance regressions: channel-monitor caching & Cache-Control, 3d rollup path,
+    //     standalone created_at DESC indexes, and user_status_l1 immediate invalidation on disable.
+    let cm_resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/public/channel-monitor?range=3h")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cm_resp1.status(), StatusCode::OK);
+    assert_eq!(
+        cm_resp1
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=15, stale-while-revalidate=30")
+    );
+    let cm_body1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cm_resp1.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let cm_resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/public/channel-monitor?range=3h")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cm_resp2.status(), StatusCode::OK);
+    let cm_body2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cm_resp2.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cm_body1["observed_at"], cm_body2["observed_at"],
+        "Second channel-monitor call within TTL should hit L1 cache"
+    );
+
+    // Seed deterministic hourly rollup row (request_count includes error_count per batcher.rs)
+    // and assert 3d channel-monitor derives exact success_count = request_count - error_count.
+    let rollup_model = state
+        .settings
+        .load()
+        .curated_monitor_models
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "gpt-5.4".to_string());
+    let now_ts = chrono::Utc::now().timestamp();
+    let hour_bucket = chrono::DateTime::from_timestamp(now_ts - now_ts.rem_euclid(3600), 0).unwrap();
+    sqlx::query("DELETE FROM usage_rollups_hourly WHERE model = $1")
+        .bind(&rollup_model)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO usage_rollups_hourly (
+            hour_bucket, team_id, group_id, model,
+            request_count, error_count,
+            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+            total_cost, actual_cost, ttft_sum_ms, ttft_count, duration_sum_ms
+        ) VALUES ($1, 0, 1, $2, 10, 3, 1000, 500, 200, 0, 0.1, 0.1, 7000, 7, 14000)
+        "#,
+    )
+    .bind(hour_bucket)
+    .bind(&rollup_model)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    state.channel_monitor_l1.invalidate_all();
+
+    let (st, cm_3d) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/public/channel-monitor?range=3d",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cm_3d}");
+    assert_eq!(cm_3d["range"], "3d");
+    let rollup_row = cm_3d["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"].as_str() == Some(rollup_model.as_str()))
+        .expect("curated model row must exist in 3d response");
+    assert_eq!(rollup_row["success_count"].as_i64(), Some(7), "{rollup_row}");
+    assert_eq!(rollup_row["error_count"].as_i64(), Some(3), "{rollup_row}");
+    assert_eq!(rollup_row["requests"].as_i64(), Some(10), "{rollup_row}");
+    assert!((rollup_row["success_rate"].as_f64().unwrap() - 0.7).abs() < 1e-6, "{rollup_row}");
+
+    // Verify user_status_l1 caches an active member and is immediately invalidated on disable
+    let (st, bob_me_before) = req_json(&app, Method::GET, "/api/v1/auth/me", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{bob_me_before}");
+    assert!(
+        state.caches.user_status_l1.get(&bob_id).is_some(),
+        "AuthUser lookup should populate user_status_l1"
+    );
+    let (st, dis_bob) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{bob_id}/quota"),
+        Some(&admin_tok),
+        Some(json!({ "status": "disabled" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dis_bob}");
+    let (st, bob_me_after) = req_json(&app, Method::GET, "/api/v1/auth/me", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{bob_me_after}");
+    assert_eq!(bob_me_after["error"]["code"], "USER_DISABLED");
+
+    let (idx_cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint FROM pg_indexes WHERE indexname IN ('idx_usage_logs_created_at', 'idx_ops_error_logs_created_at')",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        idx_cnt, 2,
+        "Standalone created_at DESC indexes from migration 0003 must exist"
+    );
+
     // Graceful shutdown drains batcher cleanly
     state.batcher.shutdown().await;
 }

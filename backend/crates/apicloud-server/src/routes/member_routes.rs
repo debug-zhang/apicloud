@@ -548,88 +548,86 @@ pub async fn get_member_dashboard(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let profile = load_user_profile_json(&state, user.user_id).await?;
-
     let today_start_dt = DateTime::<Utc>::from_timestamp(
         business_day_midnight_epoch(Utc::now(), state.cfg.timezone),
         0,
     )
     .unwrap_or_else(Utc::now);
 
-    let today_row = sqlx::query(
-        r#"
-        SELECT COUNT(*) AS requests,
-               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
-               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
-               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-               COALESCE(SUM(actual_cost), 0) AS actual_cost,
-               COALESCE(AVG(duration_ms)::float8, 0) AS avg_duration_ms
-        FROM usage_logs
-        WHERE user_id = $1 AND created_at >= $2
-        "#,
-    )
-    .bind(user.user_id)
-    .bind(today_start_dt)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    let profile_fut = load_user_profile_json(&state, user.user_id);
 
-    let total_row = sqlx::query(
-        r#"
-        SELECT COUNT(*) AS requests,
-               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
-               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
-               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-               COALESCE(SUM(actual_cost), 0) AS actual_cost
-        FROM usage_logs
-        WHERE user_id = $1
-        "#,
-    )
-    .bind(user.user_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    let summary_fut = async {
+        sqlx::query(
+            r#"
+            SELECT COUNT(*) FILTER (WHERE created_at >= $2)::bigint AS today_requests,
+                   COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS today_input_tokens,
+                   COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS today_output_tokens,
+                   COALESCE(SUM(cache_read_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS today_cache_read_tokens,
+                   COALESCE(SUM(total_tokens) FILTER (WHERE created_at >= $2), 0)::bigint AS today_total_tokens,
+                   COALESCE(SUM(actual_cost) FILTER (WHERE created_at >= $2), 0) AS today_actual_cost,
+                   COALESCE(AVG(duration_ms) FILTER (WHERE created_at >= $2)::float8, 0) AS avg_duration_ms,
+                   COUNT(*)::bigint AS total_requests,
+                   COALESCE(SUM(input_tokens), 0)::bigint AS total_input_tokens,
+                   COALESCE(SUM(output_tokens), 0)::bigint AS total_output_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)::bigint AS total_cache_read_tokens,
+                   COALESCE(SUM(total_tokens), 0)::bigint AS total_total_tokens,
+                   COALESCE(SUM(actual_cost), 0) AS total_actual_cost
+            FROM usage_logs
+            WHERE user_id = $1
+            "#,
+        )
+        .bind(user.user_id)
+        .bind(today_start_dt)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    };
 
-    let daily_rows = sqlx::query(
-        r#"
-        SELECT to_char(date_trunc('day', created_at AT TIME ZONE $2), 'YYYY-MM-DD') AS day,
-               COUNT(*) AS requests,
-               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
-               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
-               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-               COALESCE(SUM(actual_cost), 0) AS actual_cost
-        FROM usage_logs
-        WHERE user_id = $1 AND created_at >= now() - interval '30 days'
-        GROUP BY 1 ORDER BY 1 DESC
-        "#,
-    )
-    .bind(user.user_id)
-    .bind(state.cfg.timezone.name())
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    let daily_fut = async {
+        sqlx::query(
+            r#"
+            SELECT to_char(date_trunc('day', created_at AT TIME ZONE $2), 'YYYY-MM-DD') AS day,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                   COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+                   COALESCE(SUM(actual_cost), 0) AS actual_cost
+            FROM usage_logs
+            WHERE user_id = $1 AND created_at >= now() - interval '30 days'
+            GROUP BY 1 ORDER BY 1 DESC
+            "#,
+        )
+        .bind(user.user_id)
+        .bind(state.cfg.timezone.name())
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    };
 
-    let model_rows = sqlx::query(
-        r#"
-        SELECT model,
-               COUNT(*) AS requests,
-               COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
-               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
-               COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-               COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-               COALESCE(SUM(actual_cost), 0) AS actual_cost
-        FROM usage_logs
-        WHERE user_id = $1 AND created_at >= now() - interval '30 days'
-        GROUP BY model ORDER BY total_tokens DESC
-        "#,
-    )
-    .bind(user.user_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    let model_fut = async {
+        sqlx::query(
+            r#"
+            SELECT model,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                   COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+                   COALESCE(SUM(actual_cost), 0) AS actual_cost
+            FROM usage_logs
+            WHERE user_id = $1 AND created_at >= now() - interval '30 days'
+            GROUP BY model ORDER BY total_tokens DESC
+            "#,
+        )
+        .bind(user.user_id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    };
+
+    let (profile, summary_row, daily_rows, model_rows) =
+        tokio::try_join!(profile_fut, summary_fut, daily_fut, model_fut)?;
 
     let daily: Vec<serde_json::Value> = daily_rows
         .into_iter()
@@ -664,21 +662,21 @@ pub async fn get_member_dashboard(
     Ok(Json(json!({
         "profile": profile,
         "today": {
-            "requests": today_row.get::<i64, _>("requests"),
-            "input_tokens": today_row.get::<i64, _>("input_tokens"),
-            "output_tokens": today_row.get::<i64, _>("output_tokens"),
-            "cache_read_tokens": today_row.get::<i64, _>("cache_read_tokens"),
-            "total_tokens": today_row.get::<i64, _>("total_tokens"),
-            "actual_cost": today_row.get::<Decimal, _>("actual_cost"),
-            "avg_duration_ms": today_row.get::<f64, _>("avg_duration_ms"),
+            "requests": summary_row.get::<i64, _>("today_requests"),
+            "input_tokens": summary_row.get::<i64, _>("today_input_tokens"),
+            "output_tokens": summary_row.get::<i64, _>("today_output_tokens"),
+            "cache_read_tokens": summary_row.get::<i64, _>("today_cache_read_tokens"),
+            "total_tokens": summary_row.get::<i64, _>("today_total_tokens"),
+            "actual_cost": summary_row.get::<Decimal, _>("today_actual_cost"),
+            "avg_duration_ms": summary_row.get::<f64, _>("avg_duration_ms"),
         },
         "total": {
-            "requests": total_row.get::<i64, _>("requests"),
-            "input_tokens": total_row.get::<i64, _>("input_tokens"),
-            "output_tokens": total_row.get::<i64, _>("output_tokens"),
-            "cache_read_tokens": total_row.get::<i64, _>("cache_read_tokens"),
-            "total_tokens": total_row.get::<i64, _>("total_tokens"),
-            "actual_cost": total_row.get::<Decimal, _>("actual_cost"),
+            "requests": summary_row.get::<i64, _>("total_requests"),
+            "input_tokens": summary_row.get::<i64, _>("total_input_tokens"),
+            "output_tokens": summary_row.get::<i64, _>("total_output_tokens"),
+            "cache_read_tokens": summary_row.get::<i64, _>("total_cache_read_tokens"),
+            "total_tokens": summary_row.get::<i64, _>("total_total_tokens"),
+            "actual_cost": summary_row.get::<Decimal, _>("total_actual_cost"),
         },
         "daily_usage": daily,
         "model_stats": models,
@@ -1024,7 +1022,7 @@ pub async fn list_member_usage(
     let key_name_like = normalize_opt_like(q.api_key_name.as_deref());
     let since_days = range_to_interval_days(q.range.as_deref());
 
-    let (total,): (i64,) = sqlx::query_as(
+    let count_fut = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT COUNT(*)::bigint
         FROM usage_logs l
@@ -1045,11 +1043,9 @@ pub async fn list_member_usage(
     .bind(&endpoint_exact)
     .bind(q.stream)
     .bind(since_days)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_one(&state.db);
 
-    let rows = sqlx::query(
+    let rows_fut = sqlx::query(
         r#"
         SELECT l.id, l.request_id, l.api_key_id, k.name AS api_key_name,
                l.group_id, g.name AS group_name,
@@ -1079,9 +1075,44 @@ pub async fn list_member_usage(
     .bind(since_days)
     .bind(limit)
     .bind(offset)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_all(&state.db);
+
+    let filter_opts_fut = async {
+        if page != 1 {
+            return Ok::<Option<serde_json::Value>, sqlx::Error>(None);
+        }
+        let cache_key = format!("member:{}:{since_days:?}", user.user_id);
+        if let Some(cached) = state.filter_options_l1.get(&cache_key) {
+            return Ok(Some(cached));
+        }
+        let models_fut = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT model FROM usage_logs WHERE user_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY model ASC LIMIT 100",
+        )
+        .bind(user.user_id)
+        .bind(since_days)
+        .fetch_all(&state.db);
+        let endpoints_fut = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE user_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
+        )
+        .bind(user.user_id)
+        .bind(since_days)
+        .fetch_all(&state.db);
+        let (models_res, endpoints_res) = tokio::join!(models_fut, endpoints_fut);
+        match (models_res, endpoints_res) {
+            (Ok(models), Ok(endpoints)) => {
+                let opts = json!({ "models": models, "endpoints": endpoints });
+                state.filter_options_l1.insert(cache_key, opts.clone());
+                Ok(Some(opts))
+            }
+            (models_res, endpoints_res) => Ok(Some(json!({
+                "models": models_res.unwrap_or_default(),
+                "endpoints": endpoints_res.unwrap_or_default(),
+            }))),
+        }
+    };
+
+    let (total, rows, filter_options) = tokio::try_join!(count_fut, rows_fut, filter_opts_fut)
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let items: Vec<serde_json::Value> = rows
         .into_iter()
@@ -1107,30 +1138,6 @@ pub async fn list_member_usage(
             })
         })
         .collect();
-
-    let filter_options = if page == 1 {
-        let models: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT model FROM usage_logs WHERE user_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY model ASC LIMIT 100",
-        )
-        .bind(user.user_id)
-        .bind(since_days)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-
-        let endpoints: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE user_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
-        )
-        .bind(user.user_id)
-        .bind(since_days)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-
-        Some(json!({ "models": models, "endpoints": endpoints }))
-    } else {
-        None
-    };
 
     let mut resp = json!({
         "items": items,

@@ -9,6 +9,7 @@ import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
 import type { GroupItem, TeamItem } from '../types';
 import { formatQuotaUsd, parseLimit, toNum } from '../utils/format';
+import { META_STALE_TIME } from '../utils/prefetch';
 
 export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const qc = useQueryClient();
@@ -46,16 +47,21 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const { data: teams = [] } = useQuery<TeamItem[]>({
     queryKey: ['admin-teams'],
     queryFn: async () => (await apiFetch<{ teams: TeamItem[] }>('/api/v1/admin/teams')).teams ?? [],
+    staleTime: META_STALE_TIME,
   });
 
   const { data: groups = [] } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
     queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
+    enabled: mode === 'teams',
+    staleTime: META_STALE_TIME,
   });
 
   const { data: users = [] } = useQuery<Array<Record<string, unknown>>>({
     queryKey: ['admin-users'],
     queryFn: async () => (await apiFetch<{ users: Array<Record<string, unknown>> }>('/api/v1/admin/users')).users ?? [],
+    enabled: mode === 'users',
+    staleTime: 30_000,
   });
 
   const createTeam = async (e: FormEvent) => {

@@ -36,6 +36,8 @@ pub struct GatewayCaches {
     pub auth_l1: Cache<[u8; 32], Arc<ApiKeyAuthSnapshot>>,
     /// Negative API key auth cache (TTL 30s, max 50k — shields PG from /key-lookup brute force)
     pub auth_negative_l1: Cache<[u8; 32], ()>,
+    /// Short-TTL control-plane user status & role cache: user_id -> (status, role) (TTL 12s, cleared on AuthAll)
+    pub user_status_l1: Cache<i64, (String, String)>,
     /// Response continuity cache: (group_id, response_id) -> (account_id, user_id, api_key_id)
     pub response_owner_l1: Cache<(i64, String), (i64, i64, i64)>,
     /// Turn-state provenance: (api_key_id, client_session_id) -> minting_account_id
@@ -62,6 +64,10 @@ impl GatewayCaches {
             auth_negative_l1: Cache::builder()
                 .max_capacity(50_000)
                 .time_to_live(Duration::from_secs(30))
+                .build(),
+            user_status_l1: Cache::builder()
+                .max_capacity(16_384)
+                .time_to_live(Duration::from_secs(12))
                 .build(),
             response_owner_l1: Cache::builder()
                 .max_capacity(65_536)
@@ -106,6 +112,7 @@ impl GatewayCaches {
     pub fn invalidate_all_auth(&self) {
         self.auth_l1.invalidate_all();
         self.auth_negative_l1.invalidate_all();
+        self.user_status_l1.invalidate_all();
     }
 }
 

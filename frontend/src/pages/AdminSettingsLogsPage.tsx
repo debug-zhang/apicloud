@@ -5,8 +5,9 @@ import { apiFetch } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
-import type { GroupItem } from '../types';
+import type { AccountItem, ApiKeyItem, GroupItem } from '../types';
 import { formatCompactNumber, formatDurationMs, formatRelativeTime, formatUsd } from '../utils/format';
+import { META_STALE_TIME } from '../utils/prefetch';
 
 interface SimAccount {
   account_id: number;
@@ -55,33 +56,38 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     queryKey: ['admin-settings'],
     queryFn: () => apiFetch('/api/v1/admin/settings'),
     enabled: mode === 'settings',
+    staleTime: META_STALE_TIME,
   });
 
   const { data: groups = [] } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
     queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
     enabled: mode === 'settings' || (mode === 'logs' && logTab === 'usage'),
+    staleTime: META_STALE_TIME,
   });
 
   const { data: adminUsers = [] } = useQuery<Array<{ id: number; email: string; username: string }>>({
-    queryKey: ['admin-users-filter'],
+    queryKey: ['admin-users'],
     queryFn: async () =>
       (await apiFetch<{ users: Array<{ id: number; email: string; username: string }> }>('/api/v1/admin/users')).users ?? [],
     enabled: mode === 'logs' && logTab === 'usage',
+    staleTime: 30_000,
   });
 
-  const { data: adminKeys = [] } = useQuery<Array<{ id: number; name: string; masked_key: string }>>({
-    queryKey: ['admin-keys-filter'],
+  const { data: adminKeys = [] } = useQuery<ApiKeyItem[]>({
+    queryKey: ['admin-keys'],
     queryFn: async () =>
-      (await apiFetch<{ keys: Array<{ id: number; name: string; masked_key: string }> }>('/api/v1/admin/keys')).keys ?? [],
+      (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys')).keys ?? [],
     enabled: mode === 'logs' && logTab === 'usage',
+    staleTime: 30_000,
   });
 
-  const { data: adminAccounts = [] } = useQuery<Array<{ id: number; name: string }>>({
-    queryKey: ['admin-accounts-filter'],
+  const { data: adminAccounts = [] } = useQuery<AccountItem[]>({
+    queryKey: ['admin-accounts'],
     queryFn: async () =>
-      (await apiFetch<{ accounts: Array<{ id: number; name: string }> }>('/api/v1/admin/accounts')).accounts ?? [],
+      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts')).accounts ?? [],
     enabled: mode === 'logs' && logTab === 'usage',
+    staleTime: 30_000,
   });
 
   useEffect(() => {

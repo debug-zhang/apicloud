@@ -17,6 +17,8 @@ import {
   toNum,
 } from '../utils/format';
 
+import { META_STALE_TIME } from '../utils/prefetch';
+
 export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' | 'proxies' }) {
   const qc = useQueryClient();
   const toast = useToast();
@@ -71,22 +73,26 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     setEditGroup(null);
   }, [mode]);
 
-  const { data: keys = [] } = useQuery<ApiKeyItem[]>({
+  const { data: rawKeys = [] } = useQuery<ApiKeyItem[]>({
     queryKey: ['admin-keys'],
-    queryFn: async () => sortApiKeysByUsage((await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys')).keys ?? []),
+    queryFn: async () => (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys')).keys ?? [],
     enabled: mode === 'keys',
+    staleTime: 30_000,
   });
+  const keys = useMemo(() => sortApiKeysByUsage(rawKeys), [rawKeys]);
 
   const { data: groups = [] } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
     queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
     enabled: mode === 'groups',
+    staleTime: META_STALE_TIME,
   });
 
   const { data: accounts = [] } = useQuery<AccountItem[]>({
     queryKey: ['admin-accounts'],
     queryFn: async () => (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts')).accounts ?? [],
     enabled: mode === 'groups',
+    staleTime: 30_000,
   });
 
   const accountNameMap = useMemo(() => {
@@ -107,6 +113,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     queryKey: ['admin-proxies'],
     queryFn: async () => (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies')).proxies ?? [],
     enabled: mode === 'proxies',
+    staleTime: META_STALE_TIME,
   });
 
   const resetKey = (id: number) => {

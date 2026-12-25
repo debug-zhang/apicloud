@@ -24,6 +24,43 @@ static RELEASE_ACCOUNT_SLOT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     )
 });
 
+static IP_RATE_LIMIT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        local c = redis.call('INCR', KEYS[1])
+        if c == 1 or redis.call('TTL', KEYS[1]) < 0 then
+            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+        end
+        return c
+        "#,
+    )
+});
+
+static ACQUIRE_WS_INGRESS_LEASE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]))
+        local cur = redis.call('ZCARD', KEYS[1])
+        if cur >= tonumber(ARGV[2]) then
+            return 0
+        end
+        redis.call('ZADD', KEYS[1], tonumber(ARGV[1]) + tonumber(ARGV[3]), ARGV[4])
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]) + 30)
+        return 1
+        "#,
+    )
+});
+
+static REFRESH_WS_INGRESS_LEASE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        redis.call('ZADD', KEYS[1], tonumber(ARGV[1]) + tonumber(ARGV[2]), ARGV[3])
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]) + 30)
+        return 1
+        "#,
+    )
+});
+
 /// Sliding-window IP rate limiter (atomic Lua INCR + EXPIRE, zero orphaned keys on crash).
 pub async fn check_ip_rate_limit(
     redis: &RedisPool,
@@ -34,16 +71,7 @@ pub async fn check_ip_rate_limit(
 ) -> AppResult<bool> {
     let mut conn = redis.manager();
     let key = format!("ratelimit:{prefix}:{ip}");
-    let script = redis::Script::new(
-        r#"
-        local c = redis.call('INCR', KEYS[1])
-        if c == 1 or redis.call('TTL', KEYS[1]) < 0 then
-            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
-        end
-        return c
-        "#,
-    );
-    let count: u64 = script
+    let count: u64 = IP_RATE_LIMIT_SCRIPT
         .key(&key)
         .arg(window_secs as i64)
         .invoke_async(&mut conn)
@@ -90,19 +118,7 @@ pub async fn acquire_ws_ingress_lease(
 ) -> AppResult<bool> {
     let mut conn = redis.manager();
     let key = format!("concurrency:ws_ingress:key:{api_key_id}");
-    let script = redis::Script::new(
-        r#"
-        redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]))
-        local cur = redis.call('ZCARD', KEYS[1])
-        if cur >= tonumber(ARGV[2]) then
-            return 0
-        end
-        redis.call('ZADD', KEYS[1], tonumber(ARGV[1]) + tonumber(ARGV[3]), ARGV[4])
-        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]) + 30)
-        return 1
-        "#,
-    );
-    let ok: i64 = script
+    let ok: i64 = ACQUIRE_WS_INGRESS_LEASE_SCRIPT
         .key(&key)
         .arg(now_sec)
         .arg(max_conns as i64)
@@ -123,14 +139,7 @@ pub async fn refresh_ws_ingress_lease(
 ) -> AppResult<()> {
     let mut conn = redis.manager();
     let key = format!("concurrency:ws_ingress:key:{api_key_id}");
-    let script = redis::Script::new(
-        r#"
-        redis.call('ZADD', KEYS[1], tonumber(ARGV[1]) + tonumber(ARGV[2]), ARGV[3])
-        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]) + 30)
-        return 1
-        "#,
-    );
-    let _: i64 = script
+    let _: i64 = REFRESH_WS_INGRESS_LEASE_SCRIPT
         .key(&key)
         .arg(now_sec)
         .arg(ttl_sec)
