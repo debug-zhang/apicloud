@@ -10,12 +10,16 @@ pub struct SseTelemetry {
     pub upstream_model: Option<String>,
     pub usage: TokenUsage,
     pub completed: bool,
+    pub incomplete: bool,
+    pub failed: bool,
     pub completed_payload: Option<Value>,
     pub in_stream_overload: bool,
     pub in_stream_rate_limit: bool,
     pub retry_after_seconds: Option<u64>,
     pub invalid_encrypted_content: bool,
     pub error_message: Option<String>,
+    /// Accumulated streamed output bytes for fallback output token estimation if upstream drops before terminal usage.
+    pub streamed_output_bytes: usize,
 }
 
 /// Zero-copy `BytesMut` + `memchr` SSE line scanner.
@@ -56,6 +60,11 @@ impl SseFrameInspector {
             let rem = self.buf.split();
             self.inspect_line(&rem);
         }
+        // Fallback output-token estimate when upstream drops after streaming deltas without emitting terminal usage (#7241)
+        if self.telemetry.usage.output_tokens == 0 && self.telemetry.streamed_output_bytes > 0 {
+            self.telemetry.usage.output_tokens =
+                ((self.telemetry.streamed_output_bytes as f64) / 4.0).ceil() as i64;
+        }
     }
 
     fn inspect_line(&mut self, raw_line: &[u8]) {
@@ -71,13 +80,21 @@ impl SseFrameInspector {
             return;
         }
 
-        // Fast-path byte checks before parsing JSON
+        // Fast-path byte checks before parsing JSON (include reasoning & refusal deltas for accurate FRT #8658)
         if contains_subslice(payload, b"output_text.delta")
             || contains_subslice(payload, b"function_call_arguments.delta")
+            || contains_subslice(payload, b"reasoning_summary_text.delta")
+            || contains_subslice(payload, b"reasoning_text.delta")
+            || contains_subslice(payload, b"refusal.delta")
             || contains_subslice(payload, b"content_part.added")
             || contains_subslice(payload, b"\"delta\":")
         {
             self.saw_semantic_output = true;
+            // Approximate raw delta length for fallback billing if stream aborts before terminal usage
+            self.telemetry.streamed_output_bytes = self
+                .telemetry
+                .streamed_output_bytes
+                .saturating_add(payload.len().saturating_sub(48).min(4096));
             // Only parse JSON if this delta also happens to contain usage/error
             if !contains_subslice(payload, b"\"usage\"") && !contains_subslice(payload, b"\"error\"")
             {
@@ -87,10 +104,15 @@ impl SseFrameInspector {
 
         let interesting = contains_subslice(payload, b"response.created")
             || contains_subslice(payload, b"response.completed")
+            || contains_subslice(payload, b"response.done")
+            || contains_subslice(payload, b"response.incomplete")
+            || contains_subslice(payload, b"response.cancelled")
+            || contains_subslice(payload, b"response.canceled")
             || contains_subslice(payload, b"response.failed")
             || contains_subslice(payload, b"\"type\":\"error\"")
             || contains_subslice(payload, b"\"type\": \"error\"")
             || contains_subslice(payload, b"server_is_overloaded")
+            || contains_subslice(payload, b"model_at_capacity")
             || contains_subslice(payload, b"slow_down")
             || contains_subslice(payload, b"usage_limit_reached")
             || contains_subslice(payload, b"insufficient_quota")
@@ -115,7 +137,10 @@ impl SseFrameInspector {
                     self.telemetry.upstream_model = Some(m.to_string());
                 }
             }
-            "response.completed" => {
+            "response.completed" | "response.done" | "response.incomplete" | "response.cancelled" | "response.canceled" => {
+                if ev_type == "response.incomplete" {
+                    self.telemetry.incomplete = true;
+                }
                 self.telemetry.completed = true;
                 self.saw_semantic_output = true;
                 if let Some(resp) = val.get("response") {
@@ -130,6 +155,11 @@ impl SseFrameInspector {
                 }
             }
             "response.failed" | "error" => {
+                self.telemetry.failed = true;
+                // Settle upstream usage even when a generation fails mid-way (new-api d59561fd)
+                if let Some(u) = val.pointer("/response/usage").or_else(|| val.get("usage")) {
+                    extract_usage_from_value(Some(u), &mut self.telemetry.usage);
+                }
                 let err_obj = val
                     .pointer("/response/error")
                     .or_else(|| val.get("error"))
@@ -151,10 +181,13 @@ impl SseFrameInspector {
                     self.telemetry.in_stream_rate_limit = true;
                     self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
                 } else if code == "server_is_overloaded"
+                    || code == "model_at_capacity"
                     || code == "slow_down"
                     || lower_msg.contains("server_is_overloaded")
+                    || lower_msg.contains("model_at_capacity")
                     || lower_msg.contains("currently overloaded")
                     || lower_msg.contains("overloaded")
+                    || lower_msg.contains("at capacity")
                 {
                     self.telemetry.in_stream_overload = true;
                     self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
@@ -554,5 +587,23 @@ mod tests {
         assert!(combined.contains("\"name\":\"get_weather\""));
         assert!(combined.contains("\"finish_reason\":\"tool_calls\""));
         assert!(combined.contains("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn test_sse_inspector_bills_incomplete_and_failed_with_usage_and_detects_capacity() {
+        let mut inc = SseFrameInspector::new();
+        inc.feed(b"data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_inc\",\"usage\":{\"input_tokens\":500,\"output_tokens\":128}}}\n\n");
+        inc.finish();
+        assert!(inc.telemetry.incomplete);
+        assert_eq!(inc.telemetry.usage.input_tokens, 500);
+        assert_eq!(inc.telemetry.usage.output_tokens, 128);
+
+        let mut cap = SseFrameInspector::new();
+        cap.feed(b"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_cap\",\"usage\":{\"input_tokens\":300,\"output_tokens\":20},\"error\":{\"code\":\"model_at_capacity\",\"message\":\"Model at capacity\"}}}\n\n");
+        cap.finish();
+        assert!(cap.telemetry.failed);
+        assert!(cap.telemetry.in_stream_overload);
+        assert_eq!(cap.telemetry.usage.input_tokens, 300);
+        assert_eq!(cap.telemetry.usage.output_tokens, 20);
     }
 }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Check, Globe, ListPlus, Pencil, Plus, RotateCcw, Search, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { Activity, AlertTriangle, Check, Globe, ListPlus, Pencil, Plus, RotateCcw, Search, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -50,6 +50,8 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
   const [ePass, setEPass] = useState('');
   const [eMaxAccounts, setEMaxAccounts] = useState('5');
   const [eSaving, setESaving] = useState(false);
+  const [probingProxyIds, setProbingProxyIds] = useState<number[]>([]);
+  const [probeAllBusy, setProbeAllBusy] = useState(false);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -244,6 +246,55 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
       toast.error(ex, '更新代理失败');
     } finally {
       setESaving(false);
+    }
+  };
+
+  const probeSingleProxy = async (p: ProxyItem) => {
+    setProbingProxyIds((prev) => (prev.includes(p.id) ? prev : [...prev, p.id]));
+    try {
+      const res = await apiFetch<{
+        last_quality_grade?: string;
+        last_latency_ms?: number;
+        last_geo?: string;
+      }>(`/api/v1/admin/proxies/${p.id}/probe`, { method: 'POST' });
+      qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+      toast.success(
+        `代理「${p.name}」检测完成：等级 ${res.last_quality_grade ?? '—'} · ${res.last_latency_ms ?? 0}ms`,
+      );
+    } catch (ex) {
+      toast.error(ex, `检测代理「${p.name}」失败`);
+    } finally {
+      setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
+    }
+  };
+
+  const probeAllProxies = async () => {
+    if (proxies.length === 0) return;
+    setProbeAllBusy(true);
+    let okCount = 0;
+    let failCount = 0;
+    try {
+      await Promise.all(
+        proxies.map(async (p) => {
+          setProbingProxyIds((prev) => (prev.includes(p.id) ? prev : [...prev, p.id]));
+          try {
+            await apiFetch(`/api/v1/admin/proxies/${p.id}/probe`, { method: 'POST' });
+            okCount += 1;
+          } catch {
+            failCount += 1;
+          } finally {
+            setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
+          }
+        }),
+      );
+      qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+      if (failCount === 0) {
+        toast.success(`已完成全部 ${okCount} 个代理的出口 IP 画像检测`);
+      } else {
+        toast.toast(`代理检测完成：成功 ${okCount} 个，失败 ${failCount} 个`, 'info');
+      }
+    } finally {
+      setProbeAllBusy(false);
     }
   };
 
@@ -683,16 +734,27 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">静态代理与出口 IP 管理</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            每条出口代理建议绑定不超过 5 个 OpenAI 账号；超过 5 个时自动高亮风险预警，切勿频繁变更已绑定账号的出口 IP
+            每条出口代理建议绑定不超过 5 个 OpenAI 账号；支持一键探测真实出口 IP、住宅/机房画像与 OpenAI 边缘连通性，切勿频繁变更已绑定账号的出口 IP
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openProxyModal}
-          className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer shrink-0"
-        >
-          <Plus className="w-4 h-4" /> 添加代理
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={probeAllBusy || proxies.length === 0}
+            onClick={probeAllProxies}
+            className="g-btn-outline px-3.5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Activity className={`w-4 h-4 ${probeAllBusy ? 'animate-pulse' : ''}`} />
+            {probeAllBusy ? '检测中…' : '检测全部 IP 画像'}
+          </button>
+          <button
+            type="button"
+            onClick={openProxyModal}
+            className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" /> 添加代理
+          </button>
+        </div>
       </div>
 
       <div className="g-card overflow-x-auto">
@@ -701,6 +763,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
               <th className="py-2.5 px-4 font-medium">代理名称</th>
               <th className="py-2.5 px-4 font-medium">地址</th>
+              <th className="py-2.5 px-4 font-medium">出口 IP 与质量画像</th>
               <th className="py-2.5 px-4 font-medium">绑定账号密度</th>
               <th className="py-2.5 px-4 font-medium text-right">操作</th>
             </tr>
@@ -708,7 +771,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
           <tbody className="divide-y divide-[var(--border-hairline)]">
             {proxies.length === 0 ? (
               <tr>
-                <td colSpan={4}>
+                <td colSpan={5}>
                   <EmptyState
                     icon={<Globe className="w-5 h-5" />}
                     title="暂未配置出口代理"
@@ -730,10 +793,52 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                 const cnt = p.account_count ?? 0;
                 const maxAcc = p.max_accounts ?? 5;
                 const highDensity = cnt > maxAcc;
+                const probing = probingProxyIds.includes(p.id);
+                const grade = p.last_quality_grade;
+                const gradeStyle =
+                  grade === 'A'
+                    ? 'bg-[var(--sem-green-bg)] text-[var(--sem-green)]'
+                    : grade === 'B'
+                      ? 'bg-[var(--brand-primary-subtle)] text-[var(--brand-primary)]'
+                      : grade === 'C'
+                        ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]'
+                        : 'bg-[var(--sem-red-bg)] text-[var(--sem-red)]';
                 return (
                   <tr key={p.id} className="hover:bg-[var(--bg-surface-hover)]">
                     <td className="py-3 px-4 font-medium">{p.name}</td>
                     <td className="py-3 px-4 font-mono-num text-[12px]">{p.protocol}://{p.host}:{p.port}</td>
+                    <td className="py-3 px-4">
+                      {grade ? (
+                        <div className="flex flex-col gap-0.5">
+                          <div className="flex items-center gap-1.5 font-mono-num text-[12px]">
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-semibold text-[11px] ${gradeStyle}`}
+                              title={`质量评分 ${p.last_quality_score ?? 0}/100`}
+                            >
+                              {grade} · {p.last_quality_score ?? 0}
+                            </span>
+                            {p.last_exit_ip && <span>{p.last_exit_ip}</span>}
+                            {p.last_latency_ms != null && p.last_latency_ms > 0 && (
+                              <span className="text-[11px] text-[var(--text-tertiary)]">
+                                {p.last_latency_ms}ms
+                              </span>
+                            )}
+                          </div>
+                          {p.last_geo && (
+                            <div className="text-[11px] text-[var(--text-secondary)] max-w-[280px] truncate" title={p.last_geo}>
+                              {p.last_geo}
+                            </div>
+                          )}
+                          {p.last_checked_at && (
+                            <div className="text-[10px] text-[var(--text-tertiary)]">
+                              检测于 {formatRelativeTime(p.last_checked_at)}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-[12px] text-[var(--text-tertiary)]">未检测（点击右侧检测）</span>
+                      )}
+                    </td>
                     <td className="py-3 px-4">
                       <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-mono-num ${highDensity ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] font-semibold' : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'}`}>
                         {highDensity && <AlertTriangle className="w-3.5 h-3.5" />}
@@ -742,6 +847,16 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={probing}
+                          onClick={() => probeSingleProxy(p)}
+                          className="g-btn-outline px-2.5 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          title="探测真实出口 IP、住宅/机房属性及 OpenAI 连通性"
+                        >
+                          <Activity className={`w-3 h-3 ${probing ? 'animate-spin' : ''}`} />
+                          {probing ? '检测中' : '检测'}
+                        </button>
                         <button
                           type="button"
                           onClick={() => openEditProxyModal(p)}

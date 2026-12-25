@@ -25,8 +25,9 @@ use apicloud_openai::sse::{
     parse_codex_ratelimit_headers,
 };
 use apicloud_openai::transform::{
-    chat_completions_to_responses, compress_zstd, derive_session_hash, parse_and_validate_ingress,
-    responses_json_to_chat_completion, strip_invalid_encrypted_content, transform_for_codex_oauth,
+    chat_completions_to_responses, compress_zstd, derive_session_hash, estimate_input_tokens_safe,
+    parse_and_validate_ingress, responses_json_to_chat_completion, strip_invalid_encrypted_content,
+    transform_for_codex_oauth,
 };
 use apicloud_openai::upstream_error::{
     UpstreamErrorAction, classify_upstream_error, extract_retry_after_from_json,
@@ -311,7 +312,8 @@ pub async fn responses_input_tokens(
     let (_snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
     let val: Value = serde_json::from_slice(&body)
         .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
-    let approx = ((val.to_string().len() as f64) / 3.8).ceil() as i64;
+    // Safely skip inline Base64 image data URIs when estimating tokens (#7148)
+    let approx = estimate_input_tokens_safe(&val);
     Ok(Json(json!({
         "object": "response.input_tokens",
         "input_tokens": approx
@@ -887,6 +889,13 @@ async fn handle_responses_inner(
                         let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh).await;
                     }
                     state_bg.reload_scheduler_snapshot().await;
+                } else if inspector.telemetry.failed {
+                    // Failed stream (`response.failed` / `error`) must NOT count as success or retain sticky pin (#6594)
+                    state_bg.ewma.record_error(acc_bg.id);
+                    guard.skip_sticky_update();
+                    if let Some(sh) = sticky_bg.as_deref() {
+                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh).await;
+                    }
                 } else {
                     state_bg
                         .ewma
@@ -1210,6 +1219,50 @@ pub async fn responses_ws(
     let settings = state.settings.load();
     let client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+
+    // Fast-fail handshake with 426 Upgrade Required if this group has zero schedulable accounts,
+    // allowing Codex CLI to fall back immediately to HTTP SSE without 5x reconnect loops (#8647).
+    {
+        let pool_snap = state.snapshots.load();
+        let now = Utc::now();
+        let has_ready_account = pool_snap
+            .by_group
+            .get(&snap.group.id)
+            .is_some_and(|accs| {
+                accs.iter().any(|a| {
+                    if snap.group.require_oauth_only && !a.auth_type.is_codex_oauth_like() {
+                        return false;
+                    }
+                    if check_codex_client_gate(client_kind, a, &settings.codex_client).is_err() {
+                        return false;
+                    }
+                    apicloud_scheduler::quota_pause::evaluate_account_runtime(
+                        a,
+                        &settings.quota_auto_pause,
+                        now,
+                    )
+                    .schedulable_now
+                })
+            });
+        if !has_ready_account {
+            return Ok(Response::builder()
+                .status(StatusCode::UPGRADE_REQUIRED)
+                .header(header::UPGRADE, "HTTP/1.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "error": {
+                            "type": "websocket_unavailable",
+                            "code": "WS_FALLBACK_TO_HTTP",
+                            "message": "No available upstream WebSocket accounts in this routing group; please fall back to HTTP SSE."
+                        }
+                    })
+                    .to_string(),
+                ))
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
+        }
+    }
+
     let conn_id = format!("ws_{}", Uuid::now_v7().simple());
     let now_sec = Utc::now().timestamp();
 
@@ -1492,110 +1545,155 @@ async fn run_ws_session(
                             let mut turn_usage = TokenUsage::default();
                             let mut turn_resp_id: Option<String> = None;
                             let mut turn_healthy = true;
+                            let mut turn_failed = false;
                             let mut first_ms: Option<i32> = None;
                             let mut staged_frames: Vec<String> = Vec::new();
                             let mut emitted_semantic = false;
                             let mut ws_need_overload_failover = false;
                             let mut ws_need_ratelimit_failover = false;
                             let mut ws_retry_after: Option<u64> = None;
+                            let mut ws_streamed_bytes = 0usize;
 
-                            while let Some(up_frame) = up_conn.ws.next().await {
-                                match up_frame {
-                                    Ok(WreqWsMsg::Text(t)) => {
-                                        let t_str = t.to_string();
-                                        let mut is_overload_err = false;
-                                        let mut is_ratelimit_err = false;
-                                        let mut is_terminal = false;
-                                        let mut is_semantic_frame = false;
+                            loop {
+                                tokio::select! {
+                                    // Forward mid-turn client control frames (`response.cancel` / `response.interrupt` #8180)
+                                    client_ctrl = client_ws.recv() => {
+                                        match client_ctrl {
+                                            Some(Ok(AxumWsMsg::Text(ctrl_txt))) => {
+                                                let ctrl_str = ctrl_txt.to_string();
+                                                if let Ok(cv) = serde_json::from_str::<Value>(&ctrl_str)
+                                                    && matches!(
+                                                        cv.get("type").and_then(|v| v.as_str()),
+                                                        Some("response.cancel" | "response.interrupt")
+                                                    )
+                                                {
+                                                    let _ = up_conn.ws.send(WreqWsMsg::text(ctrl_str)).await;
+                                                }
+                                            }
+                                            Some(Ok(AxumWsMsg::Ping(p))) => {
+                                                let _ = client_ws.send(AxumWsMsg::Pong(p)).await;
+                                            }
+                                            Some(Ok(AxumWsMsg::Close(_))) | None => {
+                                                turn_healthy = false;
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    up_opt = up_conn.ws.next() => {
+                                        let Some(up_frame) = up_opt else {
+                                            break;
+                                        };
+                                        match up_frame {
+                                            Ok(WreqWsMsg::Text(t)) => {
+                                                let t_str = t.to_string();
+                                                let mut is_overload_err = false;
+                                                let mut is_ratelimit_err = false;
+                                                let mut is_terminal = false;
+                                                let mut is_semantic_frame = false;
 
-                                        if let Ok(ev) = serde_json::from_str::<Value>(&t_str) {
-                                            let ev_t = ev.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                                            match ev_t {
-                                                "response.created" => {
-                                                    turn_resp_id = ev
-                                                        .pointer("/response/id")
-                                                        .and_then(|x| x.as_str())
-                                                        .map(ToString::to_string);
-                                                }
-                                                "response.completed" => {
-                                                    is_semantic_frame = true;
-                                                    is_terminal = true;
-                                                    extract_usage_from_value(
-                                                        ev.pointer("/response/usage"),
-                                                        &mut turn_usage,
-                                                    );
-                                                }
-                                                "response.failed" | "error" => {
-                                                    is_terminal = true;
-                                                    let err_obj = ev
-                                                        .pointer("/response/error")
-                                                        .or_else(|| ev.get("error"))
-                                                        .unwrap_or(&ev);
-                                                    let code = err_obj.get("code").and_then(|x| x.as_str()).unwrap_or("");
-                                                    let msg = err_obj
-                                                        .get("message")
-                                                        .and_then(|x| x.as_str())
-                                                        .unwrap_or("")
-                                                        .to_ascii_lowercase();
-                                                    ws_retry_after = extract_retry_after_from_json(&ev);
-                                                    if code == "usage_limit_reached"
-                                                        || code == "insufficient_quota"
-                                                        || code == "rate_limit_exceeded"
-                                                        || msg.contains("usage_limit_reached")
-                                                    {
-                                                        is_ratelimit_err = true;
-                                                    } else if code == "server_is_overloaded"
-                                                        || code == "slow_down"
-                                                        || msg.contains("overloaded")
-                                                    {
-                                                        is_overload_err = true;
+                                                if let Ok(ev) = serde_json::from_str::<Value>(&t_str) {
+                                                    let ev_t = ev.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                                                    match ev_t {
+                                                        "response.created" => {
+                                                            turn_resp_id = ev
+                                                                .pointer("/response/id")
+                                                                .and_then(|x| x.as_str())
+                                                                .map(ToString::to_string);
+                                                        }
+                                                        "response.completed" | "response.done" | "response.incomplete" | "response.cancelled" | "response.canceled" => {
+                                                            is_semantic_frame = true;
+                                                            is_terminal = true;
+                                                            extract_usage_from_value(
+                                                                ev.pointer("/response/usage"),
+                                                                &mut turn_usage,
+                                                            );
+                                                        }
+                                                        "response.failed" | "error" => {
+                                                            is_terminal = true;
+                                                            turn_failed = true;
+                                                            if let Some(u) = ev.pointer("/response/usage").or_else(|| ev.get("usage")) {
+                                                                extract_usage_from_value(Some(u), &mut turn_usage);
+                                                            }
+                                                            let err_obj = ev
+                                                                .pointer("/response/error")
+                                                                .or_else(|| ev.get("error"))
+                                                                .unwrap_or(&ev);
+                                                            let code = err_obj.get("code").and_then(|x| x.as_str()).unwrap_or("");
+                                                            let msg = err_obj
+                                                                .get("message")
+                                                                .and_then(|x| x.as_str())
+                                                                .unwrap_or("")
+                                                                .to_ascii_lowercase();
+                                                            ws_retry_after = extract_retry_after_from_json(&ev);
+                                                            if code == "usage_limit_reached"
+                                                                || code == "insufficient_quota"
+                                                                || code == "rate_limit_exceeded"
+                                                                || msg.contains("usage_limit_reached")
+                                                            {
+                                                                is_ratelimit_err = true;
+                                                            } else if code == "server_is_overloaded"
+                                                                || code == "model_at_capacity"
+                                                                || code == "slow_down"
+                                                                || msg.contains("overloaded")
+                                                                || msg.contains("at capacity")
+                                                            {
+                                                                is_overload_err = true;
+                                                            }
+                                                        }
+                                                        t if t.contains(".delta") || t.contains("content_part.added") => {
+                                                            is_semantic_frame = true;
+                                                            ws_streamed_bytes = ws_streamed_bytes
+                                                                .saturating_add(t_str.len().saturating_sub(48).min(4096));
+                                                        }
+                                                        _ => {}
                                                     }
                                                 }
-                                                t if t.contains(".delta") || t.contains("content_part.added") => {
-                                                    is_semantic_frame = true;
+
+                                                if !emitted_semantic && (is_overload_err || is_ratelimit_err) {
+                                                    turn_healthy = false;
+                                                    ws_need_overload_failover = is_overload_err;
+                                                    ws_need_ratelimit_failover = is_ratelimit_err;
+                                                    break;
                                                 }
-                                                _ => {}
-                                            }
-                                        }
 
-                                        if !emitted_semantic && (is_overload_err || is_ratelimit_err) {
-                                            turn_healthy = false;
-                                            ws_need_overload_failover = is_overload_err;
-                                            ws_need_ratelimit_failover = is_ratelimit_err;
-                                            break;
-                                        }
+                                                if !emitted_semantic {
+                                                    staged_frames.push(t_str);
+                                                    if is_semantic_frame || is_terminal {
+                                                        emitted_semantic = true;
+                                                        first_ms = Some(turn_started.elapsed().as_millis() as i32);
+                                                        for sf in staged_frames.drain(..) {
+                                                            let _ = client_ws.send(AxumWsMsg::Text(sf.into())).await;
+                                                        }
+                                                    }
+                                                } else {
+                                                    let _ = client_ws.send(AxumWsMsg::Text(t_str.into())).await;
+                                                }
 
-                                        if !emitted_semantic {
-                                            staged_frames.push(t_str);
-                                            if is_semantic_frame || is_terminal {
-                                                emitted_semantic = true;
-                                                first_ms = Some(turn_started.elapsed().as_millis() as i32);
-                                                for sf in staged_frames.drain(..) {
-                                                    let _ = client_ws.send(AxumWsMsg::Text(sf.into())).await;
+                                                if is_terminal {
+                                                    if is_overload_err || is_ratelimit_err {
+                                                        turn_healthy = false;
+                                                        ws_need_overload_failover = is_overload_err;
+                                                        ws_need_ratelimit_failover = is_ratelimit_err;
+                                                    }
+                                                    break;
                                                 }
                                             }
-                                        } else {
-                                            let _ = client_ws.send(AxumWsMsg::Text(t_str.into())).await;
-                                        }
-
-                                        if is_terminal {
-                                            if is_overload_err || is_ratelimit_err {
+                                            Ok(WreqWsMsg::Ping(p)) => {
+                                                let _ = up_conn.ws.send(WreqWsMsg::Pong(p)).await;
+                                            }
+                                            Ok(WreqWsMsg::Pong(_)) => {}
+                                            _ => {
                                                 turn_healthy = false;
-                                                ws_need_overload_failover = is_overload_err;
-                                                ws_need_ratelimit_failover = is_ratelimit_err;
+                                                break;
                                             }
-                                            break;
                                         }
-                                    }
-                                    Ok(WreqWsMsg::Ping(p)) => {
-                                        let _ = up_conn.ws.send(WreqWsMsg::Pong(p)).await;
-                                    }
-                                    Ok(WreqWsMsg::Pong(_)) => {}
-                                    _ => {
-                                        turn_healthy = false;
-                                        break;
                                     }
                                 }
+                            }
+
+                            if turn_usage.output_tokens == 0 && ws_streamed_bytes > 0 {
+                                turn_usage.output_tokens = ((ws_streamed_bytes as f64) / 4.0).ceil() as i64;
                             }
 
                             // Pre-output failover: discard staged frames, cool down account, try next!
@@ -1655,6 +1753,12 @@ async fn run_ws_session(
                                     let _ = clear_sticky_session(&state.redis, snap.group.id, sh).await;
                                 }
                                 state.reload_scheduler_snapshot().await;
+                            } else if turn_failed {
+                                state.ewma.record_error(acc.id);
+                                guard.skip_sticky_update();
+                                if let Some(sh) = sticky_hash.as_deref() {
+                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh).await;
+                                }
                             } else {
                                 state.ewma.record_success(acc.id, first_ms.unwrap_or(100) as f64);
                             }

@@ -1827,6 +1827,214 @@ pub async fn update_proxy(
     Ok(Json(json!({ "updated": true })))
 }
 
+/// Probe proxy exit IP quality profile: real exit IP, geo/ASN/ISP, Residential vs DC/Proxy signals,
+/// OpenAI edge reachability & RTT latency (#7639), persisted into `proxies.last_*` columns.
+pub async fn probe_proxy(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(proxy_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let proxy = state
+        .snapshots
+        .load()
+        .proxies
+        .get(&proxy_id)
+        .cloned()
+        .ok_or_else(|| AppError::not_found("PROXY_NOT_FOUND", "Proxy not found"))?;
+
+    let proxy_url = proxy.to_proxy_url();
+    let wreq_proxy = wreq::Proxy::all(&proxy_url)
+        .map_err(|e| AppError::bad_request("INVALID_PROXY_URL", format!("Invalid proxy URL: {e}")))?;
+    let client = wreq::Client::builder()
+        .proxy(wreq_proxy)
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Build probe client failed: {e}")))?;
+
+    let started = std::time::Instant::now();
+    let mut exit_ip: Option<String> = None;
+    let mut country_code = String::new();
+    let mut city = String::new();
+    let mut asn_isp = String::new();
+    let mut is_hosting = false;
+    let mut is_proxy_flag = false;
+    let mut is_mobile = false;
+    let mut probe_ok = false;
+    let mut latency_ms: i32 = 0;
+
+    // Primary lightweight IP intelligence probe (ip-api.com: returns hosting/proxy/mobile + ASN/ISP)
+    if let Ok(resp) = client
+        .get("http://ip-api.com/json/?fields=status,message,countryCode,regionName,city,isp,org,as,hosting,proxy,mobile,query")
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<serde_json::Value>().await
+        && v.get("status").and_then(|s| s.as_str()) == Some("success")
+    {
+        probe_ok = true;
+        latency_ms = started.elapsed().as_millis() as i32;
+        exit_ip = v.get("query").and_then(|s| s.as_str()).map(ToString::to_string);
+        country_code = v.get("countryCode").and_then(|s| s.as_str()).unwrap_or("").to_string();
+        city = v
+            .get("city")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| v.get("regionName").and_then(|s| s.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let asn = v.get("as").and_then(|s| s.as_str()).unwrap_or("").split_whitespace().next().unwrap_or("");
+        let isp = v.get("isp").and_then(|s| s.as_str()).unwrap_or("");
+        asn_isp = if !asn.is_empty() && !isp.is_empty() {
+            format!("{asn} {isp}")
+        } else if !isp.is_empty() {
+            isp.to_string()
+        } else {
+            asn.to_string()
+        };
+        is_hosting = v.get("hosting").and_then(|b| b.as_bool()).unwrap_or(false);
+        is_proxy_flag = v.get("proxy").and_then(|b| b.as_bool()).unwrap_or(false);
+        is_mobile = v.get("mobile").and_then(|b| b.as_bool()).unwrap_or(false);
+    }
+
+    // Fallback to ipwho.is if ip-api.com failed
+    if !probe_ok {
+        let fb_start = std::time::Instant::now();
+        if let Ok(resp) = client.get("https://ipwho.is/").send().await
+            && resp.status().is_success()
+            && let Ok(v) = resp.json::<serde_json::Value>().await
+            && v.get("success").and_then(|b| b.as_bool()).unwrap_or(false)
+        {
+            probe_ok = true;
+            latency_ms = fb_start.elapsed().as_millis() as i32;
+            exit_ip = v.get("ip").and_then(|s| s.as_str()).map(ToString::to_string);
+            country_code = v.get("country_code").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            city = v.get("city").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let isp = v.pointer("/connection/isp").and_then(|s| s.as_str()).unwrap_or("");
+            let asn_num = v.pointer("/connection/asn").and_then(|n| n.as_i64());
+            asn_isp = match asn_num {
+                Some(n) if !isp.is_empty() => format!("AS{n} {isp}"),
+                Some(n) => format!("AS{n}"),
+                None => isp.to_string(),
+            };
+            let conn_type = v.pointer("/connection/type").and_then(|s| s.as_str()).unwrap_or("").to_ascii_lowercase();
+            is_hosting = conn_type.contains("hosting") || conn_type.contains("datacenter");
+        }
+    }
+
+    // Lightweight OpenAI edge reachability check
+    let oai_start = std::time::Instant::now();
+    let openai_reachable = match tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        client.head("https://chatgpt.com/robots.txt").send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => {
+            if latency_ms == 0 {
+                latency_ms = oai_start.elapsed().as_millis() as i32;
+            }
+            let code = r.status().as_u16();
+            code < 500 && code != 403
+        }
+        _ => false,
+    };
+
+    let (score, grade, geo_summary) = if !probe_ok && !openai_reachable {
+        (0i32, "F".to_string(), "代理不可达 / 连接超时".to_string())
+    } else {
+        let mut s: i32 = 100;
+        if is_hosting {
+            s -= 25;
+        }
+        if is_proxy_flag {
+            s -= 35;
+        }
+        if latency_ms > 1500 {
+            s -= 25;
+        } else if latency_ms > 800 {
+            s -= 15;
+        } else if latency_ms > 400 {
+            s -= 5;
+        }
+        if !openai_reachable {
+            s -= 30;
+        }
+        s = s.clamp(0, 100);
+        let g = if s >= 85 {
+            "A"
+        } else if s >= 70 {
+            "B"
+        } else if s >= 50 {
+            "C"
+        } else if s >= 25 {
+            "D"
+        } else {
+            "F"
+        };
+        let ip_kind = if is_proxy_flag {
+            "Proxy/VPN"
+        } else if is_hosting {
+            "DC/机房"
+        } else if is_mobile {
+            "Mobile"
+        } else {
+            "住宅/ISP"
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let loc = format!("{country_code} {city}").trim().to_string();
+        if !loc.is_empty() {
+            parts.push(loc);
+        }
+        if !asn_isp.is_empty() {
+            parts.push(asn_isp.chars().take(36).collect());
+        }
+        parts.push(ip_kind.to_string());
+        if !openai_reachable {
+            parts.push("OpenAI受限".to_string());
+        }
+        (s, g.to_string(), parts.join(" · "))
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE proxies SET
+            last_exit_ip = $2,
+            last_geo = $3,
+            last_latency_ms = $4,
+            last_quality_grade = $5,
+            last_quality_score = $6,
+            last_checked_at = now(),
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(proxy_id)
+    .bind(&exit_ip)
+    .bind(&geo_summary)
+    .bind(latency_ms)
+    .bind(&grade)
+    .bind(score)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok(Json(json!({
+        "proxy_id": proxy_id,
+        "reachable": probe_ok || openai_reachable,
+        "openai_reachable": openai_reachable,
+        "last_exit_ip": exit_ip,
+        "last_geo": geo_summary,
+        "last_latency_ms": latency_ms,
+        "last_quality_grade": grade,
+        "last_quality_score": score,
+        "is_hosting": is_hosting,
+        "is_proxy": is_proxy_flag,
+        "checked_at": Utc::now(),
+    })))
+}
+
 pub async fn delete_proxy(
     State(state): State<AppState>,
     user: AuthUser,

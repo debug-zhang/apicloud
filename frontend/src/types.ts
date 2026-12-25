@@ -232,4 +232,10 @@ export interface ProxyItem {
   status: string;
   max_accounts?: number;
   account_count?: number;
+  last_exit_ip?: string | null;
+  last_geo?: string | null;
+  last_latency_ms?: number | null;
+  last_quality_grade?: string | null;
+  last_quality_score?: number | null;
+  last_checked_at?: string | null;
 }

@@ -158,9 +158,10 @@ pub fn classify_upstream_error(
         };
     }
 
-    // 7. Server overload / transient 5xx (including retryable 400 `server_is_overloaded` / `at capacity`)
+    // 7. Server overload / transient 5xx (including retryable 400 `server_is_overloaded` / `model_at_capacity` / `at capacity`)
     if matches!(status, 500 | 502 | 503 | 529)
         || lower.contains("server_is_overloaded")
+        || lower.contains("model_at_capacity")
         || lower.contains("currently overloaded")
         || lower.contains("slow_down")
         || (status == 400 && lower.contains("at capacity"))

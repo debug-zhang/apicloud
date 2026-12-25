@@ -83,6 +83,8 @@ pub fn transform_for_codex_oauth(
         obj.remove("store");
         obj.remove("stream");
         obj.remove("parallel_tool_calls");
+        // `/v1/responses/compact` rejects `client_metadata` with 400 Unknown parameter (#4461)
+        obj.remove("client_metadata");
     } else {
         obj.insert("store".to_string(), Value::Bool(false));
         obj.insert("stream".to_string(), Value::Bool(true));
@@ -205,7 +207,10 @@ pub fn transform_for_codex_oauth(
     }
 
     // Apply converged Codex fingerprint identity to `client_metadata` + matching `prompt_cache_key`
-    if let Some(fp) = fingerprint_ids {
+    // (Skip body `client_metadata` on `/compact`, which rejects it with 400 #4461)
+    if !is_compact
+        && let Some(fp) = fingerprint_ids
+    {
         apply_fingerprint_body(&mut val, fp);
     }
 
@@ -316,10 +321,16 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
                                 }))
                             } else if pt == "image_url" {
                                 let url = p.pointer("/image_url/url").and_then(|v| v.as_str())?;
-                                Some(serde_json::json!({
-                                    "type": "input_image",
-                                    "image_url": url
-                                }))
+                                let mut img_obj = serde_json::Map::new();
+                                img_obj.insert("type".into(), Value::String("input_image".into()));
+                                img_obj.insert("image_url".into(), Value::String(url.to_string()));
+                                // Preserve optional image_url.detail ("low" | "high" | "auto") (#7854)
+                                if let Some(detail) =
+                                    p.pointer("/image_url/detail").and_then(|v| v.as_str())
+                                {
+                                    img_obj.insert("detail".into(), Value::String(detail.to_string()));
+                                }
+                                Some(Value::Object(img_obj))
                             } else {
                                 None
                             }
@@ -474,6 +485,52 @@ pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) ->
     })
 }
 
+/// Estimate input tokens safely without counting raw Base64 data URIs as text tokens (#7148).
+/// Images are counted using OpenAI's standard vision token budget (85 for `low`, 765 otherwise).
+pub fn estimate_input_tokens_safe(val: &Value) -> i64 {
+    fn walk(v: &Value, text_bytes: &mut usize, image_tokens: &mut i64) {
+        match v {
+            Value::String(s) => {
+                if s.starts_with("data:image/") && s.contains(";base64,") {
+                    *image_tokens += 765;
+                } else {
+                    *text_bytes += s.len();
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, text_bytes, image_tokens);
+                }
+            }
+            Value::Object(map) => {
+                let kind = map.get("type").and_then(|t| t.as_str());
+                if matches!(kind, Some("input_image" | "image_url")) {
+                    let detail = map
+                        .get("detail")
+                        .and_then(|d| d.as_str())
+                        .or_else(|| {
+                            map.get("image_url")
+                                .and_then(|u| u.get("detail"))
+                                .and_then(|d| d.as_str())
+                        });
+                    *image_tokens += if detail == Some("low") { 85 } else { 765 };
+                    return;
+                }
+                for (k, child) in map {
+                    *text_bytes += k.len() + 2;
+                    walk(child, text_bytes, image_tokens);
+                }
+            }
+            Value::Number(_) | Value::Bool(_) => *text_bytes += 4,
+            Value::Null => {}
+        }
+    }
+    let mut text_bytes = 0usize;
+    let mut image_tokens = 0i64;
+    walk(val, &mut text_bytes, &mut image_tokens);
+    (((text_bytes as f64) / 3.8).ceil() as i64) + image_tokens
+}
+
 /// Optional zstd level-3 body compression for `chatgpt.com/backend-api/codex/responses`.
 pub fn compress_zstd(data: &[u8]) -> AppResult<Bytes> {
     let out = zstd::stream::encode_all(data, 3)
@@ -556,6 +613,45 @@ mod tests {
         let out = transform_for_codex_oauth(raw, "gpt-6.3-astra", false, None, None, true, None).unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["parallel_tool_calls"], false);
+    }
+
+    #[test]
+    fn test_compact_strips_client_metadata_and_image_detail_and_base64_estimation() {
+        let raw_compact = serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "input": "summarize",
+            "client_metadata": { "session_id": "s1" }
+        });
+        let out = transform_for_codex_oauth(raw_compact, "gpt-6.3-astra", true, None, None, false, None).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert!(v.get("client_metadata").is_none());
+
+        let chat = serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "image_url",
+                    "image_url": { "url": "data:image/png;base64,AAAA", "detail": "low" }
+                }]
+            }]
+        });
+        let resp_req = chat_completions_to_responses(&chat).unwrap();
+        assert_eq!(resp_req["input"][0]["content"][0]["detail"], "low");
+
+        let huge_b64 = format!("data:image/png;base64,{}", "A".repeat(200_000));
+        let req_with_b64 = serde_json::json!({
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "describe this" },
+                    { "type": "input_image", "image_url": huge_b64, "detail": "low" }
+                ]
+            }]
+        });
+        let est = estimate_input_tokens_safe(&req_with_b64);
+        assert!(est < 500, "Base64 payload must NOT inflate text tokens, got {est}");
     }
 
     #[test]
