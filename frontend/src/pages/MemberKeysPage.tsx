@@ -315,15 +315,30 @@ export function MemberKeysPage({
                     <td className="py-3 px-4 text-right text-[12px] text-[var(--text-secondary)]">
                       {formatRelativeTime(k.last_used_at)}
                     </td>
-                    <td className="py-3 px-5 text-right">
-                      <button
-                        type="button"
-                        onClick={() => setDeleteTarget(k)}
-                        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] hover:bg-[var(--sem-red-bg)] cursor-pointer"
-                        title="吊销并删除"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                    <td className="py-3 px-5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenCodexGuide(
+                              newPlainKey && newPlainKeyId === k.id ? newPlainKey : undefined,
+                            )
+                          }
+                          className="g-btn-tonal px-2.5 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+                          title="查看 Codex CLI 配置模板与一键脚本"
+                        >
+                          <Terminal className="w-3.5 h-3.5" />
+                          使用
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(k)}
+                          className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] hover:bg-[var(--sem-red-bg)] cursor-pointer"
+                          title="吊销并删除"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))
