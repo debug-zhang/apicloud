@@ -161,9 +161,9 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     return (
       <div className="flex flex-col gap-6 max-w-4xl">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">系统设置与调度仿真</h1>
+          <h1 className="text-[22px] font-semibold tracking-tight">系统设置与流量调度</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            单一权威配置中心（PostgreSQL <code className="font-mono-num px-1 py-0.5 rounded bg-[var(--bg-surface-alt)]">settings</code> 表持久化 + Redis Pub/Sub 集群实时热同步）
+            全站唯一配置中心（PostgreSQL <code className="font-mono-num px-1 py-0.5 rounded bg-[var(--bg-surface-alt)]">settings</code> 表持久化 + Redis Pub/Sub 集群实时热同步）
           </p>
         </div>
 
@@ -222,24 +222,24 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
             <Switch checked={weightedEnabled} onChange={setWeightedEnabled} ariaLabel="启用平滑加权调度" />
           </div>
           <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
-            <div className="text-[13px] font-semibold">API 客户端访问控制（对齐 sub2api）</div>
+            <div className="text-[13px] font-semibold">API 客户端访问控制</div>
             <div className="flex items-center justify-between gap-4">
               <div>
                 <div className="text-[13px] font-medium">仅允许 Codex CLI / OpenAI SDK 访问</div>
                 <div className="text-[12px] text-[var(--text-secondary)]">
-                  默认开启。开启后网关仅放行 Codex 官方客户端家族与 OpenAI 官方 SDK，拒绝 Claude Code、浏览器及其他客户端。
+                  默认开启。只放行 Codex CLI 与 OpenAI 官方 SDK，拒绝 Claude Code、浏览器、curl 等其他客户端。
                 </div>
               </div>
               <Switch checked={enforceAllowedClients} onChange={setEnforceAllowedClients} ariaLabel="仅允许 Codex CLI / OpenAI SDK 访问" />
             </div>
             <div className="flex items-center justify-between gap-4">
               <div>
-                <div className="text-[13px] font-medium">仅允许 Codex 官方客户端（全局 OAuth 开关）</div>
+                <div className="text-[13px] font-medium">严格模式：全局仅允许 Codex 官方客户端</div>
                 <div className="text-[12px] text-[var(--text-secondary)]">
-                  仅对 OpenAI OAuth 生效。开启后仅允许 Codex 官方客户端家族访问；关闭后完全绕过并保持账号级开关与原逻辑。
+                  默认关闭。开启后连 OpenAI SDK 也会拦截，只放行 Codex 官方客户端（用于风控收紧期保号）；关闭时以各账号独立开关为准。
                 </div>
               </div>
-              <Switch checked={enforceCodexCliOnly} onChange={setEnforceCodexCliOnly} ariaLabel="仅允许 Codex 官方客户端（全局 OAuth 开关）" />
+              <Switch checked={enforceCodexCliOnly} onChange={setEnforceCodexCliOnly} ariaLabel="严格模式：全局仅允许 Codex 官方客户端" />
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 pt-2">
@@ -250,12 +250,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               value={simGroupId || (groups[0]?.id ? String(groups[0].id) : '1')}
               onChange={(e) => setSimGroupId(e.target.value)}
               className="g-input py-1.5 px-3 text-[13px] w-auto"
-              aria-label="选择仿真路由池"
+              aria-label="选择试算目标路由池"
             >
               {groups.length === 0 ? (
-                <option value="1">默认路由池 (#1)</option>
+                <option value="1">试算目标池：默认池 (#1)</option>
               ) : (
-                groups.map((g) => <option key={g.id} value={g.id}>仿真池：{g.name}</option>)
+                groups.map((g) => <option key={g.id} value={g.id}>试算目标池：{g.name}</option>)
               )}
             </select>
             <button
@@ -264,13 +264,13 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               onClick={runSimulation}
               className="g-btn-tonal px-4 py-2 text-[13px] cursor-pointer disabled:opacity-50"
             >
-              {simBusy ? '仿真计算中…' : '预览路由池概率分布'}
+              {simBusy ? '正在试算…' : '试算流量分配比例'}
             </button>
           </div>
 
           {simResult !== null && (
             <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-2">
-              <div className="text-[12px] font-semibold text-[var(--text-secondary)]">调度命中概率预览</div>
+              <div className="text-[12px] font-semibold text-[var(--text-secondary)]">账号流量分配试算结果（不影响线上流量）</div>
               {simResult.length === 0 ? (
                 <div className="text-[12px] text-[var(--text-tertiary)] py-2">
                   该路由池内暂无可调度的活跃 OpenAI 账号，请先在「OpenAI 账号池」中绑定账号。
