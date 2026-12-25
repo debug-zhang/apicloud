@@ -62,7 +62,7 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
         <div className="rounded-xl bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] p-4 flex items-center gap-3 text-[13px]">
           <Clock className="w-5 h-5 shrink-0" />
           <div>
-            您的入队申请正在等待管理员审批（团队：{user.team.team_name}）。审批通过后刷新即可创建 API Key。
+            您的入队申请正在等待管理员审批（团队：{user.team.team_name}）。您也可以在下方改选其他「开放加入」的团队立即生效并创建 API Key。
           </div>
         </div>
       )}
@@ -85,6 +85,10 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {teams.map((team) => {
             const active = selectedId === team.id;
+            const isCurrentPending =
+              user.team?.join_status === 'pending' && user.team.team_id === team.id;
+            const hasOtherPending =
+              user.team?.join_status === 'pending' && user.team.team_id !== team.id;
             return (
               <div
                 key={team.id}
@@ -100,11 +104,13 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
                       {team.name}
                     </div>
                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
-                      {team.join_policy === 'open'
-                        ? '开放加入'
-                        : team.join_policy === 'join_code'
-                          ? '需邀请码'
-                          : '需管理员审批'}
+                      {isCurrentPending
+                        ? '已申请 · 待审批'
+                        : team.join_policy === 'open'
+                          ? '开放加入'
+                          : team.join_policy === 'join_code'
+                            ? '需邀请码'
+                            : '需管理员审批'}
                     </span>
                   </div>
                   {team.description && (
@@ -116,7 +122,7 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
 
                 {active && (
                   <div className="flex flex-col gap-2 pt-2 border-t border-[var(--border-hairline)]">
-                    {team.join_policy === 'join_code' && (
+                    {team.join_policy === 'join_code' && !isCurrentPending && (
                       <input
                         type="text"
                         value={joinCode}
@@ -128,19 +134,25 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
                     )}
                     <button
                       type="button"
-                      disabled={submitting}
+                      disabled={submitting || isCurrentPending}
                       onClick={(e) => {
                         e.stopPropagation();
                         handleJoin(team);
                       }}
-                      className="g-btn-primary py-2 text-[13px] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="g-btn-primary py-2 text-[13px] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <CheckCircle2 className="w-4 h-4" />
-                      {submitting
-                        ? '提交中…'
-                        : team.join_policy === 'approval'
-                          ? '提交入队申请'
-                          : '确认加入团队'}
+                      {isCurrentPending
+                        ? '已提交申请，等待管理员审批'
+                        : submitting
+                          ? '提交中…'
+                          : hasOtherPending
+                            ? team.join_policy === 'approval'
+                              ? '撤回原申请并改投此团队'
+                              : '撤回原申请并立即加入'
+                            : team.join_policy === 'approval'
+                              ? '提交入队申请'
+                              : '确认加入团队'}
                     </button>
                   </div>
                 )}

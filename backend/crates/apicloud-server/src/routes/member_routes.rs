@@ -63,18 +63,28 @@ pub async fn join_team(
     user: AuthUser,
     Json(req): Json<JoinTeamReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let existing: Option<(i64,)> =
-        sqlx::query_as("SELECT team_id FROM team_members WHERE user_id = $1")
+    let existing: Option<(i64, String)> =
+        sqlx::query_as("SELECT team_id, join_status FROM team_members WHERE user_id = $1")
             .bind(user.user_id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-    if existing.is_some() {
-        return Err(AppError::conflict(
-            "ALREADY_IN_TEAM",
-            "You already belong to a team; contact an administrator to change teams",
-        )
-        .into());
+    if let Some((existing_team_id, existing_status)) = existing {
+        if existing_status == "active" {
+            return Err(AppError::conflict(
+                "ALREADY_IN_TEAM",
+                "You already belong to a team; contact an administrator to change teams",
+            )
+            .into());
+        }
+        if existing_team_id == req.team_id {
+            let profile = load_user_profile_json(&state, user.user_id).await?;
+            return Ok(Json(json!({
+                "joined": true,
+                "join_status": existing_status,
+                "user": profile,
+            })));
+        }
     }
 
     let team = sqlx::query(
@@ -124,6 +134,13 @@ pub async fn join_team(
     let mut tx = state
         .db
         .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Withdraw any previous pending join request before joining the newly selected team
+    sqlx::query("DELETE FROM team_members WHERE user_id = $1 AND join_status = 'pending'")
+        .bind(user.user_id)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
