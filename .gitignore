@@ -18,6 +18,7 @@ frontend/.vite/
 deploy/.env
 .cloudflare/
 ops/
+AGENTS.md
 *.pem
 *.key
 *.dump
