@@ -430,6 +430,38 @@ pub async fn me(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UpdateProfileReq {
+    pub username: String,
+}
+
+pub async fn update_profile(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<UpdateProfileReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let username = req.username.trim();
+    let char_len = username.chars().count();
+    if char_len == 0 || char_len > 64 {
+        return Err(AppError::bad_request(
+            "INVALID_USERNAME",
+            "Display name must be between 1 and 64 characters",
+        )
+        .into());
+    }
+    sqlx::query(
+        "UPDATE users SET username = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(user.user_id)
+    .bind(username)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let profile = load_user_profile_json(&state, user.user_id).await?;
+    Ok(Json(profile))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ChangePasswordReq {
     pub current_password: String,
     pub new_password: String,

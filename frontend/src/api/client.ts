@@ -57,6 +57,7 @@ const ERROR_CODE_ZH: Record<string, string> = {
   GROUP_NOT_FOUND: '目标路由分组不存在或已被删除',
   GROUP_NOT_ALLOWED: '所选路由池未分配给当前团队',
   INVALID_KEY_NAME: 'API Key 名称长度需在 1–80 个字符之间',
+  INVALID_USERNAME: '展示名称长度需在 1–64 个字符之间',
   WEAK_PASSWORD: '新密码长度需在 8–128 个字符之间',
   WRONG_PASSWORD: '当前密码不正确',
   SMTP_NOT_CONFIGURED: '系统暂未配置发信服务，请联系管理员',

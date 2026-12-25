@@ -366,6 +366,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/register", post(auth_routes::register))
         .route("/api/v1/auth/login", post(auth_routes::login))
         .route("/api/v1/auth/me", get(auth_routes::me))
+        .route("/api/v1/auth/profile", put(auth_routes::update_profile))
         .route("/api/v1/auth/password", put(auth_routes::change_password))
         .route(
             "/api/v1/public/channel-monitor",
