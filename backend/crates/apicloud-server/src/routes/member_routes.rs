@@ -204,6 +204,209 @@ pub async fn join_team(
     })))
 }
 
+/// Self-service team switch from Profile Settings:
+/// Leaves current team (revoking any previous TL role), disables API keys bound to pools not
+/// accessible in the target team, and joins the target team according to its `join_policy`.
+pub async fn switch_team(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(req): Json<JoinTeamReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let existing: Option<(i64, String)> =
+        sqlx::query_as("SELECT team_id, join_status FROM team_members WHERE user_id = $1")
+            .bind(user.user_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if let Some((cur_tid, ref cur_status)) = existing
+        && cur_tid == req.team_id
+        && cur_status == "active"
+    {
+        return Err(AppError::bad_request(
+            "SAME_TEAM",
+            "You are already an active member of this team",
+        )
+        .into());
+    }
+
+    let team = sqlx::query(
+        r#"
+        SELECT id, name, join_policy, join_code_hash, inherit_default_quota_on_open_join,
+               default_group_id, default_quota_5h, default_quota_1d, default_quota_7d,
+               default_quota_total, default_concurrency, default_rpm_limit
+        FROM teams
+        WHERE id = $1 AND deleted_at IS NULL AND status = 'active'
+        "#,
+    )
+    .bind(req.team_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let Some(t) = team else {
+        return Err(AppError::not_found("TEAM_NOT_FOUND", "Team not found").into());
+    };
+
+    let policy: String = t.get("join_policy");
+    let (join_status, user_status, should_inherit_quota) = match policy.as_str() {
+        "closed" => {
+            return Err(AppError::forbidden(
+                "TEAM_CLOSED",
+                "This team does not accept self-service join requests",
+            )
+            .into());
+        }
+        "join_code" => {
+            let stored: Option<Vec<u8>> = t.get("join_code_hash");
+            let provided = req.join_code.as_deref().unwrap_or("").trim();
+            let provided_hash =
+                hmac_sha256(&state.aes_key, &format!("team_join:{}:{provided}", req.team_id));
+            if stored.as_deref() != Some(provided_hash.as_slice()) {
+                return Err(AppError::forbidden("INVALID_JOIN_CODE", "Invalid team join code").into());
+            }
+            ("active", "active", true)
+        }
+        "open" => {
+            let inherit: bool = t.get("inherit_default_quota_on_open_join");
+            ("active", "active", inherit)
+        }
+        _ => ("pending", "pending_team", false),
+    };
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query("DELETE FROM team_members WHERE user_id = $1")
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO team_members (team_id, user_id, team_role, join_status)
+        VALUES ($1, $2, 'member', $3)
+        "#,
+    )
+    .bind(req.team_id)
+    .bind(user.user_id)
+    .bind(join_status)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Disable keys bound to groups not permitted by the new team (or all keys if pending approval)
+    let disabled_key_hashes: Vec<Vec<u8>> = if join_status == "active" {
+        sqlx::query_scalar(
+            r#"
+            UPDATE api_keys k
+            SET status = 'disabled', updated_at = now()
+            WHERE k.user_id = $1
+              AND k.deleted_at IS NULL
+              AND k.status = 'active'
+              AND NOT EXISTS (
+                  SELECT 1 FROM team_groups tg WHERE tg.team_id = $2 AND tg.group_id = k.group_id
+                  UNION ALL
+                  SELECT 1 FROM teams t2 WHERE t2.id = $2 AND t2.default_group_id = k.group_id
+              )
+            RETURNING k.key_hash
+            "#,
+        )
+        .bind(user.user_id)
+        .bind(req.team_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+    } else {
+        sqlx::query_scalar(
+            r#"
+            UPDATE api_keys k
+            SET status = 'disabled', updated_at = now()
+            WHERE k.user_id = $1 AND k.deleted_at IS NULL AND k.status = 'active'
+            RETURNING k.key_hash
+            "#,
+        )
+        .bind(user.user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+    };
+
+    if should_inherit_quota {
+        sqlx::query(
+            r#"
+            UPDATE users SET
+                status = CASE WHEN role = 'admin' THEN status ELSE $2 END,
+                quota_limit_5h = $3,
+                quota_limit_1d = $4,
+                quota_limit_7d = $5,
+                quota_limit_total = $6,
+                concurrency_limit = $7,
+                rpm_limit = $8,
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(user.user_id)
+        .bind(user_status)
+        .bind(t.get::<Option<Decimal>, _>("default_quota_5h"))
+        .bind(t.get::<Option<Decimal>, _>("default_quota_1d"))
+        .bind(t.get::<Option<Decimal>, _>("default_quota_7d"))
+        .bind(t.get::<Option<Decimal>, _>("default_quota_total"))
+        .bind(t.get::<i32, _>("default_concurrency"))
+        .bind(t.get::<Option<i32>, _>("default_rpm_limit"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    } else if join_status == "pending" {
+        sqlx::query(
+            r#"
+            UPDATE users SET
+                status = CASE WHEN role = 'admin' THEN status ELSE 'pending_team' END,
+                quota_limit_7d = 0,
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    } else {
+        sqlx::query(
+            "UPDATE users SET status = CASE WHEN role = 'admin' THEN status ELSE $2 END, updated_at = now() WHERE id = $1",
+        )
+        .bind(user.user_id)
+        .bind(user_status)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    for h in disabled_key_hashes {
+        let hex_hash = hex::encode(h);
+        state.caches.invalidate_auth_key_hex(&hex_hash);
+        let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthKey { key_hash_hex: hex_hash }).await;
+    }
+    state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+
+    let profile = load_user_profile_json(&state, user.user_id).await?;
+    Ok(Json(json!({
+        "switched": true,
+        "join_status": join_status,
+        "user": profile,
+    })))
+}
+
 /// Aggregated single-RTT member dashboard (profile + quotas + today/total + daily trend + model breakdown).
 pub async fn get_member_dashboard(
     State(state): State<AppState>,

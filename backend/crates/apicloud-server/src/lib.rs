@@ -375,6 +375,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/public/key-lookup", post(public_routes::public_key_lookup))
         .route("/api/v1/teams/joinable", get(member_routes::list_joinable_teams))
         .route("/api/v1/me/join-team", post(member_routes::join_team))
+        .route("/api/v1/me/switch-team", post(member_routes::switch_team))
         .route("/api/v1/me/dashboard", get(member_routes::get_member_dashboard))
         .route("/api/v1/me/groups", get(member_routes::list_member_groups))
         .route(
