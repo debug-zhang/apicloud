@@ -1,6 +1,7 @@
 use apicloud_core::domain::AccountSnapshot;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 use uuid::Uuid;
 
 pub const CODEX_FINGERPRINT_MODE_KEY: &str = "codex_fingerprint_mode";
@@ -175,6 +176,11 @@ pub fn resolve_codex_fingerprint_ids(
                     "apicloud:codex-fallback-seed:v1:{uid}:{aid}"
                 )))
             } else {
+                warn!(
+                    account_id = account.id,
+                    mode = mode.as_str(),
+                    "Codex fingerprint mode active but account has no persistent seed or ChatGPT IDs; skipping convergence"
+                );
                 None
             }
         })?;
@@ -243,14 +249,9 @@ pub fn resolve_codex_fingerprint_ids(
 }
 
 fn set_header_pair(headers: &mut Vec<(String, String)>, name: &str, value: String) {
-    if let Some((_, existing)) = headers
-        .iter_mut()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-    {
-        *existing = value;
-    } else {
-        headers.push((name.to_string(), value));
-    }
+    // GW-12: remove all case-insensitive duplicates so upstream never receives conflicting headers
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    headers.push((name.to_string(), value));
 }
 
 fn rewrite_turn_metadata_json(raw: &str, ids: &CodexFingerprintIds) -> Option<String> {

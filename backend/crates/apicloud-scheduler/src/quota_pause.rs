@@ -39,11 +39,14 @@ pub fn evaluate_account_runtime(
 
     let eff_5h = match (raw_5h, reset_5h) {
         (Some(_), Some(r)) if r <= now => Some(0.0),
+        // If 5h window hit 100% with an explicit future reset timestamp, stay paused until reset_at
+        (Some(v), Some(r)) if v >= 100.0 && r > now => Some(v),
         (Some(v), _) if !is_stale => Some(v),
         _ => None,
     };
     let eff_7d = match (raw_7d, reset_7d) {
         (Some(_), Some(r)) if r <= now => Some(0.0),
+        (Some(v), Some(r)) if v >= 100.0 && r > now => Some(v),
         (Some(v), _) if !is_stale => Some(v),
         _ => None,
     };

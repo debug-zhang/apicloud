@@ -22,12 +22,15 @@ pub struct SseTelemetry {
     pub streamed_output_bytes: usize,
 }
 
+const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB per-line OOM guard (F-069)
+
 /// Zero-copy `BytesMut` + `memchr` SSE line scanner.
 /// Passes raw chunks untouched without per-line `String` allocations; inspects JSON
 /// ONLY when lines carry lifecycle/terminal events (`response.created`, `response.completed`,
 /// `response.failed`, `error`, or `"usage"`).
 pub struct SseFrameInspector {
     buf: BytesMut,
+    discarding_oversized_line: bool,
     pub telemetry: SseTelemetry,
     pub saw_semantic_output: bool,
 }
@@ -42,26 +45,55 @@ impl SseFrameInspector {
     pub fn new() -> Self {
         Self {
             buf: BytesMut::with_capacity(4096),
+            discarding_oversized_line: false,
             telemetry: SseTelemetry::default(),
             saw_semantic_output: false,
         }
     }
 
     pub fn feed(&mut self, chunk: &[u8]) {
-        self.buf.extend_from_slice(chunk);
-        while let Some(pos) = memchr(b'\n', &self.buf) {
-            let line = self.buf.split_to(pos + 1);
-            self.inspect_line(&line);
+        let mut slice = chunk;
+        while !slice.is_empty() {
+            if self.discarding_oversized_line {
+                if let Some(pos) = memchr(b'\n', slice) {
+                    self.discarding_oversized_line = false;
+                    slice = &slice[pos + 1..];
+                } else {
+                    return;
+                }
+            }
+            if let Some(pos) = memchr(b'\n', slice) {
+                let seg = &slice[..=pos];
+                if self.buf.len() + seg.len() <= MAX_SSE_LINE_BYTES {
+                    self.buf.extend_from_slice(seg);
+                    let line = self.buf.split();
+                    self.inspect_line(&line);
+                } else {
+                    self.buf.clear();
+                }
+                slice = &slice[pos + 1..];
+            } else {
+                if self.buf.len() + slice.len() > MAX_SSE_LINE_BYTES {
+                    self.buf.clear();
+                    self.discarding_oversized_line = true;
+                } else {
+                    self.buf.extend_from_slice(slice);
+                }
+                return;
+            }
         }
     }
 
     pub fn finish(&mut self) {
-        if !self.buf.is_empty() {
+        if !self.discarding_oversized_line && !self.buf.is_empty() {
             let rem = self.buf.split();
             self.inspect_line(&rem);
         }
-        // Fallback output-token estimate when upstream drops after streaming deltas without emitting terminal usage (#7241)
-        if self.telemetry.usage.output_tokens == 0 && self.telemetry.streamed_output_bytes > 0 {
+        // Fallback output-token estimate ONLY when upstream aborted before terminal completion usage (GW-08 / #7241)
+        if !self.telemetry.completed
+            && self.telemetry.usage.output_tokens == 0
+            && self.telemetry.streamed_output_bytes > 0
+        {
             self.telemetry.usage.output_tokens =
                 ((self.telemetry.streamed_output_bytes as f64) / 4.0).ceil() as i64;
         }
@@ -116,6 +148,7 @@ impl SseFrameInspector {
             || contains_subslice(payload, b"slow_down")
             || contains_subslice(payload, b"usage_limit_reached")
             || contains_subslice(payload, b"insufficient_quota")
+            || contains_subslice(payload, b"rate_limit_exceeded")
             || contains_subslice(payload, b"invalid_encrypted_content")
             || contains_subslice(payload, b"\"usage\"");
 
@@ -340,11 +373,13 @@ pub struct ResponsesToChatSseTranslator {
     id: String,
     created: i64,
     sent_role: bool,
+    sent_finish: bool,
     sent_done: bool,
     has_tool_calls: bool,
     next_tool_index: usize,
     item_to_tool_index: std::collections::HashMap<String, usize>,
     line_buf: Vec<u8>,
+    discarding_oversized_line: bool,
 }
 
 impl ResponsesToChatSseTranslator {
@@ -354,11 +389,13 @@ impl ResponsesToChatSseTranslator {
             id: format!("chatcmpl-{}", chrono::Utc::now().timestamp_millis()),
             created: chrono::Utc::now().timestamp(),
             sent_role: false,
+            sent_finish: false,
             sent_done: false,
             has_tool_calls: false,
             next_tool_index: 0,
             item_to_tool_index: std::collections::HashMap::new(),
             line_buf: Vec::with_capacity(2048),
+            discarding_oversized_line: false,
         }
     }
 
@@ -366,12 +403,20 @@ impl ResponsesToChatSseTranslator {
         let mut out = Vec::new();
         for &b in chunk {
             if b == b'\n' {
-                if let Some(bytes) = self.process_line() {
+                if !self.discarding_oversized_line
+                    && let Some(bytes) = self.process_line()
+                {
                     out.extend(bytes);
                 }
                 self.line_buf.clear();
-            } else if b != b'\r' {
-                self.line_buf.push(b);
+                self.discarding_oversized_line = false;
+            } else if b != b'\r' && !self.discarding_oversized_line {
+                if self.line_buf.len() < MAX_SSE_LINE_BYTES {
+                    self.line_buf.push(b);
+                } else {
+                    self.line_buf.clear();
+                    self.discarding_oversized_line = true;
+                }
             }
         }
         out
@@ -379,11 +424,20 @@ impl ResponsesToChatSseTranslator {
 
     pub fn finish(&mut self) -> Vec<Bytes> {
         let mut out = Vec::new();
-        if !self.line_buf.is_empty() {
+        if !self.discarding_oversized_line && !self.line_buf.is_empty() {
             if let Some(bytes) = self.process_line() {
                 out.extend(bytes);
             }
             self.line_buf.clear();
+        }
+        if self.sent_role && !self.sent_finish {
+            let finish_reason = if self.has_tool_calls {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            self.sent_finish = true;
+            out.push(self.format_chunk(serde_json::json!({}), Some(finish_reason), None));
         }
         if !self.sent_done {
             self.sent_done = true;
@@ -491,7 +545,7 @@ impl ResponsesToChatSseTranslator {
                     ));
                 }
             }
-            "response.completed" | "response.incomplete" => {
+            "response.completed" | "response.done" | "response.incomplete" | "response.cancelled" | "response.canceled" => {
                 let finish_reason = if self.has_tool_calls {
                     "tool_calls"
                 } else if ev_type == "response.incomplete" {
@@ -510,6 +564,7 @@ impl ResponsesToChatSseTranslator {
                         "prompt_tokens_details": { "cached_tokens": cached }
                     })
                 });
+                self.sent_finish = true;
                 frames.push(self.format_chunk(serde_json::json!({}), Some(finish_reason), usage));
                 if !self.sent_done {
                     self.sent_done = true;
@@ -517,6 +572,7 @@ impl ResponsesToChatSseTranslator {
                 }
             }
             "response.failed" | "error" => {
+                self.sent_finish = true;
                 let err_obj = val
                     .get("error")
                     .or_else(|| val.pointer("/response/error"))

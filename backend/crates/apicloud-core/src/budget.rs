@@ -18,7 +18,12 @@ pub struct BodyMemoryPermit {
 
 impl BodyMemoryBudget {
     pub fn new(budget_mb: usize) -> Self {
-        let max_kb = (budget_mb.max(1) * 1024).min(u32::MAX as usize) as u32;
+        let max_kb_usize = budget_mb
+            .max(1)
+            .checked_mul(1024)
+            .unwrap_or(u32::MAX as usize)
+            .min(u32::MAX as usize);
+        let max_kb = max_kb_usize as u32;
         Self {
             sem: Arc::new(Semaphore::new(max_kb as usize)),
             max_kb,
@@ -26,7 +31,13 @@ impl BodyMemoryBudget {
     }
 
     pub fn try_acquire(&self, bytes: usize) -> AppResult<BodyMemoryPermit> {
-        let kb = bytes.div_ceil(1024).max(1) as u32;
+        let kb_usize = bytes.div_ceil(1024).max(1);
+        let kb = u32::try_from(kb_usize).map_err(|_| {
+            AppError::bad_request(
+                "REQUEST_BODY_TOO_LARGE",
+                "Request body exceeds gateway memory budget",
+            )
+        })?;
         if kb > self.max_kb {
             return Err(AppError::bad_request(
                 "REQUEST_BODY_TOO_LARGE",

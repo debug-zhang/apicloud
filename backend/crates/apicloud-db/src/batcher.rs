@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
+use uuid::Uuid;
+
+const MAX_PENDING_RETRY_USAGE: usize = 2048;
 
 enum BatchCommand {
     Usage(Box<UsageSettlementEvent>),
@@ -18,7 +21,9 @@ enum BatchCommand {
 /// - `flush_now()` synchronous barrier (used by CACHE_MISS singleflight before PG read!)
 /// - Deadlock-free `(api_key_id, request_id)` dedup sort & ascending PK lock ordering
 /// - `quota_reset_at` fence eliminating ABA ghost-refill after Admin one-click quota reset
-/// - Exact activation-day business-timezone rolling 5h/1d/7d window updates
+/// - Exact business-timezone calendar 1d/7d + rolling 5h window updates sorted by `settled_at ASC`
+/// - Batched UNNEST bulk inserts & in-memory rollup pre-aggregation (F-018)
+/// - Bounded retry retention so transient PG outages do not silently drop billing events
 /// - Graceful shutdown drain guaranteeing zero lost settlements
 #[derive(Clone)]
 pub struct SettlementBatcher {
@@ -85,41 +90,55 @@ async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
                         }
                     }
                     Some(BatchCommand::Flush(ack)) => {
-                        // Drain any immediately ready items before flushing
+                        let mut pending_acks = vec![ack];
+                        let mut shutting_down = false;
                         while let Ok(cmd) = rx.try_recv() {
                             match cmd {
                                 BatchCommand::Usage(ev) => usage_buf.push(*ev),
                                 BatchCommand::ErrorLog(ev) => err_buf.push(*ev),
-                                BatchCommand::Flush(other) => {
-                                    flush_all(&pool, &mut usage_buf, &mut err_buf).await;
-                                    let _ = other.send(());
-                                }
+                                BatchCommand::Flush(other) => pending_acks.push(other),
                                 BatchCommand::Shutdown(other) => {
-                                    flush_all(&pool, &mut usage_buf, &mut err_buf).await;
-                                    let _ = ack.send(());
-                                    let _ = other.send(());
-                                    return;
+                                    pending_acks.push(other);
+                                    shutting_down = true;
+                                }
+                            }
+                        }
+                        if shutting_down {
+                            rx.close();
+                            while let Some(cmd) = rx.recv().await {
+                                match cmd {
+                                    BatchCommand::Usage(ev) => usage_buf.push(*ev),
+                                    BatchCommand::ErrorLog(ev) => err_buf.push(*ev),
+                                    BatchCommand::Flush(other) | BatchCommand::Shutdown(other) => {
+                                        pending_acks.push(other);
+                                    }
                                 }
                             }
                         }
                         flush_all(&pool, &mut usage_buf, &mut err_buf).await;
-                        let _ = ack.send(());
+                        for a in pending_acks {
+                            let _ = a.send(());
+                        }
+                        if shutting_down {
+                            return;
+                        }
                     }
                     Some(BatchCommand::Shutdown(ack)) => {
-                        while let Ok(cmd) = rx.try_recv() {
+                        let mut pending_acks = vec![ack];
+                        rx.close();
+                        while let Some(cmd) = rx.recv().await {
                             match cmd {
                                 BatchCommand::Usage(ev) => usage_buf.push(*ev),
                                 BatchCommand::ErrorLog(ev) => err_buf.push(*ev),
-                                BatchCommand::Flush(other) => {
-                                    let _ = other.send(());
-                                }
-                                BatchCommand::Shutdown(other) => {
-                                    let _ = other.send(());
+                                BatchCommand::Flush(other) | BatchCommand::Shutdown(other) => {
+                                    pending_acks.push(other);
                                 }
                             }
                         }
                         flush_all(&pool, &mut usage_buf, &mut err_buf).await;
-                        let _ = ack.send(());
+                        for a in pending_acks {
+                            let _ = a.send(());
+                        }
                         return;
                     }
                     None => {
@@ -161,7 +180,18 @@ async fn flush_all(
             }
         }
         if let Some(e) = last_err {
-            error!("Failed to commit usage batch after retries: {e}");
+            error!(
+                batch_len = batch.len(),
+                error = %e,
+                "Failed to commit usage batch after retries; retaining in bounded retry buffer"
+            );
+            // Retain failed events for subsequent ticks up to MAX_PENDING_RETRY_USAGE
+            let keep = batch.len().min(MAX_PENDING_RETRY_USAGE);
+            let skip = batch.len().saturating_sub(keep);
+            if skip > 0 {
+                error!(dropped = skip, "Usage retry buffer saturated; dropping oldest events");
+            }
+            usage_buf.extend(batch.into_iter().skip(skip));
         }
     }
     if !err_buf.is_empty() {
@@ -170,6 +200,20 @@ async fn flush_all(
             error!("Failed to commit ops_error_logs batch: {e}");
         }
     }
+}
+
+#[derive(Default)]
+struct RollupAgg {
+    request_count: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_creation_tokens: i64,
+    total_cost: Decimal,
+    actual_cost: Decimal,
+    ttft_sum_ms: i64,
+    ttft_count: i64,
+    duration_sum_ms: i64,
 }
 
 async fn commit_usage_batch(
@@ -216,7 +260,7 @@ async fn commit_usage_batch(
     }
 
     // 3. Lock-ordered (users.id ASC -> api_keys.id ASC -> accounts.id ASC) quota updates
-    //    Enforces `settled_at >= quota_reset_at` fence so reset usage is NEVER ghost-refilled!
+    //    Sort per-entity events by settled_at ASC so older delayed settlements never reset newer windows (F-015)
     let mut by_user: BTreeMap<i64, Vec<&UsageSettlementEvent>> = BTreeMap::new();
     let mut by_key: BTreeMap<i64, Vec<&UsageSettlementEvent>> = BTreeMap::new();
     let mut by_account: BTreeMap<i64, DateTime<Utc>> = BTreeMap::new();
@@ -234,7 +278,8 @@ async fn commit_usage_batch(
             .or_insert(ev.settled_at);
     }
 
-    for (uid, events) in by_user {
+    for (uid, mut events) in by_user {
+        events.sort_by_key(|e| e.settled_at);
         for ev in events {
             let midnight_dt = Utc
                 .timestamp_opt(ev.today_midnight_epoch, 0)
@@ -247,6 +292,17 @@ async fn commit_usage_batch(
             sqlx::query(
                 r#"
                 UPDATE users SET
+                    window_5h_start = CASE
+                        WHEN $2 < quota_reset_at THEN window_5h_start
+                        WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $2
+                        ELSE window_5h_start
+                    END,
+                    usage_5h = CASE
+                        WHEN $2 < quota_reset_at THEN usage_5h
+                        WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $3
+                        WHEN $2 >= window_5h_start THEN usage_5h + $3
+                        ELSE usage_5h
+                    END,
                     window_1d_start = CASE
                         WHEN $2 < quota_reset_at THEN window_1d_start
                         WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $4
@@ -255,7 +311,8 @@ async fn commit_usage_batch(
                     usage_1d = CASE
                         WHEN $2 < quota_reset_at THEN usage_1d
                         WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $3
-                        ELSE usage_1d + $3
+                        WHEN window_1d_start = $4 THEN usage_1d + $3
+                        ELSE usage_1d
                     END,
                     window_7d_start = CASE
                         WHEN $2 < quota_reset_at THEN window_7d_start
@@ -265,7 +322,8 @@ async fn commit_usage_batch(
                     usage_7d = CASE
                         WHEN $2 < quota_reset_at THEN usage_7d
                         WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $3
-                        ELSE usage_7d + $3
+                        WHEN window_7d_start = $5 THEN usage_7d + $3
+                        ELSE usage_7d
                     END,
                     usage_total = usage_total + $3,
                     last_active_at = GREATEST(COALESCE(last_active_at, $2), $2),
@@ -283,7 +341,8 @@ async fn commit_usage_batch(
         }
     }
 
-    for (kid, events) in by_key {
+    for (kid, mut events) in by_key {
+        events.sort_by_key(|e| e.settled_at);
         for ev in events {
             let midnight_dt = Utc
                 .timestamp_opt(ev.today_midnight_epoch, 0)
@@ -296,6 +355,17 @@ async fn commit_usage_batch(
             sqlx::query(
                 r#"
                 UPDATE api_keys SET
+                    window_5h_start = CASE
+                        WHEN $2 < quota_reset_at THEN window_5h_start
+                        WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $2
+                        ELSE window_5h_start
+                    END,
+                    usage_5h = CASE
+                        WHEN $2 < quota_reset_at THEN usage_5h
+                        WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $3
+                        WHEN $2 >= window_5h_start THEN usage_5h + $3
+                        ELSE usage_5h
+                    END,
                     window_1d_start = CASE
                         WHEN $2 < quota_reset_at THEN window_1d_start
                         WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $4
@@ -304,7 +374,8 @@ async fn commit_usage_batch(
                     usage_1d = CASE
                         WHEN $2 < quota_reset_at THEN usage_1d
                         WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $3
-                        ELSE usage_1d + $3
+                        WHEN window_1d_start = $4 THEN usage_1d + $3
+                        ELSE usage_1d
                     END,
                     window_7d_start = CASE
                         WHEN $2 < quota_reset_at THEN window_7d_start
@@ -314,7 +385,8 @@ async fn commit_usage_batch(
                     usage_7d = CASE
                         WHEN $2 < quota_reset_at THEN usage_7d
                         WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $3
-                        ELSE usage_7d + $3
+                        WHEN window_7d_start = $5 THEN usage_7d + $3
+                        ELSE usage_7d
                     END,
                     quota_used = quota_used + $3,
                     last_used_at = GREATEST(COALESCE(last_used_at, $2), $2),
@@ -332,124 +404,267 @@ async fn commit_usage_batch(
         }
     }
 
-    for (aid, ts) in by_account {
-        sqlx::query("UPDATE accounts SET last_used_at = GREATEST(COALESCE(last_used_at, $2), $2) WHERE id = $1")
-            .bind(aid)
-            .bind(ts)
-            .execute(&mut *tx)
-            .await?;
-    }
+    // Batch-update accounts.last_used_at in 1 round trip
+    let acc_ids: Vec<i64> = by_account.keys().copied().collect();
+    let acc_ts: Vec<DateTime<Utc>> = by_account.values().copied().collect();
+    sqlx::query(
+        r#"
+        UPDATE accounts a
+        SET last_used_at = GREATEST(COALESCE(a.last_used_at, v.ts), v.ts)
+        FROM UNNEST($1::bigint[], $2::timestamptz[]) AS v(id, ts)
+        WHERE a.id = v.id
+        "#,
+    )
+    .bind(&acc_ids)
+    .bind(&acc_ts)
+    .execute(&mut *tx)
+    .await?;
 
-    // 4. Bulk insert into partitioned usage_logs + hourly rollup upsert
+    // 4. Bulk UNNEST insert into partitioned usage_logs (F-018: 1 RTT instead of N)
+    let mut ids: Vec<Uuid> = Vec::with_capacity(fresh.len());
+    let mut req_ids: Vec<&str> = Vec::with_capacity(fresh.len());
+    let mut up_req_ids: Vec<Option<&str>> = Vec::with_capacity(fresh.len());
+    let mut sess_ids: Vec<Option<&str>> = Vec::with_capacity(fresh.len());
+    let mut user_ids: Vec<i64> = Vec::with_capacity(fresh.len());
+    let mut team_ids: Vec<Option<i64>> = Vec::with_capacity(fresh.len());
+    let mut api_key_ids: Vec<i64> = Vec::with_capacity(fresh.len());
+    let mut account_ids: Vec<i64> = Vec::with_capacity(fresh.len());
+    let mut group_ids: Vec<i64> = Vec::with_capacity(fresh.len());
+    let mut models: Vec<&str> = Vec::with_capacity(fresh.len());
+    let mut req_models: Vec<&str> = Vec::with_capacity(fresh.len());
+    let mut up_models: Vec<&str> = Vec::with_capacity(fresh.len());
+    let mut in_eps: Vec<&str> = Vec::with_capacity(fresh.len());
+    let mut up_eps: Vec<&str> = Vec::with_capacity(fresh.len());
+    let mut streams: Vec<bool> = Vec::with_capacity(fresh.len());
+    let mut ws_modes: Vec<Option<&str>> = Vec::with_capacity(fresh.len());
+    let mut tiers: Vec<Option<&str>> = Vec::with_capacity(fresh.len());
+    let mut efforts: Vec<Option<&str>> = Vec::with_capacity(fresh.len());
+    let mut in_toks: Vec<i64> = Vec::with_capacity(fresh.len());
+    let mut out_toks: Vec<i64> = Vec::with_capacity(fresh.len());
+    let mut cr_toks: Vec<i64> = Vec::with_capacity(fresh.len());
+    let mut cc_toks: Vec<i64> = Vec::with_capacity(fresh.len());
+    let mut in_costs: Vec<Decimal> = Vec::with_capacity(fresh.len());
+    let mut out_costs: Vec<Decimal> = Vec::with_capacity(fresh.len());
+    let mut cr_costs: Vec<Decimal> = Vec::with_capacity(fresh.len());
+    let mut cc_costs: Vec<Decimal> = Vec::with_capacity(fresh.len());
+    let mut tot_costs: Vec<Decimal> = Vec::with_capacity(fresh.len());
+    let mut act_costs: Vec<Decimal> = Vec::with_capacity(fresh.len());
+    let mut acc_costs: Vec<Decimal> = Vec::with_capacity(fresh.len());
+    let mut mults: Vec<Decimal> = Vec::with_capacity(fresh.len());
+    let mut lc_flags: Vec<bool> = Vec::with_capacity(fresh.len());
+    let mut durs: Vec<i32> = Vec::with_capacity(fresh.len());
+    let mut ttfts: Vec<Option<i32>> = Vec::with_capacity(fresh.len());
+    let mut uas: Vec<Option<&str>> = Vec::with_capacity(fresh.len());
+    let mut ips: Vec<Option<&str>> = Vec::with_capacity(fresh.len());
+    let mut created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(fresh.len());
+
+    let mut rollups: BTreeMap<(DateTime<Utc>, i64, i64, String), RollupAgg> = BTreeMap::new();
+
     for ev in &fresh {
-        sqlx::query(
-            r#"
-            INSERT INTO usage_logs (
-                id, request_id, upstream_request_id, session_id,
-                user_id, team_id, api_key_id, account_id, group_id,
-                model, requested_model, upstream_model,
-                inbound_endpoint, upstream_endpoint,
-                stream, openai_ws_mode, service_tier, reasoning_effort,
-                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                input_cost, output_cost, cache_read_cost, cache_creation_cost,
-                total_cost, actual_cost, account_cost, rate_multiplier,
-                long_context_applied, duration_ms, first_token_ms,
-                user_agent, ip_address, created_at
-            ) VALUES (
-                $1, $2, $3, $4,
-                $5, $6, $7, $8, $9,
-                $10, $11, $12,
-                $13, $14,
-                $15, $16, $17, $18,
-                $19, $20, $21, $22,
-                $23, $24, $25, $26,
-                $27, $28, $29, $30,
-                $31, $32, $33,
-                $34, $35, $36
-            )
-            "#,
-        )
-        .bind(ev.id)
-        .bind(&ev.request_id)
-        .bind(&ev.upstream_request_id)
-        .bind(&ev.session_id)
-        .bind(ev.user_id)
-        .bind(ev.team_id)
-        .bind(ev.api_key_id)
-        .bind(ev.account_id)
-        .bind(ev.group_id)
-        .bind(&ev.model)
-        .bind(&ev.requested_model)
-        .bind(&ev.upstream_model)
-        .bind(&ev.inbound_endpoint)
-        .bind(&ev.upstream_endpoint)
-        .bind(ev.stream)
-        .bind(&ev.openai_ws_mode)
-        .bind(&ev.service_tier)
-        .bind(&ev.reasoning_effort)
-        .bind(ev.input_tokens)
-        .bind(ev.output_tokens)
-        .bind(ev.cache_read_tokens)
-        .bind(ev.cache_creation_tokens)
-        .bind(ev.input_cost)
-        .bind(ev.output_cost)
-        .bind(ev.cache_read_cost)
-        .bind(ev.cache_creation_cost)
-        .bind(ev.total_cost)
-        .bind(ev.actual_cost)
-        .bind(ev.account_cost)
-        .bind(ev.rate_multiplier)
-        .bind(ev.long_context_applied)
-        .bind(ev.duration_ms)
-        .bind(ev.first_token_ms)
-        .bind(&ev.user_agent)
-        .bind(&ev.ip_address)
-        .bind(ev.settled_at)
-        .execute(&mut *tx)
-        .await?;
+        ids.push(ev.id);
+        req_ids.push(&ev.request_id);
+        up_req_ids.push(ev.upstream_request_id.as_deref());
+        sess_ids.push(ev.session_id.as_deref());
+        user_ids.push(ev.user_id);
+        team_ids.push(ev.team_id);
+        api_key_ids.push(ev.api_key_id);
+        account_ids.push(ev.account_id);
+        group_ids.push(ev.group_id);
+        models.push(&ev.model);
+        req_models.push(&ev.requested_model);
+        up_models.push(&ev.upstream_model);
+        in_eps.push(&ev.inbound_endpoint);
+        up_eps.push(&ev.upstream_endpoint);
+        streams.push(ev.stream);
+        ws_modes.push(ev.openai_ws_mode.as_deref());
+        tiers.push(ev.service_tier.as_deref());
+        efforts.push(ev.reasoning_effort.as_deref());
+        in_toks.push(ev.input_tokens);
+        out_toks.push(ev.output_tokens);
+        cr_toks.push(ev.cache_read_tokens);
+        cc_toks.push(ev.cache_creation_tokens);
+        in_costs.push(ev.input_cost);
+        out_costs.push(ev.output_cost);
+        cr_costs.push(ev.cache_read_cost);
+        cc_costs.push(ev.cache_creation_cost);
+        tot_costs.push(ev.total_cost);
+        act_costs.push(ev.actual_cost);
+        acc_costs.push(ev.account_cost);
+        mults.push(ev.rate_multiplier);
+        lc_flags.push(ev.long_context_applied);
+        durs.push(ev.duration_ms);
+        ttfts.push(ev.first_token_ms);
+        uas.push(ev.user_agent.as_deref());
+        ips.push(ev.ip_address.as_deref());
+        created_ats.push(ev.settled_at);
 
         let hour_ts = ev.settled_at.timestamp() - ev.settled_at.timestamp().rem_euclid(3600);
-        let hour_bucket = Utc.timestamp_opt(hour_ts, 0).single().unwrap_or(ev.settled_at);
-        let ttft_add = ev.first_token_ms.unwrap_or(0) as i64;
-        let ttft_cnt = if ev.first_token_ms.is_some() { 1i64 } else { 0i64 };
-
-        sqlx::query(
-            r#"
-            INSERT INTO usage_rollups_hourly (
-                hour_bucket, team_id, group_id, model,
-                request_count, error_count,
-                input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                total_cost, actual_cost, ttft_sum_ms, ttft_count, duration_sum_ms
-            ) VALUES ($1, $2, $3, $4, 1, 0, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-            ON CONFLICT (hour_bucket, team_id, group_id, model) DO UPDATE SET
-                request_count = usage_rollups_hourly.request_count + 1,
-                input_tokens = usage_rollups_hourly.input_tokens + EXCLUDED.input_tokens,
-                output_tokens = usage_rollups_hourly.output_tokens + EXCLUDED.output_tokens,
-                cache_read_tokens = usage_rollups_hourly.cache_read_tokens + EXCLUDED.cache_read_tokens,
-                cache_creation_tokens = usage_rollups_hourly.cache_creation_tokens + EXCLUDED.cache_creation_tokens,
-                total_cost = usage_rollups_hourly.total_cost + EXCLUDED.total_cost,
-                actual_cost = usage_rollups_hourly.actual_cost + EXCLUDED.actual_cost,
-                ttft_sum_ms = usage_rollups_hourly.ttft_sum_ms + EXCLUDED.ttft_sum_ms,
-                ttft_count = usage_rollups_hourly.ttft_count + EXCLUDED.ttft_count,
-                duration_sum_ms = usage_rollups_hourly.duration_sum_ms + EXCLUDED.duration_sum_ms
-            "#,
-        )
-        .bind(hour_bucket)
-        .bind(ev.team_id.unwrap_or(0))
-        .bind(ev.group_id)
-        .bind(&ev.model)
-        .bind(ev.input_tokens)
-        .bind(ev.output_tokens)
-        .bind(ev.cache_read_tokens)
-        .bind(ev.cache_creation_tokens)
-        .bind(ev.total_cost)
-        .bind(ev.actual_cost)
-        .bind(ttft_add)
-        .bind(ttft_cnt)
-        .bind(ev.duration_ms as i64)
-        .execute(&mut *tx)
-        .await?;
+        let hour_bucket = Utc
+            .timestamp_opt(hour_ts, 0)
+            .single()
+            .unwrap_or(ev.settled_at);
+        let entry = rollups
+            .entry((hour_bucket, ev.team_id.unwrap_or(0), ev.group_id, ev.model.clone()))
+            .or_default();
+        entry.request_count += 1;
+        entry.input_tokens = entry.input_tokens.saturating_add(ev.input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(ev.output_tokens);
+        entry.cache_read_tokens = entry.cache_read_tokens.saturating_add(ev.cache_read_tokens);
+        entry.cache_creation_tokens = entry
+            .cache_creation_tokens
+            .saturating_add(ev.cache_creation_tokens);
+        entry.total_cost += ev.total_cost;
+        entry.actual_cost += ev.actual_cost;
+        if let Some(ft) = ev.first_token_ms {
+            entry.ttft_sum_ms = entry.ttft_sum_ms.saturating_add(ft as i64);
+            entry.ttft_count += 1;
+        }
+        entry.duration_sum_ms = entry.duration_sum_ms.saturating_add(ev.duration_ms as i64);
     }
+
+    sqlx::query(
+        r#"
+        INSERT INTO usage_logs (
+            id, request_id, upstream_request_id, session_id,
+            user_id, team_id, api_key_id, account_id, group_id,
+            model, requested_model, upstream_model,
+            inbound_endpoint, upstream_endpoint,
+            stream, openai_ws_mode, service_tier, reasoning_effort,
+            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+            input_cost, output_cost, cache_read_cost, cache_creation_cost,
+            total_cost, actual_cost, account_cost, rate_multiplier,
+            long_context_applied, duration_ms, first_token_ms,
+            user_agent, ip_address, created_at
+        )
+        SELECT * FROM UNNEST(
+            $1::uuid[], $2::text[], $3::text[], $4::text[],
+            $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[], $9::bigint[],
+            $10::text[], $11::text[], $12::text[],
+            $13::text[], $14::text[],
+            $15::bool[], $16::text[], $17::text[], $18::text[],
+            $19::bigint[], $20::bigint[], $21::bigint[], $22::bigint[],
+            $23::numeric[], $24::numeric[], $25::numeric[], $26::numeric[],
+            $27::numeric[], $28::numeric[], $29::numeric[], $30::numeric[],
+            $31::bool[], $32::int[], $33::int[],
+            $34::text[], $35::text[], $36::timestamptz[]
+        )
+        "#,
+    )
+    .bind(&ids)
+    .bind(&req_ids)
+    .bind(&up_req_ids)
+    .bind(&sess_ids)
+    .bind(&user_ids)
+    .bind(&team_ids)
+    .bind(&api_key_ids)
+    .bind(&account_ids)
+    .bind(&group_ids)
+    .bind(&models)
+    .bind(&req_models)
+    .bind(&up_models)
+    .bind(&in_eps)
+    .bind(&up_eps)
+    .bind(&streams)
+    .bind(&ws_modes)
+    .bind(&tiers)
+    .bind(&efforts)
+    .bind(&in_toks)
+    .bind(&out_toks)
+    .bind(&cr_toks)
+    .bind(&cc_toks)
+    .bind(&in_costs)
+    .bind(&out_costs)
+    .bind(&cr_costs)
+    .bind(&cc_costs)
+    .bind(&tot_costs)
+    .bind(&act_costs)
+    .bind(&acc_costs)
+    .bind(&mults)
+    .bind(&lc_flags)
+    .bind(&durs)
+    .bind(&ttfts)
+    .bind(&uas)
+    .bind(&ips)
+    .bind(&created_ats)
+    .execute(&mut *tx)
+    .await?;
+
+    // 5. Batch UPSERT pre-aggregated hourly rollups (sorted via BTreeMap to avoid PK deadlocks!)
+    let mut r_hours: Vec<DateTime<Utc>> = Vec::with_capacity(rollups.len());
+    let mut r_teams: Vec<i64> = Vec::with_capacity(rollups.len());
+    let mut r_groups: Vec<i64> = Vec::with_capacity(rollups.len());
+    let mut r_models: Vec<String> = Vec::with_capacity(rollups.len());
+    let mut r_reqs: Vec<i64> = Vec::with_capacity(rollups.len());
+    let mut r_in: Vec<i64> = Vec::with_capacity(rollups.len());
+    let mut r_out: Vec<i64> = Vec::with_capacity(rollups.len());
+    let mut r_cr: Vec<i64> = Vec::with_capacity(rollups.len());
+    let mut r_cc: Vec<i64> = Vec::with_capacity(rollups.len());
+    let mut r_tc: Vec<Decimal> = Vec::with_capacity(rollups.len());
+    let mut r_ac: Vec<Decimal> = Vec::with_capacity(rollups.len());
+    let mut r_ttft_sum: Vec<i64> = Vec::with_capacity(rollups.len());
+    let mut r_ttft_cnt: Vec<i64> = Vec::with_capacity(rollups.len());
+    let mut r_dur_sum: Vec<i64> = Vec::with_capacity(rollups.len());
+
+    for ((hb, tid, gid, m), agg) in rollups {
+        r_hours.push(hb);
+        r_teams.push(tid);
+        r_groups.push(gid);
+        r_models.push(m);
+        r_reqs.push(agg.request_count);
+        r_in.push(agg.input_tokens);
+        r_out.push(agg.output_tokens);
+        r_cr.push(agg.cache_read_tokens);
+        r_cc.push(agg.cache_creation_tokens);
+        r_tc.push(agg.total_cost);
+        r_ac.push(agg.actual_cost);
+        r_ttft_sum.push(agg.ttft_sum_ms);
+        r_ttft_cnt.push(agg.ttft_count);
+        r_dur_sum.push(agg.duration_sum_ms);
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO usage_rollups_hourly (
+            hour_bucket, team_id, group_id, model,
+            request_count, error_count,
+            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+            total_cost, actual_cost, ttft_sum_ms, ttft_count, duration_sum_ms
+        )
+        SELECT hb, tid, gid, m, rc, 0, it, ot, cr, cc, tc, ac, ts, tcnt, ds
+        FROM UNNEST(
+            $1::timestamptz[], $2::bigint[], $3::bigint[], $4::text[],
+            $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[], $9::bigint[],
+            $10::numeric[], $11::numeric[], $12::bigint[], $13::bigint[], $14::bigint[]
+        ) AS v(hb, tid, gid, m, rc, it, ot, cr, cc, tc, ac, ts, tcnt, ds)
+        ON CONFLICT (hour_bucket, team_id, group_id, model) DO UPDATE SET
+            request_count = usage_rollups_hourly.request_count + EXCLUDED.request_count,
+            input_tokens = usage_rollups_hourly.input_tokens + EXCLUDED.input_tokens,
+            output_tokens = usage_rollups_hourly.output_tokens + EXCLUDED.output_tokens,
+            cache_read_tokens = usage_rollups_hourly.cache_read_tokens + EXCLUDED.cache_read_tokens,
+            cache_creation_tokens = usage_rollups_hourly.cache_creation_tokens + EXCLUDED.cache_creation_tokens,
+            total_cost = usage_rollups_hourly.total_cost + EXCLUDED.total_cost,
+            actual_cost = usage_rollups_hourly.actual_cost + EXCLUDED.actual_cost,
+            ttft_sum_ms = usage_rollups_hourly.ttft_sum_ms + EXCLUDED.ttft_sum_ms,
+            ttft_count = usage_rollups_hourly.ttft_count + EXCLUDED.ttft_count,
+            duration_sum_ms = usage_rollups_hourly.duration_sum_ms + EXCLUDED.duration_sum_ms
+        "#,
+    )
+    .bind(&r_hours)
+    .bind(&r_teams)
+    .bind(&r_groups)
+    .bind(&r_models)
+    .bind(&r_reqs)
+    .bind(&r_in)
+    .bind(&r_out)
+    .bind(&r_cr)
+    .bind(&r_cc)
+    .bind(&r_tc)
+    .bind(&r_ac)
+    .bind(&r_ttft_sum)
+    .bind(&r_ttft_cnt)
+    .bind(&r_dur_sum)
+    .execute(&mut *tx)
+    .await?;
 
     tx.commit().await?;
     Ok(())
@@ -459,47 +674,59 @@ async fn commit_error_batch(
     pool: &PgPool,
     errs: Vec<OpsErrorLogEvent>,
 ) -> Result<(), sqlx::Error> {
+    if errs.is_empty() {
+        return Ok(());
+    }
     let mut tx = pool.begin().await?;
-    for ev in errs {
-        sqlx::query(
-            r#"
-            INSERT INTO ops_error_logs (
-                id, request_id, user_id, team_id, api_key_id, group_id, account_id, proxy_id,
-                model, endpoint, status_code, upstream_status_code,
-                error_phase, error_category, user_safe_category, user_safe_message, internal_message,
-                duration_ms, client_ip, user_agent, cf_ray, created_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8,
-                $9, $10, $11, $12,
-                $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22
-            )
-            "#,
-        )
-        .bind(ev.id)
-        .bind(&ev.request_id)
-        .bind(ev.user_id)
-        .bind(ev.team_id)
-        .bind(ev.api_key_id)
-        .bind(ev.group_id)
-        .bind(ev.account_id)
-        .bind(ev.proxy_id)
-        .bind(&ev.model)
-        .bind(&ev.endpoint)
-        .bind(ev.status_code)
-        .bind(ev.upstream_status_code)
-        .bind(&ev.error_phase)
-        .bind(&ev.error_category)
-        .bind(&ev.user_safe_category)
-        .bind(&ev.user_safe_message)
-        .bind(&ev.internal_message)
-        .bind(ev.duration_ms)
-        .bind(&ev.client_ip)
-        .bind(&ev.user_agent)
-        .bind(&ev.cf_ray)
-        .bind(ev.created_at)
-        .execute(&mut *tx)
-        .await?;
+
+    let mut ids: Vec<Uuid> = Vec::with_capacity(errs.len());
+    let mut req_ids: Vec<&str> = Vec::with_capacity(errs.len());
+    let mut user_ids: Vec<Option<i64>> = Vec::with_capacity(errs.len());
+    let mut team_ids: Vec<Option<i64>> = Vec::with_capacity(errs.len());
+    let mut api_key_ids: Vec<Option<i64>> = Vec::with_capacity(errs.len());
+    let mut group_ids: Vec<Option<i64>> = Vec::with_capacity(errs.len());
+    let mut account_ids: Vec<Option<i64>> = Vec::with_capacity(errs.len());
+    let mut proxy_ids: Vec<Option<i64>> = Vec::with_capacity(errs.len());
+    let mut models: Vec<Option<&str>> = Vec::with_capacity(errs.len());
+    let mut endpoints: Vec<&str> = Vec::with_capacity(errs.len());
+    let mut status_codes: Vec<i32> = Vec::with_capacity(errs.len());
+    let mut up_codes: Vec<Option<i32>> = Vec::with_capacity(errs.len());
+    let mut phases: Vec<&str> = Vec::with_capacity(errs.len());
+    let mut cats: Vec<&str> = Vec::with_capacity(errs.len());
+    let mut safe_cats: Vec<&str> = Vec::with_capacity(errs.len());
+    let mut safe_msgs: Vec<&str> = Vec::with_capacity(errs.len());
+    let mut int_msgs: Vec<&str> = Vec::with_capacity(errs.len());
+    let mut durs: Vec<i32> = Vec::with_capacity(errs.len());
+    let mut ips: Vec<Option<&str>> = Vec::with_capacity(errs.len());
+    let mut uas: Vec<Option<&str>> = Vec::with_capacity(errs.len());
+    let mut rays: Vec<Option<&str>> = Vec::with_capacity(errs.len());
+    let mut created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(errs.len());
+
+    let mut err_rollups: BTreeMap<(DateTime<Utc>, i64, i64, String), i64> = BTreeMap::new();
+
+    for ev in &errs {
+        ids.push(ev.id);
+        req_ids.push(&ev.request_id);
+        user_ids.push(ev.user_id);
+        team_ids.push(ev.team_id);
+        api_key_ids.push(ev.api_key_id);
+        group_ids.push(ev.group_id);
+        account_ids.push(ev.account_id);
+        proxy_ids.push(ev.proxy_id);
+        models.push(ev.model.as_deref());
+        endpoints.push(&ev.endpoint);
+        status_codes.push(ev.status_code);
+        up_codes.push(ev.upstream_status_code);
+        phases.push(&ev.error_phase);
+        cats.push(&ev.error_category);
+        safe_cats.push(&ev.user_safe_category);
+        safe_msgs.push(&ev.user_safe_message);
+        int_msgs.push(&ev.internal_message);
+        durs.push(ev.duration_ms);
+        ips.push(ev.client_ip.as_deref());
+        uas.push(ev.user_agent.as_deref());
+        rays.push(ev.cf_ray.as_deref());
+        created_ats.push(ev.created_at);
 
         if let (Some(gid), Some(model)) = (ev.group_id, &ev.model) {
             let hour_ts = ev.created_at.timestamp() - ev.created_at.timestamp().rem_euclid(3600);
@@ -507,26 +734,89 @@ async fn commit_error_batch(
                 .timestamp_opt(hour_ts, 0)
                 .single()
                 .unwrap_or(ev.created_at);
-            sqlx::query(
-                r#"
-                INSERT INTO usage_rollups_hourly (
-                    hour_bucket, team_id, group_id, model, request_count, error_count,
-                    total_cost, actual_cost
-                ) VALUES ($1, $2, $3, $4, 1, 1, $5, $5)
-                ON CONFLICT (hour_bucket, team_id, group_id, model) DO UPDATE SET
-                    request_count = usage_rollups_hourly.request_count + 1,
-                    error_count = usage_rollups_hourly.error_count + 1
-                "#,
-            )
-            .bind(hour_bucket)
-            .bind(ev.team_id.unwrap_or(0))
-            .bind(gid)
-            .bind(model)
-            .bind(Decimal::ZERO)
-            .execute(&mut *tx)
-            .await?;
+            *err_rollups
+                .entry((hour_bucket, ev.team_id.unwrap_or(0), gid, model.clone()))
+                .or_insert(0) += 1;
         }
     }
+
+    sqlx::query(
+        r#"
+        INSERT INTO ops_error_logs (
+            id, request_id, user_id, team_id, api_key_id, group_id, account_id, proxy_id,
+            model, endpoint, status_code, upstream_status_code,
+            error_phase, error_category, user_safe_category, user_safe_message, internal_message,
+            duration_ms, client_ip, user_agent, cf_ray, created_at
+        )
+        SELECT * FROM UNNEST(
+            $1::uuid[], $2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[],
+            $9::text[], $10::text[], $11::int[], $12::int[],
+            $13::text[], $14::text[], $15::text[], $16::text[], $17::text[],
+            $18::int[], $19::text[], $20::text[], $21::text[], $22::timestamptz[]
+        )
+        "#,
+    )
+    .bind(&ids)
+    .bind(&req_ids)
+    .bind(&user_ids)
+    .bind(&team_ids)
+    .bind(&api_key_ids)
+    .bind(&group_ids)
+    .bind(&account_ids)
+    .bind(&proxy_ids)
+    .bind(&models)
+    .bind(&endpoints)
+    .bind(&status_codes)
+    .bind(&up_codes)
+    .bind(&phases)
+    .bind(&cats)
+    .bind(&safe_cats)
+    .bind(&safe_msgs)
+    .bind(&int_msgs)
+    .bind(&durs)
+    .bind(&ips)
+    .bind(&uas)
+    .bind(&rays)
+    .bind(&created_ats)
+    .execute(&mut *tx)
+    .await?;
+
+    if !err_rollups.is_empty() {
+        let mut r_hours: Vec<DateTime<Utc>> = Vec::with_capacity(err_rollups.len());
+        let mut r_teams: Vec<i64> = Vec::with_capacity(err_rollups.len());
+        let mut r_groups: Vec<i64> = Vec::with_capacity(err_rollups.len());
+        let mut r_models: Vec<String> = Vec::with_capacity(err_rollups.len());
+        let mut r_cnts: Vec<i64> = Vec::with_capacity(err_rollups.len());
+        for ((hb, tid, gid, m), cnt) in err_rollups {
+            r_hours.push(hb);
+            r_teams.push(tid);
+            r_groups.push(gid);
+            r_models.push(m);
+            r_cnts.push(cnt);
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO usage_rollups_hourly (
+                hour_bucket, team_id, group_id, model, request_count, error_count,
+                total_cost, actual_cost
+            )
+            SELECT hb, tid, gid, m, cnt, cnt, 0::numeric, 0::numeric
+            FROM UNNEST($1::timestamptz[], $2::bigint[], $3::bigint[], $4::text[], $5::bigint[])
+                AS v(hb, tid, gid, m, cnt)
+            ON CONFLICT (hour_bucket, team_id, group_id, model) DO UPDATE SET
+                request_count = usage_rollups_hourly.request_count + EXCLUDED.request_count,
+                error_count = usage_rollups_hourly.error_count + EXCLUDED.error_count
+            "#,
+        )
+        .bind(&r_hours)
+        .bind(&r_teams)
+        .bind(&r_groups)
+        .bind(&r_models)
+        .bind(&r_cnts)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     tx.commit().await?;
     Ok(())
 }

@@ -17,11 +17,55 @@ pub struct IngressRequestMeta {
     pub service_tier: Option<String>,
 }
 
-/// Parse JSON body once and reject conflicting duplicate top-level keys.
-pub fn parse_and_validate_ingress(body: &[u8]) -> AppResult<(Value, IngressRequestMeta)> {
-    let val: Value = serde_json::from_slice(body)
-        .map_err(|e| AppError::bad_request("INVALID_JSON", format!("Malformed JSON body: {e}")))?;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+use std::fmt;
 
+/// Strict top-level JSON object deserializer that rejects duplicate keys (F-046).
+struct UniqueTopLevelObject(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for UniqueTopLevelObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueMapVisitor;
+        impl<'de> Visitor<'de> for UniqueMapVisitor {
+            type Value = UniqueTopLevelObject;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object with unique top-level keys")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut map = Map::new();
+                while let Some((k, v)) = access.next_entry::<String, Value>()? {
+                    if map.contains_key(&k) {
+                        return Err(de::Error::custom(format!("duplicate top-level key '{k}'")));
+                    }
+                    map.insert(k, v);
+                }
+                Ok(UniqueTopLevelObject(map))
+            }
+        }
+        deserializer.deserialize_map(UniqueMapVisitor)
+    }
+}
+
+/// Parse JSON body once and reject conflicting duplicate top-level keys (F-046).
+pub fn parse_and_validate_ingress(body: &[u8]) -> AppResult<(Value, IngressRequestMeta)> {
+    let UniqueTopLevelObject(obj_map) = serde_json::from_slice::<UniqueTopLevelObject>(body)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("duplicate top-level key") {
+                AppError::bad_request("DUPLICATE_JSON_KEY", format!("Invalid JSON body: {msg}"))
+            } else {
+                AppError::bad_request("INVALID_JSON", format!("Malformed JSON body: {msg}"))
+            }
+        })?;
+    let val = Value::Object(obj_map);
     let obj = val
         .as_object()
         .ok_or_else(|| AppError::bad_request("INVALID_REQUEST", "Request body must be a JSON object"))?;
@@ -319,7 +363,8 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
                                     "type": text_type,
                                     "text": p.get("text").and_then(|v| v.as_str()).unwrap_or("")
                                 }))
-                            } else if pt == "image_url" {
+                            } else if pt == "image_url" && role != "assistant" {
+                                // F-071: only user messages accept input_image in Responses API
                                 let url = p.pointer("/image_url/url").and_then(|v| v.as_str())?;
                                 let mut img_obj = serde_json::Map::new();
                                 img_obj.insert("type".into(), Value::String("input_image".into()));
@@ -360,10 +405,11 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
                         .pointer("/function/name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let arguments = tc
-                        .pointer("/function/arguments")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("{}");
+                    let arguments = match tc.pointer("/function/arguments") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) if !other.is_null() => other.to_string(),
+                        _ => "{}".to_string(),
+                    };
                     if !name.is_empty() {
                         input_items.push(serde_json::json!({
                             "type": "function_call",
@@ -464,6 +510,14 @@ pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) ->
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
 
+    let finish_reason = if has_tool_calls {
+        "tool_calls"
+    } else if resp.get("status").and_then(|v| v.as_str()) == Some("incomplete") {
+        "length"
+    } else {
+        "stop"
+    };
+
     serde_json::json!({
         "id": id,
         "object": "chat.completion",
@@ -472,7 +526,7 @@ pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) ->
         "choices": [{
             "index": 0,
             "message": message,
-            "finish_reason": if has_tool_calls { "tool_calls" } else { "stop" }
+            "finish_reason": finish_reason
         }],
         "usage": {
             "prompt_tokens": prompt_tokens,

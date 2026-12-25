@@ -115,14 +115,25 @@ impl UpstreamWsPool {
                 }
                 let (ret_tx, ret_rx) = oneshot::channel();
                 if entry.checkout_tx.send(ret_tx).is_ok()
-                    && let Ok(Some(ws)) = ret_rx.await {
-                        debug!(?key, "Reused pooled upstream WS connection");
-                        return Ok(CheckedOutWs {
-                            ws,
-                            created_at: entry.created_at,
-                            key,
-                        });
+                    && let Ok(Some(ws)) = ret_rx.await
+                {
+                    let now_empty = guard.is_empty();
+                    drop(guard);
+                    if now_empty {
+                        self.idle.remove_if(&key, |_, v| Arc::ptr_eq(v, &bucket));
                     }
+                    debug!(?key, "Reused pooled upstream WS connection");
+                    return Ok(CheckedOutWs {
+                        ws,
+                        created_at: entry.created_at,
+                        key,
+                    });
+                }
+            }
+            let now_empty = guard.is_empty();
+            drop(guard);
+            if now_empty {
+                self.idle.remove_if(&key, |_, v| Arc::ptr_eq(v, &bucket));
             }
         }
 
@@ -226,6 +237,17 @@ impl UpstreamWsPool {
             }
         });
 
+        // Periodically prune expired/empty idle buckets to prevent unbounded DashMap growth (GW-06)
+        if self.idle.len() > 1024 {
+            self.idle.retain(|_, v| {
+                v.try_lock()
+                    .map(|mut g| {
+                        g.retain(|e| e.created_at.elapsed() < MAX_WS_CONN_AGE);
+                        !g.is_empty()
+                    })
+                    .unwrap_or(true)
+            });
+        }
         let bucket = self
             .idle
             .entry(key)

@@ -168,7 +168,7 @@ pub async fn exchange_oauth_code(
     if !status.is_success() {
         return Err(AppError::bad_request(
             "OAUTH_EXCHANGE_FAILED",
-            format!("OAuth exchange failed ({status}): {}", clip(&text, 240)),
+            format!("OAuth exchange failed ({status}): {}", sanitize_oauth_error(&text)),
         ));
     }
     serde_json::from_str(&text)
@@ -208,7 +208,7 @@ pub async fn refresh_oauth_token(
     if !status.is_success() {
         return Err(AppError::unauthorized(
             "OAUTH_REFRESH_REJECTED",
-            format!("OAuth refresh failed ({status}): {}", clip(&text, 240)),
+            format!("OAuth refresh failed ({status}): {}", sanitize_oauth_error(&text)),
         ));
     }
     serde_json::from_str(&text)
@@ -247,7 +247,7 @@ pub async fn fetch_wham_usage(
         return Err(AppError::service_unavailable(
             ErrorPhase::Upstream,
             "WHAM_USAGE_HTTP_ERROR",
-            format!("wham/usage failed ({status}): {}", clip(&text, 240)),
+            format!("wham/usage failed ({status}): {}", sanitize_oauth_error(&text)),
             Some(30),
         ));
     }
@@ -266,9 +266,12 @@ pub async fn fetch_wham_usage(
         ..Default::default()
     };
 
-    // Normalize primary & secondary windows (<= 360 min = 5h bucket; otherwise 7d/long bucket)
+    // Normalize primary & secondary windows (GW-20: avoid window collision when limit_window_seconds is missing)
     let now = Utc::now();
-    for ptr in ["/rate_limit/primary_window", "/rate_limit/secondary_window"] {
+    for (idx, ptr) in ["/rate_limit/primary_window", "/rate_limit/secondary_window"]
+        .iter()
+        .enumerate()
+    {
         if let Some(win) = raw.pointer(ptr) {
             let used = win.get("used_percent").and_then(|v| v.as_f64());
             let mins = win
@@ -285,10 +288,16 @@ pub async fn fetch_wham_usage(
                         .map(|s| now + Duration::seconds(s))
                 });
 
-            if mins.unwrap_or(300) <= 360 {
-                snap.five_hour_used_percent = used;
-                snap.five_hour_reset_at = reset_at;
-            } else {
+            let is_short = match mins {
+                Some(m) => m <= 360,
+                None => idx == 0,
+            };
+            if is_short {
+                if snap.five_hour_used_percent.is_none() {
+                    snap.five_hour_used_percent = used;
+                    snap.five_hour_reset_at = reset_at;
+                }
+            } else if snap.seven_day_used_percent.is_none() {
                 snap.seven_day_used_percent = used;
                 snap.seven_day_reset_at = reset_at;
                 snap.seven_day_window_minutes = mins;
@@ -345,6 +354,31 @@ pub async fn fetch_subscription_expiry(
     Ok((plan, expires))
 }
 
+fn sanitize_oauth_error(raw: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        let code = v
+            .get("error")
+            .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(|c| c.as_str())))
+            .unwrap_or("");
+        let desc = v
+            .get("error_description")
+            .and_then(|d| d.as_str())
+            .or_else(|| v.pointer("/error/message").and_then(|m| m.as_str()))
+            .unwrap_or("");
+        if !code.is_empty() && !desc.is_empty() {
+            return clip(&format!("{code}: {desc}"), 180);
+        }
+        if !code.is_empty() {
+            return clip(code, 180);
+        }
+        if !desc.is_empty() {
+            return clip(desc, 180);
+        }
+    }
+    "upstream rejected request".to_string()
+}
+
+#[allow(dead_code)]
 fn clip(s: &str, max: usize) -> String {
     let mut chars = s.chars();
     let prefix: String = chars.by_ref().take(max).collect();

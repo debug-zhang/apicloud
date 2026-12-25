@@ -224,6 +224,7 @@ fn build_wreq_client(
 ) -> AppResult<Client> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(300))
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(16)
         .tcp_keepalive(Duration::from_secs(30));

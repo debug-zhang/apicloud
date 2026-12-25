@@ -141,10 +141,12 @@ pub fn calculate_token_cost(
     );
 
     let total_cost = round8(input_cost + output_cost + cache_read_cost + cache_creation_cost);
-    let peak_multiplier_applied = evaluate_peak_multiplier(group, pricing_at, tz);
-    let effective_multiplier = round8(group.rate_multiplier * peak_multiplier_applied);
+    let peak_multiplier_applied = evaluate_peak_multiplier(group, pricing_at, tz).max(Decimal::ZERO);
+    let safe_group_mult = group.rate_multiplier.max(Decimal::ZERO);
+    let safe_account_mult = account_rate_multiplier.max(Decimal::ZERO);
+    let effective_multiplier = round8(safe_group_mult * peak_multiplier_applied);
     let actual_cost = round8(total_cost * effective_multiplier);
-    let account_cost = round8(total_cost * account_rate_multiplier);
+    let account_cost = round8(total_cost * safe_account_mult);
 
     CostBreakdown {
         input_cost,

@@ -67,6 +67,8 @@ pub struct ScheduleRequest {
     pub require_oauth_only: bool,
     pub require_apikey_only: bool,
     pub exclude_free_plan: bool,
+    /// When true, OAuth accounts marked `codex_cli_only` (or global `enforce_codex_cli_only`) are filtered out.
+    pub exclude_codex_cli_only_oauth: bool,
     pub sticky_account_id: Option<i64>,
     pub response_account_id: Option<i64>,
     pub excluded_accounts: HashSet<i64>,
@@ -143,6 +145,13 @@ impl AccountScheduler {
                 skipped_summary.push(format!("{}(free_plan)", acc.id));
                 continue;
             }
+            if req.exclude_codex_cli_only_oauth
+                && acc.auth_type.is_codex_oauth_like()
+                && acc.codex_cli_only()
+            {
+                skipped_summary.push(format!("{}(codex_cli_only)", acc.id));
+                continue;
+            }
             let eval = evaluate_account_runtime(acc, quota_cfg, now);
             if !eval.schedulable_now {
                 skipped_summary.push(format!(
@@ -206,7 +215,14 @@ impl AccountScheduler {
                 let eff_conc = ewma
                     .effective_concurrency(target.concurrency, sched_cfg.adaptive_concurrency_enabled);
                 if let Some(acquired) = self
-                    .try_sticky_with_fifo_wait(target, eff_conc, &req.req_id, sched_cfg, &snap.proxies)
+                    .try_sticky_with_fifo_wait(
+                        target,
+                        eff_conc,
+                        &req.req_id,
+                        sched_cfg,
+                        quota_cfg,
+                        &snap.proxies,
+                    )
                     .await?
                 {
                     debug!(
@@ -229,12 +245,31 @@ impl AccountScheduler {
         }
 
         // Phase 2: Weighted Top-K Overflow (1 pipelined concurrency read + Efraimidis-Spirakis shuffle + 1 RTT Lua)
+        // F-092: pre-filter saturated accounts (cur_conc >= eff_conc) before taking Top-K so idle accounts are never starved!
         let ids: Vec<i64> = eligible.iter().map(|a| a.id).collect();
         let conc_map = get_account_concurrency_batch(&self.redis, &ids, now_sec)
             .await
             .unwrap_or_default();
 
-        let ranked = self.score_and_shuffle(&eligible, &conc_map, sched_cfg, now);
+        let unsaturated: Vec<Arc<AccountSnapshot>> = eligible
+            .iter()
+            .filter(|a| {
+                let cur = conc_map.get(&a.id).copied().unwrap_or(0);
+                let eff = self
+                    .ewma
+                    .get(a.id)
+                    .effective_concurrency(a.concurrency, sched_cfg.adaptive_concurrency_enabled);
+                cur < i64::from(eff)
+            })
+            .cloned()
+            .collect();
+        let pool_for_scoring = if unsaturated.is_empty() {
+            &eligible
+        } else {
+            &unsaturated
+        };
+
+        let ranked = self.score_and_shuffle(pool_for_scoring, &conc_map, sched_cfg, quota_cfg, now);
         let top_k: Vec<(i64, i32)> = ranked
             .iter()
             .take(sched_cfg.lb_top_k.clamp(1, 8))
@@ -287,25 +322,55 @@ impl AccountScheduler {
     async fn try_sticky_with_fifo_wait(
         &self,
         target: &Arc<AccountSnapshot>,
-        effective_concurrency: i32,
+        initial_effective_concurrency: i32,
         req_id: &str,
         sched_cfg: &SchedulerSettings,
+        quota_cfg: &QuotaAutoPauseDefaults,
         proxies: &HashMap<i64, Arc<ProxySnapshot>>,
     ) -> AppResult<Option<ScheduledAccount>> {
+        // When wait timeout is 0, probe once without enqueuing into wait_order
+        let max_waiting = if sched_cfg.sticky_session_wait_timeout_seconds == 0 {
+            0
+        } else {
+            sched_cfg.sticky_session_max_waiting
+        };
         let deadline =
             Instant::now() + Duration::from_secs(sched_cfg.sticky_session_wait_timeout_seconds);
         let notifier = self.caches.slot_notifier(target.id);
         let mut wait_guard: Option<StickyWaitGuard> = None;
+        let mut cur_eff_conc = initial_effective_concurrency;
 
         loop {
             let now = Utc::now();
+            // Refresh live snapshot & EWMA while waiting so degraded/disabled accounts escape promptly
+            if wait_guard.is_some() {
+                let live_snap = self.snapshots.load();
+                let Some(live_acc) = live_snap.by_id.get(&target.id) else {
+                    break;
+                };
+                if !evaluate_account_runtime(live_acc, quota_cfg, now).schedulable_now {
+                    break;
+                }
+                let ewma = self.ewma.get(target.id);
+                if sched_cfg.sticky_escape_enabled
+                    && (ewma.overload_streak >= 1
+                        || (ewma.samples >= 3
+                            && (ewma.ttft_ms > sched_cfg.sticky_escape_ttft_ms
+                                || ewma.error_rate > sched_cfg.sticky_escape_error_rate)))
+                {
+                    break;
+                }
+                cur_eff_conc = ewma
+                    .effective_concurrency(live_acc.concurrency, sched_cfg.adaptive_concurrency_enabled);
+            }
+
             let outcome = try_acquire_sticky(
                 &self.redis,
                 target.id,
                 req_id,
-                effective_concurrency,
+                cur_eff_conc,
                 900,
-                sched_cfg.sticky_session_max_waiting,
+                max_waiting,
                 now.timestamp(),
                 now.timestamp_millis(),
                 2000, // 2s short lease heartbeat (anti-SIGKILL HOL block)
@@ -330,7 +395,7 @@ impl AccountScheduler {
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        return Ok(None);
+                        break;
                     }
                     // Global PSUBSCRIBE wakeup OR 450..550ms fallback re-probe (prevents Lost Wakeup)
                     let jitter_ms = rand::rng().random_range(450u64..=550u64);
@@ -341,10 +406,17 @@ impl AccountScheduler {
                     }
                 }
                 StickyAcquireOutcome::WaitFull { .. } => {
-                    return Ok(None);
+                    break;
                 }
             }
         }
+
+        // Synchronously leave wait queue BEFORE falling through to Top-K acquisition
+        if let Some(mut g) = wait_guard.take() {
+            g.disarm();
+            let _ = leave_sticky_wait_queue(&self.redis, target.id, req_id).await;
+        }
+        Ok(None)
     }
 
     fn wrap_scheduled(
@@ -376,6 +448,7 @@ impl AccountScheduler {
         candidates: &[Arc<AccountSnapshot>],
         conc_map: &HashMap<i64, i64>,
         cfg: &SchedulerSettings,
+        quota_cfg: &QuotaAutoPauseDefaults,
         now: chrono::DateTime<Utc>,
     ) -> Vec<Arc<AccountSnapshot>> {
         if candidates.len() <= 1 {
@@ -383,18 +456,28 @@ impl AccountScheduler {
         }
         if !cfg.weighted_enabled {
             // Strict tiered legacy mode: priority ASC -> load_rate ASC -> random tie break
-            let mut sorted = candidates.to_vec();
-            sorted.sort_by(|a, b| {
-                let la = load_rate(a, conc_map);
-                let lb = load_rate(b, conc_map);
-                a.priority
-                    .cmp(&b.priority)
-                    .then_with(|| la.total_cmp(&lb))
+            let mut rng = rand::rng();
+            let mut tagged: Vec<(Arc<AccountSnapshot>, f64, u64)> = candidates
+                .iter()
+                .map(|a| {
+                    let eff_conc = self
+                        .ewma
+                        .get(a.id)
+                        .effective_concurrency(a.concurrency, cfg.adaptive_concurrency_enabled);
+                    let lr = load_rate(a, eff_conc, conc_map);
+                    (a.clone(), lr, rng.random::<u64>())
+                })
+                .collect();
+            tagged.sort_by(|a, b| {
+                a.0.priority
+                    .cmp(&b.0.priority)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
             });
-            return sorted;
+            return tagged.into_iter().map(|(a, _, _)| a).collect();
         }
 
-        let scored = compute_pool_scores(candidates, conc_map, &self.ewma, cfg, now);
+        let scored = compute_pool_scores(candidates, conc_map, &self.ewma, cfg, quota_cfg, now);
         // Take Top-K by base_score first, then Efraimidis-Spirakis weighted shuffle without replacement:
         // key_i = U_i^(1 / w_i), descending by key_i yields exact weighted sampling without replacement!
         let mut by_score: Vec<(usize, f64)> = scored
@@ -452,13 +535,13 @@ impl AccountScheduler {
         if eligible.is_empty() {
             return Vec::new();
         }
-        compute_pool_scores(&eligible, conc_map, &self.ewma, cfg, now)
+        compute_pool_scores(&eligible, conc_map, &self.ewma, cfg, quota_cfg, now)
     }
 }
 
-fn load_rate(acc: &AccountSnapshot, conc_map: &HashMap<i64, i64>) -> f64 {
+fn load_rate(acc: &AccountSnapshot, effective_concurrency: i32, conc_map: &HashMap<i64, i64>) -> f64 {
     let active = *conc_map.get(&acc.id).unwrap_or(&0) as f64;
-    let cap = (acc.concurrency.max(1) as f64) * acc.load_factor.to_f64().unwrap_or(1.0).max(0.1);
+    let cap = (effective_concurrency.max(1) as f64) * acc.load_factor.to_f64().unwrap_or(1.0).max(0.1);
     ((active / cap) * 100.0).clamp(0.0, 100.0)
 }
 
@@ -467,7 +550,8 @@ pub fn compute_pool_scores(
     conc_map: &HashMap<i64, i64>,
     ewma_tracker: &EwmaTracker,
     cfg: &SchedulerSettings,
-    _now: chrono::DateTime<Utc>,
+    quota_cfg: &QuotaAutoPauseDefaults,
+    now: chrono::DateTime<Utc>,
 ) -> Vec<ScoredAccountPreview> {
     let min_p = candidates.iter().map(|a| a.priority).min().unwrap_or(1) as f64;
     let max_p = candidates.iter().map(|a| a.priority).max().unwrap_or(1) as f64;
@@ -480,19 +564,28 @@ pub fn compute_pool_scores(
         } else {
             1.0
         };
-        let lr = load_rate(acc, conc_map);
-        let load_factor = 1.0 - (lr / 100.0);
         let ewma = ewma_tracker.get(acc.id);
+        let eff_conc = ewma.effective_concurrency(acc.concurrency, cfg.adaptive_concurrency_enabled);
+        let lr = load_rate(acc, eff_conc, conc_map);
+        let load_factor = 1.0 - (lr / 100.0);
         let error_factor = (1.0 - ewma.error_rate).clamp(0.0, 1.0);
         let ttft_factor = (1.0 - (ewma.ttft_ms / 20_000.0)).clamp(0.0, 1.0);
         let queue_factor = 1.0;
 
-        let u7 = acc
-            .extra
-            .get("codex_7d_used_percent")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
+        let eval = evaluate_account_runtime(acc, quota_cfg, now);
+        let u7 = eval.effective_7d_percent.unwrap_or(0.0);
         let quota_headroom = (1.0 - (u7 / 100.0)).clamp(0.0, 1.0);
+        // Reset proximity factor: accounts whose 7d window resets sooner get higher priority to burn remaining quota
+        let reset_factor = acc
+            .extra
+            .get("codex_7d_reset_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| {
+                let rem_secs = (dt.with_timezone(&Utc) - now).num_seconds().max(0) as f64;
+                (1.0 - (rem_secs / 604_800.0)).clamp(0.0, 1.0)
+            })
+            .unwrap_or(0.0);
         let cost_factor = 1.0 / acc.rate_multiplier.to_f64().unwrap_or(1.0).max(0.1);
 
         let base_score = cfg.weight_priority * priority_factor
@@ -500,6 +593,7 @@ pub fn compute_pool_scores(
             + cfg.weight_queue * queue_factor
             + cfg.weight_error_rate * error_factor
             + cfg.weight_ttft * ttft_factor
+            + cfg.weight_reset * reset_factor
             + cfg.weight_quota_headroom * quota_headroom
             + cfg.weight_upstream_cost * cost_factor;
 
@@ -574,7 +668,8 @@ mod tests {
             ..apicloud_core::config::RuntimeSettings::default().scheduler
         };
         let ewma = EwmaTracker::new();
-        let scored = compute_pool_scores(&accounts, &HashMap::new(), &ewma, &cfg, Utc::now());
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+        let scored = compute_pool_scores(&accounts, &HashMap::new(), &ewma, &cfg, &quota_cfg, Utc::now());
         assert!((scored[0].probability - 0.80).abs() < 1e-6);
         assert!((scored[1].probability - 0.20).abs() < 1e-6);
     }

@@ -94,28 +94,55 @@ pub fn classify_upstream_error(
     let snippet: String = body_text.chars().take(200).collect();
     let retry_after = extract_retry_after_seconds(Some(headers), body_text);
 
+    // F-048: parse structured JSON `error.code` / `error.type` / `error.message` first
+    // so arbitrary substrings echoed in client 400 validation errors never misclassify healthy accounts.
+    let parsed = serde_json::from_str::<Value>(body_text).ok();
+    let err_obj = parsed
+        .as_ref()
+        .and_then(|v| v.pointer("/response/error").or_else(|| v.get("error")));
+    let err_code = err_obj
+        .and_then(|o| o.get("code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let err_type = err_obj
+        .and_then(|o| o.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let err_msg = err_obj
+        .and_then(|o| o.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| lower.clone());
+
     // 1. Cross-account encrypted reasoning mismatch
-    if status == 400 && lower.contains("invalid_encrypted_content") {
+    if status == 400
+        && (err_code == "invalid_encrypted_content"
+            || err_msg.contains("invalid_encrypted_content"))
+    {
         return UpstreamErrorAction::InvalidEncryptedContent;
     }
 
     // 2. Explicit account deactivation / ban
     if matches!(status, 401 | 403)
-        && (lower.contains("account_deactivated")
-            || lower.contains("account has been deactivated")
-            || lower.contains("account is deactivated")
-            || lower.contains("account has been suspended")
-            || lower.contains("organization has been deactivated"))
+        && (err_code == "account_deactivated"
+            || err_msg.contains("account_deactivated")
+            || err_msg.contains("account has been deactivated")
+            || err_msg.contains("account is deactivated")
+            || err_msg.contains("account has been suspended")
+            || err_msg.contains("organization has been deactivated"))
     {
         return UpstreamErrorAction::AccountDeactivated { snippet };
     }
 
     // 3. Proxy IP rejection / geo restriction
     if matches!(status, 401 | 403)
-        && (lower.contains("ip is not authorized")
-            || lower.contains("unsupported_country")
-            || lower.contains("country, region, or territory not supported")
-            || lower.contains("access denied from your ip"))
+        && (err_code == "unsupported_country_region_territory"
+            || err_msg.contains("ip is not authorized")
+            || err_msg.contains("unsupported_country")
+            || err_msg.contains("country, region, or territory not supported")
+            || err_msg.contains("access denied from your ip"))
     {
         return UpstreamErrorAction::IpNotAuthorized {
             cooldown_secs: 600,
@@ -140,31 +167,48 @@ pub fn classify_upstream_error(
 
     // 5. OAuth 401 token / scope errors
     if status == 401 {
-        let missing_scope = lower.contains("missing scope") || lower.contains("insufficient permissions");
+        let missing_scope =
+            err_msg.contains("missing scope") || err_msg.contains("insufficient permissions");
         return UpstreamErrorAction::OAuthTokenInvalid {
             missing_scope,
             snippet,
         };
     }
 
-    // 6. Rate limits & quota exhaustion (429 or body `usage_limit_reached` / `insufficient_quota`)
+    // 6. Rate limits & quota exhaustion (429 or explicit structured quota/rate-limit error code)
+    let structured_quota_code = matches!(
+        err_code.as_str(),
+        "usage_limit_reached" | "insufficient_quota" | "rate_limit_exceeded"
+    ) || matches!(
+        err_type.as_str(),
+        "usage_limit_reached" | "insufficient_quota" | "rate_limit_error"
+    );
     if status == 429
-        || lower.contains("usage_limit_reached")
-        || lower.contains("insufficient_quota")
-        || lower.contains("rate_limit_exceeded")
+        || structured_quota_code
+        || (status >= 500
+            && (err_msg.contains("usage_limit_reached")
+                || err_msg.contains("insufficient_quota")
+                || err_msg.contains("rate_limit_exceeded")))
     {
         return UpstreamErrorAction::UsageLimitOrQuota {
             retry_after_secs: retry_after,
         };
     }
 
-    // 7. Server overload / transient 5xx (including retryable 400 `server_is_overloaded` / `model_at_capacity` / `at capacity`)
-    if matches!(status, 500 | 502 | 503 | 529)
-        || lower.contains("server_is_overloaded")
-        || lower.contains("model_at_capacity")
-        || lower.contains("currently overloaded")
-        || lower.contains("slow_down")
-        || (status == 400 && lower.contains("at capacity"))
+    // 7. Server overload / transient 5xx (or explicit structured overload error code)
+    let structured_overload_code = matches!(
+        err_code.as_str(),
+        "server_is_overloaded" | "model_at_capacity" | "slow_down" | "engine_overloaded_error"
+    ) || matches!(
+        err_type.as_str(),
+        "server_error" | "overloaded_error"
+    );
+    if matches!(status, 500 | 502 | 503 | 504 | 529)
+        || structured_overload_code
+        || (status == 400
+            && (err_msg.contains("server_is_overloaded")
+                || err_msg.contains("model_at_capacity")
+                || err_msg.contains("model is currently at capacity")))
     {
         return UpstreamErrorAction::ServerOverloaded {
             retry_after_secs: retry_after,

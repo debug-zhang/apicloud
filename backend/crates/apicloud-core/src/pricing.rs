@@ -45,6 +45,7 @@ impl Default for ModelPriceCard {
 
 #[derive(Debug, Deserialize)]
 struct RawLiteLlmEntry {
+    mode: Option<String>,
     input_cost_per_token: Option<f64>,
     output_cost_per_token: Option<f64>,
     cache_read_input_token_cost: Option<f64>,
@@ -83,6 +84,13 @@ impl PricingCatalog {
                 .and_then(Decimal::from_f64)
                 .unwrap_or(Decimal::ZERO)
                 .round_dp(12);
+            // F-030: never register a $0/$0 chat model from raw snapshots (prevents free-tier quota bypass)
+            if entry.mode.as_deref().unwrap_or("chat") == "chat"
+                && input <= Decimal::ZERO
+                && output <= Decimal::ZERO
+            {
+                continue;
+            }
             let cache_read = entry
                 .cache_read_input_token_cost
                 .and_then(Decimal::from_f64)
@@ -159,18 +167,26 @@ impl PricingCatalog {
     }
 
     /// Resolve pricing card by exact model name, normalized alias (strip date suffix), or default fallback.
+    /// F-030: guards against accidental zero-priced cards by falling back to safe default pricing.
     pub fn resolve(&self, model: &str) -> ModelPriceCard {
         let snapshot = self.cards.load();
-        if let Some(card) = snapshot.get(model) {
+        if let Some(card) = snapshot.get(model)
+            && (card.input_cost_per_token > Decimal::ZERO
+                || card.output_cost_per_token > Decimal::ZERO)
+        {
             return card.clone();
         }
         // Try prefix match for dated snapshots (e.g. gpt-6.3-astra-2026-12-01)
         let mut best: Option<&ModelPriceCard> = None;
         for (k, v) in snapshot.iter() {
-            if model.starts_with(k) && (model.len() == k.len() || model.as_bytes()[k.len()] == b'-')
-                && best.map(|b| k.len() > b.model.len()).unwrap_or(true) {
-                    best = Some(v);
-                }
+            if model.starts_with(k)
+                && (model.len() == k.len() || model.as_bytes()[k.len()] == b'-')
+                && (v.input_cost_per_token > Decimal::ZERO
+                    || v.output_cost_per_token > Decimal::ZERO)
+                && best.map(|b| k.len() > b.model.len()).unwrap_or(true)
+            {
+                best = Some(v);
+            }
         }
         if let Some(b) = best {
             return b.clone();
