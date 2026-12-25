@@ -6,7 +6,8 @@ use apicloud_core::validation::{
 };
 use apicloud_redis::state::check_ip_rate_limit;
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::IntoResponse;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
@@ -606,4 +607,65 @@ pub async fn build_key_usage_payload(
         "model_stats": models,
         "recent_errors": errors,
     }))
+}
+
+const CODEX_SETUP_SCRIPT_TEMPLATE: &str =
+    include_str!("../../assets/codex-apicloud-setup.sh");
+
+/// `GET /codex-apicloud-setup.sh` — dynamically serves the macOS/Linux Codex CLI one-click setup script
+/// with the current deployment's origin and `/v1` base URL injected.
+pub async fn serve_codex_setup_script(headers: HeaderMap) -> impl IntoResponse {
+    let raw_host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim())
+        .unwrap_or("localhost:8080");
+
+    // Strict allowlist to prevent shell injection via spoofed Host headers
+    let safe_host = if !raw_host.is_empty()
+        && raw_host.len() <= 253
+        && raw_host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_' | b'[' | b']'))
+    {
+        raw_host
+    } else {
+        "localhost:8080"
+    };
+
+    let raw_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase());
+
+    let proto = match raw_proto.as_deref() {
+        Some("http") => "http",
+        Some("https") => "https",
+        _ => {
+            if safe_host.starts_with("localhost") || safe_host.starts_with("127.0.0.1") {
+                "http"
+            } else {
+                "https"
+            }
+        }
+    };
+
+    let origin = format!("{proto}://{safe_host}");
+    let base_url = format!("{origin}/v1");
+
+    let body = CODEX_SETUP_SCRIPT_TEMPLATE
+        .replace("__APICLOUD_ORIGIN__", &origin)
+        .replace("__APICLOUD_BASE_URL__", &base_url);
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/x-shellscript; charset=utf-8"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    (StatusCode::OK, resp_headers, body)
 }

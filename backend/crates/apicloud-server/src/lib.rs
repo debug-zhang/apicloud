@@ -481,6 +481,10 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
+        .route(
+            "/codex-apicloud-setup.sh",
+            get(public_routes::serve_codex_setup_script),
+        )
         .merge(gateway_router)
         .merge(api_router)
         .route("/api/{*rest}", axum::routing::any(api_not_found_handler))
