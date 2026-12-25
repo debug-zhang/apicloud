@@ -125,10 +125,12 @@ model = "${model}"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
-name = "OpenAI"
 base_url = "${APICLOUD_BASE_URL}"
-wire_api = "responses"
 experimental_bearer_token = "${escaped_key}"
+model_catalog_url = "${APICLOUD_BASE_URL}/models"
+name = "OpenAI"
+requires_openai_auth = false
+wire_api = "responses"
 TOML
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
     ok "已写入 ${CONFIG_FILE} (model = ${model})"

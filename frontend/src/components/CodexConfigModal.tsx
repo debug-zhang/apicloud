@@ -28,10 +28,12 @@ model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
-name = "OpenAI"
 base_url = "${apiBaseUrl}"
-wire_api = "responses"
-experimental_bearer_token = "${effectiveKey}"`;
+experimental_bearer_token = "${effectiveKey}"
+model_catalog_url = "${apiBaseUrl}/models"
+name = "OpenAI"
+requires_openai_auth = false
+wire_api = "responses"`;
 
   const setupScriptUrl = `${origin}/codex-apicloud-setup.sh`;
   const oneClickScriptCmd = hasConcreteKey
