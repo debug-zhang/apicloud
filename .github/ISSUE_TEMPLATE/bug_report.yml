@@ -1,0 +1,98 @@
+name: Bug report
+description: Report a bug or unexpected behavior in APICloud
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+
+        - **Security vulnerabilities** must be reported privately via [GitHub Security Advisories](https://github.com/debug-zhang/apicloud/security/advisories/new), not in public issues.
+        - **Redact secrets** before submitting: remove API keys, JWTs, OAuth tokens, proxy credentials, and private emails or domains.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected to happen instead.
+      placeholder: Tell us what went wrong...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Provide clear steps or a minimal request/configuration to reproduce the issue.
+      placeholder: |
+        1. Configure ...
+        2. Run ...
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Gateway & OpenAI protocol (/v1/*)
+        - Scheduler, upstream pools, or proxies
+        - Quotas, Redis, or PostgreSQL
+        - Auth, RBAC, or Admin / Team APIs
+        - Web Console (Frontend)
+        - Codex setup script (codex-apicloud-setup.sh)
+        - Docker, Deployment, or CI
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: APICloud version / commit SHA
+      description: Include the release tag (e.g., v0.1.0), Docker image digest/tag, or commit SHA.
+      placeholder: v0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment method
+      options:
+        - Docker Compose (GHCR prebuilt image)
+        - Docker (self-built)
+        - Local source build
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: Client & environment (optional)
+      description: e.g., Codex CLI version, OpenAI SDK version, or browser/OS for Web Console issues.
+      placeholder: Codex CLI x.y.z / macOS 15 / Chrome 135
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant sanitized logs or error output (optional)
+      description: Paste relevant backend/browser logs or HTTP error responses (with secrets redacted).
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I searched existing issues to confirm this is not a duplicate.
+          required: true
+        - label: I redacted all API keys, tokens, passwords, and private data from this report.
+          required: true

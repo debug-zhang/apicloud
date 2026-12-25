@@ -1,0 +1,62 @@
+name: Feature request
+description: Propose an improvement aligned with APICloud's small-team collaboration scope
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement!
+        APICloud is a **public-interest, non-commercial** OpenAI collaboration gateway for **small teams**.
+        Please review [CONTRIBUTING.md](https://github.com/debug-zhang/apicloud/blob/main/CONTRIBUTING.md) before submitting — payment/resale billing, non-OpenAI provider proxies, and open anonymous public registration are out of scope.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement / use case
+      description: Describe the workflow gap or pain point your team encounters.
+      placeholder: As a team admin / lead / member, I need...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you would expect this feature to behave.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Describe any workarounds or alternative designs you considered.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target area
+      options:
+        - Gateway & OpenAI protocol (/v1/*)
+        - Scheduler, upstream pools, or proxies
+        - Quotas, Redis, or PostgreSQL
+        - Auth, RBAC, or Admin / Team APIs
+        - Web Console (Frontend)
+        - Codex setup script (codex-apicloud-setup.sh)
+        - Docker, Deployment, or Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: scope_check
+    attributes:
+      label: Scope & duplicate check
+      options:
+        - label: I searched existing issues to confirm this request is not a duplicate.
+          required: true
+        - label: This request fits APICloud's non-commercial, OpenAI-focused small-team scope.
+          required: true
