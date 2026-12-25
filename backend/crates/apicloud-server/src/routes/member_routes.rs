@@ -50,6 +50,33 @@ pub async fn list_joinable_teams(
     Ok(Json(json!({ "teams": items })))
 }
 
+async fn sync_user_quota_limits_to_redis(state: &AppState, user_id: i64) -> Result<(), AppError> {
+    let row = sqlx::query(
+        "SELECT quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total FROM users WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if let Some(r) = row {
+        let q5: Option<Decimal> = r.get("quota_limit_5h");
+        let q1: Option<Decimal> = r.get("quota_limit_1d");
+        let q7: Option<Decimal> = r.get("quota_limit_7d");
+        let qt: Option<Decimal> = r.get("quota_limit_total");
+        let _ = apicloud_redis::lua::update_quota_limits_in_place(
+            &state.redis,
+            &apicloud_redis::lua::user_quota_key(user_id),
+            apicloud_core::validation::optional_limit_to_redis_micros(q5)?,
+            apicloud_core::validation::optional_limit_to_redis_micros(q1)?,
+            apicloud_core::validation::optional_limit_to_redis_micros(q7)?,
+            apicloud_core::validation::optional_limit_to_redis_micros(qt)?,
+        )
+        .await;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct JoinTeamReq {
     pub team_id: i64,
@@ -195,6 +222,10 @@ pub async fn join_team(
     tx.commit()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sync_user_quota_limits_to_redis(&state, user.user_id).await?;
+    state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
 
     let profile = load_user_profile_json(&state, user.user_id).await?;
     Ok(Json(json!({
@@ -415,6 +446,7 @@ pub async fn switch_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    sync_user_quota_limits_to_redis(&state, user.user_id).await?;
     let disabled_key_count = disabled_key_hashes.len();
     for h in disabled_key_hashes {
         let hex_hash = hex::encode(h);

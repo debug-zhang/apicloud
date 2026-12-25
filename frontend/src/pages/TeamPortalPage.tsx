@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Activity, ChevronLeft, ChevronRight, DollarSign, Eye, KeyRound, RefreshCw, RotateCcw, Server, Users } from 'lucide-react';
 import { apiFetch } from '../api/client';
@@ -55,6 +55,8 @@ export function TeamPortalPage({
   const [logStream, setLogStream] = useState<'all' | 'true' | 'false'>('all');
   const [logRange, setLogRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [logPage, setLogPage] = useState(1);
+  const [cachedLogModels, setCachedLogModels] = useState<string[]>([]);
+  const [cachedLogEndpoints, setCachedLogEndpoints] = useState<string[]>([]);
 
   const buildTeamUsageParams = () => {
     const p = new URLSearchParams();
@@ -84,6 +86,14 @@ export function TeamPortalPage({
     enabled: tab === 'logs',
     placeholderData: keepPreviousData,
   });
+
+  useEffect(() => {
+    if (usageRes?.filter_options?.models) setCachedLogModels(usageRes.filter_options.models);
+    if (usageRes?.filter_options?.endpoints) setCachedLogEndpoints(usageRes.filter_options.endpoints);
+  }, [usageRes?.filter_options]);
+
+  const teamModelOptions = usageRes?.filter_options?.models ?? cachedLogModels;
+  const teamEndpointOptions = usageRes?.filter_options?.endpoints ?? cachedLogEndpoints;
   const { data: errRes } = useQuery<{ items: Array<Record<string, unknown>> }>({
     queryKey: ['team-errors', teamId],
     queryFn: () => apiFetch(`/api/v1/team/${teamId}/errors?page=1&page_size=30`),
@@ -419,7 +429,7 @@ export function TeamPortalPage({
                   className="g-input text-[13px]"
                 >
                   <option value="">全部模型</option>
-                  {(usageRes?.filter_options?.models ?? []).map((m) => (
+                  {teamModelOptions.map((m) => (
                     <option key={m} value={m}>{m}</option>
                   ))}
                 </select>
@@ -432,7 +442,7 @@ export function TeamPortalPage({
                   className="g-input text-[13px]"
                 >
                   <option value="">全部端点</option>
-                  {(usageRes?.filter_options?.endpoints ?? []).map((ep) => (
+                  {teamEndpointOptions.map((ep) => (
                     <option key={ep} value={ep}>{ep}</option>
                   ))}
                 </select>

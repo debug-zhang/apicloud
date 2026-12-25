@@ -836,6 +836,15 @@ pub async fn set_user_system_role(
     };
     let target_email: String = r.get("email");
     let old_role: String = r.get("role");
+    let current_status: String = r.get("status");
+
+    if next_role == "admin" && current_status == "disabled" {
+        return Err(AppError::bad_request(
+            "USER_DISABLED",
+            "Cannot promote a disabled user to administrator",
+        )
+        .into());
+    }
 
     if old_role == "admin" && next_role != "admin" {
         let (active_admins,): (i64,) = sqlx::query_as(
@@ -853,17 +862,39 @@ pub async fn set_user_system_role(
         }
     }
 
+    let has_active_team: bool = if next_role != "admin" {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*)::bigint FROM team_members tm JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL WHERE tm.user_id = $1 AND tm.join_status = 'active'",
+        )
+        .bind(target_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+            > 0
+    } else {
+        true
+    };
+
+    let next_status = if next_role == "admin" && current_status == "pending_team" {
+        "active"
+    } else if next_role != "admin" && current_status == "active" && !has_active_team {
+        "pending_team"
+    } else {
+        current_status.as_str()
+    };
+
     sqlx::query(
         r#"
         UPDATE users
         SET role = $2,
-            status = CASE WHEN $2 = 'admin' AND status = 'pending_team' THEN 'active' ELSE status END,
+            status = $3,
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
         "#,
     )
     .bind(target_user_id)
     .bind(next_role)
+    .bind(next_status)
     .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1194,11 +1225,48 @@ pub async fn reassign_user_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        sqlx::query("UPDATE users SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'pending_team'")
+        // If activating a pending_team user (who started with fail-closed quota_limit_7d = 0),
+        // apply the target team's default quota & concurrency limits so they are not stuck at $0.
+        let team_defaults = sqlx::query(
+            "SELECT default_quota_5h, default_quota_1d, default_quota_7d, default_quota_total, default_concurrency, default_rpm_limit FROM teams WHERE id = $1",
+        )
+        .bind(new_tid)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        if let Some(td) = team_defaults {
+            sqlx::query(
+                r#"
+                UPDATE users
+                SET status = 'active',
+                    quota_limit_5h = COALESCE(quota_limit_5h, $2),
+                    quota_limit_1d = COALESCE(quota_limit_1d, $3),
+                    quota_limit_7d = CASE WHEN quota_limit_7d IS NULL OR quota_limit_7d = 0 THEN $4 ELSE quota_limit_7d END,
+                    quota_limit_total = COALESCE(quota_limit_total, $5),
+                    concurrency_limit = GREATEST(concurrency_limit, $6),
+                    rpm_limit = COALESCE(rpm_limit, $7),
+                    updated_at = now()
+                WHERE id = $1 AND status = 'pending_team'
+                "#,
+            )
             .bind(target_user_id)
+            .bind(td.get::<Option<Decimal>, _>("default_quota_5h"))
+            .bind(td.get::<Option<Decimal>, _>("default_quota_1d"))
+            .bind(td.get::<Option<Decimal>, _>("default_quota_7d"))
+            .bind(td.get::<Option<Decimal>, _>("default_quota_total"))
+            .bind(td.get::<i32, _>("default_concurrency"))
+            .bind(td.get::<Option<i32>, _>("default_rpm_limit"))
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+        } else {
+            sqlx::query("UPDATE users SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'pending_team'")
+                .bind(target_user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
 
         if req.migrate_keys_to_default_group {
             let default_gid: Option<(Option<i64>,)> =
@@ -1258,6 +1326,25 @@ pub async fn reassign_user_team(
     tx.commit()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Sync updated user quota limits into Redis `quota:user:{uid}` in place
+    if let Ok(Some(ur)) = sqlx::query(
+        "SELECT quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total FROM users WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(target_user_id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        let _ = update_quota_limits_in_place(
+            &state.redis,
+            &user_quota_key(target_user_id),
+            optional_limit_to_redis_micros(ur.get::<Option<Decimal>, _>("quota_limit_5h"))?,
+            optional_limit_to_redis_micros(ur.get::<Option<Decimal>, _>("quota_limit_1d"))?,
+            optional_limit_to_redis_micros(ur.get::<Option<Decimal>, _>("quota_limit_7d"))?,
+            optional_limit_to_redis_micros(ur.get::<Option<Decimal>, _>("quota_limit_total"))?,
+        )
+        .await;
+    }
 
     // Invalidate all auth cache entries for this user's keys (including retained active keys whose team_id changed)
     let _ = affected_hashes;

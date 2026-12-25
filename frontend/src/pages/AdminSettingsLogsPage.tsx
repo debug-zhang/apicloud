@@ -45,6 +45,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [fStream, setFStream] = useState<'all' | 'true' | 'false'>('all');
   const [fRange, setFRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [fPage, setFPage] = useState(1);
+  const [cachedAdminModels, setCachedAdminModels] = useState<string[]>([]);
+  const [cachedAdminEndpoints, setCachedAdminEndpoints] = useState<string[]>([]);
 
   const { data: settings } = useQuery<Record<string, unknown>>({
     queryKey: ['admin-settings'],
@@ -152,6 +154,14 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     enabled: mode === 'logs' && logTab === 'usage',
     placeholderData: keepPreviousData,
   });
+
+  useEffect(() => {
+    if (usageLogs?.filter_options?.models) setCachedAdminModels(usageLogs.filter_options.models);
+    if (usageLogs?.filter_options?.endpoints) setCachedAdminEndpoints(usageLogs.filter_options.endpoints);
+  }, [usageLogs?.filter_options]);
+
+  const adminModelOptions = usageLogs?.filter_options?.models ?? cachedAdminModels;
+  const adminEndpointOptions = usageLogs?.filter_options?.endpoints ?? cachedAdminEndpoints;
   const { data: errLogs, isLoading: errLoading } = useQuery<{ items: Array<Record<string, unknown>> }>({
     queryKey: ['admin-errors'],
     queryFn: () => apiFetch('/api/v1/admin/errors?page=1&page_size=50'),
@@ -507,7 +517,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 className="g-input text-[13px]"
               >
                 <option value="">全部模型</option>
-                {(usageLogs?.filter_options?.models ?? []).map((m) => (
+                {adminModelOptions.map((m) => (
                   <option key={m} value={m}>{m}</option>
                 ))}
               </select>
@@ -546,7 +556,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 className="g-input text-[13px]"
               >
                 <option value="">全部端点</option>
-                {(usageLogs?.filter_options?.endpoints ?? []).map((ep) => (
+                {adminEndpointOptions.map((ep) => (
                   <option key={ep} value={ep}>{ep}</option>
                 ))}
               </select>

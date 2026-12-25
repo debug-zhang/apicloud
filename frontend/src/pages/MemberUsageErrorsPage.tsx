@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, RefreshCw, RotateCcw } from 'lucide-react';
 import { apiFetch } from '../api/client';
@@ -17,6 +17,8 @@ export function MemberUsageErrorsPage() {
   const [stream, setStream] = useState<'all' | 'true' | 'false'>('all');
   const [range, setRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [page, setPage] = useState(1);
+  const [cachedModels, setCachedModels] = useState<string[]>([]);
+  const [cachedEndpoints, setCachedEndpoints] = useState<string[]>([]);
 
   const { data: myKeys = [] } = useQuery<ApiKeyItem[]>({
     queryKey: ['member-keys'],
@@ -51,6 +53,14 @@ export function MemberUsageErrorsPage() {
     enabled: tab === 'usage',
     placeholderData: keepPreviousData,
   });
+
+  useEffect(() => {
+    if (usageData?.filter_options?.models) setCachedModels(usageData.filter_options.models);
+    if (usageData?.filter_options?.endpoints) setCachedEndpoints(usageData.filter_options.endpoints);
+  }, [usageData?.filter_options]);
+
+  const modelOptions = usageData?.filter_options?.models ?? cachedModels;
+  const endpointOptions = usageData?.filter_options?.endpoints ?? cachedEndpoints;
 
   const { data: errData, isLoading: loadingErr } = useQuery<{ items: Array<Record<string, unknown>> }>({
     queryKey: ['member-errors'],
@@ -134,7 +144,7 @@ export function MemberUsageErrorsPage() {
                   className="g-input text-[13px]"
                 >
                   <option value="">全部模型</option>
-                  {(usageData?.filter_options?.models ?? []).map((m) => (
+                  {modelOptions.map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
@@ -152,7 +162,7 @@ export function MemberUsageErrorsPage() {
                   className="g-input text-[13px]"
                 >
                   <option value="">全部端点</option>
-                  {(usageData?.filter_options?.endpoints ?? []).map((ep) => (
+                  {endpointOptions.map((ep) => (
                     <option key={ep} value={ep}>
                       {ep}
                     </option>

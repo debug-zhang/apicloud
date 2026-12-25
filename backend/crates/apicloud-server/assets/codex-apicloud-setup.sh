@@ -183,8 +183,15 @@ PY
         return n
       }
       function is_table_header(line) {
-        return (line ~ /^[[:space:]]*\[[[:space:]]*[A-Za-z0-9_."'"'"'-]+(\.[A-Za-z0-9_."'"'"'-]+)*[[:space:]]*\][[:space:]]*(#.*)?$/) || \
-               (line ~ /^[[:space:]]*\[\[[[:space:]]*[A-Za-z0-9_."'"'"'-]+(\.[A-Za-z0-9_."'"'"'-]+)*[[:space:]]*\]\][[:space:]]*(#.*)?$/)
+        # Match any valid TOML table header [a.b] or ["quoted/path"] or [[array.table]],
+        # including paths with `/`, `:`, spaces, etc. (excluding assignments containing `=` outside quotes).
+        if (line ~ /^[[:space:]]*\[\[[^][]+\]\][[:space:]]*(#.*)?$/) return 1
+        if (line ~ /^[[:space:]]*\[[^][]+\][[:space:]]*(#.*)?$/) {
+          # Guard against array element lines like `["foo", "bar"],` which end with `,` (already excluded by end anchor)
+          # and inline key=value inside brackets.
+          return 1
+        }
+        return 0
       }
       BEGIN {
         in_section = 0

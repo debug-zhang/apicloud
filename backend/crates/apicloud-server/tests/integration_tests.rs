@@ -1256,6 +1256,18 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{self_demote}");
     assert_eq!(self_demote["error"]["code"], "CANNOT_DEMOTE_SELF");
 
+    // Promoting a disabled user to admin must be rejected
+    let (st, dis_prom) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{carol_id}/role"),
+        Some(&admin_tok),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{dis_prom}");
+    assert_eq!(dis_prom["error"]["code"], "USER_DISABLED");
+
     let (st, demote) = req_json(
         &app,
         Method::PUT,
@@ -1265,6 +1277,18 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{demote}");
+
+    // Immediately after demotion, Bob's existing JWT must be rejected on admin endpoints (403)
+    let (st, bob_admin_after) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/admin/users",
+        Some(&bob_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{bob_admin_after}");
+    assert_eq!(bob_admin_after["error"]["code"], "ADMIN_REQUIRED");
 
     // Bob uses switch-team to move from Team B -> Team C (approval) -> pending + audit log recorded
     let (st, sw) = req_json(
