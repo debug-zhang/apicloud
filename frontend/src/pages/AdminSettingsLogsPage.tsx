@@ -179,7 +179,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         toast.toast('当前路由池暂无可调度的活跃 OpenAI 账号', 'info');
       }
     } catch (ex) {
-      toast.error(ex, '运行调度概率仿真失败');
+      toast.error(ex, '试算流量分配比例失败');
     } finally {
       setSimBusy(false);
     }
