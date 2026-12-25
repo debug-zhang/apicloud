@@ -113,3 +113,109 @@ export function pulseColorVar(score: number | null, state: string): string {
   const bucket = Math.min(10, Math.max(0, Math.round(score / 10)));
   return `var(--hc-${bucket})`;
 }
+
+export interface ParsedQuickProxy {
+  name: string;
+  protocol: 'http' | 'https' | 'socks5' | 'socks5h';
+  host: string;
+  port: number;
+  username: string | null;
+  password: string | null;
+}
+
+/**
+ * Parse multi-line quick proxy input:
+ * - `socks5://user:pass@192.168.1.1:1080`
+ * - `socks5h://user:pass@192.168.1.1:1080`
+ * - `http://192.168.1.1:8080`
+ * - `https://user:pass@proxy.example.com:443`
+ * - `192.168.1.1:8080` or `192.168.1.1:8080:user:pass` (defaults to http)
+ * Optional trailing `#alias` sets custom proxy name.
+ */
+export function parseQuickProxyLines(text: string): {
+  valid: ParsedQuickProxy[];
+  errors: Array<{ line: number; raw: string; reason: string }>;
+} {
+  const valid: ParsedQuickProxy[] = [];
+  const errors: Array<{ line: number; raw: string; reason: string }> = [];
+  const allowedProtocols = new Set(['http', 'https', 'socks5', 'socks5h']);
+
+  const lines = text.split(/\r?\n/);
+  lines.forEach((orig, idx) => {
+    const trimmed = orig.trim();
+    if (!trimmed) return;
+
+    let body = trimmed;
+    let customAlias = '';
+    const hashPos = trimmed.indexOf('#');
+    if (hashPos > 0) {
+      body = trimmed.slice(0, hashPos).trim();
+      customAlias = trimmed.slice(hashPos + 1).trim();
+    }
+    if (!body) return;
+
+    let protocol: ParsedQuickProxy['protocol'] = 'http';
+    let host = '';
+    let port = 0;
+    let username: string | null = null;
+    let password: string | null = null;
+
+    if (body.includes('://')) {
+      const m = body.match(/^([a-zA-Z0-9]+):\/\/(.+)$/);
+      if (!m) {
+        errors.push({ line: idx + 1, raw: trimmed, reason: '协议格式无效' });
+        return;
+      }
+      const protoLower = m[1].toLowerCase();
+      if (!allowedProtocols.has(protoLower)) {
+        errors.push({ line: idx + 1, raw: trimmed, reason: `不支持的协议: ${protoLower}` });
+        return;
+      }
+      protocol = protoLower as ParsedQuickProxy['protocol'];
+      let rest = m[2].replace(/\/.*$/, '');
+      const atIdx = rest.lastIndexOf('@');
+      if (atIdx !== -1) {
+        const auth = rest.slice(0, atIdx);
+        rest = rest.slice(atIdx + 1);
+        const colonIdx = auth.indexOf(':');
+        if (colonIdx !== -1) {
+          username = decodeURIComponent(auth.slice(0, colonIdx)) || null;
+          password = decodeURIComponent(auth.slice(colonIdx + 1)) || null;
+        } else {
+          username = decodeURIComponent(auth) || null;
+        }
+      }
+      const lastColon = rest.lastIndexOf(':');
+      if (lastColon <= 0) {
+        errors.push({ line: idx + 1, raw: trimmed, reason: '缺少端口' });
+        return;
+      }
+      host = rest.slice(0, lastColon).trim();
+      port = Number(rest.slice(lastColon + 1).trim());
+    } else {
+      const parts = body.split(':');
+      if (parts.length === 2) {
+        host = parts[0].trim();
+        port = Number(parts[1].trim());
+      } else if (parts.length === 4) {
+        host = parts[0].trim();
+        port = Number(parts[1].trim());
+        username = parts[2].trim() || null;
+        password = parts[3].trim() || null;
+      } else {
+        errors.push({ line: idx + 1, raw: trimmed, reason: '格式应为 协议://[用户名:密码@]主机:端口' });
+        return;
+      }
+    }
+
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      errors.push({ line: idx + 1, raw: trimmed, reason: '主机或端口无效 (1–65535)' });
+      return;
+    }
+
+    const name = customAlias || `${protocol}-${host}:${port}`;
+    valid.push({ name, protocol, host, port, username, password });
+  });
+
+  return { valid, errors };
+}

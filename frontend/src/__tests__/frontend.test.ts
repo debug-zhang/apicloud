@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import teamPortalSource from '../pages/TeamPortalPage.tsx?raw';
 import { deriveErrorViewState } from '../components/PulseMatrix';
-import { pulseColorVar, sortAccountsByHealth, sortApiKeysByUsage } from '../utils/format';
+import {
+  parseQuickProxyLines,
+  pulseColorVar,
+  sortAccountsByHealth,
+  sortApiKeysByUsage,
+} from '../utils/format';
 import type { AccountItem, ApiKeyItem } from '../types';
 
 describe('APICloud Frontend Core Logic', () => {
@@ -133,5 +138,22 @@ describe('APICloud Frontend Core Logic', () => {
   it('enforces strictly read-only Team TL UI with zero mutation HTTP methods', () => {
     expect(teamPortalSource).not.toMatch(/method:\s*['"](POST|PUT|PATCH|DELETE)['"]/i);
     expect(teamPortalSource).toContain('仅查看（只读）');
+  });
+
+  it('parses quick batch proxy lines across http, https, socks5, socks5h, and shorthand formats', () => {
+    const res = parseQuickProxyLines(`
+      socks5://u1:p1@192.168.1.1:1080
+      http://192.168.1.2:8080
+      https://alice:s%40cret@proxy.example.com:443 #us-res-1
+      10.0.0.5:3128:bob:pw123
+      bad-line-no-port
+    `);
+    expect(res.errors).toHaveLength(1);
+    expect(res.valid).toEqual([
+      { name: 'socks5-192.168.1.1:1080', protocol: 'socks5', host: '192.168.1.1', port: 1080, username: 'u1', password: 'p1' },
+      { name: 'http-192.168.1.2:8080', protocol: 'http', host: '192.168.1.2', port: 8080, username: null, password: null },
+      { name: 'us-res-1', protocol: 'https', host: 'proxy.example.com', port: 443, username: 'alice', password: 's@cret' },
+      { name: 'http-10.0.0.5:3128', protocol: 'http', host: '10.0.0.5', port: 3128, username: 'bob', password: 'pw123' },
+    ]);
   });
 });
