@@ -317,20 +317,24 @@ pub async fn create_team(
     }
 
     for gid in &req.group_ids {
-        sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(team_id)
-            .bind(*gid)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO team_groups (team_id, group_id) SELECT $1, id FROM groups WHERE id = $2 AND deleted_at IS NULL ON CONFLICT DO NOTHING",
+        )
+        .bind(team_id)
+        .bind(*gid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     }
     if let Some(dgid) = req.default_group_id {
-        sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(team_id)
-            .bind(dgid)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO team_groups (team_id, group_id) SELECT $1, id FROM groups WHERE id = $2 AND deleted_at IS NULL ON CONFLICT DO NOTHING",
+        )
+        .bind(team_id)
+        .bind(dgid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     }
 
     tx.commit()
@@ -500,7 +504,7 @@ pub async fn update_team(
             .map_err(|e| AppError::Database(e.to_string()))?;
         for gid in gids {
             sqlx::query(
-                "INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                "INSERT INTO team_groups (team_id, group_id) SELECT $1, id FROM groups WHERE id = $2 AND deleted_at IS NULL ON CONFLICT DO NOTHING",
             )
             .bind(team_id)
             .bind(*gid)
