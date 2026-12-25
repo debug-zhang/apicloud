@@ -1,11 +1,14 @@
 use apicloud_core::config::EmailVerificationMode;
-use apicloud_core::crypto::{generate_otp_6digits, hmac_sha256};
+use apicloud_core::crypto::{
+    constant_time_eq, derive_hmac_subkey, generate_otp_6digits, hmac_sha256,
+};
 use apicloud_core::domain::SystemRole;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
     validate_registration_email,
 };
+use apicloud_redis::cache::{InvalidationEvent, publish_invalidation};
 use apicloud_redis::state::check_ip_rate_limit;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -14,9 +17,12 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
-use tracing::info;
+use tracing::{info, warn};
 
-use crate::auth::{AuthUser, extract_real_ip, hash_password, issue_jwt, verify_password};
+use crate::auth::{
+    AuthUser, OptionalPeerAddr, extract_real_ip_with_peer, hash_password, issue_jwt,
+    verify_password,
+};
 use crate::http_error::ApiResult;
 use crate::state::AppState;
 
@@ -44,10 +50,11 @@ fn default_purpose() -> String {
 
 pub async fn send_verify_code(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     Json(req): Json<SendVerifyCodeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     if !check_ip_rate_limit(&state.redis, "otp_send", &client_ip, 5, 600).await? {
         return Err(AppError::rate_limited(
             "OTP_RATE_LIMITED",
@@ -93,18 +100,55 @@ pub async fn send_verify_code(
         }
     }
 
-    // 60s per-email resend cooldown
-    if !check_ip_rate_limit(&state.redis, "otp_email_cd", &email, 1, 60).await? {
-        return Err(AppError::rate_limited(
-            "OTP_COOLDOWN",
-            "Please wait 60 seconds before requesting another code",
-            Some(60),
+    if state.cfg.email_verification_mode == EmailVerificationMode::Smtp
+        && state.cfg.smtp.host.is_empty()
+    {
+        return Err(AppError::service_unavailable(
+            apicloud_core::error::ErrorPhase::Internal,
+            "SMTP_NOT_CONFIGURED",
+            "Email delivery service is not configured yet",
+            None,
         )
         .into());
     }
 
+    // Deliver first (before consuming cooldown or inserting DB row) so SMTP failure does not trap user in 60s cooldown (F-093)
     let code = generate_otp_6digits();
-    let code_hash = hmac_sha256(&state.aes_key, &format!("{}:{}:{}", email, req.purpose, code));
+    match state.cfg.email_verification_mode {
+        EmailVerificationMode::DevLog => {
+            if !check_ip_rate_limit(&state.redis, "otp_email_cd", &email, 1, 60).await? {
+                return Err(AppError::rate_limited(
+                    "OTP_COOLDOWN",
+                    "Please wait 60 seconds before requesting another code",
+                    Some(60),
+                )
+                .into());
+            }
+            info!(email = %email, code = %code, purpose = %req.purpose, "DEV_LOG OTP verification code (non-production mode)");
+        }
+        EmailVerificationMode::Smtp => {
+            if !check_ip_rate_limit(&state.redis, "otp_email_cd", &email, 1, 60).await? {
+                return Err(AppError::rate_limited(
+                    "OTP_COOLDOWN",
+                    "Please wait 60 seconds before requesting another code",
+                    Some(60),
+                )
+                .into());
+            }
+            if let Err(e) = send_smtp_otp(&state, &email, &code).await {
+                // Release cooldown key on SMTP failure so user can retry immediately
+                let mut conn = state.redis.manager();
+                let _: Result<i64, _> = redis::cmd("DEL")
+                    .arg(format!("ratelimit:otp_email_cd:{email}"))
+                    .query_async(&mut conn)
+                    .await;
+                return Err(e.into());
+            }
+        }
+    }
+
+    let otp_key = derive_hmac_subkey(&state.aes_key, "otp");
+    let code_hash = hmac_sha256(&otp_key, &format!("{}:{}:{}", email, req.purpose, code));
     let expires_at = Utc::now() + Duration::minutes(10);
 
     sqlx::query(
@@ -121,24 +165,6 @@ pub async fn send_verify_code(
     .execute(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
-
-    match state.cfg.email_verification_mode {
-        EmailVerificationMode::DevLog => {
-            info!(email = %email, code = %code, purpose = %req.purpose, "DEV_LOG OTP verification code");
-        }
-        EmailVerificationMode::Smtp => {
-            if state.cfg.smtp.host.is_empty() {
-                return Err(AppError::service_unavailable(
-                    apicloud_core::error::ErrorPhase::Internal,
-                    "SMTP_NOT_CONFIGURED",
-                    "Email delivery service is not configured yet",
-                    None,
-                )
-                .into());
-            }
-            send_smtp_otp(&state, &email, &code).await?;
-        }
-    }
 
     Ok(Json(json!({
         "sent": true,
@@ -194,10 +220,11 @@ pub struct RegisterReq {
 
 pub async fn register(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     Json(req): Json<RegisterReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     if !check_ip_rate_limit(&state.redis, "register", &client_ip, 5, 600).await? {
         return Err(AppError::rate_limited(
             "REGISTER_RATE_LIMITED",
@@ -215,7 +242,8 @@ pub async fn register(
     // Strict always-on DB domain allowlist check + ASCII validation
     let email = validate_registration_email(&req.email, &settings.registration.allowed_email_domains)?;
 
-    if req.password.len() < 8 || req.password.len() > 128 {
+    let pw_chars = req.password.chars().count();
+    if !(8..=128).contains(&pw_chars) {
         return Err(AppError::bad_request(
             "WEAK_PASSWORD",
             "Password must be between 8 and 128 characters",
@@ -223,17 +251,44 @@ pub async fn register(
         .into());
     }
 
-    // Verify OTP
+    let username = match req.username {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                email.split('@').next().unwrap_or("user").to_string()
+            } else {
+                let char_len = trimmed.chars().count();
+                if char_len > 64 || trimmed.chars().any(|c| c.is_control()) {
+                    return Err(AppError::bad_request(
+                        "INVALID_USERNAME",
+                        "Display name must be 1-64 printable characters",
+                    )
+                    .into());
+                }
+                trimmed
+            }
+        }
+        None => email.split('@').next().unwrap_or("user").to_string(),
+    };
+
+    // Serialize OTP verification attempts with row lock (F-004)
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
     let row = sqlx::query(
         r#"
         SELECT id, code_hash, attempts, max_attempts, expires_at, consumed_at
         FROM email_verifications
         WHERE email = $1 AND purpose = 'register'
         ORDER BY created_at DESC LIMIT 1
+        FOR UPDATE
         "#,
     )
     .bind(&email)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -254,36 +309,30 @@ pub async fn register(
         return Err(AppError::bad_request("OTP_MAX_ATTEMPTS", "Too many failed verification attempts").into());
     }
 
+    let otp_key = derive_hmac_subkey(&state.aes_key, "otp");
     let expected_hash = hmac_sha256(
+        &otp_key,
+        &format!("{email}:register:{}", req.verification_code.trim()),
+    );
+    // Legacy compatibility for in-flight OTPs issued right before upgrade
+    let legacy_hash = hmac_sha256(
         &state.aes_key,
         &format!("{email}:register:{}", req.verification_code.trim()),
     );
-    let hashes_match = stored_hash.len() == expected_hash.len()
-        && stored_hash
-            .iter()
-            .zip(expected_hash.iter())
-            .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
-            == 0;
+    let hashes_match =
+        constant_time_eq(&stored_hash, &expected_hash) || constant_time_eq(&stored_hash, &legacy_hash);
     if !hashes_match {
-        let _ = sqlx::query("UPDATE email_verifications SET attempts = attempts + 1 WHERE id = $1")
-            .bind(vid)
-            .execute(&state.db)
-            .await;
+        let _ = sqlx::query(
+            "UPDATE email_verifications SET attempts = attempts + 1 WHERE id = $1 AND attempts < max_attempts",
+        )
+        .bind(vid)
+        .execute(&mut *tx)
+        .await;
+        let _ = tx.commit().await;
         return Err(AppError::bad_request("OTP_INVALID", "Invalid verification code").into());
     }
 
-    let username = req
-        .username
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| email.split('@').next().unwrap_or("user").to_string());
     let pw_hash = hash_password(&req.password)?;
-
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let consumed = sqlx::query(
         "UPDATE email_verifications SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL",
@@ -297,12 +346,12 @@ pub async fn register(
     }
 
     // Permanent single-account-per-email enforced by DB UNIQUE(email)
-    // New user starts as `pending_team` with `quota_limit_7d = 0` (fail-closed!)
+    // New user starts as `pending_team` with `quota_limit_7d = 0` (fail-closed!) and `quota_customized = FALSE`
     let inserted = sqlx::query(
         r#"
-        INSERT INTO users (email, username, password_hash, role, status, quota_limit_7d, concurrency_limit)
-        VALUES ($1, $2, $3, 'member', 'pending_team', 0, 5)
-        RETURNING id
+        INSERT INTO users (email, username, password_hash, role, status, quota_limit_7d, concurrency_limit, quota_customized)
+        VALUES ($1, $2, $3, 'member', 'pending_team', 0, 5, FALSE)
+        RETURNING id, token_version
         "#,
     )
     .bind(&email)
@@ -322,6 +371,7 @@ pub async fn register(
     })?;
 
     let user_id: i64 = inserted.get("id");
+    let token_version: i32 = inserted.get("token_version");
     tx.commit()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -331,6 +381,7 @@ pub async fn register(
         user_id,
         &email,
         SystemRole::Member,
+        token_version,
         state.cfg.jwt_expire_hours,
     )?;
 
@@ -355,10 +406,11 @@ pub struct LoginReq {
 
 pub async fn login(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     let email = req.email.trim().to_ascii_lowercase();
 
     if !check_ip_rate_limit(&state.redis, "login_ip", &client_ip, 20, 300).await?
@@ -374,7 +426,7 @@ pub async fn login(
 
     let row = sqlx::query(
         r#"
-        SELECT id, email, username, password_hash, role, status
+        SELECT id, email, username, password_hash, role, status, token_version
         FROM users WHERE email = $1 AND deleted_at IS NULL
         "#,
     )
@@ -400,6 +452,7 @@ pub async fn login(
     let user_id: i64 = r.get("id");
     let role_str: String = r.get("role");
     let role = SystemRole::from_db(&role_str);
+    let token_version: i32 = r.get("token_version");
 
     let _ = sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1")
         .bind(user_id)
@@ -411,6 +464,7 @@ pub async fn login(
         user_id,
         &email,
         role,
+        token_version,
         state.cfg.jwt_expire_hours,
     )?;
 
@@ -441,10 +495,10 @@ pub async fn update_profile(
 ) -> ApiResult<Json<serde_json::Value>> {
     let username = req.username.trim();
     let char_len = username.chars().count();
-    if char_len == 0 || char_len > 64 {
+    if char_len == 0 || char_len > 64 || username.chars().any(|c| c.is_control()) {
         return Err(AppError::bad_request(
             "INVALID_USERNAME",
-            "Display name must be between 1 and 64 characters",
+            "Display name must be between 1 and 64 printable characters",
         )
         .into());
     }
@@ -472,29 +526,53 @@ pub async fn change_password(
     user: AuthUser,
     Json(req): Json<ChangePasswordReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if req.new_password.len() < 8 || req.new_password.len() > 128 {
+    let pw_chars = req.new_password.chars().count();
+    if !(8..=128).contains(&pw_chars) {
         return Err(AppError::bad_request(
             "WEAK_PASSWORD",
             "New password must be between 8 and 128 characters",
         )
         .into());
     }
-    let (pw_hash,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = $1")
-        .bind(user.user_id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1 AND deleted_at IS NULL")
+            .bind(user.user_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some((pw_hash,)) = row else {
+        return Err(AppError::unauthorized("USER_NOT_FOUND", "User account no longer exists").into());
+    };
     if !verify_password(&req.current_password, &pw_hash) {
         return Err(AppError::unauthorized("WRONG_PASSWORD", "Current password is incorrect").into());
     }
     let next_hash = hash_password(&req.new_password)?;
-    sqlx::query("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1")
-        .bind(user.user_id)
-        .bind(&next_hash)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-    Ok(Json(json!({ "updated": true })))
+    let updated: Option<(i32,)> = sqlx::query_as(
+        "UPDATE users SET password_hash = $2, token_version = token_version + 1, updated_at = now() WHERE id = $1 AND deleted_at IS NULL RETURNING token_version",
+    )
+    .bind(user.user_id)
+    .bind(&next_hash)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some((next_tv,)) = updated else {
+        return Err(AppError::unauthorized("USER_NOT_FOUND", "User account no longer exists").into());
+    };
+
+    state.caches.invalidate_all_auth();
+    if let Err(e) = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await {
+        warn!(user_id = user.user_id, error = %e, "Failed to broadcast AuthAll after password change");
+    }
+
+    let next_token = issue_jwt(
+        &state.jwt_secret,
+        user.user_id,
+        &user.email,
+        user.role,
+        next_tv,
+        state.cfg.jwt_expire_hours,
+    )?;
+    Ok(Json(json!({ "updated": true, "token": next_token })))
 }
 
 #[derive(Debug, Serialize)]

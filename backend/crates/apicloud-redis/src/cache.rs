@@ -21,6 +21,8 @@ pub enum InvalidationEvent {
     Scheduler,
     Settings,
     ModelsCache,
+    EwmaReset { account_id: i64 },
+    PricingOverrides,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,8 +38,9 @@ pub struct GatewayCaches {
     pub auth_l1: Cache<[u8; 32], Arc<ApiKeyAuthSnapshot>>,
     /// Negative API key auth cache (TTL 30s, max 50k — shields PG from /key-lookup brute force)
     pub auth_negative_l1: Cache<[u8; 32], ()>,
-    /// Short-TTL control-plane user status & role cache: user_id -> (status, role) (TTL 12s, cleared on AuthAll)
-    pub user_status_l1: Cache<i64, (String, String)>,
+    /// Short-TTL control-plane user status, role & token_version cache:
+    /// user_id -> (status, role, token_version) (TTL 12s, cleared on AuthAll)
+    pub user_status_l1: Cache<i64, (String, String, i32)>,
     /// Response continuity cache: (group_id, response_id) -> (account_id, user_id, api_key_id)
     pub response_owner_l1: Cache<(i64, String), (i64, i64, i64)>,
     /// Turn-state provenance: (api_key_id, client_session_id) -> minting_account_id
@@ -83,6 +86,10 @@ impl GatewayCaches {
     }
 
     pub fn quota_lock(&self, key: QuotaEntityKey) -> Arc<RwLock<()>> {
+        // Bound map growth by pruning unreferenced locks occasionally when large (QUOTA-13)
+        if self.quota_locks.len() > 8192 {
+            self.quota_locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         self.quota_locks
             .entry(key)
             .or_insert_with(|| Arc::new(RwLock::new(())))
@@ -90,6 +97,9 @@ impl GatewayCaches {
     }
 
     pub fn slot_notifier(&self, account_id: i64) -> Arc<Notify> {
+        if self.slot_notifiers.len() > 4096 {
+            self.slot_notifiers.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         self.slot_notifiers
             .entry(account_id)
             .or_insert_with(|| Arc::new(Notify::new()))
@@ -117,7 +127,7 @@ impl GatewayCaches {
 }
 
 fn hex_decode_32(s: &str) -> Result<[u8; 32], ()> {
-    if s.len() != 64 {
+    if !s.is_ascii() || s.len() != 64 {
         return Err(());
     }
     let mut out = [0u8; 32];
@@ -172,18 +182,32 @@ pub fn spawn_pubsub_listener<F>(
                             if let Ok(aid) = aid_str.parse::<i64>() {
                                 caches.notify_slot_released(aid);
                             }
-                        } else if ch == INVALIDATE_CHANNEL
-                            && let Ok(payload) = msg.get_payload::<String>()
-                                && let Ok(ev) = serde_json::from_str::<InvalidationEvent>(&payload) {
-                                    match &ev {
-                                        InvalidationEvent::AuthAll => caches.invalidate_all_auth(),
-                                        InvalidationEvent::AuthKey { key_hash_hex } => {
-                                            caches.invalidate_auth_key_hex(key_hash_hex);
+                        } else if ch == INVALIDATE_CHANNEL {
+                            match msg.get_payload::<String>() {
+                                Ok(payload) => match serde_json::from_str::<InvalidationEvent>(&payload) {
+                                    Ok(ev) => {
+                                        match &ev {
+                                            InvalidationEvent::AuthAll => caches.invalidate_all_auth(),
+                                            InvalidationEvent::AuthKey { key_hash_hex } => {
+                                                caches.invalidate_auth_key_hex(key_hash_hex);
+                                            }
+                                            _ => {}
                                         }
-                                        _ => {}
+                                        on_invalidation(ev);
                                     }
-                                    on_invalidation(ev);
+                                    Err(e) => {
+                                        warn!(
+                                            error = %e,
+                                            payload_len = payload.len(),
+                                            "Ignored malformed Redis invalidation event payload"
+                                        );
+                                    }
+                                },
+                                Err(e) => {
+                                    warn!(error = %e, "Failed to read Redis invalidation payload");
                                 }
+                            }
+                        }
                     }
                     warn!("Redis Pub/Sub stream closed, reconnecting...");
                 }

@@ -78,7 +78,7 @@ impl ErrorCategory {
             Self::InvalidRequest | Self::ContextLimit | Self::ModelUnsupported | Self::NotFound => {
                 "invalid_request"
             }
-            Self::ContentPolicy => "cyber",
+            Self::ContentPolicy => "content_policy",
             Self::ClientCancelled | Self::Other => "other",
         }
     }
@@ -218,7 +218,8 @@ impl AppError {
     pub fn status_code(&self) -> u16 {
         match self {
             Self::Api { status, .. } => *status,
-            Self::Database(_) | Self::Redis(_) | Self::Internal(_) => 500,
+            Self::Redis(_) => 503,
+            Self::Database(_) | Self::Internal(_) => 500,
         }
     }
 
@@ -241,13 +242,18 @@ impl AppError {
                     ErrorCategory::ContentPolicy => {
                         "Request rejected by content safety policy".to_string()
                     }
+                    ErrorCategory::ContextLimit => {
+                        "Request exceeds model context limit".to_string()
+                    }
+                    ErrorCategory::ModelUnsupported => {
+                        "Requested model is not supported".to_string()
+                    }
                     _ => "Upstream service error".to_string(),
                 },
                 ErrorPhase::Internal => "Internal gateway error".to_string(),
             },
-            Self::Database(_) | Self::Redis(_) | Self::Internal(_) => {
-                "Internal gateway error".to_string()
-            }
+            Self::Redis(_) => "Cache service temporarily unavailable".to_string(),
+            Self::Database(_) | Self::Internal(_) => "Internal gateway error".to_string(),
         }
     }
 }

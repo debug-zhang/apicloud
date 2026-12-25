@@ -1,13 +1,14 @@
 use apicloud_core::config::{RegistrationPolicy, RuntimeSettings, SchedulerSettings};
-use apicloud_core::crypto::{encrypt_secret, hmac_sha256, mask_api_key};
+use apicloud_core::crypto::{derive_hmac_subkey, encrypt_secret, hmac_sha256, mask_api_key};
 use apicloud_core::domain::AccountAuthType;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
-    normalize_and_validate_domain, optional_limit_to_redis_micros, validate_quota_limit,
+    normalize_and_validate_domain, optional_limit_to_redis_micros, safe_pagination,
+    validate_quota_limit,
 };
 use apicloud_db::repos::{
-    record_audit_log, save_runtime_settings, update_account_codex_extra,
+    record_audit_log, update_account_codex_extra,
 };
 use apicloud_openai::fingerprint::{
     CODEX_FINGERPRINT_MODE_KEY, CODEX_FINGERPRINT_SEED_KEY, CodexFingerprintMode,
@@ -17,10 +18,11 @@ use apicloud_openai::oauth::{
     exchange_oauth_code, fetch_subscription_expiry, fetch_wham_usage, generate_pkce_auth_url,
     parse_id_token_claims,
 };
-use apicloud_redis::cache::{InvalidationEvent, publish_invalidation};
+use apicloud_redis::cache::{InvalidationEvent, QuotaEntityKey, publish_invalidation};
 use apicloud_redis::lua::{update_quota_limits_in_place, user_quota_key};
 use apicloud_redis::state::{
-    delete_api_key_quota_cache, delete_user_quota_cache, get_account_concurrency_batch,
+    check_ip_rate_limit, delete_api_key_quota_cache, delete_user_quota_cache,
+    get_account_concurrency_batch,
 };
 use apicloud_scheduler::quota_pause::evaluate_account_runtime;
 use axum::extract::{Path, Query, State};
@@ -33,7 +35,9 @@ use serde_json::json;
 use sqlx::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, warn};
+
+const LAST_ADMIN_ADVISORY_LOCK_KEY: i64 = 73_819_201;
 
 use crate::auth::{AuthUser, extract_real_ip};
 use crate::http_error::ApiResult;
@@ -146,9 +150,9 @@ pub async fn list_teams(
                t.default_concurrency, t.default_rpm_limit, t.default_group_id,
                g.name AS default_group_name,
                t.created_at,
-               (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id AND tm.join_status = 'active') AS member_count,
-               (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id AND tm.join_status = 'pending') AS pending_count,
-               (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id AND tm.team_role = 'tl') AS tl_count
+               (SELECT COUNT(*) FROM team_members tm JOIN users u ON u.id = tm.user_id AND u.deleted_at IS NULL AND u.status <> 'disabled' WHERE tm.team_id = t.id AND tm.join_status = 'active') AS member_count,
+               (SELECT COUNT(*) FROM team_members tm JOIN users u ON u.id = tm.user_id AND u.deleted_at IS NULL AND u.status <> 'disabled' WHERE tm.team_id = t.id AND tm.join_status = 'pending') AS pending_count,
+               (SELECT COUNT(*) FROM team_members tm JOIN users u ON u.id = tm.user_id AND u.deleted_at IS NULL AND u.status <> 'disabled' WHERE tm.team_id = t.id AND tm.join_status = 'active' AND tm.team_role = 'tl') AS tl_count
         FROM teams t
         LEFT JOIN groups g ON g.id = t.default_group_id AND g.deleted_at IS NULL
         WHERE t.deleted_at IS NULL
@@ -230,6 +234,14 @@ pub async fn create_team(
     Json(req): Json<CreateTeamReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let team_name = req.name.trim();
+    if team_name.is_empty() || team_name.chars().count() > 100 {
+        return Err(AppError::bad_request(
+            "INVALID_TEAM_NAME",
+            "Team name must be 1-100 characters",
+        )
+        .into());
+    }
     let join_policy = match req.join_policy.trim() {
         p @ ("open" | "approval" | "join_code" | "closed") => p,
         _ => {
@@ -260,6 +272,22 @@ pub async fn create_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    if let Some(dgid) = req.default_group_id {
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL")
+                .bind(dgid)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        if exists.is_none() {
+            return Err(AppError::bad_request(
+                "GROUP_NOT_FOUND",
+                "Target default routing group does not exist or has been deleted",
+            )
+            .into());
+        }
+    }
+
     let resolved_slug = req
         .slug
         .as_deref()
@@ -281,10 +309,10 @@ pub async fn create_team(
         RETURNING id
         "#,
     )
-    .bind(req.name.trim())
+    .bind(team_name)
     .bind(&resolved_slug)
     .bind(req.description.trim())
-    .bind(&req.join_policy)
+    .bind(join_policy)
     .bind(req.inherit_default_quota_on_open_join)
     .bind(q5)
     .bind(q1)
@@ -300,7 +328,8 @@ pub async fn create_team(
     let team_id: i64 = row.get("id");
 
     if let Some(code) = req.join_code.as_deref().filter(|s| !s.trim().is_empty()) {
-        let hash = hmac_sha256(&state.aes_key, &format!("team_join:{team_id}:{}", code.trim()));
+        let subkey = derive_hmac_subkey(&state.aes_key, "join_code");
+        let hash = hmac_sha256(&subkey, &format!("team_join:{team_id}:{}", code.trim()));
         sqlx::query("UPDATE teams SET join_code_hash = $2 WHERE id = $1")
             .bind(team_id)
             .bind(&hash)
@@ -375,23 +404,34 @@ pub async fn update_team(
     Json(req): Json<UpdateTeamReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
     let cur = sqlx::query(
         r#"
         SELECT name, join_policy, join_code_hash, default_group_id, default_quota_1d, default_quota_7d, default_concurrency
         FROM teams
         WHERE id = $1 AND deleted_at IS NULL
+        FOR UPDATE
         "#,
     )
     .bind(team_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::not_found("TEAM_NOT_FOUND", "Team not found"))?;
 
     let name: String = match req.name.as_deref().map(str::trim) {
-        Some(n) if !n.is_empty() => n.to_string(),
+        Some(n) if !n.is_empty() && n.chars().count() <= 100 => n.to_string(),
         Some(_) => {
-            return Err(AppError::bad_request("INVALID_TEAM_NAME", "Team name cannot be empty").into());
+            return Err(AppError::bad_request(
+                "INVALID_TEAM_NAME",
+                "Team name must be 1-100 characters",
+            )
+            .into());
         }
         None => cur.get("name"),
     };
@@ -409,7 +449,8 @@ pub async fn update_team(
     let existing_join_code_hash: Option<Vec<u8>> = cur.get("join_code_hash");
     let next_join_code_hash: Option<Vec<u8>> = if join_policy == "join_code" {
         if let Some(code) = req.join_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(hmac_sha256(&state.aes_key, &format!("team_join:{team_id}:{code}")))
+            let subkey = derive_hmac_subkey(&state.aes_key, "join_code");
+            Some(hmac_sha256(&subkey, &format!("team_join:{team_id}:{code}")))
         } else if existing_join_code_hash.is_some() {
             existing_join_code_hash
         } else {
@@ -423,15 +464,20 @@ pub async fn update_team(
         None
     };
     let prev_default_group_id: Option<i64> = cur.get("default_group_id");
+    // F-043: if group_ids is updated without an explicit default_group_id, drop prev_default_group_id
+    // if it was removed from group_ids so it is never resurrected back into team_groups.
     let default_group_id: Option<i64> = match req.default_group_id {
         Some(v) => v,
-        None => prev_default_group_id,
+        None => match (&req.group_ids, prev_default_group_id) {
+            (Some(gids), Some(prev)) if !gids.contains(&prev) => None,
+            _ => prev_default_group_id,
+        },
     };
-    if let Some(Some(gid)) = req.default_group_id {
+    if let Some(gid) = default_group_id {
         let exists: Option<(i64,)> =
             sqlx::query_as("SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL")
                 .bind(gid)
-                .fetch_optional(&state.db)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
         if exists.is_none() {
@@ -454,12 +500,6 @@ pub async fn update_team(
         .default_concurrency
         .map(|v| v.clamp(1, 1000))
         .unwrap_or_else(|| cur.get("default_concurrency"));
-
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
 
     sqlx::query(
         r#"
@@ -487,8 +527,7 @@ pub async fn update_team(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let group_changed = (req.default_group_id.is_some() && prev_default_group_id != default_group_id)
-        || req.group_ids.is_some();
+    let group_changed = prev_default_group_id != default_group_id || req.group_ids.is_some();
     if let Some(ref gids) = req.group_ids {
         sqlx::query("DELETE FROM team_groups WHERE team_id = $1")
             .bind(team_id)
@@ -560,6 +599,7 @@ pub async fn update_team(
                 quota_limit_1d = $2,
                 quota_limit_7d = $3,
                 concurrency_limit = $4,
+                quota_customized = FALSE,
                 updated_at = now()
             FROM team_members tm
             WHERE tm.user_id = u.id
@@ -594,7 +634,7 @@ pub async fn update_team(
         let q1_m = optional_limit_to_redis_micros(q1)?;
         let q7_m = optional_limit_to_redis_micros(q7)?;
         for (uid, q5, qt) in &synced_members {
-            let _ = update_quota_limits_in_place(
+            if let Err(e) = update_quota_limits_in_place(
                 &state.redis,
                 &user_quota_key(*uid),
                 optional_limit_to_redis_micros(*q5)?,
@@ -602,12 +642,17 @@ pub async fn update_team(
                 q7_m,
                 optional_limit_to_redis_micros(*qt)?,
             )
-            .await;
+            .await
+            {
+                warn!(user_id = *uid, error = %e, "Failed to update Redis quota limits in place during team sync");
+            }
         }
     }
-    if !synced_members.is_empty() || req.default_group_id.is_some() || req.group_ids.is_some() {
+    if !synced_members.is_empty() || group_changed {
         state.caches.invalidate_all_auth();
-        let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+        if let Err(e) = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await {
+            warn!(error = %e, "Failed to publish AuthAll invalidation after update_team");
+        }
     }
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
@@ -639,6 +684,7 @@ pub async fn update_team(
 pub async fn delete_team(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(team_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
@@ -658,6 +704,27 @@ pub async fn delete_team(
     if res.rows_affected() == 0 {
         return Err(AppError::not_found("TEAM_NOT_FOUND", "Team not found").into());
     }
+
+    // F-008: disable non-admin members' active API keys atomically when their team is deleted
+    // so they cannot retain cross-pool access if they later join another team.
+    let disabled_keys = sqlx::query(
+        r#"
+        UPDATE api_keys k
+        SET status = 'disabled', updated_at = now()
+        FROM team_members tm
+        JOIN users u ON u.id = tm.user_id
+        WHERE tm.team_id = $1
+          AND k.user_id = tm.user_id
+          AND u.role != 'admin'
+          AND k.deleted_at IS NULL
+          AND k.status = 'active'
+        "#,
+    )
+    .bind(team_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .rows_affected();
 
     // Release active/pending members so they are not trapped in a deleted ghost team,
     // while strictly preserving `disabled` status for banned users.
@@ -699,7 +766,10 @@ pub async fn delete_team(
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     state.caches.invalidate_all_auth();
-    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    if let Err(e) = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await {
+        warn!(error = %e, "Failed to publish AuthAll invalidation after delete_team");
+    }
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
         &state.db,
         Some(user.user_id),
@@ -707,11 +777,11 @@ pub async fn delete_team(
         "team.delete",
         "team",
         Some(&team_id.to_string()),
-        json!({ "team_id": team_id }),
-        None,
+        json!({ "team_id": team_id, "disabled_keys": disabled_keys }),
+        Some(&ip),
     )
     .await;
-    Ok(Json(json!({ "deleted": true })))
+    Ok(Json(json!({ "deleted": true, "disabled_keys": disabled_keys })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -760,6 +830,7 @@ pub async fn set_team_member_role(
 pub async fn approve_team_member(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Path((team_id, member_user_id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
@@ -768,6 +839,44 @@ pub async fn approve_team_member(
         .begin()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // F-009: verify target team exists & is not deleted before mutating membership
+    let t = sqlx::query(
+        r#"
+        SELECT default_quota_5h, default_quota_1d, default_quota_7d, default_quota_total,
+               default_concurrency, default_rpm_limit
+        FROM teams
+        WHERE id = $1 AND deleted_at IS NULL
+        FOR SHARE
+        "#,
+    )
+    .bind(team_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("TEAM_NOT_FOUND", "Team not found"))?;
+
+    // F-009: verify target user is not deleted or disabled before activating membership
+    let user_row = sqlx::query(
+        "SELECT role, status, quota_customized FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(member_user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
+
+    let target_role: String = user_row.get("role");
+    let target_status: String = user_row.get("status");
+    let quota_customized: bool = user_row.get("quota_customized");
+    if target_status == "disabled" {
+        return Err(AppError::bad_request(
+            "USER_DISABLED",
+            "Cannot approve a disabled user into a team",
+        )
+        .into());
+    }
+
     let res = sqlx::query(
         "UPDATE team_members SET join_status = 'active' WHERE team_id = $1 AND user_id = $2",
     )
@@ -780,28 +889,15 @@ pub async fn approve_team_member(
         return Err(AppError::not_found("MEMBER_NOT_FOUND", "Pending membership not found").into());
     }
 
-    let team = sqlx::query(
-        r#"
-        SELECT default_quota_5h, default_quota_1d, default_quota_7d, default_quota_total,
-               default_concurrency, default_rpm_limit
-        FROM teams
-        WHERE id = $1 AND deleted_at IS NULL
-        "#,
-    )
-    .bind(team_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    let q5: Option<Decimal> = t.get("default_quota_5h");
+    let q1: Option<Decimal> = t.get("default_quota_1d");
+    let q7: Option<Decimal> = t.get("default_quota_7d");
+    let qt: Option<Decimal> = t.get("default_quota_total");
+    let conc: i32 = t.get("default_concurrency");
+    let rpm: Option<i32> = t.get("default_rpm_limit");
 
-    if let Some(t) = team {
-        let q5: Option<Decimal> = t.get("default_quota_5h");
-        let q1: Option<Decimal> = t.get("default_quota_1d");
-        let q7: Option<Decimal> = t.get("default_quota_7d");
-        let qt: Option<Decimal> = t.get("default_quota_total");
-        let conc: i32 = t.get("default_concurrency");
-        let rpm: Option<i32> = t.get("default_rpm_limit");
-
-        let updated_row = sqlx::query(
+    let updated_row = if target_role != "admin" && !quota_customized {
+        sqlx::query(
             r#"
             UPDATE users SET
                 status = CASE WHEN status = 'pending_team' THEN 'active' ELSE status END,
@@ -825,55 +921,63 @@ pub async fn approve_team_member(
         .bind(rpm)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        // Sync merged effective limits in-place to Redis quota cache
-        if let Some(ur) = updated_row {
-            let eff_q5: Option<Decimal> = ur.get("quota_limit_5h");
-            let eff_q1: Option<Decimal> = ur.get("quota_limit_1d");
-            let eff_q7: Option<Decimal> = ur.get("quota_limit_7d");
-            let eff_qt: Option<Decimal> = ur.get("quota_limit_total");
-            let _ = update_quota_limits_in_place(
-                &state.redis,
-                &user_quota_key(member_user_id),
-                optional_limit_to_redis_micros(eff_q5)?,
-                optional_limit_to_redis_micros(eff_q1)?,
-                optional_limit_to_redis_micros(eff_q7)?,
-                optional_limit_to_redis_micros(eff_qt)?,
-            )
-            .await;
-        }
-        state.caches.invalidate_all_auth();
-        let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
-        let _ = record_audit_log(
-            &state.db,
-            Some(user.user_id),
-            &user.email,
-            "team.approve_member",
-            "user",
-            Some(&member_user_id.to_string()),
-            json!({ "team_id": team_id }),
-            None,
-        )
-        .await;
+        .map_err(|e| AppError::Database(e.to_string()))?
     } else {
+        // Preserve admin-customized or super-admin limits; only clear pending_team status
         sqlx::query(
-            "UPDATE users SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'pending_team'",
+            r#"
+            UPDATE users SET
+                status = CASE WHEN status = 'pending_team' THEN 'active' ELSE status END,
+                updated_at = now()
+            WHERE id = $1 AND status <> 'disabled'
+            "#,
         )
         .bind(member_user_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        state.caches.invalidate_all_auth();
-        let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+        None
+    };
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Sync merged effective limits in-place to Redis quota cache
+    if let Some(ur) = updated_row {
+        let eff_q5: Option<Decimal> = ur.get("quota_limit_5h");
+        let eff_q1: Option<Decimal> = ur.get("quota_limit_1d");
+        let eff_q7: Option<Decimal> = ur.get("quota_limit_7d");
+        let eff_qt: Option<Decimal> = ur.get("quota_limit_total");
+        if let Err(e) = update_quota_limits_in_place(
+            &state.redis,
+            &user_quota_key(member_user_id),
+            optional_limit_to_redis_micros(eff_q5)?,
+            optional_limit_to_redis_micros(eff_q1)?,
+            optional_limit_to_redis_micros(eff_q7)?,
+            optional_limit_to_redis_micros(eff_qt)?,
+        )
+        .await
+        {
+            warn!(user_id = member_user_id, error = %e, "Failed to update Redis quota limits in place on approve");
+        }
     }
+    state.caches.invalidate_all_auth();
+    if let Err(e) = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await {
+        warn!(error = %e, "Failed to publish AuthAll invalidation after approve_team_member");
+    }
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "team.approve_member",
+        "user",
+        Some(&member_user_id.to_string()),
+        json!({ "team_id": team_id }),
+        Some(&ip),
+    )
+    .await;
 
     Ok(Json(json!({ "approved": true })))
 }
@@ -912,6 +1016,13 @@ pub async fn set_user_system_role(
     let mut tx = state
         .db
         .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // F-006: serialize concurrent last-admin demotion/disable/delete checks across transactions
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LAST_ADMIN_ADVISORY_LOCK_KEY)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1165,6 +1276,15 @@ pub async fn update_user_quota(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    if req.status.is_some() {
+        // F-006: serialize concurrent last-admin status transitions
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(LAST_ADMIN_ADVISORY_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+
     let cur = sqlx::query(
         r#"
         SELECT role, status, quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total, rpm_limit
@@ -1230,6 +1350,14 @@ pub async fn update_user_quota(
         None => cur.get("rpm_limit"),
     };
 
+    let touched_quota = req.quota_limit_5h.is_some()
+        || req.quota_limit_1d.is_some()
+        || req.quota_limit_7d.is_some()
+        || req.quota_limit_total.is_some()
+        || req.concurrency_limit.is_some()
+        || req.rpm_limit.is_some();
+    let bump_token_version = req.status.as_deref() == Some("disabled");
+
     sqlx::query(
         r#"
         UPDATE users SET
@@ -1241,6 +1369,8 @@ pub async fn update_user_quota(
             rpm_limit = $7,
             status = COALESCE($8, status),
             notes = COALESCE($9, notes),
+            quota_customized = CASE WHEN $10 THEN TRUE ELSE quota_customized END,
+            token_version = CASE WHEN $11 THEN token_version + 1 ELSE token_version END,
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
         "#,
@@ -1254,6 +1384,8 @@ pub async fn update_user_quota(
     .bind(rpm)
     .bind(&req.status)
     .bind(&req.notes)
+    .bind(touched_quota)
+    .bind(bump_token_version)
     .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1263,7 +1395,7 @@ pub async fn update_user_quota(
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     // In-place Lua limit update (preserves live Redis usage hash!)
-    let _ = update_quota_limits_in_place(
+    if let Err(e) = update_quota_limits_in_place(
         &state.redis,
         &user_quota_key(target_user_id),
         optional_limit_to_redis_micros(q5)?,
@@ -1271,10 +1403,15 @@ pub async fn update_user_quota(
         optional_limit_to_redis_micros(q7)?,
         optional_limit_to_redis_micros(qt)?,
     )
-    .await;
+    .await
+    {
+        warn!(user_id = target_user_id, error = %e, "Failed to update Redis quota limits in place");
+    }
 
     state.caches.invalidate_all_auth();
-    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    if let Err(e) = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await {
+        warn!(error = %e, "Failed to publish AuthAll invalidation after update_user_quota");
+    }
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
@@ -1300,7 +1437,12 @@ pub async fn reset_user_quota(
     Path(target_user_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    sqlx::query(
+    // F-082: hold per-user quota write lock and flush pending async usage batch before reset
+    let qlock = state.caches.quota_lock(QuotaEntityKey::User(target_user_id));
+    let _guard = qlock.write().await;
+    state.batcher.flush_now().await;
+
+    let res = sqlx::query(
         r#"
         UPDATE users SET
             usage_5h = 0, usage_1d = 0, usage_7d = 0,
@@ -1314,10 +1456,16 @@ pub async fn reset_user_quota(
     .execute(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("USER_NOT_FOUND", "User not found").into());
+    }
 
     delete_user_quota_cache(&state.redis, target_user_id).await?;
+    drop(_guard);
     state.caches.invalidate_all_auth();
-    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    if let Err(e) = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await {
+        warn!(error = %e, "Failed to publish AuthAll invalidation after reset_user_quota");
+    }
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
@@ -1379,16 +1527,26 @@ pub async fn reassign_user_team(
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Lock target user row to avoid concurrent status/team races
-    let target_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    let target_user = sqlx::query(
+        "SELECT role, status, quota_customized FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(target_user_id)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
 
-    if target_status.is_none() {
-        return Err(AppError::not_found("USER_NOT_FOUND", "User not found").into());
+    let target_role: String = target_user.get("role");
+    let target_status: String = target_user.get("status");
+    let quota_customized: bool = target_user.get("quota_customized");
+
+    // F-044: never grant an active team membership to a disabled user
+    if target_status == "disabled" && req.team_id.is_some() {
+        return Err(AppError::bad_request(
+            "USER_DISABLED",
+            "Cannot assign a disabled user to a team",
+        )
+        .into());
     }
 
     sqlx::query("DELETE FROM team_members WHERE user_id = $1")
@@ -1410,17 +1568,17 @@ pub async fn reassign_user_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // Apply the target team's default quota & concurrency limits when assigning/moving a non-disabled user
+        // Apply the target team's default quota & concurrency limits only when not admin and not admin-customized
         // (never reactivate a disabled user).
         let team_defaults = sqlx::query(
-            "SELECT default_quota_5h, default_quota_1d, default_quota_7d, default_quota_total, default_concurrency, default_rpm_limit FROM teams WHERE id = $1",
+            "SELECT default_quota_5h, default_quota_1d, default_quota_7d, default_quota_total, default_concurrency, default_rpm_limit FROM teams WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(new_tid)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        if let Some(td) = team_defaults {
+        if let Some(td) = team_defaults && target_role != "admin" && !quota_customized {
             sqlx::query(
                 r#"
                 UPDATE users
@@ -1455,7 +1613,7 @@ pub async fn reassign_user_team(
 
         if req.migrate_keys_to_default_group {
             let default_gid: Option<(Option<i64>,)> =
-                sqlx::query_as("SELECT default_group_id FROM teams WHERE id = $1")
+                sqlx::query_as("SELECT default_group_id FROM teams WHERE id = $1 AND deleted_at IS NULL")
                     .bind(new_tid)
                     .fetch_optional(&mut *tx)
                     .await
@@ -1469,10 +1627,29 @@ pub async fn reassign_user_team(
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
+            } else if target_role != "admin" {
+                // F-005: target team has no default_group_id -> MUST disable active keys outside new team's pools!
+                affected_hashes = sqlx::query_as(
+                    r#"
+                    UPDATE api_keys SET status = 'disabled', updated_at = now()
+                    WHERE user_id = $1 AND deleted_at IS NULL AND status = 'active'
+                      AND group_id NOT IN (
+                          SELECT group_id FROM team_groups WHERE team_id = $2
+                          UNION
+                          SELECT default_group_id FROM teams WHERE id = $2 AND default_group_id IS NOT NULL
+                      )
+                    RETURNING key_hash
+                    "#,
+                )
+                .bind(target_user_id)
+                .bind(new_tid)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
             } else {
                 affected_hashes = Vec::new();
             }
-        } else {
+        } else if target_role != "admin" {
             // Atomically disable keys bound to old team's exclusive groups
             affected_hashes = sqlx::query_as(
                 r#"
@@ -1491,9 +1668,11 @@ pub async fn reassign_user_team(
             .fetch_all(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+        } else {
+            affected_hashes = Vec::new();
         }
     } else {
-        // Removed from all teams -> disable all active keys; never unban disabled users
+        // Removed from all teams -> disable all active keys for non-admin; never unban disabled users
         sqlx::query(
             "UPDATE users SET status = 'pending_team', updated_at = now() WHERE id = $1 AND role != 'admin' AND status <> 'disabled'",
         )
@@ -1501,13 +1680,17 @@ pub async fn reassign_user_team(
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        affected_hashes = sqlx::query_as(
-            "UPDATE api_keys SET status = 'disabled', updated_at = now() WHERE user_id = $1 AND deleted_at IS NULL RETURNING key_hash",
-        )
-        .bind(target_user_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        if target_role != "admin" {
+            affected_hashes = sqlx::query_as(
+                "UPDATE api_keys SET status = 'disabled', updated_at = now() WHERE user_id = $1 AND deleted_at IS NULL AND status = 'active' RETURNING key_hash",
+            )
+            .bind(target_user_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        } else {
+            affected_hashes = Vec::new();
+        }
     }
 
     tx.commit()
@@ -1577,6 +1760,13 @@ pub async fn delete_user(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    // F-006: serialize concurrent last-admin delete checks
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LAST_ADMIN_ADVISORY_LOCK_KEY)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
     let row = sqlx::query(
         "SELECT email, role, status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
@@ -1624,7 +1814,7 @@ pub async fn delete_user(
     .rows_affected();
 
     sqlx::query(
-        "UPDATE users SET status = 'disabled', deleted_at = now(), updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+        "UPDATE users SET status = 'disabled', token_version = token_version + 1, deleted_at = now(), updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(target_user_id)
     .execute(&mut *tx)
@@ -1682,8 +1872,8 @@ pub async fn list_all_keys(
                k.window_5h_start, k.window_1d_start, k.window_7d_start,
                k.last_used_at, k.created_at
         FROM api_keys k
-        JOIN users u ON u.id = k.user_id
-        JOIN groups g ON g.id = k.group_id
+        JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
+        JOIN groups g ON g.id = k.group_id AND g.deleted_at IS NULL
         LEFT JOIN team_members tm ON tm.user_id = u.id
         LEFT JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL
         WHERE k.deleted_at IS NULL
@@ -1743,6 +1933,11 @@ pub async fn reset_key_quota(
     Path(key_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    // F-082: hold per-key quota write lock and flush pending async usage batch before reset
+    let qlock = state.caches.quota_lock(QuotaEntityKey::ApiKey(key_id));
+    let _guard = qlock.write().await;
+    state.batcher.flush_now().await;
+
     let row: Option<(Vec<u8>,)> = sqlx::query_as(
         r#"
         UPDATE api_keys SET
@@ -1764,6 +1959,7 @@ pub async fn reset_key_quota(
     };
 
     delete_api_key_quota_cache(&state.redis, key_id).await?;
+    drop(_guard);
     let hex_h = hex::encode(hash_bytes);
     state.caches.invalidate_auth_key_hex(&hex_h);
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthKey { key_hash_hex: hex_h }).await;
@@ -1861,9 +2057,19 @@ pub struct UpsertGroupReq {
 pub async fn create_group(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Json(req): Json<UpsertGroupReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let gname = req.name.trim();
+    if gname.is_empty() || gname.chars().count() > 100 {
+        return Err(AppError::bad_request("INVALID_GROUP_NAME", "Group name must be 1-100 characters").into());
+    }
+    if let Some(m) = req.rate_multiplier
+        && m < Decimal::ZERO
+    {
+        return Err(AppError::bad_request("INVALID_MULTIPLIER", "rate_multiplier must be >= 0").into());
+    }
     let r = sqlx::query(
         r#"
         INSERT INTO groups (
@@ -1874,7 +2080,7 @@ pub async fn create_group(
         RETURNING id
         "#,
     )
-    .bind(req.name.trim())
+    .bind(gname)
     .bind(req.description.trim())
     .bind(req.rate_multiplier)
     .bind(req.long_context_pricing_enabled)
@@ -1889,7 +2095,10 @@ pub async fn create_group(
 
     let id: i64 = r.get("id");
     state.caches.invalidate_all_auth();
+    state.models_l1.invalidate_all();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::ModelsCache).await;
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
         &state.db,
         Some(user.user_id),
@@ -1897,8 +2106,8 @@ pub async fn create_group(
         "group.create",
         "group",
         Some(&id.to_string()),
-        json!({ "name": req.name.trim(), "rate_multiplier": req.rate_multiplier }),
-        None,
+        json!({ "name": gname, "rate_multiplier": req.rate_multiplier }),
+        Some(&ip),
     )
     .await;
     Ok(Json(json!({ "id": id })))
@@ -1916,6 +2125,7 @@ pub struct UpdateGroupReq {
     pub allow_image_generation: Option<bool>,
     pub allow_alpha_search: Option<bool>,
     pub allow_messages_dispatch: Option<bool>,
+    pub model_allowlist: Option<serde_json::Value>,
     pub require_oauth_only: Option<bool>,
     /// When present, replaces the exact set of OpenAI accounts bound to this routing group.
     pub account_ids: Option<Vec<i64>>,
@@ -1929,25 +2139,32 @@ pub async fn update_group(
     Json(req): Json<UpdateGroupReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
     let cur = sqlx::query(
         r#"
         SELECT name, description, status, rate_multiplier, rpm_limit,
                long_context_pricing_enabled, allow_image_generation,
-               allow_alpha_search, allow_messages_dispatch, require_oauth_only
+               allow_alpha_search, allow_messages_dispatch, model_allowlist, require_oauth_only
         FROM groups
         WHERE id = $1 AND deleted_at IS NULL
+        FOR UPDATE
         "#,
     )
     .bind(group_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::not_found("GROUP_NOT_FOUND", "Group not found"))?;
 
     let name: String = match req.name.as_deref().map(str::trim) {
-        Some(n) if !n.is_empty() => n.to_string(),
+        Some(n) if !n.is_empty() && n.chars().count() <= 100 => n.to_string(),
         Some(_) => {
-            return Err(AppError::bad_request("INVALID_GROUP_NAME", "Group name cannot be empty").into());
+            return Err(AppError::bad_request("INVALID_GROUP_NAME", "Group name must be 1-100 characters").into());
         }
         None => cur.get("name"),
     };
@@ -1987,15 +2204,12 @@ pub async fn update_group(
     let allow_msg: bool = req
         .allow_messages_dispatch
         .unwrap_or_else(|| cur.get("allow_messages_dispatch"));
+    let model_allowlist: serde_json::Value = req
+        .model_allowlist
+        .unwrap_or_else(|| cur.get("model_allowlist"));
     let req_oauth: bool = req
         .require_oauth_only
         .unwrap_or_else(|| cur.get("require_oauth_only"));
-
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
 
     sqlx::query(
         r#"
@@ -2009,7 +2223,8 @@ pub async fn update_group(
             allow_image_generation = $8,
             allow_alpha_search = $9,
             allow_messages_dispatch = $10,
-            require_oauth_only = $11,
+            model_allowlist = $11,
+            require_oauth_only = $12,
             policy_rev = policy_rev + 1,
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
@@ -2025,6 +2240,7 @@ pub async fn update_group(
     .bind(allow_img)
     .bind(allow_search)
     .bind(allow_msg)
+    .bind(&model_allowlist)
     .bind(req_oauth)
     .execute(&mut *tx)
     .await
@@ -2058,8 +2274,10 @@ pub async fn update_group(
 
     state.reload_scheduler_snapshot().await;
     state.caches.invalidate_all_auth();
+    state.models_l1.invalidate_all();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::ModelsCache).await;
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
@@ -2086,6 +2304,7 @@ pub async fn update_group(
 pub async fn delete_group(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(group_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
@@ -2095,11 +2314,22 @@ pub async fn delete_group(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    sqlx::query("UPDATE groups SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL")
+    let res = sqlx::query("UPDATE groups SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL")
         .bind(group_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("GROUP_NOT_FOUND", "Group not found").into());
+    }
+    // Disable active API keys bound to this deleted group so no ghost active keys remain
+    sqlx::query(
+        "UPDATE api_keys SET status = 'disabled', updated_at = now() WHERE group_id = $1 AND deleted_at IS NULL AND status = 'active'",
+    )
+    .bind(group_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
     // Cascade-clean join tables and dangling team default_group_id so zero ghost group badges remain
     sqlx::query("DELETE FROM account_groups WHERE group_id = $1")
         .bind(group_id)
@@ -2123,8 +2353,11 @@ pub async fn delete_group(
 
     state.reload_scheduler_snapshot().await;
     state.caches.invalidate_all_auth();
+    state.models_l1.invalidate_all();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::ModelsCache).await;
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
         &state.db,
         Some(user.user_id),
@@ -2133,7 +2366,7 @@ pub async fn delete_group(
         "group",
         Some(&group_id.to_string()),
         json!({ "group_id": group_id }),
-        None,
+        Some(&ip),
     )
     .await;
     Ok(Json(json!({ "deleted": true })))
@@ -2270,32 +2503,70 @@ fn is_forbidden_proxy_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let oct = v4.octets();
+            let is_this_net = oct[0] == 0; // 0.0.0.0/8 (RFC 1122)
             let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64; // 100.64.0.0/10 (RFC 6598)
+            let is_ietf_proto = oct[0] == 192 && oct[1] == 0 && oct[2] == 0; // 192.0.0.0/24
+            let is_doc1 = oct[0] == 192 && oct[1] == 0 && oct[2] == 2; // 192.0.2.0/24
+            let is_bench = oct[0] == 198 && (oct[1] & 0xfe) == 18; // 198.18.0.0/15
+            let is_doc2 = oct[0] == 198 && oct[1] == 51 && oct[2] == 100; // 198.51.100.0/24
+            let is_doc3 = oct[0] == 203 && oct[1] == 0 && oct[2] == 113; // 203.0.113.0/24
+            let is_reserved_e = oct[0] >= 240; // 240.0.0.0/4 (reserved + broadcast)
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || is_this_net
                 || is_cgnat
+                || is_ietf_proto
+                || is_doc1
+                || is_bench
+                || is_doc2
+                || is_doc3
+                || is_reserved_e
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_forbidden_proxy_ip(std::net::IpAddr::V4(v4));
             }
-            let seg0 = v6.segments()[0];
+            let seg = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return is_forbidden_proxy_ip(std::net::IpAddr::V4(embedded));
+            }
+            // Deprecated IPv4-compatible ::/96 (excluding :: and ::1 already caught below)
+            let is_v4_compat = seg[0..6].iter().all(|&s| s == 0);
+            // 6to4 2002::/16 (embeds IPv4 in seg[1..=2])
+            let is_6to4 = seg[0] == 0x2002;
+            // Documentation 2001:db8::/32
+            let is_doc_v6 = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            // Teredo 2001::/32
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || is_v4_compat
+                || is_6to4
+                || is_doc_v6
+                || is_teredo
         }
     }
 }
 
-/// Reject loopback, private RFC1918, CGNAT, link-local, IPv4-mapped IPv6, internal hostnames,
-/// and DNS names resolving to any non-public IP range to prevent SSRF.
-async fn validate_proxy_host_ssrf(host: &str, port: u16) -> Result<(), AppError> {
+/// Reject loopback, private RFC1918, CGNAT, link-local, special/reserved IPv4/IPv6 ranges,
+/// internal hostnames, and DNS names resolving to any non-public IP range to prevent SSRF (F-010).
+/// Returns the first validated public IP so callers like `probe_proxy` can connect directly
+/// without DNS rebinding TOCTOU.
+async fn validate_proxy_host_ssrf(host: &str, port: u16) -> Result<std::net::IpAddr, AppError> {
     let h = host
         .trim()
         .trim_start_matches('[')
@@ -2318,10 +2589,10 @@ async fn validate_proxy_host_ssrf(host: &str, port: u16) -> Result<(), AppError>
         if is_forbidden_proxy_ip(ip) {
             return Err(AppError::bad_request(
                 "FORBIDDEN_PROXY_HOST",
-                "Proxy host cannot point to private, loopback, CGNAT, or link-local IP ranges",
+                "Proxy host cannot point to private, loopback, CGNAT, reserved, or link-local IP ranges",
             ));
         }
-        return Ok(());
+        return Ok(ip);
     }
     // Single-label hostnames (e.g. "redis", "postgres") are internal container/LAN services
     if !h.contains('.') {
@@ -2344,37 +2615,83 @@ async fn validate_proxy_host_ssrf(host: &str, port: u16) -> Result<(), AppError>
             "Proxy host domain could not be resolved",
         )
     })?;
-    let mut count = 0usize;
+    let mut first_public: Option<std::net::IpAddr> = None;
     for addr in resolved {
-        count += 1;
-        if is_forbidden_proxy_ip(addr.ip()) {
+        let ip = addr.ip();
+        if is_forbidden_proxy_ip(ip) {
             return Err(AppError::bad_request(
                 "FORBIDDEN_PROXY_HOST",
-                "Proxy host domain resolves to a private, loopback, or link-local IP address",
+                "Proxy host domain resolves to a private, loopback, reserved, or link-local IP address",
             ));
         }
+        if first_public.is_none() {
+            first_public = Some(ip);
+        }
     }
-    if count == 0 {
-        return Err(AppError::bad_request(
+    first_public.ok_or_else(|| {
+        AppError::bad_request(
             "PROXY_HOST_UNRESOLVABLE",
             "Proxy host domain returned no IP addresses",
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 pub async fn create_proxy(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Json(req): Json<CreateProxyReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(AppError::bad_request(
+            "INVALID_PROXY_NAME",
+            "Proxy name must be 1-100 characters",
+        )
+        .into());
+    }
+    let protocol = match req.protocol.trim() {
+        p @ ("http" | "https" | "socks5" | "socks5h") => p,
+        _ => {
+            return Err(AppError::bad_request(
+                "INVALID_PROXY_PROTOCOL",
+                "Protocol must be http, https, socks5, or socks5h",
+            )
+            .into());
+        }
+    };
+    let fallback_mode = match req.fallback_mode.trim() {
+        m @ ("none" | "backup_proxy" | "direct") => m,
+        _ => {
+            return Err(AppError::bad_request(
+                "INVALID_FALLBACK_MODE",
+                "fallback_mode must be none, backup_proxy, or direct",
+            )
+            .into());
+        }
+    };
     if !(1..=65535).contains(&req.port) {
         return Err(AppError::bad_request(
             "INVALID_PROXY_PORT",
             "Proxy port must be between 1 and 65535",
         )
         .into());
+    }
+    if let Some(backup_id) = req.backup_proxy_id {
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM proxies WHERE id = $1 AND deleted_at IS NULL")
+                .bind(backup_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        if exists.is_none() {
+            return Err(AppError::bad_request(
+                "BACKUP_PROXY_NOT_FOUND",
+                "backup_proxy_id does not exist or has been deleted",
+            )
+            .into());
+        }
     }
     validate_proxy_host_ssrf(&req.host, req.port as u16).await?;
     let pw_enc = match req.password.as_deref().filter(|s| !s.is_empty()) {
@@ -2389,15 +2706,15 @@ pub async fn create_proxy(
         RETURNING id
         "#,
     )
-    .bind(req.name.trim())
-    .bind(&req.protocol)
+    .bind(name)
+    .bind(protocol)
     .bind(req.host.trim())
     .bind(req.port)
     .bind(&req.username)
     .bind(&pw_enc)
     .bind(max_accounts)
     .bind(req.expires_at)
-    .bind(&req.fallback_mode)
+    .bind(fallback_mode)
     .bind(req.backup_proxy_id)
     .fetch_one(&state.db)
     .await
@@ -2406,6 +2723,7 @@ pub async fn create_proxy(
     let id: i64 = r.get("id");
     state.reload_scheduler_snapshot().await;
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
         &state.db,
         Some(user.user_id),
@@ -2413,8 +2731,8 @@ pub async fn create_proxy(
         "proxy.create",
         "proxy",
         Some(&id.to_string()),
-        json!({ "name": req.name.trim(), "protocol": req.protocol, "host": req.host.trim(), "port": req.port, "max_accounts": max_accounts }),
-        None,
+        json!({ "name": name, "protocol": protocol, "host": req.host.trim(), "port": req.port, "max_accounts": max_accounts }),
+        Some(&ip),
     )
     .await;
     Ok(Json(json!({ "id": id })))
@@ -2549,9 +2867,28 @@ pub async fn update_proxy(
 pub async fn probe_proxy(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(proxy_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    if !check_ip_rate_limit(
+        &state.redis,
+        "proxy_probe",
+        &format!("{}:{}", user.user_id, client_ip),
+        10,
+        60,
+    )
+    .await
+    .unwrap_or(true)
+    {
+        return Err(AppError::rate_limited(
+            "PROXY_PROBE_RATE_LIMITED",
+            "Too many proxy probe requests; try again shortly",
+            Some(60),
+        )
+        .into());
+    }
     let proxy = state
         .snapshots
         .load()
@@ -2559,9 +2896,15 @@ pub async fn probe_proxy(
         .get(&proxy_id)
         .cloned()
         .ok_or_else(|| AppError::not_found("PROXY_NOT_FOUND", "Proxy not found"))?;
-    validate_proxy_host_ssrf(&proxy.host, proxy.port as u16).await?;
+    let resolved_ip = validate_proxy_host_ssrf(&proxy.host, proxy.port as u16).await?;
 
-    let proxy_url = proxy.to_proxy_url();
+    // F-010: pin validated IP directly in the probe proxy URL to eliminate DNS rebinding TOCTOU
+    let mut pinned_proxy = (*proxy).clone();
+    pinned_proxy.host = match resolved_ip {
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+    };
+    let proxy_url = pinned_proxy.to_proxy_url();
     let wreq_proxy = wreq::Proxy::all(&proxy_url)
         .map_err(|e| AppError::bad_request("INVALID_PROXY_URL", format!("Invalid proxy URL: {e}")))?;
     let client = wreq::Client::builder()
@@ -2609,40 +2952,47 @@ pub async fn probe_proxy(
         is_mobile = conn_type.contains("mobile") || conn_type.contains("cellular");
     }
 
-    // Fallback to ip-api.com if ipwho.is unavailable
+    // Fallback to HTTPS ipapi.co if ipwho.is unavailable (no plaintext HTTP fallback)
     if !probe_ok {
         let fb_start = std::time::Instant::now();
-        if let Ok(resp) = client
-            .get("http://ip-api.com/json/?fields=status,message,countryCode,regionName,city,isp,org,as,hosting,proxy,mobile,query")
-            .send()
-            .await
+        if let Ok(resp) = client.get("https://ipapi.co/json/").send().await
             && resp.status().is_success()
             && let Ok(v) = resp.json::<serde_json::Value>().await
-            && v.get("status").and_then(|s| s.as_str()) == Some("success")
+            && v.get("error").and_then(|b| b.as_bool()) != Some(true)
+            && v.get("ip").and_then(|s| s.as_str()).is_some()
         {
             probe_ok = true;
             latency_ms = fb_start.elapsed().as_millis() as i32;
-            exit_ip = v.get("query").and_then(|s| s.as_str()).map(ToString::to_string);
-            country_code = v.get("countryCode").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            exit_ip = v.get("ip").and_then(|s| s.as_str()).map(ToString::to_string);
+            country_code = v.get("country_code").and_then(|s| s.as_str()).unwrap_or("").to_string();
             city = v
                 .get("city")
                 .and_then(|s| s.as_str())
                 .filter(|s| !s.is_empty())
-                .or_else(|| v.get("regionName").and_then(|s| s.as_str()))
+                .or_else(|| v.get("region").and_then(|s| s.as_str()))
                 .unwrap_or("")
                 .to_string();
-            let asn = v.get("as").and_then(|s| s.as_str()).unwrap_or("").split_whitespace().next().unwrap_or("");
-            let isp = v.get("isp").and_then(|s| s.as_str()).unwrap_or("");
-            asn_isp = if !asn.is_empty() && !isp.is_empty() {
-                format!("{asn} {isp}")
-            } else if !isp.is_empty() {
-                isp.to_string()
+            let asn = v.get("asn").and_then(|s| s.as_str()).unwrap_or("");
+            let org = v.get("org").and_then(|s| s.as_str()).unwrap_or("");
+            asn_isp = if !asn.is_empty() && !org.is_empty() {
+                format!("{asn} {org}")
+            } else if !org.is_empty() {
+                org.to_string()
             } else {
                 asn.to_string()
             };
-            is_hosting = v.get("hosting").and_then(|b| b.as_bool()).unwrap_or(false);
-            is_proxy_flag = v.get("proxy").and_then(|b| b.as_bool()).unwrap_or(false);
-            is_mobile = v.get("mobile").and_then(|b| b.as_bool()).unwrap_or(false);
+            let org_l = org.to_ascii_lowercase();
+            is_hosting = org_l.contains("amazon")
+                || org_l.contains("google cloud")
+                || org_l.contains("digitalocean")
+                || org_l.contains("vultr")
+                || org_l.contains("linode")
+                || org_l.contains("hetzner")
+                || org_l.contains("ovh")
+                || org_l.contains("hosting")
+                || org_l.contains("datacenter");
+            is_proxy_flag = org_l.contains("vpn") || org_l.contains("proxy");
+            is_mobile = org_l.contains("mobile") || org_l.contains("wireless");
         }
     }
 
@@ -2775,6 +3125,7 @@ pub async fn probe_proxy(
 pub async fn delete_proxy(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(proxy_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
@@ -2792,15 +3143,35 @@ pub async fn delete_proxy(
         )
         .into());
     }
-    sqlx::query("UPDATE proxies SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1")
-        .bind(proxy_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let (backup_refs,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM proxies WHERE backup_proxy_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(proxy_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if backup_refs > 0 {
+        return Err(AppError::conflict(
+            "PROXY_REFERENCED_AS_BACKUP",
+            format!("仍有 {backup_refs} 个代理将其设为备用代理，请先解除引用后再删除"),
+        )
+        .into());
+    }
+    let res = sqlx::query(
+        "UPDATE proxies SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(proxy_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("PROXY_NOT_FOUND", "Proxy not found").into());
+    }
     state.http_pool.evict_proxy(proxy_id);
     state.ws_pool.evict_proxy(proxy_id);
     state.reload_scheduler_snapshot().await;
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
         &state.db,
         Some(user.user_id),
@@ -2809,7 +3180,7 @@ pub async fn delete_proxy(
         "proxy",
         Some(&proxy_id.to_string()),
         json!({ "proxy_id": proxy_id }),
-        None,
+        Some(&ip),
     )
     .await;
     Ok(Json(json!({ "deleted": true })))
@@ -3009,6 +3380,29 @@ pub async fn create_account(
     Json(req): Json<CreateAccountReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let acc_name = req.name.trim();
+    if acc_name.is_empty() || acc_name.chars().count() > 100 {
+        return Err(AppError::bad_request(
+            "INVALID_ACCOUNT_NAME",
+            "Account name must be 1-100 characters",
+        )
+        .into());
+    }
+    if let Some(pid) = req.proxy_id {
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM proxies WHERE id = $1 AND deleted_at IS NULL")
+                .bind(pid)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        if exists.is_none() {
+            return Err(AppError::bad_request(
+                "PROXY_NOT_FOUND",
+                "Target proxy does not exist or has been deleted",
+            )
+            .into());
+        }
+    }
     let creds_str = serde_json::to_string(&req.credentials)
         .map_err(|e| AppError::bad_request("INVALID_CREDENTIALS", e.to_string()))?;
     let creds_enc = encrypt_secret(&state.aes_key, &creds_str)?;
@@ -3048,12 +3442,12 @@ pub async fn create_account(
         RETURNING id
         "#,
     )
-    .bind(req.name.trim())
+    .bind(acc_name)
     .bind(AccountAuthType::from_db(&req.auth_type).as_str())
     .bind(&creds_enc)
     .bind(&extra)
     .bind(req.proxy_id)
-    .bind(req.priority)
+    .bind(req.priority.clamp(1, 100))
     .bind(req.concurrency.clamp(1, 500))
     .bind(synced_expires)
     .fetch_one(&mut *tx)
@@ -3062,12 +3456,14 @@ pub async fn create_account(
 
     let account_id: i64 = r.get("id");
     for gid in &req.group_ids {
-        sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(account_id)
-            .bind(*gid)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO account_groups (account_id, group_id) SELECT $1, id FROM groups WHERE id = $2 AND deleted_at IS NULL ON CONFLICT DO NOTHING",
+        )
+        .bind(account_id)
+        .bind(*gid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     }
 
     tx.commit()
@@ -3075,7 +3471,9 @@ pub async fn create_account(
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     state.reload_scheduler_snapshot().await;
+    state.models_l1.invalidate_all();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::ModelsCache).await;
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
@@ -3085,7 +3483,7 @@ pub async fn create_account(
         "account.create",
         "account",
         Some(&account_id.to_string()),
-        json!({ "name": req.name, "auth_type": req.auth_type, "proxy_id": req.proxy_id }),
+        json!({ "name": acc_name, "auth_type": req.auth_type, "proxy_id": req.proxy_id }),
         Some(&ip),
     )
     .await;
@@ -3129,12 +3527,35 @@ pub async fn update_account(
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
 
-    let existing = sqlx::query("SELECT proxy_id, extra FROM accounts WHERE id = $1 AND deleted_at IS NULL")
-        .bind(account_id)
-        .fetch_optional(&state.db)
+    if let Some(ref st) = req.status
+        && !matches!(st.as_str(), "active" | "disabled" | "error")
+    {
+        return Err(AppError::bad_request(
+            "INVALID_STATUS",
+            "Account status must be active, disabled, or error",
+        )
+        .into());
+    }
+    if let Some(m) = req.rate_multiplier
+        && m < Decimal::ZERO
+    {
+        return Err(AppError::bad_request("INVALID_MULTIPLIER", "rate_multiplier must be >= 0").into());
+    }
+
+    let mut tx = state
+        .db
+        .begin()
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .ok_or_else(|| AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found"))?;
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let existing = sqlx::query(
+        "SELECT proxy_id, extra FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found"))?;
     let current_proxy: Option<i64> = existing.get("proxy_id");
     let mut next_extra: serde_json::Value = existing
         .get::<Option<serde_json::Value>, _>("extra")
@@ -3197,17 +3618,26 @@ pub async fn update_account(
                 )
                 .into());
             }
+            if let Some(pid) = target_proxy {
+                let exists: Option<(i64,)> =
+                    sqlx::query_as("SELECT id FROM proxies WHERE id = $1 AND deleted_at IS NULL")
+                        .bind(pid)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|e| AppError::Database(e.to_string()))?;
+                if exists.is_none() {
+                    return Err(AppError::bad_request(
+                        "PROXY_NOT_FOUND",
+                        "Target proxy does not exist or has been deleted",
+                    )
+                    .into());
+                }
+            }
             proxy_changed = true;
             target_proxy
         }
         _ => current_proxy,
     };
-
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
 
     sqlx::query(
         r#"
@@ -3244,12 +3674,14 @@ pub async fn update_account(
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
         for gid in gids {
-            sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                .bind(account_id)
-                .bind(*gid)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO account_groups (account_id, group_id) SELECT $1, id FROM groups WHERE id = $2 AND deleted_at IS NULL ON CONFLICT DO NOTHING",
+            )
+            .bind(account_id)
+            .bind(*gid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         }
     }
 
@@ -3262,7 +3694,9 @@ pub async fn update_account(
         state.ws_pool.evict_account(account_id);
     }
     state.reload_scheduler_snapshot().await;
+    state.models_l1.invalidate_all();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::ModelsCache).await;
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
@@ -3272,7 +3706,7 @@ pub async fn update_account(
         "account.update",
         "account",
         Some(&account_id.to_string()),
-        json!({ "proxy_changed": proxy_changed, "next_proxy": next_proxy, "schedulable": req.schedulable }),
+        json!({ "proxy_changed": proxy_changed, "prev_proxy": current_proxy, "next_proxy": next_proxy, "schedulable": req.schedulable }),
         Some(&ip),
     )
     .await;
@@ -3313,7 +3747,24 @@ pub async fn reset_account_status(
 
     state.ewma.reset_account(account_id);
     state.reload_scheduler_snapshot().await;
+    state.models_l1.invalidate_all();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::EwmaReset { account_id }).await;
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::ModelsCache).await;
+
+    let still_quota_paused = state
+        .snapshots
+        .load()
+        .by_id
+        .get(&account_id)
+        .map(|a| {
+            let settings = state.settings.load();
+            matches!(
+                evaluate_account_runtime(a, &settings.quota_auto_pause, Utc::now()).status,
+                apicloud_core::domain::AccountRuntimeStatus::QuotaPaused
+            )
+        })
+        .unwrap_or(false);
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
@@ -3323,29 +3774,38 @@ pub async fn reset_account_status(
         "account.reset_status",
         "account",
         Some(&account_id.to_string()),
-        json!({ "account_id": account_id }),
+        json!({ "account_id": account_id, "quota_paused": still_quota_paused }),
         Some(&ip),
     )
     .await;
 
-    Ok(Json(json!({ "reset": true })))
+    Ok(Json(json!({ "reset": true, "quota_paused": still_quota_paused })))
 }
 
 pub async fn delete_account(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Path(account_id): Path<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    sqlx::query("UPDATE accounts SET deleted_at = now(), schedulable = FALSE, status = 'disabled', updated_at = now() WHERE id = $1")
-        .bind(account_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    let res = sqlx::query(
+        "UPDATE accounts SET deleted_at = now(), schedulable = FALSE, status = 'disabled', updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(account_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found").into());
+    }
     state.http_pool.evict_account(account_id);
     state.ws_pool.evict_account(account_id);
     state.reload_scheduler_snapshot().await;
+    state.models_l1.invalidate_all();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::ModelsCache).await;
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
         &state.db,
         Some(user.user_id),
@@ -3354,7 +3814,7 @@ pub async fn delete_account(
         "account",
         Some(&account_id.to_string()),
         json!({ "account_id": account_id }),
-        None,
+        Some(&ip),
     )
     .await;
     Ok(Json(json!({ "deleted": true })))
@@ -3393,9 +3853,33 @@ pub struct OAuthExchangeReq {
 pub async fn openai_oauth_exchange(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: HeaderMap,
     Json(req): Json<OAuthExchangeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let acc_name = req.name.trim();
+    if acc_name.is_empty() || acc_name.chars().count() > 100 {
+        return Err(AppError::bad_request(
+            "INVALID_ACCOUNT_NAME",
+            "Account name must be 1-100 characters",
+        )
+        .into());
+    }
+    if let Some(pid) = req.proxy_id {
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM proxies WHERE id = $1 AND deleted_at IS NULL")
+                .bind(pid)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        if exists.is_none() {
+            return Err(AppError::bad_request(
+                "PROXY_NOT_FOUND",
+                "Target proxy does not exist or has been deleted",
+            )
+            .into());
+        }
+    }
     let (verifier, redirect_uri) = state
         .oauth_states
         .remove(&req.state)
@@ -3446,6 +3930,11 @@ pub async fn openai_oauth_exchange(
     let initial_extra = json!({
         CODEX_FINGERPRINT_SEED_KEY: generate_fingerprint_seed(),
     });
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     let r = sqlx::query(
         r#"
         INSERT INTO accounts (name, auth_type, credentials_encrypted, extra, proxy_id, priority, concurrency, expires_at, auto_pause_on_expired)
@@ -3453,28 +3942,37 @@ pub async fn openai_oauth_exchange(
         RETURNING id
         "#,
     )
-    .bind(req.name.trim())
+    .bind(acc_name)
     .bind(&creds_enc)
     .bind(&initial_extra)
     .bind(req.proxy_id)
     .bind(req.priority.unwrap_or(2).clamp(1, 100))
     .bind(req.concurrency.unwrap_or(3).clamp(1, 500))
     .bind(sub_exp)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
     let aid: i64 = r.get("id");
     for gid in &req.group_ids {
-        let _ = sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(aid)
-            .bind(*gid)
-            .execute(&state.db)
-            .await;
+        sqlx::query(
+            "INSERT INTO account_groups (account_id, group_id) SELECT $1, id FROM groups WHERE id = $2 AND deleted_at IS NULL ON CONFLICT DO NOTHING",
+        )
+        .bind(aid)
+        .bind(*gid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     }
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     state.reload_scheduler_snapshot().await;
+    state.models_l1.invalidate_all();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::ModelsCache).await;
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
     let _ = record_audit_log(
         &state.db,
         Some(user.user_id),
@@ -3482,8 +3980,8 @@ pub async fn openai_oauth_exchange(
         "account.oauth_create",
         "account",
         Some(&aid.to_string()),
-        json!({ "name": req.name.trim(), "plan_type": plan_type, "proxy_id": req.proxy_id }),
-        None,
+        json!({ "name": acc_name, "plan_type": plan_type, "proxy_id": req.proxy_id }),
+        Some(&ip),
     )
     .await;
     Ok(Json(json!({ "id": aid, "plan_type": plan_type, "subscription_expires_at": sub_exp })))
@@ -3563,6 +4061,128 @@ pub async fn refresh_account_quota(
 // Single-Source-of-Truth Runtime Settings & DB-Only Registration Domain Policy
 // =============================================================================
 
+fn merge_json_patch(base: &mut serde_json::Value, patch: serde_json::Value) {
+    match (base, patch) {
+        (serde_json::Value::Object(b), serde_json::Value::Object(p)) => {
+            for (k, v) in p {
+                merge_json_patch(b.entry(k).or_insert(serde_json::Value::Null), v);
+            }
+        }
+        (b, p) => {
+            *b = p;
+        }
+    }
+}
+
+fn validate_runtime_settings(s: &mut RuntimeSettings) -> Result<(), AppError> {
+    // 1. Registration domains
+    let mut normalized_domains = Vec::new();
+    for d in &s.registration.allowed_email_domains {
+        let clean = normalize_and_validate_domain(d)?;
+        if !normalized_domains.contains(&clean) {
+            normalized_domains.push(clean);
+        }
+    }
+    s.registration.allowed_email_domains = normalized_domains;
+
+    // 2. Log level allowlist
+    let lvl = s.log_level.trim().to_ascii_lowercase();
+    if !matches!(lvl.as_str(), "trace" | "debug" | "info" | "warn" | "error") {
+        return Err(AppError::bad_request(
+            "INVALID_LOG_LEVEL",
+            "log_level must be one of trace, debug, info, warn, error",
+        ));
+    }
+    s.log_level = lvl;
+
+    // 3. Scheduler weights & bounds (F-040)
+    let sc = &mut s.scheduler;
+    for (name, val) in [
+        ("weight_priority", sc.weight_priority),
+        ("weight_load", sc.weight_load),
+        ("weight_queue", sc.weight_queue),
+        ("weight_error_rate", sc.weight_error_rate),
+        ("weight_ttft", sc.weight_ttft),
+        ("weight_reset", sc.weight_reset),
+        ("weight_quota_headroom", sc.weight_quota_headroom),
+        ("weight_upstream_cost", sc.weight_upstream_cost),
+    ] {
+        if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+            return Err(AppError::bad_request(
+                "INVALID_SCHEDULER_WEIGHT",
+                format!("{name} must be a finite number between 0 and 100"),
+            ));
+        }
+    }
+    if !(1..=8).contains(&sc.lb_top_k) {
+        return Err(AppError::bad_request(
+            "INVALID_SCHEDULER_TOP_K",
+            "lb_top_k must be between 1 and 8",
+        ));
+    }
+    if !sc.sticky_escape_ttft_ms.is_finite() || sc.sticky_escape_ttft_ms < 0.0 {
+        return Err(AppError::bad_request(
+            "INVALID_STICKY_TTFT",
+            "sticky_escape_ttft_ms must be >= 0",
+        ));
+    }
+    if !sc.sticky_escape_error_rate.is_finite() || !(0.0..=1.0).contains(&sc.sticky_escape_error_rate) {
+        return Err(AppError::bad_request(
+            "INVALID_STICKY_ERROR_RATE",
+            "sticky_escape_error_rate must be between 0.0 and 1.0",
+        ));
+    }
+    sc.sticky_session_ttl_seconds = sc.sticky_session_ttl_seconds.clamp(30, 86_400);
+    sc.sticky_session_max_waiting = sc.sticky_session_max_waiting.clamp(0, 1000);
+    sc.sticky_session_wait_timeout_seconds = sc.sticky_session_wait_timeout_seconds.clamp(0, 600);
+    sc.response_id_ttl_seconds = sc.response_id_ttl_seconds.clamp(60, 604_800);
+
+    // 4. Quota auto-pause thresholds (F-040)
+    let qp = &mut s.quota_auto_pause;
+    if !qp.default_threshold_5h.is_finite() || !(0.0..=100.0).contains(&qp.default_threshold_5h) {
+        return Err(AppError::bad_request(
+            "INVALID_QUOTA_THRESHOLD",
+            "default_threshold_5h must be between 0 and 100",
+        ));
+    }
+    if !qp.default_threshold_7d.is_finite() || !(0.0..=100.0).contains(&qp.default_threshold_7d) {
+        return Err(AppError::bad_request(
+            "INVALID_QUOTA_THRESHOLD",
+            "default_threshold_7d must be between 0 and 100",
+        ));
+    }
+    qp.stale_snapshot_seconds = qp.stale_snapshot_seconds.clamp(60, 86_400);
+
+    // 5. Codex client policy & cooldown bounds
+    let parsed_fp = CodexFingerprintMode::parse(Some(&s.codex_client.default_fingerprint_mode))
+        .ok_or_else(|| {
+            AppError::bad_request(
+                "INVALID_FINGERPRINT_MODE",
+                "default_fingerprint_mode must be off, device, session, or full",
+            )
+        })?;
+    s.codex_client.default_fingerprint_mode = parsed_fp.as_str().to_string();
+    s.codex_client.first_output_timeout_seconds =
+        s.codex_client.first_output_timeout_seconds.clamp(5, 900);
+    s.codex_client.high_reasoning_first_output_timeout_seconds = s
+        .codex_client
+        .high_reasoning_first_output_timeout_seconds
+        .clamp(10, 1800);
+    s.cooldowns.reachability_cooldown_seconds =
+        s.cooldowns.reachability_cooldown_seconds.clamp(1, 3600);
+    s.cooldowns.proxy_auth_cooldown_seconds =
+        s.cooldowns.proxy_auth_cooldown_seconds.clamp(5, 86_400);
+    s.cooldowns.rate_limit_429_default_seconds =
+        s.cooldowns.rate_limit_429_default_seconds.clamp(1, 86_400);
+    s.cooldowns.overload_529_default_seconds =
+        s.cooldowns.overload_529_default_seconds.clamp(1, 86_400);
+    s.cooldowns.retry_after_max_seconds = s.cooldowns.retry_after_max_seconds.clamp(1, 86_400);
+    s.models_cache.ttl_seconds = s.models_cache.ttl_seconds.clamp(10, 86_400);
+    s.models_cache.stale_while_revalidate_seconds =
+        s.models_cache.stale_while_revalidate_seconds.clamp(10, 604_800);
+    Ok(())
+}
+
 pub async fn get_admin_settings(
     State(state): State<AppState>,
     user: AuthUser,
@@ -3575,25 +4195,70 @@ pub async fn update_admin_settings(
     State(state): State<AppState>,
     user: AuthUser,
     headers: HeaderMap,
-    Json(mut next): Json<RuntimeSettings>,
+    Json(patch): Json<serde_json::Value>,
 ) -> ApiResult<Json<RuntimeSettings>> {
     user.require_admin()?;
-
-    // Normalize & validate every registration email domain cleanly
-    let mut normalized_domains = Vec::new();
-    for d in &next.registration.allowed_email_domains {
-        let clean = normalize_and_validate_domain(d)?;
-        if !normalized_domains.contains(&clean) {
-            normalized_domains.push(clean);
-        }
+    if !patch.is_object() {
+        return Err(AppError::bad_request(
+            "INVALID_SETTINGS_PAYLOAD",
+            "Settings update payload must be a JSON object",
+        )
+        .into());
     }
-    next.registration.allowed_email_domains = normalized_domains;
 
-    save_runtime_settings(&state.db, &next, Some(user.user_id)).await?;
+    // F-029: merge partial or full patch inside a locked PG transaction to prevent lost updates
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let existing_row: Option<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT value FROM settings WHERE key = 'runtime_settings' FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let current: RuntimeSettings = match existing_row {
+        Some((val,)) => serde_json::from_value(val).unwrap_or_default(),
+        None => RuntimeSettings::default(),
+    };
+    let mut merged_val = serde_json::to_value(&current)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize current settings: {e}")))?;
+    merge_json_patch(&mut merged_val, patch);
+
+    let mut next: RuntimeSettings = serde_json::from_value(merged_val).map_err(|e| {
+        AppError::bad_request("INVALID_SETTINGS_PAYLOAD", format!("Invalid settings fields: {e}"))
+    })?;
+    validate_runtime_settings(&mut next)?;
+
+    let serialized = serde_json::to_value(&next)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize settings: {e}")))?;
+    sqlx::query(
+        r#"
+        INSERT INTO settings (key, value, updated_by, updated_at)
+        VALUES ('runtime_settings', $1, $2, now())
+        ON CONFLICT (key) DO UPDATE SET
+            value = EXCLUDED.value,
+            updated_by = EXCLUDED.updated_by,
+            updated_at = now()
+        "#,
+    )
+    .bind(&serialized)
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
     (state.log_reloader)(&next.log_level);
     state.settings.store(Arc::new(next.clone()));
     state.channel_monitor_l1.invalidate_all();
-    state.channel_monitor_sf.invalidate_all();
+    state.channel_monitor_sf.clear();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Settings).await;
 
     let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
@@ -3633,11 +4298,46 @@ pub async fn update_registration_policy(
     }
     policy.allowed_email_domains = clean_domains;
 
-    let mut next = (*state.settings.load_full()).clone();
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    let existing_row: Option<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT value FROM settings WHERE key = 'runtime_settings' FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let mut next: RuntimeSettings = match existing_row {
+        Some((val,)) => serde_json::from_value(val).unwrap_or_default(),
+        None => RuntimeSettings::default(),
+    };
     let old_domains = next.registration.allowed_email_domains.clone();
     next.registration = policy.clone();
 
-    save_runtime_settings(&state.db, &next, Some(user.user_id)).await?;
+    let serialized = serde_json::to_value(&next)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize settings: {e}")))?;
+    sqlx::query(
+        r#"
+        INSERT INTO settings (key, value, updated_by, updated_at)
+        VALUES ('runtime_settings', $1, $2, now())
+        ON CONFLICT (key) DO UPDATE SET
+            value = EXCLUDED.value,
+            updated_by = EXCLUDED.updated_by,
+            updated_at = now()
+        "#,
+    )
+    .bind(&serialized)
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
     state.settings.store(Arc::new(next));
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::Settings).await;
 
@@ -3671,9 +4371,7 @@ pub async fn list_admin_usage(
     Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    let page = q.page.max(1);
-    let limit = q.page_size.clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = safe_pagination(q.page, q.page_size, 100);
 
     let user_like = crate::routes::member_routes::normalize_opt_like(q.user_q.as_deref());
     let key_like = crate::routes::member_routes::normalize_opt_like(q.api_key_name.as_deref());
@@ -3681,83 +4379,169 @@ pub async fn list_admin_usage(
     let account_like = crate::routes::member_routes::normalize_opt_like(q.account_q.as_deref());
     let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
     let since_days = crate::routes::member_routes::range_to_interval_days(q.range.as_deref());
+    let since_ts = since_days.map(|d| Utc::now() - Duration::days(i64::from(d)));
 
-    let count_fut = sqlx::query_scalar::<_, i64>(
-        r#"
-        SELECT COUNT(*)::bigint
-        FROM usage_logs l
-        LEFT JOIN users u ON u.id = l.user_id
-        LEFT JOIN api_keys k ON k.id = l.api_key_id
-        LEFT JOIN accounts a ON a.id = l.account_id
-        WHERE ($1::bigint IS NULL OR l.user_id = $1)
-          AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
-          AND ($3::bigint IS NULL OR l.api_key_id = $3)
-          AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
-          AND ($5::text IS NULL OR l.model = $5)
-          AND ($6::bigint IS NULL OR l.account_id = $6)
-          AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
-          AND ($8::bigint IS NULL OR l.group_id = $8)
-          AND ($9::text IS NULL OR l.inbound_endpoint = $9)
-          AND ($10::bool IS NULL OR l.stream = $10)
-          AND ($11::int IS NULL OR l.created_at >= now() - ($11 || ' days')::interval)
-        "#,
-    )
-    .bind(q.user_id)
-    .bind(&user_like)
-    .bind(q.api_key_id)
-    .bind(&key_like)
-    .bind(&model_exact)
-    .bind(q.account_id)
-    .bind(&account_like)
-    .bind(q.group_id)
-    .bind(&endpoint_exact)
-    .bind(q.stream)
-    .bind(since_days)
-    .fetch_one(&state.db);
+    let count_fut = async {
+        if let Some(ts) = since_ts {
+            sqlx::query_scalar::<_, i64>(
+                r#"
+                SELECT COUNT(*)::bigint
+                FROM usage_logs l
+                LEFT JOIN users u ON u.id = l.user_id
+                LEFT JOIN api_keys k ON k.id = l.api_key_id
+                LEFT JOIN accounts a ON a.id = l.account_id
+                WHERE l.created_at >= $11
+                  AND ($1::bigint IS NULL OR l.user_id = $1)
+                  AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
+                  AND ($3::bigint IS NULL OR l.api_key_id = $3)
+                  AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
+                  AND ($5::text IS NULL OR l.model = $5)
+                  AND ($6::bigint IS NULL OR l.account_id = $6)
+                  AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
+                  AND ($8::bigint IS NULL OR l.group_id = $8)
+                  AND ($9::text IS NULL OR l.inbound_endpoint = $9)
+                  AND ($10::bool IS NULL OR l.stream = $10)
+                "#,
+            )
+            .bind(q.user_id)
+            .bind(&user_like)
+            .bind(q.api_key_id)
+            .bind(&key_like)
+            .bind(&model_exact)
+            .bind(q.account_id)
+            .bind(&account_like)
+            .bind(q.group_id)
+            .bind(&endpoint_exact)
+            .bind(q.stream)
+            .bind(ts)
+            .fetch_one(&state.db)
+            .await
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                r#"
+                SELECT COUNT(*)::bigint
+                FROM usage_logs l
+                LEFT JOIN users u ON u.id = l.user_id
+                LEFT JOIN api_keys k ON k.id = l.api_key_id
+                LEFT JOIN accounts a ON a.id = l.account_id
+                WHERE ($1::bigint IS NULL OR l.user_id = $1)
+                  AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
+                  AND ($3::bigint IS NULL OR l.api_key_id = $3)
+                  AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
+                  AND ($5::text IS NULL OR l.model = $5)
+                  AND ($6::bigint IS NULL OR l.account_id = $6)
+                  AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
+                  AND ($8::bigint IS NULL OR l.group_id = $8)
+                  AND ($9::text IS NULL OR l.inbound_endpoint = $9)
+                  AND ($10::bool IS NULL OR l.stream = $10)
+                "#,
+            )
+            .bind(q.user_id)
+            .bind(&user_like)
+            .bind(q.api_key_id)
+            .bind(&key_like)
+            .bind(&model_exact)
+            .bind(q.account_id)
+            .bind(&account_like)
+            .bind(q.group_id)
+            .bind(&endpoint_exact)
+            .bind(q.stream)
+            .fetch_one(&state.db)
+            .await
+        }
+    };
 
-    let rows_fut = sqlx::query(
-        r#"
-        SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username, l.team_id,
-               l.api_key_id, k.name AS api_key_name,
-               l.account_id, a.name AS account_name,
-               l.group_id, g.name AS group_name,
-               l.model, l.inbound_endpoint, l.stream,
-               l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
-               l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
-        FROM usage_logs l
-        LEFT JOIN users u ON u.id = l.user_id
-        LEFT JOIN api_keys k ON k.id = l.api_key_id
-        LEFT JOIN accounts a ON a.id = l.account_id
-        LEFT JOIN groups g ON g.id = l.group_id
-        WHERE ($1::bigint IS NULL OR l.user_id = $1)
-          AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
-          AND ($3::bigint IS NULL OR l.api_key_id = $3)
-          AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
-          AND ($5::text IS NULL OR l.model = $5)
-          AND ($6::bigint IS NULL OR l.account_id = $6)
-          AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
-          AND ($8::bigint IS NULL OR l.group_id = $8)
-          AND ($9::text IS NULL OR l.inbound_endpoint = $9)
-          AND ($10::bool IS NULL OR l.stream = $10)
-          AND ($11::int IS NULL OR l.created_at >= now() - ($11 || ' days')::interval)
-        ORDER BY l.created_at DESC
-        LIMIT $12 OFFSET $13
-        "#,
-    )
-    .bind(q.user_id)
-    .bind(&user_like)
-    .bind(q.api_key_id)
-    .bind(&key_like)
-    .bind(&model_exact)
-    .bind(q.account_id)
-    .bind(&account_like)
-    .bind(q.group_id)
-    .bind(&endpoint_exact)
-    .bind(q.stream)
-    .bind(since_days)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.db);
+    let rows_fut = async {
+        if let Some(ts) = since_ts {
+            sqlx::query(
+                r#"
+                SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username, l.team_id,
+                       l.api_key_id, k.name AS api_key_name,
+                       l.account_id, a.name AS account_name,
+                       l.group_id, g.name AS group_name,
+                       l.model, l.inbound_endpoint, l.stream,
+                       l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
+                       l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
+                FROM usage_logs l
+                LEFT JOIN users u ON u.id = l.user_id
+                LEFT JOIN api_keys k ON k.id = l.api_key_id
+                LEFT JOIN accounts a ON a.id = l.account_id
+                LEFT JOIN groups g ON g.id = l.group_id
+                WHERE l.created_at >= $11
+                  AND ($1::bigint IS NULL OR l.user_id = $1)
+                  AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
+                  AND ($3::bigint IS NULL OR l.api_key_id = $3)
+                  AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
+                  AND ($5::text IS NULL OR l.model = $5)
+                  AND ($6::bigint IS NULL OR l.account_id = $6)
+                  AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
+                  AND ($8::bigint IS NULL OR l.group_id = $8)
+                  AND ($9::text IS NULL OR l.inbound_endpoint = $9)
+                  AND ($10::bool IS NULL OR l.stream = $10)
+                ORDER BY l.created_at DESC
+                LIMIT $12 OFFSET $13
+                "#,
+            )
+            .bind(q.user_id)
+            .bind(&user_like)
+            .bind(q.api_key_id)
+            .bind(&key_like)
+            .bind(&model_exact)
+            .bind(q.account_id)
+            .bind(&account_like)
+            .bind(q.group_id)
+            .bind(&endpoint_exact)
+            .bind(q.stream)
+            .bind(ts)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+        } else {
+            sqlx::query(
+                r#"
+                SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username, l.team_id,
+                       l.api_key_id, k.name AS api_key_name,
+                       l.account_id, a.name AS account_name,
+                       l.group_id, g.name AS group_name,
+                       l.model, l.inbound_endpoint, l.stream,
+                       l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
+                       l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
+                FROM usage_logs l
+                LEFT JOIN users u ON u.id = l.user_id
+                LEFT JOIN api_keys k ON k.id = l.api_key_id
+                LEFT JOIN accounts a ON a.id = l.account_id
+                LEFT JOIN groups g ON g.id = l.group_id
+                WHERE ($1::bigint IS NULL OR l.user_id = $1)
+                  AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
+                  AND ($3::bigint IS NULL OR l.api_key_id = $3)
+                  AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
+                  AND ($5::text IS NULL OR l.model = $5)
+                  AND ($6::bigint IS NULL OR l.account_id = $6)
+                  AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
+                  AND ($8::bigint IS NULL OR l.group_id = $8)
+                  AND ($9::text IS NULL OR l.inbound_endpoint = $9)
+                  AND ($10::bool IS NULL OR l.stream = $10)
+                ORDER BY l.created_at DESC
+                LIMIT $11 OFFSET $12
+                "#,
+            )
+            .bind(q.user_id)
+            .bind(&user_like)
+            .bind(q.api_key_id)
+            .bind(&key_like)
+            .bind(&model_exact)
+            .bind(q.account_id)
+            .bind(&account_like)
+            .bind(q.group_id)
+            .bind(&endpoint_exact)
+            .bind(q.stream)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+        }
+    };
 
     let filter_opts_fut = async {
         if page != 1 {
@@ -3767,17 +4551,29 @@ pub async fn list_admin_usage(
         if let Some(cached) = state.filter_options_l1.get(&cache_key) {
             return Ok(Some(cached));
         }
-        let models_fut = sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT model FROM usage_logs WHERE ($1::int IS NULL OR created_at >= now() - ($1 || ' days')::interval) ORDER BY model ASC LIMIT 100",
-        )
-        .bind(since_days)
-        .fetch_all(&state.db);
-        let endpoints_fut = sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE ($1::int IS NULL OR created_at >= now() - ($1 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
-        )
-        .bind(since_days)
-        .fetch_all(&state.db);
-        let (models_res, endpoints_res) = tokio::join!(models_fut, endpoints_fut);
+        let (models_res, endpoints_res) = if let Some(ts) = since_ts {
+            let models_fut = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT model FROM usage_logs WHERE created_at >= $1 ORDER BY model ASC LIMIT 100",
+            )
+            .bind(ts)
+            .fetch_all(&state.db);
+            let endpoints_fut = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE created_at >= $1 ORDER BY inbound_endpoint ASC LIMIT 50",
+            )
+            .bind(ts)
+            .fetch_all(&state.db);
+            tokio::join!(models_fut, endpoints_fut)
+        } else {
+            let models_fut = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT model FROM usage_logs ORDER BY model ASC LIMIT 100",
+            )
+            .fetch_all(&state.db);
+            let endpoints_fut = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT inbound_endpoint FROM usage_logs ORDER BY inbound_endpoint ASC LIMIT 50",
+            )
+            .fetch_all(&state.db);
+            tokio::join!(models_fut, endpoints_fut)
+        };
         match (models_res, endpoints_res) {
             (Ok(models), Ok(endpoints)) => {
                 let opts = json!({ "models": models, "endpoints": endpoints });
@@ -3843,31 +4639,120 @@ pub async fn list_admin_errors(
     Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    let page = q.page.max(1);
-    let limit = q.page_size.clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = safe_pagination(q.page, q.page_size, 100);
+    let model_exact = crate::routes::member_routes::normalize_opt_exact(q.model.as_deref());
+    let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
+    // Default 30d window enables PostgreSQL partition pruning unless caller explicitly passes range=all
+    let since_ts = match q.range.as_deref() {
+        Some("all") => None,
+        other => {
+            let days = crate::routes::member_routes::range_to_interval_days(other).unwrap_or(30);
+            Some(Utc::now() - Duration::days(i64::from(days)))
+        }
+    };
 
-    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM ops_error_logs")
-        .fetch_one(&state.db)
-        .await
+    let count_fut = async {
+        if let Some(ts) = since_ts {
+            sqlx::query_scalar::<_, i64>(
+                r#"
+                SELECT COUNT(*)::bigint FROM ops_error_logs
+                WHERE created_at >= $6
+                  AND ($1::bigint IS NULL OR user_id = $1)
+                  AND ($2::bigint IS NULL OR api_key_id = $2)
+                  AND ($3::bigint IS NULL OR account_id = $3)
+                  AND ($4::text IS NULL OR model = $4)
+                  AND ($5::text IS NULL OR endpoint = $5)
+                "#,
+            )
+            .bind(q.user_id)
+            .bind(q.api_key_id)
+            .bind(q.account_id)
+            .bind(&model_exact)
+            .bind(&endpoint_exact)
+            .bind(ts)
+            .fetch_one(&state.db)
+            .await
+        } else {
+            sqlx::query_scalar::<_, i64>(
+                r#"
+                SELECT COUNT(*)::bigint FROM ops_error_logs
+                WHERE ($1::bigint IS NULL OR user_id = $1)
+                  AND ($2::bigint IS NULL OR api_key_id = $2)
+                  AND ($3::bigint IS NULL OR account_id = $3)
+                  AND ($4::text IS NULL OR model = $4)
+                  AND ($5::text IS NULL OR endpoint = $5)
+                "#,
+            )
+            .bind(q.user_id)
+            .bind(q.api_key_id)
+            .bind(q.account_id)
+            .bind(&model_exact)
+            .bind(&endpoint_exact)
+            .fetch_one(&state.db)
+            .await
+        }
+    };
+
+    let rows_fut = async {
+        if let Some(ts) = since_ts {
+            sqlx::query(
+                r#"
+                SELECT id, request_id, user_id, team_id, api_key_id, account_id, proxy_id,
+                       model, endpoint, status_code, upstream_status_code,
+                       error_phase, error_category, user_safe_message, internal_message,
+                       duration_ms, client_ip, cf_ray, created_at
+                FROM ops_error_logs
+                WHERE created_at >= $6
+                  AND ($1::bigint IS NULL OR user_id = $1)
+                  AND ($2::bigint IS NULL OR api_key_id = $2)
+                  AND ($3::bigint IS NULL OR account_id = $3)
+                  AND ($4::text IS NULL OR model = $4)
+                  AND ($5::text IS NULL OR endpoint = $5)
+                ORDER BY created_at DESC
+                LIMIT $7 OFFSET $8
+                "#,
+            )
+            .bind(q.user_id)
+            .bind(q.api_key_id)
+            .bind(q.account_id)
+            .bind(&model_exact)
+            .bind(&endpoint_exact)
+            .bind(ts)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, request_id, user_id, team_id, api_key_id, account_id, proxy_id,
+                       model, endpoint, status_code, upstream_status_code,
+                       error_phase, error_category, user_safe_message, internal_message,
+                       duration_ms, client_ip, cf_ray, created_at
+                FROM ops_error_logs
+                WHERE ($1::bigint IS NULL OR user_id = $1)
+                  AND ($2::bigint IS NULL OR api_key_id = $2)
+                  AND ($3::bigint IS NULL OR account_id = $3)
+                  AND ($4::text IS NULL OR model = $4)
+                  AND ($5::text IS NULL OR endpoint = $5)
+                ORDER BY created_at DESC
+                LIMIT $6 OFFSET $7
+                "#,
+            )
+            .bind(q.user_id)
+            .bind(q.api_key_id)
+            .bind(q.account_id)
+            .bind(&model_exact)
+            .bind(&endpoint_exact)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+        }
+    };
+
+    let (total, rows) = tokio::try_join!(count_fut, rows_fut)
         .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let rows = sqlx::query(
-        r#"
-        SELECT id, request_id, user_id, team_id, api_key_id, account_id, proxy_id,
-               model, endpoint, status_code, upstream_status_code,
-               error_phase, error_category, user_safe_message, internal_message,
-               duration_ms, client_ip, cf_ray, created_at
-        FROM ops_error_logs
-        ORDER BY created_at DESC
-        LIMIT $1 OFFSET $2
-        "#,
-    )
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
 
     let items: Vec<serde_json::Value> = rows
         .into_iter()
@@ -3904,16 +4789,11 @@ pub async fn list_audit_logs(
     Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    let page = q.page.max(1);
-    let limit = q.page_size.clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = safe_pagination(q.page, q.page_size, 100);
 
-    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM audit_logs")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let rows = sqlx::query(
+    let count_fut = sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::bigint FROM audit_logs")
+        .fetch_one(&state.db);
+    let rows_fut = sqlx::query(
         r#"
         SELECT id, actor_user_id, actor_email, action, target_type, target_id, detail, client_ip, created_at
         FROM audit_logs ORDER BY created_at DESC LIMIT $1 OFFSET $2
@@ -3921,9 +4801,10 @@ pub async fn list_audit_logs(
     )
     .bind(limit)
     .bind(offset)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .fetch_all(&state.db);
+
+    let (total, rows) = tokio::try_join!(count_fut, rows_fut)
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let items: Vec<serde_json::Value> = rows
         .into_iter()

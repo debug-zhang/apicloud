@@ -82,14 +82,22 @@ fn normalize_header(raw: Option<&str>) -> String {
 }
 
 /// Extract `clientInfo.name` from trailing `(name; version)` group of a codex-rs User-Agent.
-/// Preserves real Codex identity even when `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` alters the prefix.
+/// Requires an explicit `; version` segment so arbitrary `(codex foo)` trailers are rejected.
 fn extract_codex_ua_trailer_name(ua_lower: &str) -> Option<&str> {
     let open = ua_lower.rfind('(')?;
     let rest = &ua_lower[open + 1..];
     let close = rest.find(')')?;
     let inner = rest[..close].trim();
-    let name = inner.split(';').next()?.trim();
-    if name.is_empty() { None } else { Some(name) }
+    let (name_raw, ver_raw) = inner.split_once(';')?;
+    let name = name_raw.trim();
+    let ver = ver_raw.trim();
+    if name.is_empty()
+        || ver.is_empty()
+        || !ver.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(name)
 }
 
 pub fn is_codex_official_originator(originator: Option<&str>) -> bool {
@@ -97,29 +105,71 @@ pub fn is_codex_official_originator(originator: Option<&str>) -> bool {
     if v.is_empty() {
         return false;
     }
-    OFFICIAL_CODEX_ORIGINATORS.contains(&v.as_str()) || v.starts_with("codex ")
+    OFFICIAL_CODEX_ORIGINATORS.contains(&v.as_str())
 }
 
-/// Strict official Codex client detection (prefix-only + trailing `(name; ver)` recovery + originator).
-/// Prevents spoofing via browser User-Agents containing a `codex` substring.
+fn looks_like_structured_client_ua(ua_lower: &str) -> bool {
+    // Must have a non-empty `product/version` token with a version starting with an ASCII digit
+    let Some(first_token) = ua_lower.split_whitespace().next() else {
+        return false;
+    };
+    let Some((prod, ver)) = first_token.split_once('/') else {
+        return false;
+    };
+    !prod.is_empty()
+        && !ver.is_empty()
+        && prod
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && ver.bytes().next().is_some_and(|b| b.is_ascii_digit())
+}
+
+/// Strict official Codex client detection (prefix-only + trailing `(name; ver)` recovery +
+/// originator paired with a structured Codex-compatible UA).
+/// Rejects empty User-Agent spoofing and browser/script User-Agents.
 pub fn is_codex_official_client(user_agent: Option<&str>, originator: Option<&str>) -> bool {
     let ua = normalize_header(user_agent);
-    if BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
+    if ua.is_empty() || BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
         return false;
     }
     if OFFICIAL_CODEX_UA_PREFIXES.iter().any(|p| ua.starts_with(p)) {
         return true;
     }
     if let Some(trailer) = extract_codex_ua_trailer_name(&ua)
-        && (OFFICIAL_CODEX_ORIGINATORS.contains(&trailer) || trailer.starts_with("codex "))
+        && OFFICIAL_CODEX_ORIGINATORS.contains(&trailer)
+        && looks_like_structured_client_ua(&ua)
     {
         return true;
     }
+    // Originator alone with an empty or unrelated UA is never accepted; require structured codex UA
     is_codex_official_originator(originator)
+        && looks_like_structured_client_ua(&ua)
+        && ua.starts_with("codex")
+}
+
+const VALID_STAINLESS_LANGS: &[&str] = &[
+    "python",
+    "js",
+    "javascript",
+    "typescript",
+    "ts",
+    "go",
+    "java",
+    "rust",
+    "ruby",
+    "csharp",
+    "dotnet",
+    "php",
+    "kotlin",
+];
+
+pub fn is_valid_stainless_lang(val: Option<&str>) -> bool {
+    let v = normalize_header(val);
+    !v.is_empty() && VALID_STAINLESS_LANGS.contains(&v.as_str())
 }
 
 /// Detect official OpenAI SDKs (Python/Node/Go/Java/Rust/.NET/Ruby/PHP).
-pub fn is_openai_sdk_client(user_agent: Option<&str>, has_stainless_lang: bool) -> bool {
+pub fn is_openai_sdk_client(user_agent: Option<&str>, has_valid_stainless_lang: bool) -> bool {
     let ua = normalize_header(user_agent);
     if ua.is_empty() || BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
         return false;
@@ -130,8 +180,11 @@ pub fn is_openai_sdk_client(user_agent: Option<&str>, has_stainless_lang: bool) 
     {
         return true;
     }
-    // Stainless-generated official OpenAI SDKs also send `x-stainless-lang` alongside an `openai` UA
-    has_stainless_lang && ua.contains("openai")
+    // Stainless-generated official OpenAI SDKs send a known `x-stainless-lang` alongside an
+    // official `openai/*` or `openai-*` structured User-Agent (not arbitrary `*openai*` scripts).
+    has_valid_stainless_lang
+        && looks_like_structured_client_ua(&ua)
+        && (ua.starts_with("openai/") || ua.starts_with("openai-"))
 }
 
 /// Classify inbound gateway request into `CodexOfficial`, `OpenAiSdk`, or `Other`.

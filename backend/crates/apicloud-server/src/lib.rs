@@ -23,7 +23,7 @@ use apicloud_scheduler::scheduler::AccountScheduler;
 use apicloud_scheduler::snapshot::{SchedulerPoolSnapshot, SnapshotStore};
 use arc_swap::ArcSwap;
 use axum::extract::DefaultBodyLimit;
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use dashmap::DashMap;
@@ -33,9 +33,10 @@ use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -106,6 +107,9 @@ pub async fn init_app_state(
     let jwt_secret = if cfg.jwt_secret.is_empty() {
         load_or_create_secret(&db, "jwt_secret", &fallback_jwt).await?
     } else {
+        if cfg.jwt_secret.len() < 16 {
+            anyhow::bail!("JWT_SECRET must be at least 16 bytes long");
+        }
         cfg.jwt_secret.clone()
     };
 
@@ -114,6 +118,9 @@ pub async fn init_app_state(
     let enc_secret = if cfg.encryption_key.is_empty() {
         load_or_create_secret(&db, "encryption_key", &fallback_enc).await?
     } else {
+        if cfg.encryption_key.len() < 16 {
+            anyhow::bail!("ENCRYPTION_KEY must be at least 16 bytes long");
+        }
         cfg.encryption_key.clone()
     };
     let aes_key = derive_aes_key(&enc_secret);
@@ -169,6 +176,7 @@ pub async fn init_app_state(
         oauth_states: AppState::build_oauth_states(),
         channel_monitor_l1: AppState::build_channel_monitor_l1(),
         channel_monitor_sf: AppState::build_channel_monitor_sf(),
+        pricing_rev: Arc::new(AtomicU64::new(1)),
         filter_options_l1: AppState::build_filter_options_l1(),
         account_usage_l1: AppState::build_account_usage_l1(),
     };
@@ -182,11 +190,16 @@ pub async fn init_app_state(
                     InvalidationEvent::Scheduler => st.reload_scheduler_snapshot().await,
                     InvalidationEvent::Settings => st.reload_runtime_settings().await,
                     InvalidationEvent::ModelsCache => st.models_l1.invalidate_all(),
+                    InvalidationEvent::EwmaReset { account_id } => {
+                        st.ewma.reset_account(account_id);
+                    }
+                    InvalidationEvent::PricingOverrides => st.reload_pricing_overrides().await,
                     _ => {}
                 }
             });
         });
 
+        // Dedicated account expiry & stale table cleanup sweep (isolated from slow OAuth proxy refreshes)
         let state_exp = state.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
@@ -200,9 +213,16 @@ pub async fn init_app_state(
                     Err(e) => warn!("Account expiry sweep error: {e}"),
                     _ => {}
                 }
+            }
+        });
 
-                // Proactively refresh OAuth access tokens expiring within 10 minutes
-                let snap = state_exp.snapshots.load();
+        // Separate proactive OAuth token refresh loop with per-account timeout so one slow proxy never blocks others
+        let state_oauth = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                ticker.tick().await;
+                let snap = state_oauth.snapshots.load();
                 let refresh_horizon = chrono::Utc::now() + chrono::Duration::minutes(10);
                 for acc in snap.by_id.values() {
                     if acc.status != "active" || !acc.auth_type.is_codex_oauth_like() {
@@ -229,10 +249,21 @@ pub async fn init_app_state(
                             .and_then(|v| v.as_str())
                             .is_none_or(|s| s.is_empty()),
                     };
-                    if needs_refresh
-                        && let Err(e) = state_exp.refresh_and_persist_oauth_token(acc.id).await
-                    {
-                        warn!(account_id = acc.id, "Proactive OAuth token refresh failed: {e}");
+                    if needs_refresh {
+                        match tokio::time::timeout(
+                            Duration::from_secs(20),
+                            state_oauth.refresh_and_persist_oauth_token(acc.id),
+                        )
+                        .await
+                        {
+                            Ok(Err(e)) => {
+                                warn!(account_id = acc.id, "Proactive OAuth token refresh failed: {e}");
+                            }
+                            Err(_) => {
+                                warn!(account_id = acc.id, "Proactive OAuth token refresh timed out");
+                            }
+                            Ok(Ok(_)) => {}
+                        }
                     }
                 }
             }
@@ -291,9 +322,12 @@ pub async fn run_server() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(%addr, "APICloud listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     state.batcher.shutdown().await;
     info!("APICloud exited cleanly");
@@ -484,7 +518,57 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/usage", get(admin_routes::list_admin_usage))
         .route("/api/v1/admin/errors", get(admin_routes::list_admin_errors))
         .route("/api/v1/admin/audit-logs", get(admin_routes::list_audit_logs))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(CompressionLayer::new());
+
+    // Scoped CORS layer (F-039): allow configured origins or local dev origins; never `permissive()` wildcard
+    let allowed_origins = state.cfg.cors_allowed_origins.clone();
+    let cors_layer = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, parts| {
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            let trimmed = origin_str.trim_end_matches('/');
+            if !allowed_origins.is_empty() {
+                return allowed_origins
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(trimmed));
+            }
+            // Same-origin check against Host / X-Forwarded-Host, plus local dev origins
+            if let Some(host) = parts
+                .headers
+                .get("x-forwarded-host")
+                .or_else(|| parts.headers.get(header::HOST))
+                .and_then(|h| h.to_str().ok())
+                .map(|s| s.split(',').next().unwrap_or("").trim())
+                && !host.is_empty()
+                && (trimmed.eq_ignore_ascii_case(&format!("https://{host}"))
+                    || trimmed.eq_ignore_ascii_case(&format!("http://{host}")))
+            {
+                return true;
+            }
+            trimmed.starts_with("http://localhost:")
+                || trimmed.starts_with("http://127.0.0.1:")
+                || trimmed == "http://localhost"
+                || trimmed == "http://127.0.0.1"
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("originator"),
+            HeaderName::from_static("x-stainless-lang"),
+            HeaderName::from_static("x-request-id"),
+        ]);
 
     let mut router = Router::new()
         .route("/health", get(health_handler))
@@ -497,7 +581,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(api_router)
         .route("/api/{*rest}", axum::routing::any(api_not_found_handler))
         .route("/v1/{*rest}", axum::routing::any(api_not_found_handler))
-        .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(security_headers_middleware))
+        .layer(cors_layer)
         .with_state(state.clone());
 
     let static_dir = Path::new(&state.cfg.static_dir);
@@ -553,6 +638,35 @@ async fn static_cache_control_middleware(
     res
 }
 
+async fn security_headers_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let req_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.is_ascii())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("strict-origin-when-cross-origin"));
+    if let Ok(val) = HeaderValue::from_str(&req_id) {
+        headers.entry(HeaderName::from_static("x-request-id")).or_insert(val);
+    }
+    res
+}
+
 async fn api_not_found_handler() -> (StatusCode, Json<serde_json::Value>) {
     (
         StatusCode::NOT_FOUND,
@@ -581,17 +695,28 @@ pub async fn bootstrap_initial_admin_and_group(
     db: &sqlx::PgPool,
     cfg: &BootstrapConfig,
 ) -> anyhow::Result<()> {
-    let (admin_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE role = 'admin'")
-        .fetch_one(db)
-        .await?;
+    let (admin_cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active' AND deleted_at IS NULL",
+    )
+    .fetch_one(db)
+    .await?;
     if admin_cnt == 0 {
         let email = cfg.admin_email.trim().to_ascii_lowercase();
+        if cfg.admin_password == "Admin123456!" {
+            warn!("Bootstrapping initial administrator with default fallback password; configure ADMIN_PASSWORD immediately");
+        }
         let pw_hash = hash_password(&cfg.admin_password)?;
         sqlx::query(
             r#"
             INSERT INTO users (email, username, password_hash, role, status, quota_limit_7d, concurrency_limit)
             VALUES ($1, 'Admin', $2, 'admin', 'active', NULL, 100)
-            ON CONFLICT (email) DO NOTHING
+            ON CONFLICT (email) DO UPDATE SET
+                password_hash = EXCLUDED.password_hash,
+                role = 'admin',
+                status = 'active',
+                deleted_at = NULL,
+                token_version = users.token_version + 1,
+                updated_at = now()
             "#,
         )
         .bind(&email)

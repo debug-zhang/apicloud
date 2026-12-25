@@ -2,6 +2,7 @@ use apicloud_core::crypto::mask_api_key;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
+    safe_pagination,
 };
 use apicloud_redis::state::get_account_concurrency_batch;
 use apicloud_scheduler::quota_pause::evaluate_account_runtime;
@@ -37,7 +38,12 @@ pub async fn team_overview(
     .fetch_optional(&state.db);
 
     let member_cnt_fut = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM team_members WHERE team_id = $1 AND join_status = 'active'",
+        r#"
+        SELECT COUNT(*)
+        FROM team_members tm
+        JOIN users u ON u.id = tm.user_id AND u.deleted_at IS NULL AND u.status <> 'disabled'
+        WHERE tm.team_id = $1 AND tm.join_status = 'active'
+        "#,
     )
     .bind(team_id)
     .fetch_one(&state.db);
@@ -101,11 +107,12 @@ pub async fn team_members(
                u.usage_5h, u.usage_1d, u.usage_7d, u.usage_total,
                u.window_5h_start, u.window_1d_start, u.window_7d_start,
                u.last_active_at, tm.team_role, tm.join_status, tm.joined_at,
-               (SELECT COUNT(*) FROM api_keys k WHERE k.user_id = u.id AND k.deleted_at IS NULL) AS key_count
+               (SELECT COUNT(*) FROM api_keys k WHERE k.user_id = u.id AND k.deleted_at IS NULL AND k.status = 'active') AS key_count
         FROM team_members tm
         JOIN users u ON u.id = tm.user_id AND u.deleted_at IS NULL
         WHERE tm.team_id = $1
         ORDER BY tm.team_role DESC, u.usage_7d DESC, u.email ASC
+        LIMIT 500
         "#,
     )
     .bind(team_id)
@@ -173,9 +180,10 @@ pub async fn team_keys(
         FROM api_keys k
         JOIN team_members tm ON tm.user_id = k.user_id AND tm.team_id = $1 AND tm.join_status = 'active'
         JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
-        JOIN groups g ON g.id = k.group_id
+        JOIN groups g ON g.id = k.group_id AND g.deleted_at IS NULL
         WHERE k.deleted_at IS NULL
         ORDER BY k.usage_7d DESC, k.name ASC
+        LIMIT 500
         "#,
     )
     .bind(team_id)
@@ -231,81 +239,205 @@ pub async fn team_usage_logs(
     Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_team_lead_or_admin(&state, &user, team_id).await?;
-    let page = q.page.max(1);
-    let limit = q.page_size.clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = safe_pagination(q.page, q.page_size, 100);
 
     let user_like = crate::routes::member_routes::normalize_opt_like(q.user_q.as_deref());
     let key_like = crate::routes::member_routes::normalize_opt_like(q.api_key_name.as_deref());
     let model_exact = crate::routes::member_routes::normalize_opt_exact(q.model.as_deref());
     let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
     let since_days = crate::routes::member_routes::range_to_interval_days(q.range.as_deref());
+    let since_ts = since_days.map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
 
-    let count_fut = sqlx::query_scalar::<_, i64>(
-        r#"
-        SELECT COUNT(*)::bigint
-        FROM usage_logs l
-        LEFT JOIN users u ON u.id = l.user_id
-        LEFT JOIN api_keys k ON k.id = l.api_key_id
-        WHERE l.team_id = $1
-          AND ($2::bigint IS NULL OR l.user_id = $2)
-          AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
-          AND ($4::bigint IS NULL OR l.api_key_id = $4)
-          AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
-          AND ($6::text IS NULL OR l.model = $6)
-          AND ($7::text IS NULL OR l.inbound_endpoint = $7)
-          AND ($8::bool IS NULL OR l.stream = $8)
-          AND ($9::int IS NULL OR l.created_at >= now() - ($9 || ' days')::interval)
-        "#,
-    )
-    .bind(team_id)
-    .bind(q.user_id)
-    .bind(&user_like)
-    .bind(q.api_key_id)
-    .bind(&key_like)
-    .bind(&model_exact)
-    .bind(&endpoint_exact)
-    .bind(q.stream)
-    .bind(since_days)
-    .fetch_one(&state.db);
+    let need_join = user_like.is_some() || key_like.is_some();
 
-    let rows_fut = sqlx::query(
-        r#"
-        SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username,
-               l.api_key_id, k.name AS api_key_name,
-               l.group_id, g.name AS group_name,
-               l.model, l.inbound_endpoint, l.stream,
-               l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
-               l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
-        FROM usage_logs l
-        LEFT JOIN users u ON u.id = l.user_id
-        LEFT JOIN api_keys k ON k.id = l.api_key_id
-        LEFT JOIN groups g ON g.id = l.group_id
-        WHERE l.team_id = $1
-          AND ($2::bigint IS NULL OR l.user_id = $2)
-          AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
-          AND ($4::bigint IS NULL OR l.api_key_id = $4)
-          AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
-          AND ($6::text IS NULL OR l.model = $6)
-          AND ($7::text IS NULL OR l.inbound_endpoint = $7)
-          AND ($8::bool IS NULL OR l.stream = $8)
-          AND ($9::int IS NULL OR l.created_at >= now() - ($9 || ' days')::interval)
-        ORDER BY l.created_at DESC
-        LIMIT $10 OFFSET $11
-        "#,
-    )
-    .bind(team_id)
-    .bind(q.user_id)
-    .bind(&user_like)
-    .bind(q.api_key_id)
-    .bind(&key_like)
-    .bind(&model_exact)
-    .bind(&endpoint_exact)
-    .bind(q.stream)
-    .bind(since_days)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.db);
+    let count_fut = async {
+        match (since_ts, need_join) {
+            (Some(ts), false) => {
+                sqlx::query_scalar::<_, i64>(
+                    r#"
+                    SELECT COUNT(*)::bigint
+                    FROM usage_logs l
+                    WHERE l.team_id = $1
+                      AND l.created_at >= $2
+                      AND ($3::bigint IS NULL OR l.user_id = $3)
+                      AND ($4::bigint IS NULL OR l.api_key_id = $4)
+                      AND ($5::text IS NULL OR l.model = $5)
+                      AND ($6::text IS NULL OR l.inbound_endpoint = $6)
+                      AND ($7::bool IS NULL OR l.stream = $7)
+                    "#,
+                )
+                .bind(team_id)
+                .bind(ts)
+                .bind(q.user_id)
+                .bind(q.api_key_id)
+                .bind(&model_exact)
+                .bind(&endpoint_exact)
+                .bind(q.stream)
+                .fetch_one(&state.db)
+                .await
+            }
+            (Some(ts), true) => {
+                sqlx::query_scalar::<_, i64>(
+                    r#"
+                    SELECT COUNT(*)::bigint
+                    FROM usage_logs l
+                    LEFT JOIN users u ON u.id = l.user_id
+                    LEFT JOIN api_keys k ON k.id = l.api_key_id
+                    WHERE l.team_id = $1
+                      AND l.created_at >= $2
+                      AND ($3::bigint IS NULL OR l.user_id = $3)
+                      AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
+                      AND ($5::bigint IS NULL OR l.api_key_id = $5)
+                      AND ($6::text IS NULL OR k.name ILIKE $6 ESCAPE '\')
+                      AND ($7::text IS NULL OR l.model = $7)
+                      AND ($8::text IS NULL OR l.inbound_endpoint = $8)
+                      AND ($9::bool IS NULL OR l.stream = $9)
+                    "#,
+                )
+                .bind(team_id)
+                .bind(ts)
+                .bind(q.user_id)
+                .bind(&user_like)
+                .bind(q.api_key_id)
+                .bind(&key_like)
+                .bind(&model_exact)
+                .bind(&endpoint_exact)
+                .bind(q.stream)
+                .fetch_one(&state.db)
+                .await
+            }
+            (None, false) => {
+                sqlx::query_scalar::<_, i64>(
+                    r#"
+                    SELECT COUNT(*)::bigint
+                    FROM usage_logs l
+                    WHERE l.team_id = $1
+                      AND ($2::bigint IS NULL OR l.user_id = $2)
+                      AND ($3::bigint IS NULL OR l.api_key_id = $3)
+                      AND ($4::text IS NULL OR l.model = $4)
+                      AND ($5::text IS NULL OR l.inbound_endpoint = $5)
+                      AND ($6::bool IS NULL OR l.stream = $6)
+                    "#,
+                )
+                .bind(team_id)
+                .bind(q.user_id)
+                .bind(q.api_key_id)
+                .bind(&model_exact)
+                .bind(&endpoint_exact)
+                .bind(q.stream)
+                .fetch_one(&state.db)
+                .await
+            }
+            (None, true) => {
+                sqlx::query_scalar::<_, i64>(
+                    r#"
+                    SELECT COUNT(*)::bigint
+                    FROM usage_logs l
+                    LEFT JOIN users u ON u.id = l.user_id
+                    LEFT JOIN api_keys k ON k.id = l.api_key_id
+                    WHERE l.team_id = $1
+                      AND ($2::bigint IS NULL OR l.user_id = $2)
+                      AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
+                      AND ($4::bigint IS NULL OR l.api_key_id = $4)
+                      AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
+                      AND ($6::text IS NULL OR l.model = $6)
+                      AND ($7::text IS NULL OR l.inbound_endpoint = $7)
+                      AND ($8::bool IS NULL OR l.stream = $8)
+                    "#,
+                )
+                .bind(team_id)
+                .bind(q.user_id)
+                .bind(&user_like)
+                .bind(q.api_key_id)
+                .bind(&key_like)
+                .bind(&model_exact)
+                .bind(&endpoint_exact)
+                .bind(q.stream)
+                .fetch_one(&state.db)
+                .await
+            }
+        }
+    };
+
+    let rows_fut = async {
+        if let Some(ts) = since_ts {
+            sqlx::query(
+                r#"
+                SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username,
+                       l.api_key_id, k.name AS api_key_name,
+                       l.group_id, g.name AS group_name,
+                       l.model, l.inbound_endpoint, l.stream,
+                       l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
+                       l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
+                FROM usage_logs l
+                LEFT JOIN users u ON u.id = l.user_id
+                LEFT JOIN api_keys k ON k.id = l.api_key_id
+                LEFT JOIN groups g ON g.id = l.group_id
+                WHERE l.team_id = $1
+                  AND l.created_at >= $2
+                  AND ($3::bigint IS NULL OR l.user_id = $3)
+                  AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
+                  AND ($5::bigint IS NULL OR l.api_key_id = $5)
+                  AND ($6::text IS NULL OR k.name ILIKE $6 ESCAPE '\')
+                  AND ($7::text IS NULL OR l.model = $7)
+                  AND ($8::text IS NULL OR l.inbound_endpoint = $8)
+                  AND ($9::bool IS NULL OR l.stream = $9)
+                ORDER BY l.created_at DESC
+                LIMIT $10 OFFSET $11
+                "#,
+            )
+            .bind(team_id)
+            .bind(ts)
+            .bind(q.user_id)
+            .bind(&user_like)
+            .bind(q.api_key_id)
+            .bind(&key_like)
+            .bind(&model_exact)
+            .bind(&endpoint_exact)
+            .bind(q.stream)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+        } else {
+            sqlx::query(
+                r#"
+                SELECT l.id, l.request_id, l.user_id, u.email AS user_email, u.username,
+                       l.api_key_id, k.name AS api_key_name,
+                       l.group_id, g.name AS group_name,
+                       l.model, l.inbound_endpoint, l.stream,
+                       l.input_tokens, l.output_tokens, l.cache_read_tokens, l.total_tokens,
+                       l.actual_cost, l.duration_ms, l.first_token_ms, l.created_at
+                FROM usage_logs l
+                LEFT JOIN users u ON u.id = l.user_id
+                LEFT JOIN api_keys k ON k.id = l.api_key_id
+                LEFT JOIN groups g ON g.id = l.group_id
+                WHERE l.team_id = $1
+                  AND ($2::bigint IS NULL OR l.user_id = $2)
+                  AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
+                  AND ($4::bigint IS NULL OR l.api_key_id = $4)
+                  AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
+                  AND ($6::text IS NULL OR l.model = $6)
+                  AND ($7::text IS NULL OR l.inbound_endpoint = $7)
+                  AND ($8::bool IS NULL OR l.stream = $8)
+                ORDER BY l.created_at DESC
+                LIMIT $9 OFFSET $10
+                "#,
+            )
+            .bind(team_id)
+            .bind(q.user_id)
+            .bind(&user_like)
+            .bind(q.api_key_id)
+            .bind(&key_like)
+            .bind(&model_exact)
+            .bind(&endpoint_exact)
+            .bind(q.stream)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+        }
+    };
 
     let filter_opts_fut = async {
         if page != 1 {
@@ -315,19 +447,33 @@ pub async fn team_usage_logs(
         if let Some(cached) = state.filter_options_l1.get(&cache_key) {
             return Ok(Some(cached));
         }
-        let models_fut = sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY model ASC LIMIT 100",
-        )
-        .bind(team_id)
-        .bind(since_days)
-        .fetch_all(&state.db);
-        let endpoints_fut = sqlx::query_scalar::<_, String>(
-            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
-        )
-        .bind(team_id)
-        .bind(since_days)
-        .fetch_all(&state.db);
-        let (models_res, endpoints_res) = tokio::join!(models_fut, endpoints_fut);
+        let (models_res, endpoints_res) = if let Some(ts) = since_ts {
+            let m = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND created_at >= $2 ORDER BY model ASC LIMIT 100",
+            )
+            .bind(team_id)
+            .bind(ts)
+            .fetch_all(&state.db);
+            let e = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 AND created_at >= $2 ORDER BY inbound_endpoint ASC LIMIT 50",
+            )
+            .bind(team_id)
+            .bind(ts)
+            .fetch_all(&state.db);
+            tokio::join!(m, e)
+        } else {
+            let m = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 ORDER BY model ASC LIMIT 100",
+            )
+            .bind(team_id)
+            .fetch_all(&state.db);
+            let e = sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 ORDER BY inbound_endpoint ASC LIMIT 50",
+            )
+            .bind(team_id)
+            .fetch_all(&state.db);
+            tokio::join!(m, e)
+        };
         match (models_res, endpoints_res) {
             (Ok(models), Ok(endpoints)) => {
                 let opts = json!({ "models": models, "endpoints": endpoints });
@@ -392,36 +538,105 @@ pub async fn team_error_logs(
     Query(q): Query<PageQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_team_lead_or_admin(&state, &user, team_id).await?;
-    let page = q.page.max(1);
-    let limit = q.page_size.clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (page, limit, offset) = safe_pagination(q.page, q.page_size, 100);
+    let model_exact = crate::routes::member_routes::normalize_opt_exact(q.model.as_deref());
+    let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
+    let since_days = match q.range.as_deref().map(str::trim) {
+        Some("all") => None,
+        Some(_) => crate::routes::member_routes::range_to_interval_days(q.range.as_deref()).or(Some(30)),
+        None => Some(30),
+    };
+    let since_ts = since_days.map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
 
-    let (total,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint FROM ops_error_logs WHERE team_id = $1",
-    )
-    .bind(team_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let rows = sqlx::query(
-        r#"
-        SELECT e.id, e.request_id, e.user_id, u.email AS user_email, e.api_key_id,
-               e.model, e.endpoint, e.status_code, e.user_safe_category, e.user_safe_message,
-               e.duration_ms, e.created_at
-        FROM ops_error_logs e
-        LEFT JOIN users u ON u.id = e.user_id
-        WHERE e.team_id = $1
-        ORDER BY e.created_at DESC
-        LIMIT $2 OFFSET $3
-        "#,
-    )
-    .bind(team_id)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    let (total, rows) = if let Some(ts) = since_ts {
+        let count_fut = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT COUNT(*)::bigint
+            FROM ops_error_logs
+            WHERE team_id = $1 AND created_at >= $2
+              AND ($3::bigint IS NULL OR user_id = $3)
+              AND ($4::bigint IS NULL OR api_key_id = $4)
+              AND ($5::text IS NULL OR model = $5)
+              AND ($6::text IS NULL OR endpoint = $6)
+            "#,
+        )
+        .bind(team_id)
+        .bind(ts)
+        .bind(q.user_id)
+        .bind(q.api_key_id)
+        .bind(&model_exact)
+        .bind(&endpoint_exact)
+        .fetch_one(&state.db);
+        let rows_fut = sqlx::query(
+            r#"
+            SELECT e.id, e.request_id, e.user_id, u.email AS user_email, e.api_key_id,
+                   e.model, e.endpoint, e.status_code, e.user_safe_category, e.user_safe_message,
+                   e.duration_ms, e.created_at
+            FROM ops_error_logs e
+            LEFT JOIN users u ON u.id = e.user_id
+            WHERE e.team_id = $1 AND e.created_at >= $2
+              AND ($3::bigint IS NULL OR e.user_id = $3)
+              AND ($4::bigint IS NULL OR e.api_key_id = $4)
+              AND ($5::text IS NULL OR e.model = $5)
+              AND ($6::text IS NULL OR e.endpoint = $6)
+            ORDER BY e.created_at DESC
+            LIMIT $7 OFFSET $8
+            "#,
+        )
+        .bind(team_id)
+        .bind(ts)
+        .bind(q.user_id)
+        .bind(q.api_key_id)
+        .bind(&model_exact)
+        .bind(&endpoint_exact)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.db);
+        tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
+    } else {
+        let count_fut = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT COUNT(*)::bigint
+            FROM ops_error_logs
+            WHERE team_id = $1
+              AND ($2::bigint IS NULL OR user_id = $2)
+              AND ($3::bigint IS NULL OR api_key_id = $3)
+              AND ($4::text IS NULL OR model = $4)
+              AND ($5::text IS NULL OR endpoint = $5)
+            "#,
+        )
+        .bind(team_id)
+        .bind(q.user_id)
+        .bind(q.api_key_id)
+        .bind(&model_exact)
+        .bind(&endpoint_exact)
+        .fetch_one(&state.db);
+        let rows_fut = sqlx::query(
+            r#"
+            SELECT e.id, e.request_id, e.user_id, u.email AS user_email, e.api_key_id,
+                   e.model, e.endpoint, e.status_code, e.user_safe_category, e.user_safe_message,
+                   e.duration_ms, e.created_at
+            FROM ops_error_logs e
+            LEFT JOIN users u ON u.id = e.user_id
+            WHERE e.team_id = $1
+              AND ($2::bigint IS NULL OR e.user_id = $2)
+              AND ($3::bigint IS NULL OR e.api_key_id = $3)
+              AND ($4::text IS NULL OR e.model = $4)
+              AND ($5::text IS NULL OR e.endpoint = $5)
+            ORDER BY e.created_at DESC
+            LIMIT $6 OFFSET $7
+            "#,
+        )
+        .bind(team_id)
+        .bind(q.user_id)
+        .bind(q.api_key_id)
+        .bind(&model_exact)
+        .bind(&endpoint_exact)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.db);
+        tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
+    };
 
     let items: Vec<serde_json::Value> = rows
         .into_iter()
@@ -460,7 +675,7 @@ pub async fn team_pools_health(
         SELECT DISTINCT g.id, g.name, g.rate_multiplier
         FROM teams t
         LEFT JOIN team_groups tg ON tg.team_id = t.id
-        JOIN groups g ON (g.id = tg.group_id OR g.id = t.default_group_id) AND g.deleted_at IS NULL
+        JOIN groups g ON (g.id = tg.group_id OR g.id = t.default_group_id) AND g.deleted_at IS NULL AND g.status = 'active'
         WHERE t.id = $1
         ORDER BY g.id ASC
         "#,

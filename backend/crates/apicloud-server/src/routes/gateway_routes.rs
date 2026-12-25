@@ -955,7 +955,7 @@ async fn handle_responses_inner(
                     state_bg.ewma.record_error(acc_bg.id);
                     guard.skip_sticky_update();
                     if let Some(sh) = sticky_bg.as_deref() {
-                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh).await;
+                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh, Some(acc_bg.id)).await;
                     }
                     state_bg.reload_scheduler_snapshot().await;
                 } else if inspector.telemetry.in_stream_overload {
@@ -975,7 +975,7 @@ async fn handle_responses_inner(
                     let _ = set_account_overload(&state_bg.db, acc_bg.id, Utc::now() + Duration::seconds(cd as i64)).await;
                     guard.skip_sticky_update();
                     if let Some(sh) = sticky_bg.as_deref() {
-                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh).await;
+                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh, Some(acc_bg.id)).await;
                     }
                     state_bg.reload_scheduler_snapshot().await;
                 } else if inspector.telemetry.failed {
@@ -983,7 +983,7 @@ async fn handle_responses_inner(
                     state_bg.ewma.record_error(acc_bg.id);
                     guard.skip_sticky_update();
                     if let Some(sh) = sticky_bg.as_deref() {
-                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh).await;
+                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh, Some(acc_bg.id)).await;
                     }
                 } else {
                     state_bg
@@ -1871,7 +1871,7 @@ async fn run_ws_session(
                                 let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
                                 guard.skip_sticky_update();
                                 if let Some(sh) = sticky_hash.as_deref() {
-                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh).await;
+                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh, Some(acc.id)).await;
                                 }
                                 state.reload_scheduler_snapshot().await;
                             } else if ws_need_ratelimit_failover {
@@ -1882,14 +1882,14 @@ async fn run_ws_session(
                                 state.ewma.record_error(acc.id);
                                 guard.skip_sticky_update();
                                 if let Some(sh) = sticky_hash.as_deref() {
-                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh).await;
+                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh, Some(acc.id)).await;
                                 }
                                 state.reload_scheduler_snapshot().await;
                             } else if turn_failed {
                                 state.ewma.record_error(acc.id);
                                 guard.skip_sticky_update();
                                 if let Some(sh) = sticky_hash.as_deref() {
-                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh).await;
+                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh, Some(acc.id)).await;
                                 }
                             } else {
                                 state.ewma.record_success(acc.id, first_ms.unwrap_or(100) as f64);

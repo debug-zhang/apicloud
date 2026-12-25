@@ -4,7 +4,7 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, Mac};
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
@@ -101,6 +101,31 @@ pub fn mask_api_key(prefix: &str, last4: &str) -> String {
     format!("{prefix}…{last4}")
 }
 
+/// Derive a domain-separated 32-byte HMAC subkey so AES-256-GCM master key is never
+/// reused directly across cryptographic primitives (SEC-10).
+pub fn derive_hmac_subkey(master_key: &[u8; 32], domain: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"apicloud-hmac-subkey-v1:");
+    hasher.update(domain.as_bytes());
+    hasher.update(b":");
+    hasher.update(master_key);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Constant-time byte slice equality check for MAC / join_code verification (F-003).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
+        == 0
+}
+
 /// HMAC-SHA256 for OTP codes / join codes.
 pub fn hmac_sha256(key: &[u8; 32], data: &str) -> Vec<u8> {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
@@ -108,8 +133,9 @@ pub fn hmac_sha256(key: &[u8; 32], data: &str) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Uniformly random 6-digit OTP without modulo bias.
 pub fn generate_otp_6digits() -> String {
-    let n = rand::random::<u32>() % 1_000_000;
+    let n = rand::rng().random_range(0..1_000_000u32);
     format!("{n:06}")
 }
 

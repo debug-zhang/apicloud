@@ -25,6 +25,8 @@ pub struct BootstrapConfig {
     pub smtp: SmtpConfig,
     pub api_key_prefix: String,
     pub trust_proxy_headers: bool,
+    pub cors_allowed_origins: Vec<String>,
+    pub public_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,16 @@ impl BootstrapConfig {
             trust_proxy_headers: env::var("TRUST_PROXY_HEADERS")
                 .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
                 .unwrap_or(false),
+            cors_allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            public_base_url: env::var("PUBLIC_BASE_URL")
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty()),
         })
     }
 }

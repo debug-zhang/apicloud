@@ -54,9 +54,34 @@ static ACQUIRE_WS_INGRESS_LEASE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(
 static REFRESH_WS_INGRESS_LEASE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
         r#"
-        redis.call('ZADD', KEYS[1], tonumber(ARGV[1]) + tonumber(ARGV[2]), ARGV[3])
-        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]) + 30)
-        return 1
+        local updated = redis.call('ZADD', KEYS[1], 'XX', 'CH', tonumber(ARGV[1]) + tonumber(ARGV[2]), ARGV[3])
+        if updated > 0 or redis.call('ZSCORE', KEYS[1], ARGV[3]) then
+            redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]) + 30)
+            return 1
+        end
+        return 0
+        "#,
+    )
+});
+
+static CLEAR_STICKY_CAS_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        if redis.call('GET', KEYS[1]) == ARGV[1] then
+            return redis.call('DEL', KEYS[1])
+        end
+        return 0
+        "#,
+    )
+});
+
+static RELEASE_OAUTH_LOCK_CAS_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+        if redis.call('GET', KEYS[1]) == ARGV[1] then
+            return redis.call('DEL', KEYS[1])
+        end
+        return 0
         "#,
     )
 });
@@ -152,19 +177,31 @@ pub async fn refresh_ws_ingress_lease(
 
 /// Actively clear a sticky session binding when the pinned account suffers a post-commit overload
 /// so the very next turn escapes immediately instead of getting stuck on an overloaded account (#9183).
+/// When `expected_account_id` is provided, uses CAS so a newer healthy binding is never clobbered.
 pub async fn clear_sticky_session(
     redis: &RedisPool,
     group_id: i64,
     session_hash: &str,
+    expected_account_id: Option<i64>,
 ) -> AppResult<()> {
     if session_hash.is_empty() {
         return Ok(());
     }
     let mut conn = redis.manager();
-    let _: i64 = conn
-        .del(sticky_session_key(group_id, session_hash))
-        .await
-        .map_err(|e| AppError::Redis(e.to_string()))?;
+    let key = sticky_session_key(group_id, session_hash);
+    if let Some(aid) = expected_account_id {
+        let _: i64 = CLEAR_STICKY_CAS_SCRIPT
+            .key(&key)
+            .arg(aid.to_string())
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| AppError::Redis(e.to_string()))?;
+    } else {
+        let _: i64 = conn
+            .del(&key)
+            .await
+            .map_err(|e| AppError::Redis(e.to_string()))?;
+    }
     Ok(())
 }
 
@@ -223,13 +260,17 @@ pub async fn delete_api_key_quota_cache(redis: &RedisPool, api_key_id: i64) -> A
     Ok(())
 }
 
-/// Distributed OAuth refresh lock (`SET NX EX 30`).
-pub async fn acquire_oauth_refresh_lock(redis: &RedisPool, account_id: i64) -> AppResult<bool> {
+/// Distributed OAuth refresh lock (`SET key owner_token NX EX 30`) with CAS owner release.
+pub async fn acquire_oauth_refresh_lock(
+    redis: &RedisPool,
+    account_id: i64,
+    owner_token: &str,
+) -> AppResult<bool> {
     let mut conn = redis.manager();
     let key = format!("oauth:refresh_lock:{account_id}");
     let ok: Option<String> = redis::cmd("SET")
         .arg(&key)
-        .arg("1")
+        .arg(owner_token)
         .arg("NX")
         .arg("EX")
         .arg(30)
@@ -239,10 +280,17 @@ pub async fn acquire_oauth_refresh_lock(redis: &RedisPool, account_id: i64) -> A
     Ok(ok.is_some())
 }
 
-pub async fn release_oauth_refresh_lock(redis: &RedisPool, account_id: i64) -> AppResult<()> {
+pub async fn release_oauth_refresh_lock(
+    redis: &RedisPool,
+    account_id: i64,
+    owner_token: &str,
+) -> AppResult<()> {
     let mut conn = redis.manager();
-    let _: i64 = conn
-        .del(format!("oauth:refresh_lock:{account_id}"))
+    let key = format!("oauth:refresh_lock:{account_id}");
+    let _: i64 = RELEASE_OAUTH_LOCK_CAS_SCRIPT
+        .key(&key)
+        .arg(owner_token)
+        .invoke_async(&mut conn)
         .await
         .map_err(|e| AppError::Redis(e.to_string()))?;
     Ok(())

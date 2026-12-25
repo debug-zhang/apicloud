@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
+use tracing::error;
 
 /// Authoritative PG quota row used to hydrate Redis on CACHE_MISS.
 #[derive(Debug, Clone)]
@@ -36,7 +37,13 @@ pub async fn load_runtime_settings(pool: &PgPool) -> AppResult<RuntimeSettings> 
             .map_err(|e| AppError::Database(e.to_string()))?;
 
     match row {
-        Some((val,)) => Ok(serde_json::from_value(val).unwrap_or_default()),
+        Some((val,)) => match serde_json::from_value(val) {
+            Ok(parsed) => Ok(parsed),
+            Err(e) => {
+                error!(error = %e, "Failed to deserialize runtime_settings from DB; falling back to safe defaults");
+                Ok(RuntimeSettings::default())
+            }
+        },
         None => Ok(RuntimeSettings::default()),
     }
 }
@@ -211,14 +218,39 @@ pub async fn load_api_key_auth_by_hash(
         return Ok(None);
     };
 
-    let ip_whitelist: Vec<String> =
-        serde_json::from_value(r.get("ip_whitelist")).unwrap_or_default();
-    let ip_blacklist: Vec<String> =
-        serde_json::from_value(r.get("ip_blacklist")).unwrap_or_default();
-    let model_allowlist: ModelAllowlist =
-        serde_json::from_value(r.get("model_allowlist")).unwrap_or_default();
+    let api_key_id: i64 = r.get("api_key_id");
+    // Fail-closed on corrupted IP ACL JSON (F-019 / DB-04) so malformed rows can never bypass IP allowlists.
+    let raw_whitelist: serde_json::Value = r.get("ip_whitelist");
+    let ip_whitelist: Vec<String> = serde_json::from_value(raw_whitelist).map_err(|e| {
+        error!(api_key_id, error = %e, "Corrupted api_keys.ip_whitelist JSON; failing closed");
+        AppError::forbidden(
+            "CORRUPTED_IP_ACL",
+            "API key IP allowlist configuration is invalid",
+        )
+    })?;
+    let raw_blacklist: serde_json::Value = r.get("ip_blacklist");
+    let ip_blacklist: Vec<String> = serde_json::from_value(raw_blacklist).map_err(|e| {
+        error!(api_key_id, error = %e, "Corrupted api_keys.ip_blacklist JSON; failing closed");
+        AppError::forbidden(
+            "CORRUPTED_IP_ACL",
+            "API key IP blocklist configuration is invalid",
+        )
+    })?;
+    let model_allowlist: ModelAllowlist = match serde_json::from_value(r.get("model_allowlist")) {
+        Ok(v) => v,
+        Err(e) => {
+            error!(api_key_id, error = %e, "Corrupted group model_allowlist JSON; falling back to default");
+            ModelAllowlist::default()
+        }
+    };
     let codex_manifest: CodexModelsManifestConfig =
-        serde_json::from_value(r.get("codex_models_manifest_config")).unwrap_or_default();
+        match serde_json::from_value(r.get("codex_models_manifest_config")) {
+            Ok(v) => v,
+            Err(e) => {
+                error!(api_key_id, error = %e, "Corrupted group codex_models_manifest_config JSON; falling back to default");
+                CodexModelsManifestConfig::default()
+            }
+        };
 
     let group = GroupSnapshot {
         id: r.get("group_id"),
@@ -317,10 +349,12 @@ pub async fn load_user_quota_state(pool: &PgPool, user_id: i64) -> AppResult<Quo
 pub async fn load_api_key_quota_state(pool: &PgPool, api_key_id: i64) -> AppResult<QuotaDbState> {
     let r = sqlx::query(
         r#"
-        SELECT rate_limit_5h, rate_limit_1d, rate_limit_7d, quota_limit,
-               usage_5h, usage_1d, usage_7d, quota_used,
-               window_5h_start, window_1d_start, window_7d_start
-        FROM api_keys WHERE id = $1 AND deleted_at IS NULL
+        SELECT k.rate_limit_5h, k.rate_limit_1d, k.rate_limit_7d, k.quota_limit,
+               k.usage_5h, k.usage_1d, k.usage_7d, k.quota_used,
+               k.window_5h_start, k.window_1d_start, k.window_7d_start
+        FROM api_keys k
+        JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
+        WHERE k.id = $1 AND k.deleted_at IS NULL
         "#,
     )
     .bind(api_key_id)
@@ -363,10 +397,20 @@ pub async fn load_scheduler_pool_data(
 
     let mut proxies = HashMap::with_capacity(proxy_rows.len());
     for r in proxy_rows {
+        let proxy_id: i64 = r.get("id");
         let enc_pw: Option<String> = r.get("password_encrypted");
-        let password_plain = enc_pw.and_then(|s| decrypt_secret(aes_key, &s).ok());
+        let password_plain = match enc_pw {
+            Some(s) => match decrypt_secret(aes_key, &s) {
+                Ok(plain) => Some(plain),
+                Err(e) => {
+                    error!(proxy_id, error = %e, "Failed to decrypt proxy password");
+                    None
+                }
+            },
+            None => None,
+        };
         let p = ProxySnapshot {
-            id: r.get("id"),
+            id: proxy_id,
             name: r.get("name"),
             protocol: r.get("protocol"),
             host: r.get("host"),
@@ -413,9 +457,19 @@ pub async fn load_scheduler_pool_data(
     for r in acc_rows {
         let id: i64 = r.get("id");
         let enc_creds: String = r.get("credentials_encrypted");
-        let creds_str = decrypt_secret(aes_key, &enc_creds).unwrap_or_else(|_| "{}".to_string());
-        let credentials: serde_json::Value =
-            serde_json::from_str(&creds_str).unwrap_or_else(|_| serde_json::json!({}));
+        let (credentials, decrypted_ok) = match decrypt_secret(aes_key, &enc_creds) {
+            Ok(creds_str) => match serde_json::from_str(&creds_str) {
+                Ok(v) => (v, true),
+                Err(e) => {
+                    error!(account_id = id, error = %e, "Failed to parse decrypted account credentials JSON; marking unschedulable in snapshot");
+                    (serde_json::json!({}), false)
+                }
+            },
+            Err(e) => {
+                error!(account_id = id, error = %e, "Failed to decrypt account credentials; marking unschedulable in snapshot");
+                (serde_json::json!({}), false)
+            }
+        };
         let auth_type_str: String = r.get("auth_type");
 
         accounts.push(AccountSnapshot {
@@ -431,7 +485,7 @@ pub async fn load_scheduler_pool_data(
             concurrency: r.get("concurrency"),
             load_factor: r.get("load_factor"),
             rate_multiplier: r.get("rate_multiplier"),
-            schedulable: r.get("schedulable"),
+            schedulable: r.get::<bool, _>("schedulable") && decrypted_ok,
             expires_at: r.get("expires_at"),
             auto_pause_on_expired: r.get("auto_pause_on_expired"),
             rate_limit_reset_at: r.get("rate_limit_reset_at"),
@@ -478,7 +532,7 @@ pub async fn set_account_temp_unschedulable(
         SET temp_unschedulable_until = GREATEST(COALESCE(temp_unschedulable_until, $2), $2),
             temp_unschedulable_reason = $3,
             updated_at = now()
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL
         "#,
     )
     .bind(account_id)
@@ -501,7 +555,7 @@ pub async fn set_account_rate_limited(
         SET rate_limited_at = now(),
             rate_limit_reset_at = GREATEST(COALESCE(rate_limit_reset_at, $2), $2),
             updated_at = now()
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL
         "#,
     )
     .bind(account_id)
@@ -522,7 +576,7 @@ pub async fn set_account_overload(
         UPDATE accounts
         SET overload_until = GREATEST(COALESCE(overload_until, $2), $2),
             updated_at = now()
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL
         "#,
     )
     .bind(account_id)
@@ -538,7 +592,7 @@ pub async fn set_account_error(pool: &PgPool, account_id: i64, message: &str) ->
         r#"
         UPDATE accounts
         SET status = 'error', schedulable = FALSE, error_message = $2, updated_at = now()
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL
         "#,
     )
     .bind(account_id)
@@ -562,7 +616,7 @@ pub async fn update_account_codex_extra(
         SET extra = COALESCE(extra, '{}'::jsonb) || $2::jsonb,
             expires_at = COALESCE($3, expires_at),
             updated_at = now()
-        WHERE id = $1
+        WHERE id = $1 AND deleted_at IS NULL
         "#,
     )
     .bind(account_id)

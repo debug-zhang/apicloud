@@ -1,13 +1,13 @@
 use apicloud_core::budget::BodyMemoryBudget;
 use apicloud_core::config::{BootstrapConfig, RuntimeSettings};
-use apicloud_core::crypto::encrypt_secret;
+use apicloud_core::crypto::{decrypt_secret, encrypt_secret};
 use apicloud_core::pricing::PricingCatalog;
 use apicloud_db::batcher::SettlementBatcher;
 use apicloud_db::repos::{
     load_api_key_quota_state, load_model_pricing_overrides, load_runtime_settings,
     load_scheduler_pool_data, load_user_quota_state,
 };
-use apicloud_openai::oauth::refresh_oauth_token;
+use apicloud_openai::oauth::{parse_id_token_claims, refresh_oauth_token};
 use apicloud_openai::pool::UpstreamClientPool;
 use apicloud_openai::ws::UpstreamWsPool;
 use apicloud_redis::cache::{GatewayCaches, InvalidationEvent, QuotaEntityKey, publish_invalidation};
@@ -22,8 +22,9 @@ use apicloud_scheduler::snapshot::{SchedulerPoolSnapshot, SnapshotStore};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use moka::sync::Cache;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -50,14 +51,16 @@ pub struct AppState {
     pub log_reloader: LogReloadFn,
     /// L1 Codex models manifest cache: cache_key -> (etag, body_json_string)
     pub models_l1: Cache<String, (String, String)>,
-    /// Singleflight locks for upstream Codex manifest fetches
+    /// Singleflight locks for upstream Codex manifest fetches (bounded via strong_count pruning)
     pub models_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
     /// OAuth PKCE transient state map: state -> (code_verifier, redirect_uri, expires_at)
     pub oauth_states: Cache<String, (String, String)>,
-    /// Short-TTL cache for `/api/v1/public/channel-monitor` keyed by range + curated models
+    /// Short-TTL cache for `/api/v1/public/channel-monitor` keyed by range + pricing rev + curated models
     pub channel_monitor_l1: Cache<String, serde_json::Value>,
-    /// Bounded singleflight locks for channel-monitor cache population
-    pub channel_monitor_sf: Cache<String, Arc<Mutex<()>>>,
+    /// Persistent singleflight locks for channel-monitor cache population (prevents moka TTL eviction stampede)
+    pub channel_monitor_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    /// Monotonic revision counter bumped whenever pricing overrides reload (ADMIN-17)
+    pub pricing_rev: Arc<AtomicU64>,
     /// Short-TTL cache for usage log filter options (`models` / `endpoints`) keyed by scope + range
     pub filter_options_l1: Cache<String, serde_json::Value>,
     /// Short-TTL cache for per-account cumulative usage summary on `/api/v1/admin/accounts`
@@ -83,7 +86,6 @@ impl AppState {
                 (self.log_reloader)(&s.log_level);
                 self.settings.store(Arc::new(s));
                 self.channel_monitor_l1.invalidate_all();
-                self.channel_monitor_sf.invalidate_all();
                 info!("Runtime settings reloaded from PostgreSQL");
             }
             Err(e) => warn!("Failed to reload runtime settings: {e}"),
@@ -93,6 +95,7 @@ impl AppState {
     pub async fn reload_pricing_overrides(&self) {
         if let Ok(overrides) = load_model_pricing_overrides(&self.db).await {
             self.pricing.apply_db_overrides(overrides);
+            self.pricing_rev.fetch_add(1, Ordering::Relaxed);
             self.channel_monitor_l1.invalidate_all();
         }
     }
@@ -159,14 +162,13 @@ impl AppState {
         &self,
         account_id: i64,
     ) -> apicloud_core::error::AppResult<Option<String>> {
-        let locked = acquire_oauth_refresh_lock(&self.redis, account_id)
+        let lock_token = uuid::Uuid::new_v4().to_string();
+        let locked = acquire_oauth_refresh_lock(&self.redis, account_id, &lock_token)
             .await
             .unwrap_or(false);
         debug!(account_id, lock_acquired = locked, "Starting OAuth token refresh");
         if !locked {
             // Another worker is refreshing this account; wait briefly (up to 3.5s) until token rotates.
-            // Check in-memory snapshot first (populated by Redis PubSub), falling back to a lightweight
-            // single-row `updated_at` probe before triggering a full snapshot reload.
             let prev_tok = self
                 .snapshots
                 .load()
@@ -175,14 +177,19 @@ impl AppState {
                 .and_then(|a| a.credentials.get("access_token"))
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
-            let initial_updated_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            let initial_updated_at: Option<chrono::DateTime<chrono::Utc>> = match sqlx::query_scalar(
                 "SELECT updated_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
             )
             .bind(account_id)
             .fetch_optional(&self.db)
             .await
-            .ok()
-            .flatten();
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(account_id, error = %e, "Failed to probe initial updated_at before OAuth wait");
+                    None
+                }
+            };
 
             for _ in 0..10 {
                 tokio::time::sleep(Duration::from_millis(350)).await;
@@ -198,15 +205,15 @@ impl AppState {
                     return Ok(mem_tok);
                 }
 
-                let cur_updated_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-                    "SELECT updated_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
-                )
-                .bind(account_id)
-                .fetch_optional(&self.db)
-                .await
-                .ok()
-                .flatten();
-                if cur_updated_at.is_some() && cur_updated_at != initial_updated_at {
+                if let Some(init_ts) = initial_updated_at
+                    && let Ok(Some(cur_ts)) = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+                        "SELECT updated_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
+                    )
+                    .bind(account_id)
+                    .fetch_optional(&self.db)
+                    .await
+                    && cur_ts != init_ts
+                {
                     self.reload_scheduler_snapshot().await;
                     let fresh_tok = self
                         .snapshots
@@ -221,33 +228,53 @@ impl AppState {
                     }
                 }
             }
-            return Ok(self
+            // Final authoritative DB reload before giving up; never return stale expired token (F-026)
+            self.reload_scheduler_snapshot().await;
+            let final_tok = self
                 .snapshots
                 .load()
                 .by_id
                 .get(&account_id)
                 .and_then(|a| a.credentials.get("access_token"))
                 .and_then(|v| v.as_str())
-                .map(ToString::to_string));
+                .map(ToString::to_string);
+            if final_tok.is_some() && final_tok != prev_tok {
+                return Ok(final_tok);
+            }
+            return Ok(None);
         }
 
         let result = async {
-            let snap = self.snapshots.load();
-            let Some(acc) = snap.by_id.get(&account_id).cloned() else {
+            // Read authoritative credentials_encrypted + updated_at directly from PG (ADMIN-07)
+            let db_row = sqlx::query(
+                "SELECT credentials_encrypted, proxy_id, updated_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
+            )
+            .bind(account_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| apicloud_core::error::AppError::Database(e.to_string()))?;
+            let Some(row) = db_row else {
                 return Ok(None);
             };
-            let Some(rt) = acc
-                .credentials
+            let enc_creds: String = row.get("credentials_encrypted");
+            let proxy_id: Option<i64> = row.get("proxy_id");
+            let expected_updated_at: chrono::DateTime<chrono::Utc> = row.get("updated_at");
+            let plain_creds = decrypt_secret(&self.aes_key, &enc_creds)?;
+            let mut updated_creds: serde_json::Value = serde_json::from_str(&plain_creds)
+                .map_err(|e| apicloud_core::error::AppError::Internal(anyhow::anyhow!("Parse creds: {e}")))?;
+
+            let Some(rt) = updated_creds
                 .get("refresh_token")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
             else {
                 return Ok(None);
             };
-            let proxy = acc.proxy_id.and_then(|pid| snap.proxies.get(&pid).cloned());
-            let tok = refresh_oauth_token(&self.http_pool, account_id, proxy.as_deref(), rt).await?;
+            let snap = self.snapshots.load();
+            let proxy = proxy_id.and_then(|pid| snap.proxies.get(&pid).cloned());
+            let tok = refresh_oauth_token(&self.http_pool, account_id, proxy.as_deref(), &rt).await?;
 
-            let mut updated_creds = acc.credentials.clone();
             if let Some(obj) = updated_creds.as_object_mut() {
                 obj.insert(
                     "access_token".into(),
@@ -257,6 +284,16 @@ impl AppState {
                     obj.insert("refresh_token".into(), serde_json::Value::String(new_rt));
                 }
                 if let Some(new_id) = tok.id_token.filter(|s| !s.is_empty()) {
+                    let claims = parse_id_token_claims(&new_id);
+                    if let Some(cid) = claims.chatgpt_account_id {
+                        obj.insert("chatgpt_account_id".into(), serde_json::Value::String(cid));
+                    }
+                    if let Some(uid) = claims.chatgpt_user_id {
+                        obj.insert("chatgpt_user_id".into(), serde_json::Value::String(uid));
+                    }
+                    if let Some(em) = claims.email {
+                        obj.insert("email".into(), serde_json::Value::String(em));
+                    }
                     obj.insert("id_token".into(), serde_json::Value::String(new_id));
                 }
                 let exp = chrono::Utc::now()
@@ -268,23 +305,38 @@ impl AppState {
             }
 
             let enc = encrypt_secret(&self.aes_key, &updated_creds.to_string())?;
-            sqlx::query(
-                "UPDATE accounts SET credentials_encrypted = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+            let res = sqlx::query(
+                "UPDATE accounts SET credentials_encrypted = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL AND updated_at = $3",
             )
             .bind(account_id)
             .bind(&enc)
+            .bind(expected_updated_at)
             .execute(&self.db)
             .await
             .map_err(|e| apicloud_core::error::AppError::Database(e.to_string()))?;
+            if res.rows_affected() == 0 {
+                warn!(account_id, "OAuth credentials updated concurrently; reloading latest snapshot");
+                self.reload_scheduler_snapshot().await;
+                return Ok(self
+                    .snapshots
+                    .load()
+                    .by_id
+                    .get(&account_id)
+                    .and_then(|a| a.credentials.get("access_token"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string));
+            }
 
             self.reload_scheduler_snapshot().await;
-            let _ = publish_invalidation(&self.redis, &InvalidationEvent::Scheduler).await;
+            if let Err(e) = publish_invalidation(&self.redis, &InvalidationEvent::Scheduler).await {
+                warn!(account_id, error = %e, "Failed to broadcast Scheduler invalidation after OAuth refresh");
+            }
             info!(account_id, "Refreshed and persisted OpenAI OAuth access_token");
             Ok(Some(tok.access_token))
         }
         .await;
 
-        let _ = release_oauth_refresh_lock(&self.redis, account_id).await;
+        let _ = release_oauth_refresh_lock(&self.redis, account_id, &lock_token).await;
         result
     }
 
@@ -309,11 +361,8 @@ impl AppState {
             .build()
     }
 
-    pub fn build_channel_monitor_sf() -> Cache<String, Arc<Mutex<()>>> {
-        Cache::builder()
-            .max_capacity(64)
-            .time_to_live(Duration::from_secs(300))
-            .build()
+    pub fn build_channel_monitor_sf() -> Arc<DashMap<String, Arc<Mutex<()>>>> {
+        Arc::new(DashMap::new())
     }
 
     pub fn build_filter_options_l1() -> Cache<String, serde_json::Value> {

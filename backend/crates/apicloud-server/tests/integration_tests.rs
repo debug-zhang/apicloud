@@ -41,6 +41,8 @@ fn test_bootstrap_config() -> BootstrapConfig {
         smtp: Default::default(),
         max_body_size_bytes: 32 * 1024 * 1024,
         body_memory_budget_mb: 64,
+        cors_allowed_origins: Vec::new(),
+        public_base_url: None,
     });
     cfg.database_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
         "postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud".into()
@@ -852,7 +854,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         Method::POST,
         "/api/v1/admin/proxies",
         Some(&admin_tok),
-        Some(json!({ "name": "proxy-a", "protocol": "http", "host": "203.0.113.10", "port": 19999 })),
+        Some(json!({ "name": "proxy-a", "protocol": "http", "host": "1.1.1.1", "port": 19999 })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{p1}");

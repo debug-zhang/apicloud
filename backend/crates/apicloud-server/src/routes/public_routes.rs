@@ -17,9 +17,10 @@ use serde_json::json;
 use sqlx::Row;
 use std::collections::HashMap;
 
-use crate::auth::{authenticate_api_key, extract_real_ip};
+use crate::auth::{OptionalPeerAddr, authenticate_api_key, extract_real_ip_with_peer};
 use crate::http_error::ApiResult;
 use crate::state::AppState;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Deserialize)]
 pub struct ChannelMonitorQuery {
@@ -50,7 +51,8 @@ pub async fn get_channel_monitor(
         };
 
     let curated = &settings.curated_monitor_models;
-    let cache_key = format!("{resolved_range}:{}", curated.join(","));
+    let pricing_rev = state.pricing_rev.load(Ordering::Relaxed);
+    let cache_key = format!("{resolved_range}:v{pricing_rev}:{}", curated.join(","));
 
     if let Some(cached) = state.channel_monitor_l1.get(&cache_key) {
         return Ok((
@@ -62,11 +64,16 @@ pub async fn get_channel_monitor(
         ));
     }
 
+    if state.channel_monitor_sf.len() > 128 {
+        state
+            .channel_monitor_sf
+            .retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    }
     let sf_lock = state
         .channel_monitor_sf
-        .get_with(cache_key.clone(), || {
-            std::sync::Arc::new(tokio::sync::Mutex::new(()))
-        });
+        .entry(cache_key.clone())
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
     let _guard = sf_lock.lock().await;
 
     if let Some(cached) = state.channel_monitor_l1.get(&cache_key) {
@@ -84,9 +91,17 @@ pub async fn get_channel_monitor(
     let now_bucket = now.timestamp() / bucket_secs;
     let start_bucket = now_bucket - (bucket_count as i64) + 1;
 
-    type BucketStats = (i64, i64, i64, i64, f64, f64, f64);
+    type BucketStats = (i64, i64, i64, i64, f64, Option<f64>, Option<f64>);
     let mut succ_map: HashMap<(String, i64), BucketStats> = HashMap::new();
     let mut err_map: HashMap<(String, i64), i64> = HashMap::new();
+
+    let is_3d_rollup = resolved_range == "3d";
+    let err_since = if is_3d_rollup {
+        let since_hour_ts = since.timestamp() - since.timestamp().rem_euclid(3600);
+        DateTime::from_timestamp(since_hour_ts, 0).unwrap_or(since)
+    } else {
+        since
+    };
 
     let err_cat_fut = sqlx::query(
         r#"
@@ -99,13 +114,11 @@ pub async fn get_channel_monitor(
         LIMIT 100
         "#,
     )
-    .bind(since)
+    .bind(err_since)
     .bind(curated)
     .fetch_all(&state.db);
 
-    let err_cat_rows = if resolved_range == "3d" {
-        let since_hour_ts = since.timestamp() - since.timestamp().rem_euclid(3600);
-        let since_hour = DateTime::from_timestamp(since_hour_ts, 0).unwrap_or(since);
+    let err_cat_rows = if is_3d_rollup {
         let rollup_fut = sqlx::query(
             r#"
             SELECT model,
@@ -121,7 +134,7 @@ pub async fn get_channel_monitor(
             GROUP BY 1, 2
             "#,
         )
-        .bind(since_hour)
+        .bind(err_since)
         .bind(bucket_secs as f64)
         .bind(curated)
         .fetch_all(&state.db);
@@ -133,6 +146,7 @@ pub async fn get_channel_monitor(
             let model: String = r.get("model");
             let b_idx: i64 = r.get("bucket_idx");
             let avg_t: f64 = r.get("avg_ttft_ms");
+            // 3d rollup only stores hourly average TTFT — do not fabricate identical P50/P90 (F-031)
             succ_map.insert(
                 (model.clone(), b_idx),
                 (
@@ -141,8 +155,8 @@ pub async fn get_channel_monitor(
                     r.get("cache_read_tokens"),
                     r.get("total_in_tokens"),
                     avg_t,
-                    avg_t,
-                    avg_t,
+                    None,
+                    None,
                 ),
             );
             let errs: i64 = r.get("errs");
@@ -200,8 +214,8 @@ pub async fn get_channel_monitor(
                     r.get("cache_read_tokens"),
                     r.get("total_in_tokens"),
                     r.get("avg_ttft_ms"),
-                    r.get("p50_ttft_ms"),
-                    r.get("p90_ttft_ms"),
+                    Some(r.get("p50_ttft_ms")),
+                    Some(r.get("p90_ttft_ms")),
                 ),
             );
         }
@@ -228,16 +242,17 @@ pub async fn get_channel_monitor(
         let mut m_tokens = 0i64;
         let mut m_cache = 0i64;
         let mut m_in = 0i64;
+        let mut m_ttft_avg_acc = 0.0f64;
         let mut m_ttft_p50_acc = 0.0f64;
         let mut m_ttft_p90_acc = 0.0f64;
         let mut m_ttft_buckets = 0i64;
         let mut timeline = Vec::with_capacity(bucket_count);
 
         for b in start_bucket..=now_bucket {
-            let (s_reqs, toks, cache_r, tot_in, _avg_t, p50_t, p90_t) = succ_map
+            let (s_reqs, toks, cache_r, tot_in, avg_t, p50_opt, p90_opt) = succ_map
                 .get(&(model.clone(), b))
                 .copied()
-                .unwrap_or((0, 0, 0, 0, 0.0, 0.0, 0.0));
+                .unwrap_or((0, 0, 0, 0, 0.0, None, None));
             let e_reqs = err_map.get(&(model.clone(), b)).copied().unwrap_or(0);
             let b_total = s_reqs + e_reqs;
 
@@ -247,8 +262,9 @@ pub async fn get_channel_monitor(
             m_cache += cache_r;
             m_in += tot_in;
             if s_reqs > 0 {
-                m_ttft_p50_acc += p50_t * (s_reqs as f64);
-                m_ttft_p90_acc += p90_t * (s_reqs as f64);
+                m_ttft_avg_acc += avg_t * (s_reqs as f64);
+                m_ttft_p50_acc += p50_opt.unwrap_or(avg_t) * (s_reqs as f64);
+                m_ttft_p90_acc += p90_opt.unwrap_or(avg_t) * (s_reqs as f64);
                 m_ttft_buckets += s_reqs;
             }
 
@@ -274,7 +290,8 @@ pub async fn get_channel_monitor(
                 "requests": b_total,
                 "errors": e_reqs,
                 "success_rate": success_rate,
-                "ttft_p50_ms": p50_t,
+                "ttft_avg_ms": avg_t,
+                "ttft_p50_ms": p50_opt,
             }));
         }
 
@@ -284,7 +301,11 @@ pub async fn get_channel_monitor(
         total_cache_read_all += m_cache;
         total_in_all += m_in;
         if m_ttft_buckets > 0 {
-            ttft_sum_weighted += m_ttft_p50_acc;
+            ttft_sum_weighted += if is_3d_rollup {
+                m_ttft_avg_acc
+            } else {
+                m_ttft_p50_acc
+            };
         }
 
         let m_total = m_succ + m_err;
@@ -293,15 +314,24 @@ pub async fn get_channel_monitor(
         } else {
             1.0
         };
-        let m_p50 = if m_ttft_buckets > 0 {
-            m_ttft_p50_acc / (m_ttft_buckets as f64)
+        let m_avg = if m_ttft_buckets > 0 {
+            m_ttft_avg_acc / (m_ttft_buckets as f64)
         } else {
             0.0
         };
-        let m_p90 = if m_ttft_buckets > 0 {
-            m_ttft_p90_acc / (m_ttft_buckets as f64)
+        let m_p50 = if is_3d_rollup {
+            None
+        } else if m_ttft_buckets > 0 {
+            Some(m_ttft_p50_acc / (m_ttft_buckets as f64))
         } else {
-            0.0
+            Some(0.0)
+        };
+        let m_p90 = if is_3d_rollup {
+            None
+        } else if m_ttft_buckets > 0 {
+            Some(m_ttft_p90_acc / (m_ttft_buckets as f64))
+        } else {
+            Some(0.0)
         };
         let m_cache_rate = if m_in > 0 {
             (m_cache as f64) / (m_in as f64)
@@ -317,6 +347,8 @@ pub async fn get_channel_monitor(
             "error_count": m_err,
             "success_rate": m_succ_rate,
             "error_rate": 1.0 - m_succ_rate,
+            "ttft_metric_kind": if is_3d_rollup { "avg" } else { "percentile" },
+            "ttft_avg_ms": m_avg,
             "ttft_p50_ms": m_p50,
             "ttft_p90_ms": m_p90,
             "tokens_per_sec": (m_tokens as f64) / (window_secs as f64),
@@ -377,11 +409,13 @@ pub async fn get_channel_monitor(
 
     let payload = json!({
         "range": resolved_range,
+        "ttft_metric_kind": if is_3d_rollup { "avg" } else { "percentile" },
         "observed_at": now.to_rfc3339(),
         "kpis": {
             "success_rate": grand_success_rate,
             "error_rate": 1.0 - grand_success_rate,
-            "ttft_p50_ms": grand_p50,
+            "ttft_avg_ms": grand_p50,
+            "ttft_p50_ms": if is_3d_rollup { json!(null) } else { json!(grand_p50) },
             "tokens_per_sec": (total_tokens_all as f64) / (window_secs as f64),
             "tpm": (total_tokens_all as f64) / mins,
             "cache_rate": grand_cache_rate,
@@ -421,10 +455,11 @@ fn default_days() -> i64 {
 /// Protected by strict per-IP rate limit (30 req/min) + L1 30s negative cache.
 pub async fn public_key_lookup(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     Json(req): Json<KeyLookupReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     if !check_ip_rate_limit(&state.redis, "key_lookup", &client_ip, 30, 60).await? {
         return Err(AppError::rate_limited(
             "KEY_LOOKUP_RATE_LIMITED",
@@ -434,9 +469,14 @@ pub async fn public_key_lookup(
         .into());
     }
 
-    let snap = authenticate_api_key(&state, req.api_key.trim(), &client_ip, false).await?;
+    // Enforce active/valid key + permitted group so revoked/expired/cross-pool keys cannot query usage (SEC-20)
+    let snap = authenticate_api_key(&state, req.api_key.trim(), &client_ip, true).await?;
     let days = req.days.clamp(1, 90);
-    let data = build_key_usage_payload(&state, &snap, days).await?;
+    let mut data = build_key_usage_payload(&state, &snap, days).await?;
+    // Do not expose cross-key user-level totals on unauthenticated public lookup (SEC-20)
+    if let Some(obj) = data.as_object_mut() {
+        obj.remove("user_quota");
+    }
     Ok(Json(data))
 }
 
@@ -486,11 +526,12 @@ pub async fn build_key_usage_payload(
                COALESCE(SUM(total_cost), 0) AS total_cost,
                COALESCE(SUM(actual_cost), 0) AS total_actual_cost
         FROM usage_logs
-        WHERE api_key_id = $1
+        WHERE api_key_id = $1 AND created_at >= now() - ($3 || ' days')::interval
         "#,
     )
     .bind(snap.api_key_id)
     .bind(today_start_dt)
+    .bind(days)
     .fetch_one(&state.db);
 
     let daily_fut = sqlx::query(
@@ -681,50 +722,61 @@ pub async fn serve_codex_setup_script(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let trust = state.cfg.trust_proxy_headers;
-    let raw_host = if trust {
-        headers.get("x-forwarded-host").or_else(|| headers.get(header::HOST))
-    } else {
-        headers.get(header::HOST)
-    }
-    .and_then(|v| v.to_str().ok())
-    .map(|s| s.split(',').next().unwrap_or("").trim())
-    .unwrap_or("localhost:8080");
-
-    // Strict allowlist to prevent shell injection via spoofed Host headers
-    let safe_host = if !raw_host.is_empty()
-        && raw_host.len() <= 253
-        && raw_host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_' | b'[' | b']'))
+    // Prefer explicitly configured PUBLIC_BASE_URL to prevent X-Forwarded-Host tampering (SEC-21)
+    let origin = if let Some(configured) = state.cfg.public_base_url.as_deref()
+        && (configured.starts_with("https://") || configured.starts_with("http://"))
+        && configured.len() <= 260
+        && configured.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_' | b'/' | b'[' | b']')
+        })
     {
-        raw_host
+        configured.trim_end_matches('/').to_string()
     } else {
-        "localhost:8080"
-    };
-
-    let raw_proto = if trust {
-        headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase())
-    } else {
-        None
-    };
-
-    let proto = match raw_proto.as_deref() {
-        Some("http") => "http",
-        Some("https") => "https",
-        _ => {
-            if safe_host.starts_with("localhost") || safe_host.starts_with("127.0.0.1") {
-                "http"
-            } else {
-                "https"
-            }
+        let trust = state.cfg.trust_proxy_headers;
+        let raw_host = if trust {
+            headers
+                .get("x-forwarded-host")
+                .or_else(|| headers.get(header::HOST))
+        } else {
+            headers.get(header::HOST)
         }
-    };
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim())
+        .unwrap_or("localhost:8080");
 
-    let origin = format!("{proto}://{safe_host}");
+        let safe_host = if !raw_host.is_empty()
+            && raw_host.len() <= 253
+            && raw_host.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_' | b'[' | b']')
+            })
+        {
+            raw_host
+        } else {
+            "localhost:8080"
+        };
+
+        let raw_proto = if trust {
+            headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase())
+        } else {
+            None
+        };
+
+        let proto = match raw_proto.as_deref() {
+            Some("http") => "http",
+            Some("https") => "https",
+            _ => {
+                if safe_host.starts_with("localhost") || safe_host.starts_with("127.0.0.1") {
+                    "http"
+                } else {
+                    "https"
+                }
+            }
+        };
+        format!("{proto}://{safe_host}")
+    };
     let base_url = format!("{origin}/v1");
 
     let body = CODEX_SETUP_SCRIPT_TEMPLATE

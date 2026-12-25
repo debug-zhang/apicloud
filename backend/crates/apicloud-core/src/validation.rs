@@ -1,8 +1,9 @@
 use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use regex::Regex;
-use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{Decimal, RoundingStrategy};
+use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use crate::error::{AppError, AppResult};
@@ -118,17 +119,104 @@ pub fn validate_quota_limit(limit: Option<Decimal>) -> AppResult<Option<Decimal>
                     format!("Quota limit cannot exceed {MAX_QUOTA_LIMIT_USD} USD"),
                 ));
             }
-            Ok(Some(v.round_dp(8)))
+            Ok(Some(v.round_dp_with_strategy(8, RoundingStrategy::MidpointAwayFromZero)))
         }
     }
 }
 
-/// Convert a USD Decimal (quantized to 8 decimal places) into exact 10^-8 integer micro-units (`i64`).
+/// Convert a USD Decimal (quantized to 8 decimal places, matching billing.rs rounding strategy)
+/// into exact 10^-8 integer micro-units (`i64`).
 pub fn decimal_usd_to_micros(amount: Decimal) -> AppResult<i64> {
-    let scaled = (amount.round_dp(8) * Decimal::from(MICRO_SCALE)).trunc();
+    let scaled = (amount.round_dp_with_strategy(8, RoundingStrategy::MidpointAwayFromZero)
+        * Decimal::from(MICRO_SCALE))
+    .trunc();
     scaled.to_i64().ok_or_else(|| {
         AppError::bad_request("AMOUNT_OVERFLOW", "Quota amount exceeds 64-bit micro-unit range")
     })
+}
+
+/// Clamp pagination parameters safely to prevent `(page - 1) * limit` integer overflow (F-037).
+pub fn safe_pagination(page: i64, page_size: i64, max_page_size: i64) -> (i64, i64, i64) {
+    let safe_page = page.clamp(1, 100_000);
+    let safe_limit = page_size.clamp(1, max_page_size.max(1));
+    let safe_offset = safe_page.saturating_sub(1).saturating_mul(safe_limit);
+    (safe_page, safe_limit, safe_offset)
+}
+
+/// Validate and normalize an IP address or CIDR entry for API key IP ACLs (SEC-09).
+pub fn normalize_and_validate_ip_acl_entry(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(AppError::bad_request(
+            "INVALID_IP_ACL",
+            format!("Invalid IP or CIDR entry: {raw}"),
+        ));
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip: IpAddr = ip_part.parse().map_err(|_| {
+            AppError::bad_request("INVALID_IP_ACL", format!("Invalid CIDR IP: {raw}"))
+        })?;
+        let prefix: u8 = prefix_part.parse().map_err(|_| {
+            AppError::bad_request("INVALID_IP_ACL", format!("Invalid CIDR prefix: {raw}"))
+        })?;
+        let max_prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(AppError::bad_request(
+                "INVALID_IP_ACL",
+                format!("CIDR prefix out of range: {raw}"),
+            ));
+        }
+        Ok(format!("{ip}/{prefix}"))
+    } else {
+        let ip: IpAddr = trimmed.parse().map_err(|_| {
+            AppError::bad_request("INVALID_IP_ACL", format!("Invalid IP address: {raw}"))
+        })?;
+        Ok(ip.to_string())
+    }
+}
+
+/// Match a client IP string against an IP or CIDR rule with canonical IPv4/IPv6 comparison (SEC-09).
+pub fn ip_matches_acl_entry(client_ip: &str, entry: &str) -> bool {
+    let Ok(client) = client_ip.trim().parse::<IpAddr>() else {
+        return client_ip.trim() == entry.trim();
+    };
+    let rule = entry.trim();
+    if let Some((ip_part, prefix_part)) = rule.split_once('/') {
+        let (Ok(net_ip), Ok(prefix)) = (ip_part.parse::<IpAddr>(), prefix_part.parse::<u8>()) else {
+            return false;
+        };
+        match (client, net_ip) {
+            (IpAddr::V4(c), IpAddr::V4(n)) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                (u32::from(c) & mask) == (u32::from(n) & mask)
+            }
+            (IpAddr::V6(c), IpAddr::V6(n)) if prefix <= 128 => {
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                (u128::from(c) & mask) == (u128::from(n) & mask)
+            }
+            _ => false,
+        }
+    } else if let Ok(target) = rule.parse::<IpAddr>() {
+        match (client, target) {
+            (IpAddr::V4(c), IpAddr::V4(t)) => c == t,
+            (IpAddr::V6(c), IpAddr::V6(t)) => c == t,
+            (IpAddr::V6(c), IpAddr::V4(t)) => c.to_ipv4_mapped() == Some(t),
+            (IpAddr::V4(c), IpAddr::V6(t)) => t.to_ipv4_mapped() == Some(c),
+        }
+    } else {
+        false
+    }
 }
 
 /// Convert exact 10^-8 integer micro-units (`i64`) back into USD `Decimal`.
