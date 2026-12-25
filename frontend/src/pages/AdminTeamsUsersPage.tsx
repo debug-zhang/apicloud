@@ -189,23 +189,33 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
           </p>
         </div>
 
-        <form onSubmit={createTeam} className="g-card p-5 grid grid-cols-1 md:grid-cols-4 gap-3">
-          <input required value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="团队名称（如 SRE 团队）" className="g-input text-[13px]" />
-          <select value={joinPolicy} onChange={(e) => setJoinPolicy(e.target.value)} className="g-input text-[13px]">
-            <option value="approval">需管理员审批</option>
-            <option value="open">开放加入</option>
-            <option value="closed">关闭自助加入</option>
-          </select>
-          <select value={defaultGroupId || (groups[0]?.id ? String(groups[0].id) : '')} onChange={(e) => setDefaultGroupId(e.target.value)} className="g-input text-[13px]">
-            {groups.map((g) => <option key={g.id} value={g.id}>默认池：{g.name}</option>)}
-          </select>
-          <div className="flex gap-2">
-            <input value={default7d} onChange={(e) => setDefault7d(e.target.value)} placeholder="默认 7d USD" className="g-input text-[13px] font-mono-num w-24" />
-            <button type="submit" className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1 cursor-pointer flex-1 justify-center">
-              <Plus className="w-4 h-4" /> 新建
-            </button>
-          </div>
-          {err && <div className="md:col-span-4 text-[13px] text-[var(--sem-red)]">{err}</div>}
+        <form onSubmit={createTeam} className="g-card p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            团队名称
+            <input required value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="如 SRE 团队" className="g-input text-[13px]" />
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            入队策略
+            <select value={joinPolicy} onChange={(e) => setJoinPolicy(e.target.value)} className="g-input text-[13px]">
+              <option value="approval">需管理员审批</option>
+              <option value="open">开放加入</option>
+              <option value="closed">关闭自助加入</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            默认路由池
+            <select value={defaultGroupId || (groups[0]?.id ? String(groups[0].id) : '')} onChange={(e) => setDefaultGroupId(e.target.value)} className="g-input text-[13px]">
+              {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            新成员默认周限额 (USD / 7d)
+            <input type="number" step="0.01" min="0" value={default7d} onChange={(e) => setDefault7d(e.target.value)} placeholder="如 50（留空不限）" className="g-input text-[13px] font-mono-num" />
+          </label>
+          <button type="submit" className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1 cursor-pointer justify-center whitespace-nowrap">
+            <Plus className="w-4 h-4" /> 新建团队
+          </button>
+          {err && <div className="sm:col-span-2 lg:col-span-5 text-[13px] text-[var(--sem-red)]">{err}</div>}
         </form>
 
         <div className="g-card overflow-x-auto">
@@ -325,9 +335,18 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                   <td className="py-3 px-4">
                     {isEditing ? (
                       <div className="grid grid-cols-3 gap-1.5">
-                        <input value={q1} onChange={(e) => setQ1(e.target.value)} placeholder="1d" className="g-input py-1 px-2 text-[12px] font-mono-num" />
-                        <input value={q7} onChange={(e) => setQ7(e.target.value)} placeholder="7d" className="g-input py-1 px-2 text-[12px] font-mono-num" />
-                        <input value={conc} onChange={(e) => setConc(e.target.value)} placeholder="并发" className="g-input py-1 px-2 text-[12px] font-mono-num" />
+                        <label className="flex flex-col gap-0.5 text-[10px] text-[var(--text-tertiary)]">
+                          1d (USD)
+                          <input value={q1} onChange={(e) => setQ1(e.target.value)} placeholder="不限" className="g-input py-1 px-2 text-[12px] font-mono-num" />
+                        </label>
+                        <label className="flex flex-col gap-0.5 text-[10px] text-[var(--text-tertiary)]">
+                          7d (USD)
+                          <input value={q7} onChange={(e) => setQ7(e.target.value)} placeholder="不限" className="g-input py-1 px-2 text-[12px] font-mono-num" />
+                        </label>
+                        <label className="flex flex-col gap-0.5 text-[10px] text-[var(--text-tertiary)]">
+                          并发上限
+                          <input value={conc} onChange={(e) => setConc(e.target.value)} placeholder="5" className="g-input py-1 px-2 text-[12px] font-mono-num" />
+                        </label>
                       </div>
                     ) : (
                       <div className="flex flex-col gap-1">
