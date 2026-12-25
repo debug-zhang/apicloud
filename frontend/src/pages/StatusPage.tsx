@@ -39,10 +39,10 @@ export function StatusPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
-            OpenAI 通道健康监控与模型报价
+            通道状态监控
           </h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            每 30 秒自动刷新（后台标签页暂停），单次请求聚合状态矩阵与基础定价
+            每 30 秒自动刷新（后台标签页暂停），实时展示各模型通道健康状态矩阵与额度核算参考
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -119,7 +119,7 @@ export function StatusPage() {
         <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-[var(--brand-primary)]" />
-            <h2 className="text-[15px] font-semibold">OpenAI 模型基础定价（USD / 1M Tokens）</h2>
+            <h2 className="text-[15px] font-semibold">OpenAI 模型额度核算参考（USD / 1M Tokens）</h2>
           </div>
           <span className="text-[12px] text-[var(--text-tertiary)]">
             共 {pricing.length} 个核心模型 · 实际额度扣减按分组倍率与缓存命中计算
@@ -139,7 +139,7 @@ export function StatusPage() {
               {pricing.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="py-8 text-center text-[var(--text-secondary)]">
-                    暂无模型报价目录
+                    暂无模型目录
                   </td>
                 </tr>
               ) : (
