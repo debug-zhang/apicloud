@@ -220,9 +220,10 @@ set -uo pipefail
     info "正在验证 ${APICLOUD_BASE_URL}/models 连通性与 API Key 有效性..."
     local escaped_header_key
     escaped_header_key="$(toml_escape "$api_key")"
-    # Pass Authorization header via stdin (--config -) so the API key never appears in `ps` output
+    # Pass Authorization header via stdin (--config -) so the API key never appears in `ps` output.
+    # Use official codex_cli_rs User-Agent & originator so strict client gate admits the health probe.
     local http_code
-    http_code="$(printf 'header = "Authorization: Bearer %s"\nheader = "User-Agent: codex-cli/0.1.0"\n' "$escaped_header_key" \
+    http_code="$(printf 'header = "Authorization: Bearer %s"\nheader = "User-Agent: codex_cli_rs/0.1.0"\nheader = "originator: codex_cli_rs"\n' "$escaped_header_key" \
       | curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' \
         --connect-timeout 6 --max-time 12 \
         --config - \
@@ -230,8 +231,10 @@ set -uo pipefail
 
     if [ "$http_code" = "200" ]; then
       ok "连通性校验通过 (HTTP 200)，现在可直接运行 codex 开始使用。"
-    elif [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
-      warn "认证校验返回 HTTP ${http_code}，请确认 API Key 是否有效或未过期。"
+    elif [ "$http_code" = "401" ]; then
+      warn "认证校验返回 HTTP 401：API Key 无效或已吊销，请重新运行脚本并输入在 APICloud 新创建的 sk- 密钥。"
+    elif [ "$http_code" = "403" ]; then
+      warn "权限校验返回 HTTP 403：账号/团队状态异常或路由池无权限，请登录 Web 控制台检查。"
     else
       warn "连通性检测返回 HTTP ${http_code}（配置已保存，如网络受限请检查代理设置）。"
     fi
