@@ -1748,6 +1748,8 @@ pub struct OAuthExchangeReq {
     pub code: String,
     pub state: String,
     pub proxy_id: Option<i64>,
+    pub priority: Option<i32>,
+    pub concurrency: Option<i32>,
     #[serde(default)]
     pub group_ids: Vec<i64>,
 }
@@ -1807,14 +1809,16 @@ pub async fn openai_oauth_exchange(
 
     let r = sqlx::query(
         r#"
-        INSERT INTO accounts (name, auth_type, credentials_encrypted, proxy_id, expires_at, auto_pause_on_expired)
-        VALUES ($1, 'oauth', $2, $3, $4, TRUE)
+        INSERT INTO accounts (name, auth_type, credentials_encrypted, proxy_id, priority, concurrency, expires_at, auto_pause_on_expired)
+        VALUES ($1, 'oauth', $2, $3, $4, $5, $6, TRUE)
         RETURNING id
         "#,
     )
     .bind(req.name.trim())
     .bind(&creds_enc)
     .bind(req.proxy_id)
+    .bind(req.priority.unwrap_or(2).clamp(1, 100))
+    .bind(req.concurrency.unwrap_or(6).clamp(1, 200))
     .bind(sub_exp)
     .fetch_one(&state.db)
     .await
@@ -1830,6 +1834,18 @@ pub async fn openai_oauth_exchange(
     }
 
     state.reload_scheduler_snapshot().await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "account.oauth_create",
+        "account",
+        Some(&aid.to_string()),
+        json!({ "name": req.name.trim(), "plan_type": plan_type, "proxy_id": req.proxy_id }),
+        None,
+    )
+    .await;
     Ok(Json(json!({ "id": aid, "plan_type": plan_type, "subscription_expires_at": sub_exp })))
 }
 

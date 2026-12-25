@@ -120,7 +120,7 @@ export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }
           <ul className="text-[13px] text-[var(--text-secondary)] space-y-1.5 list-disc pl-5">
             <li>在「系统设置与仿真」中编辑允许自助注册的企业邮箱域名并持久化至数据库</li>
             <li>在「团队与 TL 管理」中创建团队、审批新成员并指定只读 Team TL</li>
-            <li>在「OpenAI 账号池」中通过 OAuth PKCE 或 API Key 接入账号，修改代理前触发安全确认锁</li>
+            <li>在「OpenAI 账号池」中统一通过 OAuth PKCE 授权接入账号，修改代理前触发安全确认锁</li>
             <li>在「代理与出口 IP」中监控每条代理绑定账号数（超过 5 个自动高亮预警）</li>
           </ul>
         </div>
