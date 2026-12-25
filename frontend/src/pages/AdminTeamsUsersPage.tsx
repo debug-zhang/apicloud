@@ -236,6 +236,22 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
     });
   };
 
+  const deleteUser = (userId: number, email: string) => {
+    setConfirmState({
+      title: '删除用户账号',
+      description: `确认删除用户「${email}」？删除后将立即移出所属团队、吊销其名下全部 API Key 并阻止登录（历史调用记录与审计日志将保留）。`,
+      confirmLabel: '确认删除',
+      danger: true,
+      onConfirm: async () => {
+        await apiFetch(`/api/v1/admin/users/${userId}`, { method: 'DELETE' });
+        qc.invalidateQueries({ queryKey: ['admin-users'] });
+        qc.invalidateQueries({ queryKey: ['admin-teams'] });
+        qc.invalidateQueries({ queryKey: ['admin-keys'] });
+        toast.success(`已删除用户「${email}」`);
+      },
+    });
+  };
+
   const reassignTeam = async (userId: number, nextTeamId: string) => {
     try {
       await apiFetch(`/api/v1/admin/users/${userId}/team`, {
@@ -643,6 +659,15 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                           title="一键原子清零 1d / 7d 周期用量"
                         >
                           <RotateCcw className="w-3 h-3" /> 清零
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="删除用户"
+                          onClick={() => deleteUser(uid, String(u.email ?? ''))}
+                          className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
+                          title="删除用户账号"
+                        >
+                          <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
                     )}

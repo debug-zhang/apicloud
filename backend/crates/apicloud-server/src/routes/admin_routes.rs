@@ -1559,6 +1559,113 @@ pub async fn reassign_user_team(
     Ok(Json(json!({ "updated": true, "keys_affected": affected_hashes.len() })))
 }
 
+/// Soft-delete a user account, remove team membership, and revoke all owned API keys.
+/// Safeguards: cannot delete self, and cannot delete the last active super-admin.
+pub async fn delete_user(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(target_user_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    if target_user_id == user.user_id {
+        return Err(AppError::bad_request(
+            "CANNOT_DELETE_SELF",
+            "You cannot delete your own account",
+        )
+        .into());
+    }
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let row = sqlx::query(
+        "SELECT email, role, status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(target_user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let Some(r) = row else {
+        return Err(AppError::not_found("USER_NOT_FOUND", "User not found").into());
+    };
+    let target_email: String = r.get("email");
+    let target_role: String = r.get("role");
+    let target_status: String = r.get("status");
+
+    if target_role == "admin" && target_status == "active" {
+        let (active_admins,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)::bigint FROM users WHERE role = 'admin' AND status = 'active' AND deleted_at IS NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if active_admins <= 1 {
+            return Err(AppError::bad_request(
+                "LAST_ADMIN_REQUIRED",
+                "Cannot delete the last active administrator",
+            )
+            .into());
+        }
+    }
+
+    sqlx::query("DELETE FROM team_members WHERE user_id = $1")
+        .bind(target_user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let revoked_keys = sqlx::query(
+        "UPDATE api_keys SET status = 'disabled', deleted_at = now(), updated_at = now() WHERE user_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(target_user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .rows_affected();
+
+    sqlx::query(
+        "UPDATE users SET status = 'disabled', deleted_at = now(), updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(target_user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "user.delete",
+        "user",
+        Some(&target_user_id.to_string()),
+        json!({
+            "email": target_email,
+            "role": target_role,
+            "revoked_key_count": revoked_keys,
+        }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "deleted": true,
+        "revoked_key_count": revoked_keys,
+    })))
+}
+
 // =============================================================================
 // Global API Keys Overview & One-Click Atomic Reset
 // =============================================================================

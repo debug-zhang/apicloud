@@ -1423,6 +1423,58 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             .unwrap();
     assert!(cleared_gid.is_none(), "Explicit default_group_id: null should clear DB column");
 
+    // 4n. Admin delete_user safeguards & cascading revocation
+    let (st, self_del) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/admin/users/{admin_id}"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{self_del}");
+    assert_eq!(self_del["error"]["code"], "CANNOT_DELETE_SELF");
+
+    let (st, del_carol) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/admin/users/{carol_id}"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_carol}");
+    assert_eq!(del_carol["deleted"], true);
+
+    let (st, del_again) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/admin/users/{carol_id}"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{del_again}");
+    assert_eq!(del_again["error"]["code"], "USER_NOT_FOUND");
+
+    let (st, users_after) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/admin/users",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !users_after["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["id"].as_i64() == Some(carol_id)),
+        "Deleted user must not appear in /api/v1/admin/users"
+    );
+
     // Graceful shutdown drains batcher cleanly
     state.batcher.shutdown().await;
 }
