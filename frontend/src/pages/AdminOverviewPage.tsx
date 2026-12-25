@@ -1,5 +1,18 @@
 import { useQuery } from '@tanstack/react-query';
-import { Activity, AlertTriangle, DollarSign, KeyRound, Server, ShieldCheck, Users } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  DollarSign,
+  KeyRound,
+  Network,
+  RefreshCw,
+  Server,
+  Settings,
+  ShieldCheck,
+  Users,
+} from 'lucide-react';
 import { apiFetch, getStoredToken } from '../api/client';
 import { KpiCard } from '../components/KpiCard';
 import { PageSkeleton } from '../components/PageSkeleton';
@@ -23,15 +36,19 @@ interface AdminOverviewData {
     total_tokens: number;
     real_tokens: number;
     actual_cost: string;
-    avg_ttft_ms: number;
+    avg_ttft_ms: number | null;
   };
   registration_domains_configured: boolean;
 }
 
-export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }) {
-  const { data, isError, error, refetch } = useQuery<AdminOverviewData>({
+export function AdminOverviewPage({
+  onNavigate,
+}: {
+  onNavigate: (route: string) => void;
+}) {
+  const { data, isError, error, isFetching, refetch } = useQuery<AdminOverviewData>({
     queryKey: ['admin-overview'],
-    queryFn: () => apiFetch<AdminOverviewData>('/api/v1/admin/overview'),
+    queryFn: ({ signal }) => apiFetch<AdminOverviewData>('/api/v1/admin/overview', { signal }),
     enabled: Boolean(getStoredToken()),
     refetchInterval: () => (getStoredToken() ? 30_000 : false),
     refetchIntervalInBackground: false,
@@ -46,7 +63,7 @@ export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }
         </div>
         <button
           type="button"
-          onClick={() => refetch()}
+          onClick={() => void refetch()}
           className="g-btn-tonal px-4 py-1.5 text-[13px] cursor-pointer"
         >
           重试
@@ -56,19 +73,83 @@ export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }
   }
 
   if (!data) {
-    return <PageSkeleton cards={4} rows={3} />;
+    return <PageSkeleton variant="dashboard" cards={4} rows={3} />;
   }
 
   const { counts, last_24h } = data;
+  const hasColdStartGap =
+    !data.registration_domains_configured ||
+    counts.accounts_total === 0 ||
+    counts.teams === 0;
+
+  const quickActions = [
+    {
+      route: 'admin-settings',
+      title: '系统设置与调度',
+      desc: '配置允许自助注册的企业邮箱域名白名单、公共状态页开关与调度权重',
+      icon: <Settings className="w-4 h-4 text-[var(--brand-primary)] shrink-0" />,
+      done: data.registration_domains_configured,
+    },
+    {
+      route: 'admin-teams',
+      title: '团队与 TL 管理',
+      desc: '创建团队、配置入队策略与默认额度、审批新成员并指派只读 Team TL',
+      icon: <Users className="w-4 h-4 text-[var(--brand-primary)] shrink-0" />,
+      done: counts.teams > 0,
+    },
+    {
+      route: 'admin-accounts',
+      title: 'OpenAI 账号池',
+      desc: '通过 OAuth PKCE 授权接入账号，管理配额暂停线、指纹收敛与代理防呆锁',
+      icon: <Server className="w-4 h-4 text-[var(--brand-primary)] shrink-0" />,
+      done: counts.accounts_total > 0,
+    },
+    {
+      route: 'admin-proxies',
+      title: '代理与出口 IP',
+      desc: '监控每条静态代理绑定的账号密度（建议 ≤5），支持一键探测出口 IP 画像',
+      icon: <Network className="w-4 h-4 text-[var(--brand-primary)] shrink-0" />,
+      done: counts.proxies > 0,
+    },
+  ];
 
   return (
     <div className="flex flex-col gap-6">
-      <div>
-        <h1 className="text-[22px] font-semibold tracking-tight">平台全局概览</h1>
-        <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-          实时掌握 OpenAI 号池健康水位、团队规模与 24 小时全站吞吐
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[22px] font-semibold tracking-tight">平台全局概览</h1>
+          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
+            实时掌握 OpenAI 号池健康水位、团队规模与 24 小时全站吞吐
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void refetch()}
+          className="g-btn-outline px-3.5 py-1.5 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
+          刷新
+        </button>
       </div>
+
+      {isError && data && (
+        <div
+          role="alert"
+          className="rounded-xl border border-[var(--sem-amber)] bg-[var(--sem-amber-bg)] px-4 py-2.5 text-[13px] text-[var(--sem-amber)] flex flex-wrap items-center justify-between gap-2"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            最新轮询失败，当前展示最近一次缓存快照（{error instanceof Error ? error.message : '网络异常'}）
+          </span>
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            className="underline font-medium cursor-pointer shrink-0"
+          >
+            立即重试
+          </button>
+        </div>
+      )}
 
       {!data.registration_domains_configured && (
         <div className="rounded-2xl border border-[var(--sem-amber)] bg-[var(--sem-amber-bg)] p-4 flex flex-wrap items-center justify-between gap-3 text-[13px] text-[var(--sem-amber)]">
@@ -80,7 +161,7 @@ export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }
           </div>
           <button
             type="button"
-            onClick={onGoSettings}
+            onClick={() => onNavigate('admin-settings')}
             className="g-btn-primary px-3.5 py-1 text-[12px] cursor-pointer"
           >
             前往配置注册域名
@@ -99,7 +180,9 @@ export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }
         <KpiCard
           label="24h 总请求 / 错误"
           value={formatCompactNumber(last_24h.requests)}
-          subtext={`错误 ${formatCompactNumber(last_24h.errors)} · 均值 TTFT ${formatDurationMs(last_24h.avg_ttft_ms)}`}
+          subtext={`错误 ${formatCompactNumber(last_24h.errors)} · 均值 TTFT ${
+            last_24h.requests > 0 ? formatDurationMs(last_24h.avg_ttft_ms) : '—'
+          }`}
           icon={<Activity className="w-4 h-4" />}
           accent="blue"
         />
@@ -112,14 +195,71 @@ export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }
         />
         <KpiCard
           label="团队 / 用户 / API Key"
-          value={`${counts.teams} / ${counts.users} / ${counts.api_keys}`}
+          value={`${formatCompactNumber(counts.teams)} / ${formatCompactNumber(counts.users)} / ${formatCompactNumber(counts.api_keys)}`}
           subtext={`路由池 ${counts.groups} · 出口代理 ${counts.proxies}`}
           icon={<Users className="w-4 h-4" />}
           accent="gray"
         />
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {hasColdStartGap && (
+        <div className="g-card p-5 flex flex-col gap-3">
+          <div className="text-[14px] font-semibold">初始化部署检查清单</div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12px]">
+            <button
+              type="button"
+              onClick={() => onNavigate('admin-settings')}
+              className="text-left rounded-xl border border-[var(--border-hairline)] p-3 hover:border-[var(--brand-primary)] transition-colors cursor-pointer flex items-center justify-between gap-2"
+            >
+              <span className="flex items-center gap-2">
+                <CheckCircle2
+                  className={`w-4 h-4 shrink-0 ${
+                    data.registration_domains_configured
+                      ? 'text-[var(--sem-green)]'
+                      : 'text-[var(--text-tertiary)]'
+                  }`}
+                />
+                <span>1. 配置允许注册的企业邮箱域名</span>
+              </span>
+              <ArrowRight className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('admin-accounts')}
+              className="text-left rounded-xl border border-[var(--border-hairline)] p-3 hover:border-[var(--brand-primary)] transition-colors cursor-pointer flex items-center justify-between gap-2"
+            >
+              <span className="flex items-center gap-2">
+                <CheckCircle2
+                  className={`w-4 h-4 shrink-0 ${
+                    counts.accounts_total > 0
+                      ? 'text-[var(--sem-green)]'
+                      : 'text-[var(--text-tertiary)]'
+                  }`}
+                />
+                <span>2. 接入至少 1 个 OpenAI OAuth 账号</span>
+              </span>
+              <ArrowRight className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('admin-teams')}
+              className="text-left rounded-xl border border-[var(--border-hairline)] p-3 hover:border-[var(--brand-primary)] transition-colors cursor-pointer flex items-center justify-between gap-2"
+            >
+              <span className="flex items-center gap-2">
+                <CheckCircle2
+                  className={`w-4 h-4 shrink-0 ${
+                    counts.teams > 0 ? 'text-[var(--sem-green)]' : 'text-[var(--text-tertiary)]'
+                  }`}
+                />
+                <span>3. 创建团队并绑定默认路由池</span>
+              </span>
+              <ArrowRight className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="g-card p-5 flex flex-col gap-2">
           <div className="flex items-center gap-2 text-[14px] font-semibold">
             <ShieldCheck className="w-4 h-4 text-[var(--sem-green)]" />
@@ -132,17 +272,33 @@ export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }
             <li>Team TL 严格只读隔离：后端零写接口，其他成员 Key 强制掩码，号池完全脱敏</li>
           </ul>
         </div>
-        <div className="g-card p-5 flex flex-col gap-2">
+
+        <div className="g-card p-5 flex flex-col gap-3">
           <div className="flex items-center gap-2 text-[14px] font-semibold">
             <KeyRound className="w-4 h-4 text-[var(--brand-primary)]" />
-            快捷治理指引
+            快捷治理入口
           </div>
-          <ul className="text-[13px] text-[var(--text-secondary)] space-y-1.5 list-disc pl-5">
-            <li>在「系统设置与调度」中编辑允许自助注册的企业邮箱域名并持久化至数据库</li>
-            <li>在「团队与 TL 管理」中创建团队、审批新成员并指定只读 Team TL</li>
-            <li>在「OpenAI 账号池」中统一通过 OAuth PKCE 授权接入账号，修改代理前触发安全确认锁</li>
-            <li>在「代理与出口 IP」中监控每条代理绑定账号数（超过 5 个自动高亮预警）</li>
-          </ul>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {quickActions.map((item) => (
+              <button
+                key={item.route}
+                type="button"
+                onClick={() => onNavigate(item.route)}
+                className="text-left rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/50 hover:border-[var(--brand-primary)] hover:bg-[var(--bg-surface-hover)] p-3 transition-colors cursor-pointer flex flex-col gap-1"
+              >
+                <div className="flex items-center justify-between gap-2 text-[13px] font-medium text-[var(--text-primary)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    {item.icon}
+                    {item.title}
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
+                </div>
+                <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                  {item.desc}
+                </p>
+              </button>
+            ))}
+          </div>
         </div>
       </div>
     </div>

@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
-import { modalStack } from './ModalDialog';
+import { hasOpenModals, isImeComposing, lockBodyScroll, modalStack, trapFocusOnTab } from './ModalDialog';
 
 export interface CommandItem {
   id: string;
@@ -18,6 +18,12 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const backdropMouseDownRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const listboxId = useId();
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -32,41 +38,73 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
   }, [query, open]);
 
   useEffect(() => {
+    if (!open) return;
+    const el = itemRefs.current[activeIdx];
+    el?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeIdx, open, filtered.length]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        // Suppress opening CommandPalette when another modal/dialog is open to avoid discarding unsaved edits
+        if (!openRef.current && hasOpenModals()) {
+          return;
+        }
         e.preventDefault();
         setOpen((v) => !v);
         setQuery('');
       }
     };
+    const onOpenEvent = () => {
+      if (!openRef.current && hasOpenModals()) return;
+      setOpen(true);
+      setQuery('');
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('apicloud:open-command-palette', onOpenEvent);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('apicloud:open-command-palette', onOpenEvent);
+    };
   }, []);
 
   useEffect(() => {
     if (!open) return;
     const token = Symbol('command-palette');
     modalStack.push(token);
+    const unlockScroll = lockBodyScroll();
     const prevActive = document.activeElement as HTMLElement | null;
-    const onEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && modalStack[modalStack.length - 1] === token) {
+    const onDialogKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (modalStack[modalStack.length - 1] !== token) return;
+      if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         setOpen(false);
+      } else if (e.key === 'Tab') {
+        trapFocusOnTab(e, dialogRef.current);
       }
     };
-    window.addEventListener('keydown', onEscape);
+    window.addEventListener('keydown', onDialogKey);
     return () => {
-      window.removeEventListener('keydown', onEscape);
+      window.removeEventListener('keydown', onDialogKey);
+      unlockScroll();
       const idx = modalStack.lastIndexOf(token);
       if (idx !== -1) modalStack.splice(idx, 1);
-      prevActive?.focus?.();
+      if (prevActive && prevActive.isConnected) {
+        prevActive.focus();
+      }
     };
   }, [open]);
 
   if (!open) return null;
 
+  const activeItem = filtered[activeIdx];
+  const activeOptionId = activeItem ? `${listboxId}-opt-${activeItem.id}` : undefined;
+
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposing(e.nativeEvent)) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (filtered.length > 0) setActiveIdx((i) => (i + 1) % filtered.length);
@@ -88,11 +126,21 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
       role="dialog"
       aria-modal="true"
       aria-label="快速跳转命令面板"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-24 px-4"
-      onClick={() => setOpen(false)}
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-16 sm:pt-24 px-3 sm:px-4"
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          setOpen(false);
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       <div
-        className="g-card w-full max-w-lg overflow-hidden"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="g-card w-full max-w-lg overflow-hidden outline-none"
         style={{ boxShadow: 'var(--shadow-popover)' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -100,6 +148,11 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
           <Search className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" />
           <input
             autoFocus
+            role="combobox"
+            aria-expanded="true"
+            aria-autocomplete="list"
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleInputKeyDown}
@@ -110,7 +163,12 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
             ESC
           </kbd>
         </div>
-        <div className="max-h-72 overflow-y-auto py-1.5">
+        <div
+          id={listboxId}
+          role="listbox"
+          aria-label="可跳转页面"
+          className="max-h-72 overflow-y-auto py-1.5"
+        >
           {filtered.length === 0 ? (
             <div className="px-4 py-6 text-center text-[13px] text-[var(--text-secondary)]">
               无匹配项
@@ -119,6 +177,12 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
             filtered.map((item, idx) => (
               <button
                 key={item.id}
+                id={`${listboxId}-opt-${item.id}`}
+                ref={(el) => {
+                  itemRefs.current[idx] = el;
+                }}
+                role="option"
+                aria-selected={idx === activeIdx}
                 type="button"
                 onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => {

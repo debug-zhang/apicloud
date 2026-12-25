@@ -6,7 +6,7 @@ interface SwitchProps {
 }
 
 /**
- * Material Design 3 pill switch with high-contrast thumb in both Light and True Dark themes.
+ * Material Design 3 pill switch with WCAG AA non-text contrast in both Light and Dark themes.
  */
 export function Switch({ checked, onChange, disabled = false, ariaLabel }: SwitchProps) {
   return (
@@ -17,18 +17,19 @@ export function Switch({ checked, onChange, disabled = false, ariaLabel }: Switc
       aria-label={ariaLabel}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
-        checked
-          ? 'bg-[var(--brand-primary)]'
-          : 'bg-[var(--border-strong)]'
-      }`}
+      className="relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-50"
+      style={{
+        backgroundColor: checked ? 'var(--brand-primary)' : 'var(--switch-off-bg)',
+        borderColor: checked ? 'var(--brand-primary)' : 'var(--switch-off-border)',
+      }}
     >
       <span
         className={`inline-block h-4 w-4 transform rounded-full transition-transform shadow-sm ${
-          checked
-            ? 'translate-x-6 bg-white dark:bg-[#0b1f3a]'
-            : 'translate-x-1 bg-white dark:bg-[#e3e3e3]'
+          checked ? 'translate-x-[22px]' : 'translate-x-[3px]'
         }`}
+        style={{
+          backgroundColor: checked ? 'var(--switch-thumb-on)' : 'var(--switch-thumb-off)',
+        }}
       />
     </button>
   );

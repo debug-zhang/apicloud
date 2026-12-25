@@ -3,45 +3,58 @@
 
 /* ============================================================================
  * APICloud Design System — Google Material 3 × Google Cloud / Gemini Workspace
- * Crisp surfaces, hairline borders, restrained semantics, zero visual noise.
+ * WCAG AA compliant light & true dark tokens, zero external font blocking.
  * ============================================================================ */
 
 :root {
+  color-scheme: light;
+
   --bg-canvas: #f8f9fa;
   --bg-surface: #ffffff;
   --bg-surface-alt: #f1f3f4;
   --bg-surface-hover: #f8f9fa;
-  --border-hairline: #e8eaed;
-  --border-subtle: #dadce0;
-  --border-strong: #dadce0;
+  --hover-subtle: rgba(32, 33, 36, 0.08);
+  --border-hairline: #dadce0;
+  --border-subtle: #bdc1c6;
+  --border-strong: #80868b;
 
   --text-primary: #202124;
   --text-secondary: #5f6368;
-  --text-tertiary: #80868b;
+  --text-tertiary: #5f6368;
 
   --brand-primary: #1a73e8;
   --brand-primary-hover: #1557b0;
   --brand-primary-subtle: #e8f0fe;
   --brand-pill-bg: #e8f0fe;
-  --brand-pill-text: #1967d2;
+  --brand-pill-text: #174ea6;
+  --on-brand: #ffffff;
+  --on-danger: #ffffff;
+  --on-success: #ffffff;
+  --on-amber: #ffffff;
+  --switch-track-off: #80868b;
+  --switch-thumb: #ffffff;
+  --switch-off-bg: #80868b;
+  --switch-off-border: #5f6368;
+  --switch-thumb-on: #ffffff;
+  --switch-thumb-off: #ffffff;
 
-  --sem-green: #1e8e3e;
+  --sem-green: #137333;
   --sem-green-bg: #e6f4ea;
-  --sem-amber: #e37400;
+  --sem-amber: #b06000;
   --sem-amber-bg: #fef7e0;
-  --sem-red: #d93025;
+  --sem-red: #c5221f;
   --sem-red-bg: #fce8e6;
-  --sem-indigo: #1967d2;
+  --sem-indigo: #174ea6;
   --sem-indigo-bg: #e8f0fe;
-  --sem-gray: #5f6368;
-  --sem-gray-bg: #f1f3f4;
+  --sem-gray: #4a4e54;
+  --sem-gray-bg: #eceff1;
 
   /* 11-level Pulse Availability Matrix (Light) */
-  --hc-gap: #f1f3f4;
-  --hc-empty: #e8eaed;
-  --hc-0: #d93025;
-  --hc-1: #ea4335;
-  --hc-2: #f28b82;
+  --hc-gap: #dadce0;
+  --hc-empty: #bdc1c6;
+  --hc-0: #c5221f;
+  --hc-1: #d93025;
+  --hc-2: #ea4335;
   --hc-3: #e37400;
   --hc-4: #f9ab00;
   --hc-5: #fdd663;
@@ -56,39 +69,52 @@
 }
 
 .dark {
+  color-scheme: dark;
+
   /* Google True Dark (Gemini / Google Cloud Dark Tokens) */
   --bg-canvas: #131314;
   --bg-surface: #1e1f20;
   --bg-surface-alt: #282a2c;
   --bg-surface-hover: #2d2f31;
+  --hover-subtle: rgba(232, 234, 237, 0.12);
   --border-hairline: #3c4043;
   --border-subtle: #5f6368;
-  --border-strong: #5f6368;
+  --border-strong: #80868b;
 
   --text-primary: #e8eaed;
-  --text-secondary: #9aa0a6;
-  --text-tertiary: #80868b;
+  --text-secondary: #bdc1c6;
+  --text-tertiary: #9aa0a6;
 
   --brand-primary: #8ab4f8;
   --brand-primary-hover: #aecbfa;
   --brand-primary-subtle: rgba(138, 180, 248, 0.16);
-  --brand-pill-bg: rgba(138, 180, 248, 0.16);
-  --brand-pill-text: #8ab4f8;
+  --brand-pill-bg: rgba(138, 180, 248, 0.18);
+  --brand-pill-text: #aecbfa;
+  --on-brand: #131314;
+  --on-danger: #1f1111;
+  --on-success: #0d2215;
+  --on-amber: #1f1907;
+  --switch-track-off: #5f6368;
+  --switch-thumb: #e8eaed;
+  --switch-off-bg: #3c4043;
+  --switch-off-border: #80868b;
+  --switch-thumb-on: #131314;
+  --switch-thumb-off: #e8eaed;
 
   --sem-green: #81c995;
-  --sem-green-bg: rgba(129, 201, 149, 0.14);
+  --sem-green-bg: rgba(129, 201, 149, 0.16);
   --sem-amber: #fdd663;
-  --sem-amber-bg: rgba(253, 214, 99, 0.14);
+  --sem-amber-bg: rgba(253, 214, 99, 0.16);
   --sem-red: #f28b82;
-  --sem-red-bg: rgba(242, 139, 130, 0.14);
+  --sem-red-bg: rgba(242, 139, 130, 0.16);
   --sem-indigo: #8ab4f8;
-  --sem-indigo-bg: rgba(138, 180, 248, 0.16);
-  --sem-gray: #9aa0a6;
-  --sem-gray-bg: rgba(154, 160, 166, 0.14);
+  --sem-indigo-bg: rgba(138, 180, 248, 0.18);
+  --sem-gray: #bdc1c6;
+  --sem-gray-bg: rgba(189, 193, 198, 0.14);
 
   /* 11-level Pulse Availability Matrix (Dark — strictly monotonic luminance) */
-  --hc-gap: #282a2c;
-  --hc-empty: #35373a;
+  --hc-gap: #3c4043;
+  --hc-empty: #4a4d52;
   --hc-0: #b3261e;
   --hc-1: #d93025;
   --hc-2: #ea4335;
@@ -109,7 +135,7 @@ html,
 body {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: 'Google Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', Roboto, sans-serif;
   font-size: 14px;
   line-height: 1.5;
   margin: 0;
@@ -117,12 +143,23 @@ body {
 }
 
 .font-mono-num {
-  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
   font-variant-numeric: tabular-nums;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Global accessible focus ring for keyboard navigation (R2-111) */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
 }
 
 @keyframes g-shimmer {
@@ -152,18 +189,34 @@ body {
 
   .g-btn-primary {
     background-color: var(--brand-primary);
-    color: #ffffff;
+    color: var(--on-brand);
     border-radius: 9999px;
     font-weight: 500;
     transition: background-color 150ms ease, box-shadow 150ms ease;
   }
 
-  .dark .g-btn-primary {
-    color: #131314;
-  }
-
   .g-btn-primary:hover {
     background-color: var(--brand-primary-hover);
+  }
+
+  .g-btn-danger {
+    background-color: var(--sem-red);
+    color: var(--on-danger);
+    border-radius: 9999px;
+    font-weight: 500;
+    transition: opacity 150ms ease;
+  }
+
+  .g-btn-danger:hover {
+    opacity: 0.92;
+  }
+
+  .g-btn-success {
+    background-color: var(--sem-green);
+    color: var(--on-success);
+    border-radius: 9999px;
+    font-weight: 500;
+    transition: opacity 150ms ease;
   }
 
   .g-btn-tonal {
@@ -204,15 +257,52 @@ body {
 /* Fixed-track pulse availability matrix ensuring pixel-perfect header/row alignment */
 .pulse-grid {
   display: grid;
-  grid-template-columns: 156px 68px 98px 76px 68px 56px minmax(180px, 1fr);
+  grid-template-columns: 156px 68px 98px 76px 68px 56px minmax(220px, 1fr);
   align-items: center;
   gap: 8px;
 }
 
-/* Fixed-track quota bar ensuring vertical bar alignment across rows */
+/* Adaptive quota bar track preventing value overflow into adjacent table columns (R2-108) */
 .quota-bar-track {
   display: grid;
-  grid-template-columns: 28px minmax(64px, 1fr) 104px;
+  grid-template-columns: 28px minmax(56px, 1fr) minmax(104px, auto);
   align-items: center;
   gap: 8px;
+}
+
+/* Motion accessibility (R2-117) */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .g-skeleton {
+    animation: none !important;
+  }
+}
+
+/* Print layout support (R2-117) */
+@media print {
+  aside,
+  header,
+  .no-print {
+    display: none !important;
+  }
+  body,
+  html,
+  main {
+    background: #ffffff !important;
+    color: #000000 !important;
+    overflow: visible !important;
+    height: auto !important;
+  }
+  .g-card {
+    box-shadow: none !important;
+    border-color: #cccccc !important;
+    break-inside: avoid;
+  }
 }

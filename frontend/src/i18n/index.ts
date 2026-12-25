@@ -1,8 +1,7 @@
 import { createContext, useContext } from 'react';
 
-// APICloud UI is intentionally Simplified Chinese (zh-CN) primary; en-US entries
-// remain for navigation/badge dictionary consistency without exposing an incomplete switcher (F-025).
 export type Locale = 'zh-CN' | 'en-US';
+const LOCALE_STORAGE_KEY = 'apicloud_locale_v1';
 
 const dict = {
   'zh-CN': {
@@ -10,7 +9,6 @@ const dict = {
     appSubtitle: '团队内部 OpenAI 协作网关',
     navPublic: '公共视图',
     navStatus: '通道状态监控',
-    navKeyLookup: 'AK 额度查询',
     navMember: '工作台',
     navOverview: '个人概览',
     navApiKeys: '我的 API Key',
@@ -50,19 +48,18 @@ const dict = {
     noData: '暂无数据',
     statusNormal: '正常',
     statusQuotaPaused: '配额暂停',
-    statusTempUnschedulable: '临时熔断',
-    statusRateLimited: '限流冷却',
-    statusOverloaded: '过载避让',
-    statusError: '认证异常',
+    statusTempUnschedulable: '临时冷却',
+    statusRateLimited: '限流中',
+    statusOverloaded: '过载冷却',
+    statusError: '异常',
     statusDisabled: '已停用',
-    statusSchedulableOff: '停止调度',
+    statusSchedulableOff: '暂停调度',
   },
   'en-US': {
     appTitle: 'APICloud',
     appSubtitle: 'Internal Team OpenAI Gateway',
     navPublic: 'Public',
     navStatus: 'Channel Status Monitor',
-    navKeyLookup: 'API Key Lookup',
     navMember: 'Workspace',
     navOverview: 'Overview',
     navApiKeys: 'My API Keys',
@@ -100,18 +97,36 @@ const dict = {
     copied: 'Copied',
     loading: 'Loading…',
     noData: 'No data yet',
-    statusNormal: 'Normal',
+    statusNormal: 'Active',
     statusQuotaPaused: 'Quota Paused',
-    statusTempUnschedulable: 'Circuit Open',
+    statusTempUnschedulable: 'Cooling',
     statusRateLimited: 'Rate Limited',
     statusOverloaded: 'Overloaded',
-    statusError: 'Auth Error',
+    statusError: 'Error',
     statusDisabled: 'Disabled',
     statusSchedulableOff: 'Unschedulable',
   },
 } as const;
 
 export type I18nKey = keyof (typeof dict)['zh-CN'];
+
+export function loadStoredLocale(): Locale {
+  try {
+    const raw = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (raw === 'en-US' || raw === 'zh-CN') return raw;
+  } catch {
+    // ignore
+  }
+  return 'zh-CN';
+}
+
+export function persistLocale(locale: Locale): void {
+  try {
+    localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+  } catch {
+    // ignore
+  }
+}
 
 export interface I18nContextValue {
   locale: Locale;

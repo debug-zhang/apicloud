@@ -10,12 +10,13 @@ export function formatUsd(value: number | string | null | undefined, digits = 2)
   if (value === null || value === undefined || value === '') return '∞';
   const num = toNum(value, Number.NaN);
   if (!Number.isFinite(num)) return '—';
+  if (num > 0 && digits === 2 && num < 0.01) return '<$0.01';
   return `$${num.toFixed(digits)}`;
 }
 
 /**
  * Clean USD quota formatter: strips ugly PostgreSQL 8-decimal trailing zeros
- * (e.g. `100.00000000` -> `$100`, `0.50000000` -> `$0.50`, `null` -> `∞`).
+ * (e.g. `100.00000000` -> `$100`, `0.50000000` -> `$0.5`, `null` -> `∞`).
  */
 export function formatQuotaUsd(value: number | string | null | undefined): string {
   if (value === null || value === undefined || value === '') return '∞';
@@ -25,11 +26,19 @@ export function formatQuotaUsd(value: number | string | null | undefined): strin
   return `$${Number(num.toFixed(4))}`;
 }
 
+export function formatMultiplier(value: number | string | null | undefined, fallback = '1x'): string {
+  const num = toNum(value, Number.NaN);
+  if (!Number.isFinite(num)) return fallback;
+  return `${Number(num.toFixed(4))}x`;
+}
+
 export function formatCompactNumber(n: number | null | undefined): string {
   if (n === null || n === undefined || !Number.isFinite(n)) return '—';
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(Math.round(n));
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
+  return `${sign}${Math.round(abs)}`;
 }
 
 export function formatPct(rate: number | null | undefined, digits = 1): string {
@@ -43,12 +52,26 @@ export function formatDurationMs(ms: number | null | undefined): string {
   return `${Math.round(ms)}ms`;
 }
 
+export function formatExactTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
 export function formatRelativeTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
   const diffSec = Math.floor((Date.now() - ts) / 1000);
-  if (diffSec < 0) return '刚刚';
   if (diffSec < 10) return '刚刚';
   if (diffSec < 60) return `${diffSec} 秒前`;
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
@@ -62,21 +85,26 @@ export function parseLimit(val: string | number | null | undefined): number | nu
   return Number.isFinite(n) ? n : null;
 }
 
-export function quotaRatio(used: number | string, limit: number | null): number {
+/** Unclamped ratio (can exceed 1.0 when overdrawn) for accurate text & ARIA reporting (R2-176). */
+export function quotaRawRatio(used: number | string, limit: number | null): number {
   if (limit === null) return 0;
   if (limit <= 0) return 1;
-  return Math.min(1, Math.max(0, toNum(used, 0) / limit));
+  return Math.max(0, toNum(used, 0) / limit);
+}
+
+/** Clamped [0, 1] ratio for visual progress bar width. */
+export function quotaRatio(used: number | string, limit: number | null): number {
+  return Math.min(1, quotaRawRatio(used, limit));
 }
 
 /**
- * 3-tier account sorting matching backend & srecloud ops panel:
+ * 3-tier account sorting matching backend & ops panel (null-safe, R2-175):
  *   Tier 0: active / quota_paused
  *   Tier 1: rate_limited / overloaded / temp_unschedulable / error
- *   Tier 2: disabled / paused / schedulable_off
- * Within tier: 7d usage DESC -> name ASC
+ *   Tier 2: disabled / paused / inactive_or_expired / schedulable_off
  */
-export function accountSortTier(status: string): number {
-  const s = status.toLowerCase();
+export function accountSortTier(status: string | null | undefined): number {
+  const s = (status ?? '').trim().toLowerCase();
   if (s === 'active' || s === 'normal' || s === 'quota_paused') return 0;
   if (s === 'rate_limited' || s === 'overloaded' || s === 'temp_unschedulable' || s === 'error') {
     return 1;
@@ -96,9 +124,6 @@ export function sortAccountsByHealth(accounts: AccountItem[]): AccountItem[] {
   });
 }
 
-/**
- * 1d > 7d consumption sort for API Keys (descending usage priority).
- */
 export function sortApiKeysByUsage(keys: ApiKeyItem[]): ApiKeyItem[] {
   return [...keys].sort((a, b) => {
     const u1 = toNum(b.usage_1d) - toNum(a.usage_1d);
@@ -116,6 +141,38 @@ export function pulseColorVar(score: number | null, state: string): string {
   return `var(--hc-${bucket})`;
 }
 
+/**
+ * Clipboard copy helper with automatic fallback for non-HTTPS LAN deployments (R2-164).
+ */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through to textarea execCommand fallback
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export interface ParsedQuickProxy {
   name: string;
   protocol: 'http' | 'https' | 'socks5' | 'socks5h';
@@ -125,15 +182,6 @@ export interface ParsedQuickProxy {
   password: string | null;
 }
 
-/**
- * Parse multi-line quick proxy input:
- * - `socks5://user:pass@192.168.1.1:1080`
- * - `socks5h://user:pass@192.168.1.1:1080`
- * - `http://192.168.1.1:8080`
- * - `https://user:pass@proxy.example.com:443`
- * - `192.168.1.1:8080` or `192.168.1.1:8080:user:pass` (defaults to http)
- * Optional trailing `#alias` sets custom proxy name.
- */
 function safeDecodeUriComponent(raw: string): string | null {
   try {
     return decodeURIComponent(raw);
@@ -148,12 +196,63 @@ function parseStrictPort(raw: string): number {
   return Number(s);
 }
 
+/** Detect obvious private/loopback/reserved IP literals to warn before backend SSRF rejection (R2-177). */
+export function isLikelyPrivateOrReservedHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    !h.includes('.') && !h.includes(':')
+  ) {
+    return true;
+  }
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b, c] = [Number(v4[1]), Number(v4[2]), Number(v4[3])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0 && c === 2) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      (a === 198 && b === 51 && c === 100) ||
+      (a === 203 && b === 0 && c === 113) ||
+      a >= 224
+    ) {
+      return true;
+    }
+  }
+  if (
+    h === '::1' ||
+    h === '::' ||
+    h.startsWith('fc') ||
+    h.startsWith('fd') ||
+    h.startsWith('fe80') ||
+    h.startsWith('2001:db8') ||
+    h.startsWith('::ffff:127.') ||
+    h.startsWith('::ffff:10.') ||
+    h.startsWith('::ffff:192.168.')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function parseQuickProxyLines(text: string): {
   valid: ParsedQuickProxy[];
   errors: Array<{ line: number; raw: string; reason: string }>;
+  warnings: Array<{ line: number; raw: string; reason: string }>;
 } {
   const valid: ParsedQuickProxy[] = [];
   const errors: Array<{ line: number; raw: string; reason: string }> = [];
+  const warnings: Array<{ line: number; raw: string; reason: string }> = [];
   const allowedProtocols = new Set(['http', 'https', 'socks5', 'socks5h']);
 
   const lines = text.split(/\r?\n/);
@@ -161,7 +260,6 @@ export function parseQuickProxyLines(text: string): {
     const trimmed = orig.trim();
     if (!trimmed || trimmed.startsWith('#')) return;
 
-    // Only treat whitespace-preceded `#alias` as trailing alias so passwords containing `#` stay intact (F-049).
     let body = trimmed;
     let customAlias = '';
     const aliasMatch = trimmed.match(/^(.*?)\s+#(.*)$/);
@@ -190,10 +288,14 @@ export function parseQuickProxyLines(text: string): {
       }
       protocol = protoLower as ParsedQuickProxy['protocol'];
 
-      // Anchor authority on the right so URLs without userinfo but with `@` in path (e.g.
-      // `http://1.2.3.4:8080/foo@bar`) are never mis-split, while passwords with `/`, `#`, or `@` remain intact (F-049, CR-F-07).
       let authority = m[2];
-      const userinfoAuthority = authority.match(/^(.+)@(\[[^\]]+\]:\d{1,5}|[^/?#@]+:\d{1,5})(?:[/?#].*)?$/);
+      // First check if authority starts directly with host:port (no userinfo, even if path contains '@', R2-115).
+      const directHostPort = authority.match(
+        /^(\[[^\]]+\]:\d{1,5}|[^/?#@:]+:\d{1,5})(?:[/?#].*)?$/,
+      );
+      const userinfoAuthority = directHostPort
+        ? null
+        : authority.match(/^(.+)@(\[[^\]]+\]:\d{1,5}|[^/?#@:]+:\d{1,5})(?:[/?#].*)?$/);
       if (userinfoAuthority) {
         const auth = userinfoAuthority[1];
         authority = userinfoAuthority[2];
@@ -215,9 +317,12 @@ export function parseQuickProxyLines(text: string): {
           }
           username = decU || null;
         }
+      } else if (directHostPort) {
+        authority = directHostPort[1];
+      } else {
+        authority = authority.split(/[/?#]/, 1)[0];
       }
-      // Strip any path/query suffix ONLY from the host:port authority part (never from password).
-      const hostPort = authority.replace(/[/?#].*$/, '').trim();
+      const hostPort = authority.trim();
       if (hostPort.startsWith('[')) {
         const closeBracket = hostPort.indexOf(']');
         if (closeBracket <= 1 || hostPort[closeBracket + 1] !== ':') {
@@ -228,8 +333,8 @@ export function parseQuickProxyLines(text: string): {
         port = parseStrictPort(hostPort.slice(closeBracket + 2));
       } else {
         const lastColon = hostPort.lastIndexOf(':');
-        if (lastColon <= 0) {
-          errors.push({ line: idx + 1, raw: trimmed, reason: '缺少端口' });
+        if (lastColon <= 0 || hostPort.indexOf(':') !== lastColon) {
+          errors.push({ line: idx + 1, raw: trimmed, reason: '缺少端口或未用方括号包裹 IPv6 地址' });
           return;
         }
         host = hostPort.slice(0, lastColon).trim();
@@ -255,16 +360,21 @@ export function parseQuickProxyLines(text: string): {
       }
     } else {
       const parts = body.split(':');
+      // Guard against unbracketed raw IPv6 addresses (e.g. `2001:db8::1`, R2-115)
       if (parts.length === 2) {
         host = parts[0].trim();
         port = parseStrictPort(parts[1]);
-      } else if (parts.length >= 4) {
+      } else if (parts.length >= 4 && !body.includes('::') && /^\d{1,5}$/.test(parts[1].trim())) {
         host = parts[0].trim();
         port = parseStrictPort(parts[1]);
         username = parts[2].trim() || null;
         password = parts.slice(3).join(':') || null;
       } else {
-        errors.push({ line: idx + 1, raw: trimmed, reason: '格式应为 协议://[用户名:密码@]主机:端口' });
+        errors.push({
+          line: idx + 1,
+          raw: trimmed,
+          reason: '格式无效（IPv6 地址请用 [ipv6]:端口 格式）',
+        });
         return;
       }
     }
@@ -275,9 +385,21 @@ export function parseQuickProxyLines(text: string): {
     }
 
     const hostLabel = host.includes(':') ? `[${host}]` : host;
-    const name = customAlias || `${protocol}-${hostLabel}:${port}`;
-    valid.push({ name, protocol, host, port, username, password });
+    const rawName = customAlias || `${protocol}-${hostLabel}:${port}`;
+    // Enforce backend <=100 char limit for proxy name (R2-115)
+    if (rawName.length > 100) {
+      errors.push({ line: idx + 1, raw: trimmed, reason: '代理名称长度超过 100 个字符上限' });
+      return;
+    }
+    if (isLikelyPrivateOrReservedHost(host)) {
+      warnings.push({
+        line: idx + 1,
+        raw: trimmed,
+        reason: `主机 ${host} 疑似内网/保留地址，可能被服务端 SSRF 策略拦截`,
+      });
+    }
+    valid.push({ name: rawName, protocol, host, port, username, password });
   });
 
-  return { valid, errors };
+  return { valid, errors, warnings };
 }

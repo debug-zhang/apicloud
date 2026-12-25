@@ -34,6 +34,7 @@ export interface UserProfile {
   rpm_limit?: number | null;
   quota: QuotaWindow;
   team: TeamMembership | null;
+  must_change_password?: boolean;
   last_login_at?: string | null;
   created_at?: string;
 }
@@ -48,7 +49,7 @@ export interface PublicSettings {
 
 export interface ChannelMonitorSlot {
   ts: string;
-  state: 'ok' | 'empty' | 'gap' | string;
+  state: 'active' | 'ok' | 'empty' | 'gap' | string;
   score: number | null;
   requests: number;
   errors: number;
@@ -56,6 +57,8 @@ export interface ChannelMonitorSlot {
   ttft_p50_ms: number | null;
   ttft_avg_ms?: number | null;
 }
+
+export type ChannelTimelineSlot = ChannelMonitorSlot;
 
 export interface ChannelMonitorResponse {
   range: string;
@@ -147,8 +150,10 @@ export interface TeamItem {
   default_quota_7d?: string | null;
   default_quota_total?: string | null;
   default_concurrency?: number;
+  default_rpm_limit?: number | null;
   default_group_id?: number | null;
   default_group_name?: string | null;
+  group_ids?: number[];
   member_count?: number;
   pending_count?: number;
   tl_count?: number;
@@ -164,6 +169,7 @@ export type AccountRuntimeStatus =
   | 'error'
   | 'disabled'
   | 'paused'
+  | 'inactive_or_expired'
   | 'schedulable_off'
   | string;
 
@@ -178,10 +184,13 @@ export interface AccountItem {
   codex_cli_only?: boolean;
   codex_fingerprint_mode?: 'off' | 'device' | 'session' | 'full' | null;
   effective_fingerprint_mode?: 'off' | 'device' | 'session' | 'full';
+  default_fingerprint_mode?: 'off' | 'device' | 'session' | 'full';
   auto_pause_5h_threshold?: number | null;
   auto_pause_7d_threshold?: number | null;
   effective_pause_5h_threshold?: number;
   effective_pause_7d_threshold?: number;
+  default_pause_5h_threshold?: number;
+  default_pause_7d_threshold?: number;
   runtime_status: AccountRuntimeStatus;
   sort_tier: number;
   runtime_reason?: string | null;
@@ -207,6 +216,8 @@ export interface AccountItem {
   proxy_name?: string | null;
   group_ids: number[];
   expires_at: string | null;
+  rate_limit_reset_at?: string | null;
+  auto_pause_on_expired?: boolean;
   error_message: string | null;
   local_usage?: {
     requests: number;
@@ -217,15 +228,35 @@ export interface AccountItem {
   };
 }
 
+export interface ModelAllowlistConfig {
+  enabled: boolean;
+  models: string[];
+}
+
 export interface GroupItem {
   id: number;
   name: string;
   description: string;
-  rate_multiplier: string;
   status?: string;
+  sort_order?: number;
+  rate_multiplier: string;
+  peak_rate_enabled?: boolean;
+  peak_start?: string | null;
+  peak_end?: string | null;
+  peak_rate_multiplier?: string;
   rpm_limit?: number | null;
+  long_context_pricing_enabled?: boolean;
+  model_allowlist?: ModelAllowlistConfig;
+  allow_image_generation?: boolean;
+  allow_alpha_search?: boolean;
+  allow_messages_dispatch?: boolean;
+  force_openai_fast?: boolean;
+  force_openai_ultrafast?: boolean;
+  free_openai_fast?: boolean;
+  require_oauth_only?: boolean;
   account_count?: number;
   account_ids?: number[];
+  created_at?: string;
 }
 
 export interface ProxyItem {
@@ -235,13 +266,164 @@ export interface ProxyItem {
   host: string;
   port: number;
   username?: string | null;
+  has_password?: boolean;
   status: string;
   max_accounts?: number;
+  expires_at?: string | null;
+  expiry_warn_days?: number;
+  fallback_mode?: 'none' | 'proxy' | 'direct' | string;
+  backup_proxy_id?: number | null;
   account_count?: number;
+  over_capacity_warning?: boolean;
   last_exit_ip?: string | null;
   last_geo?: string | null;
   last_latency_ms?: number | null;
   last_quality_grade?: string | null;
   last_quality_score?: number | null;
   last_checked_at?: string | null;
+}
+
+export interface AdminUserItem {
+  id: number;
+  email: string;
+  username: string;
+  role: GlobalRole;
+  status: string;
+  team_id: number | null;
+  team_name: string | null;
+  team_role: TeamRole | null;
+  join_status: string | null;
+  concurrency_limit: number;
+  rpm_limit: number | null;
+  quota_limit_5h: string | null;
+  quota_limit_1d: string | null;
+  quota_limit_7d: string | null;
+  quota_limit_total: string | null;
+  usage_5h: string | number;
+  usage_1d: string | number;
+  usage_7d: string | number;
+  usage_total: string | number;
+  notes: string;
+  last_active_at: string | null;
+  created_at: string;
+}
+
+export interface UsageLogItem {
+  id: string;
+  request_id: string;
+  user_id?: number;
+  user_email?: string | null;
+  username?: string | null;
+  team_id?: number | null;
+  api_key_id: number;
+  api_key_name?: string | null;
+  account_id?: number;
+  account_name?: string | null;
+  group_id?: number;
+  group_name?: string | null;
+  model: string;
+  endpoint: string;
+  stream: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  total_tokens: number;
+  actual_cost: string | number;
+  duration_ms: number;
+  first_token_ms: number | null;
+  created_at: string;
+}
+
+export interface ErrorLogItem {
+  id: string;
+  request_id: string;
+  user_id?: number | null;
+  user_email?: string | null;
+  username?: string | null;
+  api_key_id?: number | null;
+  api_key_name?: string | null;
+  account_id?: number | null;
+  proxy_id?: number | null;
+  model: string | null;
+  endpoint: string;
+  status_code: number;
+  upstream_status_code?: number | null;
+  error_phase?: string;
+  error_category?: string;
+  category?: string;
+  user_safe_message?: string;
+  message?: string;
+  internal_message?: string;
+  duration_ms: number;
+  client_ip?: string | null;
+  cf_ray?: string | null;
+  created_at: string;
+}
+
+export interface AuditLogItem {
+  id: number;
+  actor_user_id: number | null;
+  actor_email: string;
+  action: string;
+  target_type: string;
+  target_id: string | null;
+  detail: unknown;
+  client_ip: string | null;
+  created_at: string;
+}
+
+export interface TeamMemberItem {
+  user_id: number;
+  email: string;
+  username: string;
+  role: GlobalRole;
+  status: string;
+  team_role: TeamRole;
+  join_status: string;
+  concurrency_limit: number;
+  quota_limit_5h: string | null;
+  quota_limit_1d: string | null;
+  quota_limit_7d: string | null;
+  usage_5h: string | number;
+  usage_1d: string | number;
+  usage_7d: string | number;
+  usage_total: string | number;
+  key_count: number;
+  last_active_at: string | null;
+  joined_at: string;
+}
+
+export interface TeamOverviewResponse {
+  team: {
+    id: number;
+    name: string;
+    slug: string;
+    description: string;
+    join_policy: string;
+  };
+  readonly: boolean;
+  member_count: number;
+  last_24h: {
+    requests: number;
+    errors: number;
+    total_tokens: number;
+    real_tokens: number;
+    actual_cost: string;
+  };
+}
+
+export interface TeamPoolItem {
+  group_id: number;
+  group_name: string;
+  rate_multiplier: string;
+  nodes: Array<{
+    alias: string;
+    runtime_status: AccountRuntimeStatus;
+    sort_tier?: number;
+    reason?: string | null;
+    usage_5h_percent: number | null;
+    usage_7d_percent: number | null;
+    concurrency_active: number;
+    concurrency_limit: number;
+  }>;
 }

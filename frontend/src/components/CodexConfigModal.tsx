@@ -1,24 +1,37 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Check, Copy, Terminal } from 'lucide-react';
+import { copyToClipboard } from '../utils/format';
 import { ModalDialog } from './ModalDialog';
 import { useToast } from './ToastProvider';
 
-const CODEX_MODEL_PRESETS = [
+export const CODEX_MODEL_PRESETS = [
+  'gpt-6.3-astra',
+  'gpt-6.2-astra',
+  'gpt-6.2-sol',
+  'gpt-6.1-sol',
+  'gpt-6-luna',
   'gpt-5.4',
-  'gpt-5.4-mini',
-  'gpt-5.3-codex',
   'gpt-5.3-codex-spark',
-  'gpt-5.2-codex',
-  'gpt-5.2',
-  'gpt-5.1-codex-max',
 ] as const;
 
 export function escapeTomlBasicString(val: string): string {
-  return val
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\r/g, '')
-    .replace(/\n/g, '');
+  let out = '';
+  for (let i = 0; i < val.length; i += 1) {
+    const ch = val[i];
+    const code = ch.charCodeAt(0);
+    if (ch === '\\') out += '\\\\';
+    else if (ch === '"') out += '\\"';
+    else if (ch === '\t') out += '\\t';
+    else if (ch === '\b') out += '\\b';
+    else if (ch === '\f') out += '\\f';
+    else if (ch === '\r' || ch === '\n') continue;
+    else if (code < 0x20 || code === 0x7f) {
+      out += `\\u${code.toString(16).padStart(4, '0')}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
 }
 
 interface CodexConfigModalProps {
@@ -40,6 +53,16 @@ export function CodexConfigModal({
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    if (!open) {
+      setCopiedKey(null);
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    }
+  }, [open]);
+
+  useEffect(() => {
     return () => {
       if (timerRef.current) clearTimeout(timerRef.current);
     };
@@ -47,35 +70,38 @@ export function CodexConfigModal({
 
   if (!open) return null;
 
+  const cleanBaseUrl = apiBaseUrl.trim().replace(/\/+$/, '');
   const hasConcreteKey = Boolean(keyHint && keyHint.trim() && keyHint !== 'sk-your-apicloud-key');
   const effectiveKey = hasConcreteKey ? keyHint!.trim() : 'sk-your-apicloud-key';
-  const origin = apiBaseUrl.replace(/\/v1\/?$/, '');
+  const origin = cleanBaseUrl.replace(/\/v1$/, '');
 
   const codexToml = `model_provider = "OpenAI"
 model = "${escapeTomlBasicString(selectedModel)}"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
-base_url = "${escapeTomlBasicString(apiBaseUrl)}"
+base_url = "${escapeTomlBasicString(cleanBaseUrl)}"
 experimental_bearer_token = "${escapeTomlBasicString(effectiveKey)}"
-model_catalog_url = "${escapeTomlBasicString(apiBaseUrl)}/models"
+model_catalog_url = "${escapeTomlBasicString(cleanBaseUrl)}/models"
 name = "OpenAI"
 requires_openai_auth = false
 wire_api = "responses"`;
 
   const setupScriptUrl = `${origin}/codex-apicloud-setup.sh`;
-  // Never inline plaintext API key in shell command so it stays out of ~/.zsh_history
-  const oneClickScriptCmd = `bash <(curl --noproxy '*' -fsSL ${setupScriptUrl})`;
+  const shellQuotedUrl = setupScriptUrl.replace(/'/g, `'\\''`);
+  // Never inline plaintext API key in shell command so it stays out of ~/.zsh_history,
+  // and preserve user environment proxy settings instead of forcing --noproxy '*' (R2-086).
+  const oneClickScriptCmd = `bash <(curl -fsSL '${shellQuotedUrl}')`;
 
   const copyText = async (id: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(id);
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => setCopiedKey(null), 1800);
-    } catch {
+    const ok = await copyToClipboard(text);
+    if (!ok) {
       toast.error(new Error('无法访问剪贴板，请手动选中上方内容复制'));
+      return;
     }
+    setCopiedKey(id);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setCopiedKey(null), 1800);
   };
 
   return (
@@ -127,7 +153,7 @@ wire_api = "responses"`;
             </select>
             <button
               type="button"
-              onClick={() => copyText('toml', codexToml)}
+              onClick={() => void copyText('toml', codexToml)}
               className="g-btn-outline px-2.5 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer"
             >
               {copiedKey === 'toml' ? <Check className="w-3.5 h-3.5 text-[var(--sem-green)]" /> : <Copy className="w-3.5 h-3.5" />}
@@ -145,7 +171,7 @@ wire_api = "responses"`;
           <span>一键配置脚本（macOS / Linux）</span>
           <button
             type="button"
-            onClick={() => copyText('script', oneClickScriptCmd)}
+            onClick={() => void copyText('script', oneClickScriptCmd)}
             className="g-btn-outline px-2.5 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer"
           >
             {copiedKey === 'script' ? <Check className="w-3.5 h-3.5 text-[var(--sem-green)]" /> : <Copy className="w-3.5 h-3.5" />}

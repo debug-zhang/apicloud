@@ -1,12 +1,30 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronLeft, ChevronRight, FileText, Mail, RefreshCw, RotateCcw, Save, Sliders } from 'lucide-react';
-import { apiFetch } from '../api/client';
+import {
+  ChevronLeft,
+  ChevronRight,
+  FileText,
+  Info,
+  Mail,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Sliders,
+} from 'lucide-react';
+import { apiFetch, getStoredToken } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
+import { RelativeTime } from '../components/RelativeTime';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
-import type { AccountItem, ApiKeyItem, GroupItem } from '../types';
-import { formatCompactNumber, formatDurationMs, formatRelativeTime, formatUsd } from '../utils/format';
+import type {
+  AccountItem,
+  ApiKeyItem,
+  AuditLogItem,
+  ErrorLogItem,
+  GroupItem,
+  UsageLogItem,
+} from '../types';
+import { formatCompactNumber, formatDurationMs, formatUsd } from '../utils/format';
 import { META_STALE_TIME } from '../utils/prefetch';
 
 interface SimAccount {
@@ -17,12 +35,23 @@ interface SimAccount {
   load_rate: number;
 }
 
+const USAGE_PAGE_SIZE = 30;
+const LOG_PAGE_SIZE = 50;
+
 export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const qc = useQueryClient();
   const toast = useToast();
+  const hasToken = Boolean(getStoredToken());
+
+  // Registration section draft + dirty tracking (prevents cross-form clobbering, R2-100)
   const [domainsText, setDomainsText] = useState('');
   const [regEnabled, setRegEnabled] = useState(true);
+  const [regDirty, setRegDirty] = useState(false);
+
+  // Runtime section draft + dirty tracking
   const [logLevel, setLogLevel] = useState('info');
+  const [publicStatusEnabled, setPublicStatusEnabled] = useState(true);
+  const [curatedModelsText, setCuratedModelsText] = useState('');
   const [enforceAllowedClients, setEnforceAllowedClients] = useState(true);
   const [enforceCodexCliOnly, setEnforceCodexCliOnly] = useState(false);
   const [defaultFingerprintMode, setDefaultFingerprintMode] = useState('off');
@@ -32,13 +61,16 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [weightedEnabled, setWeightedEnabled] = useState(true);
   const [weightPriority, setWeightPriority] = useState('3.0');
   const [weightLoad, setWeightLoad] = useState('2.0');
+  const [runtimeDirty, setRuntimeDirty] = useState(false);
+
   const [simGroupId, setSimGroupId] = useState<string>('');
   const [simResult, setSimResult] = useState<SimAccount[] | null>(null);
   const [simBusy, setSimBusy] = useState(false);
   const [savingReg, setSavingReg] = useState(false);
   const [savingRuntime, setSavingRuntime] = useState(false);
+
+  // Logs tab & filters
   const [logTab, setLogTab] = useState<'usage' | 'errors' | 'audit'>('usage');
-  // Admin usage dropdown filters
   const [fUserId, setFUserId] = useState('');
   const [fKeyId, setFKeyId] = useState('');
   const [fModel, setFModel] = useState('');
@@ -48,9 +80,14 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [fStream, setFStream] = useState<'all' | 'true' | 'false'>('all');
   const [fRange, setFRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [fPage, setFPage] = useState(1);
+
   const [errPage, setErrPage] = useState(1);
+  const [errStatusFilter, setErrStatusFilter] = useState('');
+  const [errRange, setErrRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
+
   const [auditPage, setAuditPage] = useState(1);
-  const LOG_PAGE_SIZE = 50;
+  const [auditActionFilter, setAuditActionFilter] = useState('');
+
   const [cachedAdminModels, setCachedAdminModels] = useState<string[]>([]);
   const [cachedAdminEndpoints, setCachedAdminEndpoints] = useState<string[]>([]);
 
@@ -61,79 +98,110 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     refetch: refetchSettings,
   } = useQuery<Record<string, unknown>>({
     queryKey: ['admin-settings'],
-    queryFn: () => apiFetch('/api/v1/admin/settings'),
-    enabled: mode === 'settings',
+    queryFn: ({ signal }) => apiFetch('/api/v1/admin/settings', { signal }),
+    enabled: hasToken && mode === 'settings',
     staleTime: META_STALE_TIME,
   });
 
   const { data: groups = [] } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
-    queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
-    enabled: mode === 'settings' || (mode === 'logs' && logTab === 'usage'),
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
+    enabled: hasToken && (mode === 'settings' || (mode === 'logs' && logTab === 'usage')),
     staleTime: META_STALE_TIME,
   });
 
+  // Sync simGroupId and clear stale simResult when groups list changes (R2-172)
+  useEffect(() => {
+    if (groups.length === 0) {
+      if (simGroupId !== '') {
+        setSimGroupId('');
+        setSimResult(null);
+      }
+      return;
+    }
+    if (!simGroupId || !groups.some((g) => String(g.id) === simGroupId)) {
+      setSimGroupId(String(groups[0].id));
+      setSimResult(null);
+    }
+  }, [groups, simGroupId]);
+
   const { data: adminUsers = [] } = useQuery<Array<{ id: number; email: string; username: string }>>({
     queryKey: ['admin-users'],
-    queryFn: async () =>
-      (await apiFetch<{ users: Array<{ id: number; email: string; username: string }> }>('/api/v1/admin/users')).users ?? [],
-    enabled: mode === 'logs' && logTab === 'usage',
+    queryFn: async ({ signal }) =>
+      (
+        await apiFetch<{ users: Array<{ id: number; email: string; username: string }> }>(
+          '/api/v1/admin/users',
+          { signal },
+        )
+      ).users ?? [],
+    enabled: hasToken && mode === 'logs' && logTab === 'usage',
     staleTime: 30_000,
   });
 
   const { data: adminKeys = [] } = useQuery<ApiKeyItem[]>({
     queryKey: ['admin-keys'],
-    queryFn: async () =>
-      (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys')).keys ?? [],
-    enabled: mode === 'logs' && logTab === 'usage',
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys', { signal })).keys ?? [],
+    enabled: hasToken && mode === 'logs' && logTab === 'usage',
     staleTime: 30_000,
   });
 
   const { data: adminAccounts = [] } = useQuery<AccountItem[]>({
     queryKey: ['admin-accounts'],
-    queryFn: async () =>
-      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts')).accounts ?? [],
-    enabled: mode === 'logs' && logTab === 'usage',
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts', { signal })).accounts ?? [],
+    enabled: hasToken && mode === 'logs' && logTab === 'usage',
     staleTime: 30_000,
   });
 
+  // Hydrate each section independently so saving one form never overwrites the other's unsaved draft (R2-100)
   useEffect(() => {
     if (!settings) return;
-    const reg = (settings.registration ?? {}) as { enabled?: boolean; allowed_email_domains?: string[] };
-    const sch = (settings.scheduler ?? {}) as {
-      weighted_enabled?: boolean;
-      weight_priority?: number;
-      weight_load?: number;
-      adaptive_concurrency_enabled?: boolean;
-    };
-    const codex = (settings.codex_client ?? {}) as {
-      enforce_allowed_clients?: boolean;
-      enforce_codex_cli_only?: boolean;
-      default_fingerprint_mode?: string;
-    };
-    const qap = (settings.quota_auto_pause ?? {}) as {
-      default_threshold_5h?: number;
-      default_threshold_7d?: number;
-    };
-    setRegEnabled(reg.enabled ?? true);
-    setDomainsText((reg.allowed_email_domains ?? []).join(', '));
-    setLogLevel(String(settings.log_level ?? 'info'));
-    setEnforceAllowedClients(codex.enforce_allowed_clients ?? true);
-    setEnforceCodexCliOnly(codex.enforce_codex_cli_only ?? false);
-    setDefaultFingerprintMode(codex.default_fingerprint_mode ?? 'off');
-    if (qap.default_threshold_5h != null) setDefaultPause5h(String(qap.default_threshold_5h));
-    if (qap.default_threshold_7d != null) setDefaultPause7d(String(qap.default_threshold_7d));
-    setWeightedEnabled(sch.weighted_enabled ?? true);
-    setAdaptiveConcurrency(sch.adaptive_concurrency_enabled ?? true);
-    if (sch.weight_priority != null) setWeightPriority(String(sch.weight_priority));
-    if (sch.weight_load != null) setWeightLoad(String(sch.weight_load));
-  }, [settings]);
+    if (!regDirty) {
+      const reg = (settings.registration ?? {}) as { enabled?: boolean; allowed_email_domains?: string[] };
+      setRegEnabled(reg.enabled ?? true);
+      setDomainsText((reg.allowed_email_domains ?? []).join('\n'));
+    }
+    if (!runtimeDirty) {
+      const sch = (settings.scheduler ?? {}) as {
+        weighted_enabled?: boolean;
+        weight_priority?: number;
+        weight_load?: number;
+        adaptive_concurrency_enabled?: boolean;
+      };
+      const codex = (settings.codex_client ?? {}) as {
+        enforce_allowed_clients?: boolean;
+        enforce_codex_cli_only?: boolean;
+        default_fingerprint_mode?: string;
+      };
+      const qap = (settings.quota_auto_pause ?? {}) as {
+        default_threshold_5h?: number;
+        default_threshold_7d?: number;
+      };
+      setLogLevel(String(settings.log_level ?? 'info'));
+      setPublicStatusEnabled(settings.public_status_enabled !== false);
+      const curated = Array.isArray(settings.curated_monitor_models)
+        ? (settings.curated_monitor_models as string[])
+        : [];
+      setCuratedModelsText(curated.join(', '));
+      setEnforceAllowedClients(codex.enforce_allowed_clients ?? true);
+      setEnforceCodexCliOnly(codex.enforce_codex_cli_only ?? false);
+      setDefaultFingerprintMode(codex.default_fingerprint_mode ?? 'off');
+      if (qap.default_threshold_5h != null) setDefaultPause5h(String(qap.default_threshold_5h));
+      if (qap.default_threshold_7d != null) setDefaultPause7d(String(qap.default_threshold_7d));
+      setWeightedEnabled(sch.weighted_enabled ?? true);
+      setAdaptiveConcurrency(sch.adaptive_concurrency_enabled ?? true);
+      if (sch.weight_priority != null) setWeightPriority(String(sch.weight_priority));
+      if (sch.weight_load != null) setWeightLoad(String(sch.weight_load));
+    }
+  }, [regDirty, runtimeDirty, settings]);
 
   const buildAdminUsageParams = () => {
     const p = new URLSearchParams();
     p.set('page', String(fPage));
-    p.set('page_size', '30');
-    if (fRange !== 'all') p.set('range', fRange);
+    p.set('page_size', String(USAGE_PAGE_SIZE));
+    p.set('range', fRange);
     if (fUserId) p.set('user_id', fUserId);
     if (fKeyId) p.set('api_key_id', fKeyId);
     if (fModel) p.set('model', fModel);
@@ -148,11 +216,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     data: usageLogs,
     isLoading: usageLoading,
     isFetching: usageFetching,
+    isPlaceholderData: usagePlaceholder,
     isError: usageError,
     error: usageErrObj,
     refetch: refetchAdminUsage,
   } = useQuery<{
-    items: Array<Record<string, unknown>>;
+    items: UsageLogItem[];
     total?: number;
     filter_options?: { models?: string[]; endpoints?: string[] };
   }>({
@@ -168,8 +237,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
       fEndpoint,
       fStream,
     ],
-    queryFn: () => apiFetch(`/api/v1/admin/usage?${buildAdminUsageParams()}`),
-    enabled: mode === 'logs' && logTab === 'usage',
+    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/usage?${buildAdminUsageParams()}`, { signal }),
+    enabled: hasToken && mode === 'logs' && logTab === 'usage',
     placeholderData: keepPreviousData,
   });
 
@@ -180,34 +249,93 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
 
   const rawAdminModelOptions = usageLogs?.filter_options?.models ?? cachedAdminModels;
   const rawAdminEndpointOptions = usageLogs?.filter_options?.endpoints ?? cachedAdminEndpoints;
-  const adminModelOptions = fModel && !rawAdminModelOptions.includes(fModel) ? [fModel, ...rawAdminModelOptions] : rawAdminModelOptions;
-  const adminEndpointOptions = fEndpoint && !rawAdminEndpointOptions.includes(fEndpoint) ? [fEndpoint, ...rawAdminEndpointOptions] : rawAdminEndpointOptions;
-  const { data: errLogs, isLoading: errLoading, isError: errError, error: errErrObj, refetch: refetchErrLogs } = useQuery<{
-    items: Array<Record<string, unknown>>;
+  const adminModelOptions =
+    fModel && !rawAdminModelOptions.includes(fModel) ? [fModel, ...rawAdminModelOptions] : rawAdminModelOptions;
+  const adminEndpointOptions =
+    fEndpoint && !rawAdminEndpointOptions.includes(fEndpoint)
+      ? [fEndpoint, ...rawAdminEndpointOptions]
+      : rawAdminEndpointOptions;
+
+  // Ghost value preservation for dynamic entity selects (R2-091, R2-103)
+  const hasGhostUser = Boolean(fUserId) && !adminUsers.some((u) => String(u.id) === fUserId);
+  const hasGhostKey = Boolean(fKeyId) && !adminKeys.some((k) => String(k.id) === fKeyId);
+  const hasGhostAcc = Boolean(fAccountId) && !adminAccounts.some((a) => String(a.id) === fAccountId);
+  const hasGhostGroup = Boolean(fGroupId) && !groups.some((g) => String(g.id) === fGroupId);
+
+  const buildErrorParams = () => {
+    const p = new URLSearchParams();
+    p.set('page', String(errPage));
+    p.set('page_size', String(LOG_PAGE_SIZE));
+    p.set('range', errRange);
+    if (errStatusFilter) p.set('status_code', errStatusFilter);
+    return p.toString();
+  };
+
+  const {
+    data: errLogs,
+    isLoading: errLoading,
+    isFetching: errFetching,
+    isPlaceholderData: errPlaceholder,
+    isError: errError,
+    error: errErrObj,
+    refetch: refetchErrLogs,
+  } = useQuery<{
+    items: ErrorLogItem[];
     total?: number;
   }>({
-    queryKey: ['admin-errors', errPage],
-    queryFn: () => apiFetch(`/api/v1/admin/errors?page=${errPage}&page_size=${LOG_PAGE_SIZE}`),
-    enabled: mode === 'logs' && logTab === 'errors',
+    queryKey: ['admin-errors', errPage, errRange, errStatusFilter],
+    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/errors?${buildErrorParams()}`, { signal }),
+    enabled: hasToken && mode === 'logs' && logTab === 'errors',
     placeholderData: keepPreviousData,
   });
+
+  const buildAuditParams = () => {
+    const p = new URLSearchParams();
+    p.set('page', String(auditPage));
+    p.set('page_size', String(LOG_PAGE_SIZE));
+    if (auditActionFilter.trim()) p.set('action', auditActionFilter.trim());
+    return p.toString();
+  };
+
+  const {
+    data: auditLogs,
+    isLoading: auditLoading,
+    isFetching: auditFetching,
+    isPlaceholderData: auditPlaceholder,
+    isError: auditError,
+    error: auditErrObj,
+    refetch: refetchAuditLogs,
+  } = useQuery<{
+    items: AuditLogItem[];
+    total?: number;
+  }>({
+    queryKey: ['admin-audit', auditPage, auditActionFilter],
+    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/audit-logs?${buildAuditParams()}`, { signal }),
+    enabled: hasToken && mode === 'logs' && logTab === 'audit',
+    placeholderData: keepPreviousData,
+  });
+
+  const adminTotal = usageLogs?.total ?? (usageLogs?.items?.length ?? 0);
+  const adminPages = Math.max(1, Math.ceil(adminTotal / USAGE_PAGE_SIZE));
   const errTotal = errLogs?.total ?? (errLogs?.items?.length ?? 0);
   const errTotalPages = Math.max(1, Math.ceil(errTotal / LOG_PAGE_SIZE));
-
-  const { data: auditLogs, isLoading: auditLoading, isError: auditError, error: auditErrObj, refetch: refetchAuditLogs } = useQuery<{
-    items: Array<Record<string, unknown>>;
-    total?: number;
-  }>({
-    queryKey: ['admin-audit', auditPage],
-    queryFn: () => apiFetch(`/api/v1/admin/audit-logs?page=${auditPage}&page_size=${LOG_PAGE_SIZE}`),
-    enabled: mode === 'logs' && logTab === 'audit',
-    placeholderData: keepPreviousData,
-  });
   const auditTotal = auditLogs?.total ?? (auditLogs?.items?.length ?? 0);
   const auditTotalPages = Math.max(1, Math.ceil(auditTotal / LOG_PAGE_SIZE));
 
+  // Auto-clamp pages when filtered results shrink
+  useEffect(() => {
+    if (!usagePlaceholder && usageLogs && fPage > adminPages) setFPage(adminPages);
+  }, [adminPages, fPage, usageLogs, usagePlaceholder]);
+  useEffect(() => {
+    if (!errPlaceholder && errLogs && errPage > errTotalPages) setErrPage(errTotalPages);
+  }, [errLogs, errPage, errPlaceholder, errTotalPages]);
+  useEffect(() => {
+    if (!auditPlaceholder && auditLogs && auditPage > auditTotalPages) setAuditPage(auditTotalPages);
+  }, [auditLogs, auditPage, auditPlaceholder, auditTotalPages]);
+
   const saveRegistrationDomains = async (e: FormEvent) => {
     e.preventDefault();
+    if (savingReg) return;
     setSavingReg(true);
     try {
       const domains = domainsText
@@ -218,8 +346,10 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         method: 'PUT',
         body: JSON.stringify({ enabled: regEnabled, allowed_email_domains: domains }),
       });
-      qc.invalidateQueries({ queryKey: ['admin-settings'] });
-      qc.invalidateQueries({ queryKey: ['public-settings'] });
+      setRegDirty(false);
+      void qc.invalidateQueries({ queryKey: ['admin-settings'] });
+      void qc.invalidateQueries({ queryKey: ['public-settings'] });
+      void qc.invalidateQueries({ queryKey: ['admin-overview'] });
       toast.success('企业邮箱注册域名白名单已持久化写入数据库并实时生效');
     } catch (ex) {
       toast.error(ex, '保存注册域名策略失败');
@@ -229,7 +359,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   };
 
   const saveRuntimeSettings = async () => {
-    if (!settings) return;
+    if (!settings || savingRuntime) return;
     const p5 = defaultPause5h.trim() === '' ? Number.NaN : Number(defaultPause5h);
     const p7 = defaultPause7d.trim() === '' ? Number.NaN : Number(defaultPause7d);
     if (!Number.isFinite(p5) || p5 < 0 || p5 > 100 || !Number.isFinite(p7) || p7 < 0 || p7 > 100) {
@@ -242,11 +372,17 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
       toast.error(new Error('优先级权重与负载权重需为 0–100 之间的合法数值'));
       return;
     }
+    const curatedModels = curatedModelsText
+      .split(/[,;\n\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
     setSavingRuntime(true);
     try {
-      // Send only patched runtime sections (F-029) so concurrent edits to `registration` are never overwritten.
       const patch = {
         log_level: logLevel,
+        public_status_enabled: publicStatusEnabled,
+        curated_monitor_models: curatedModels,
         codex_client: {
           enforce_allowed_clients: enforceAllowedClients,
           enforce_codex_cli_only: enforceCodexCliOnly,
@@ -264,9 +400,13 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         },
       };
       await apiFetch('/api/v1/admin/settings', { method: 'PUT', body: JSON.stringify(patch) });
-      qc.invalidateQueries({ queryKey: ['admin-settings'] });
-      qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-      toast.success('运行时设置已保存并热生效（含全局配额暂停阈值与日志级别重载）');
+      setRuntimeDirty(false);
+      void qc.invalidateQueries({ queryKey: ['admin-settings'] });
+      void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      void qc.invalidateQueries({ queryKey: ['admin-overview'] });
+      void qc.invalidateQueries({ queryKey: ['public-settings'] });
+      void qc.invalidateQueries({ queryKey: ['channel-monitor'] });
+      toast.success('运行时设置已保存并热生效（含公开状态页策略、全局配额暂停阈值与日志级别重载）');
     } catch (ex) {
       toast.error(ex, '保存运行时设置失败');
     } finally {
@@ -275,6 +415,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   };
 
   const runSimulation = async () => {
+    if (simBusy) return;
     const wp = weightPriority.trim() === '' ? Number.NaN : Number(weightPriority);
     const wl = weightLoad.trim() === '' ? Number.NaN : Number(weightLoad);
     if (!Number.isFinite(wp) || wp < 0 || wp > 100 || !Number.isFinite(wl) || wl < 0 || wl > 100) {
@@ -284,21 +425,18 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     const targetGid = simGroupId ? Number(simGroupId) : (groups[0]?.id ?? 1);
     setSimBusy(true);
     try {
-      const res = await apiFetch<{ accounts: SimAccount[] }>(
-        '/api/v1/admin/scheduler/simulate',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            group_id: targetGid,
-            scheduler: {
-              ...(settings?.scheduler as Record<string, unknown> | undefined),
-              weighted_enabled: weightedEnabled,
-              weight_priority: wp,
-              weight_load: wl,
-            },
-          }),
-        },
-      );
+      const res = await apiFetch<{ accounts: SimAccount[] }>('/api/v1/admin/scheduler/simulate', {
+        method: 'POST',
+        body: JSON.stringify({
+          group_id: targetGid,
+          scheduler: {
+            ...(settings?.scheduler as Record<string, unknown> | undefined),
+            weighted_enabled: weightedEnabled,
+            weight_priority: wp,
+            weight_load: wl,
+          },
+        }),
+      });
       setSimResult(res.accounts ?? []);
       if ((res.accounts ?? []).length === 0) {
         toast.toast('当前路由池暂无可调度的活跃 OpenAI 账号', 'info');
@@ -321,9 +459,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         </div>
 
         {settingsError && (
-          <div className="rounded-xl border border-[var(--sem-red)] bg-[var(--sem-red-bg)] px-4 py-3 text-[13px] text-[var(--sem-red)] flex items-center justify-between gap-3">
+          <div
+            role="alert"
+            className="rounded-xl border border-[var(--sem-red)] bg-[var(--sem-red-bg)] px-4 py-3 text-[13px] text-[var(--sem-red)] flex items-center justify-between gap-3"
+          >
             <span>加载系统配置失败：{settingsErrObj instanceof Error ? settingsErrObj.message : '请重试'}</span>
-            <button type="button" onClick={() => refetchSettings()} className="underline font-medium cursor-pointer shrink-0">
+            <button type="button" onClick={() => void refetchSettings()} className="underline font-medium cursor-pointer shrink-0">
               重试
             </button>
           </div>
@@ -335,22 +476,37 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
             邮箱自助注册准入白名单（仅管理员可写入数据库）
           </div>
           <p className="text-[12px] text-[var(--text-secondary)]">
-            填写允许自助注册的企业邮箱域名（逗号或换行分隔，如 <code className="font-mono-num">example.com</code>）。留空时系统将安全拒绝一切自助注册请求（Fail-Closed）。
+            每行一个或逗号分隔允许自助注册的企业邮箱域名（如 <code className="font-mono-num">example.com</code>）。留空时系统将安全拒绝一切自助注册请求（Fail-Closed）。
           </p>
           <div className="flex items-center justify-between gap-4">
             <span className="text-[13px]">开启企业邮箱自助注册</span>
-            <Switch checked={regEnabled} onChange={setRegEnabled} ariaLabel="开启企业邮箱自助注册" />
+            <Switch
+              checked={regEnabled}
+              onChange={(v) => {
+                setRegEnabled(v);
+                setRegDirty(true);
+              }}
+              ariaLabel="开启企业邮箱自助注册"
+            />
           </div>
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-            允许注册的邮箱域名列表
-            <input
+            允许注册的邮箱域名列表（支持多行粘贴）
+            <textarea
+              rows={3}
               value={domainsText}
-              onChange={(e) => setDomainsText(e.target.value)}
-              placeholder="例如：company.com, corp.example.org"
-              className="g-input font-mono-num text-[13px]"
+              onChange={(e) => {
+                setDomainsText(e.target.value);
+                setRegDirty(true);
+              }}
+              placeholder={`每行一个或逗号分隔，例如：\ncompany.com\ncorp.example.org`}
+              className="g-input font-mono-num text-[13px] resize-y"
             />
           </label>
-          <button type="submit" disabled={savingReg || !settings} className="g-btn-primary px-4 py-2 text-[13px] self-start inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
+          <button
+            type="submit"
+            disabled={savingReg || !settings}
+            className="g-btn-primary px-4 py-2 text-[13px] self-start inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
             <Save className="w-4 h-4" /> {savingReg ? '保存中…' : '保存注册域名策略'}
           </button>
         </form>
@@ -358,20 +514,49 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         <div className="g-card p-5 flex flex-col gap-4">
           <div className="flex items-center gap-2 text-[15px] font-semibold">
             <Sliders className="w-4 h-4 text-[var(--brand-primary)]" />
-            加权无放回调度参数与动态日志级别
+            加权无放回调度、公开状态页与动态日志级别
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]" title="内部配置键：weight_priority">
               优先级权重
-              <input value={weightPriority} onChange={(e) => setWeightPriority(e.target.value)} className="g-input font-mono-num text-[13px]" />
+              <input
+                type="number"
+                step="any"
+                min="0"
+                max="100"
+                value={weightPriority}
+                onChange={(e) => {
+                  setWeightPriority(e.target.value);
+                  setRuntimeDirty(true);
+                }}
+                className="g-input font-mono-num text-[13px]"
+              />
             </label>
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]" title="内部配置键：weight_load">
               负载权重
-              <input value={weightLoad} onChange={(e) => setWeightLoad(e.target.value)} className="g-input font-mono-num text-[13px]" />
+              <input
+                type="number"
+                step="any"
+                min="0"
+                max="100"
+                value={weightLoad}
+                onChange={(e) => {
+                  setWeightLoad(e.target.value);
+                  setRuntimeDirty(true);
+                }}
+                className="g-input font-mono-num text-[13px]"
+              />
             </label>
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
               运行时日志级别（免重启热切换）
-              <select value={logLevel} onChange={(e) => setLogLevel(e.target.value)} className="g-input text-[13px]">
+              <select
+                value={logLevel}
+                onChange={(e) => {
+                  setLogLevel(e.target.value);
+                  setRuntimeDirty(true);
+                }}
+                className="g-input text-[13px]"
+              >
                 <option value="error">error</option>
                 <option value="warn">warn</option>
                 <option value="info">info</option>
@@ -381,7 +566,14 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
           </div>
           <div className="flex items-center justify-between gap-4">
             <span className="text-[13px]">启用平滑加权调度（关闭时回退严格优先级）</span>
-            <Switch checked={weightedEnabled} onChange={setWeightedEnabled} ariaLabel="启用平滑加权调度" />
+            <Switch
+              checked={weightedEnabled}
+              onChange={(v) => {
+                setWeightedEnabled(v);
+                setRuntimeDirty(true);
+              }}
+              ariaLabel="启用平滑加权调度"
+            />
           </div>
           <div className="flex items-center justify-between gap-4">
             <div>
@@ -390,8 +582,49 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 当账号连续触发 503 Overloaded 或报错率 ≥ 25% 时，自动临时减半其调度并发（最低降至 1）并立即触发粘性会话逃逸；恢复成功后自动回升。
               </div>
             </div>
-            <Switch checked={adaptiveConcurrency} onChange={setAdaptiveConcurrency} ariaLabel="503 / 高报错账号自适应软降并发" />
+            <Switch
+              checked={adaptiveConcurrency}
+              onChange={(v) => {
+                setAdaptiveConcurrency(v);
+                setRuntimeDirty(true);
+              }}
+              ariaLabel="503 / 高报错账号自适应软降并发"
+            />
           </div>
+
+          {/* Public status monitor settings (R2-099) */}
+          <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
+            <div className="text-[13px] font-semibold">公开状态监控页策略</div>
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13px] font-medium">开放未登录公共通道状态页</div>
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  关闭后 `/api/v1/public/channel-monitor` 将返回 403，未登录访客无法查看通道健康矩阵。
+                </div>
+              </div>
+              <Switch
+                checked={publicStatusEnabled}
+                onChange={(v) => {
+                  setPublicStatusEnabled(v);
+                  setRuntimeDirty(true);
+                }}
+                ariaLabel="开放未登录公共通道状态页"
+              />
+            </div>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              推荐展示的核心监控模型（逗号或换行分隔，留空按内置默认列表展示）
+              <input
+                value={curatedModelsText}
+                onChange={(e) => {
+                  setCuratedModelsText(e.target.value);
+                  setRuntimeDirty(true);
+                }}
+                placeholder="例如：gpt-6.3-astra, gpt-6.2-sol, gpt-5.4"
+                className="g-input font-mono-num text-[13px]"
+              />
+            </label>
+          </div>
+
           <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
             <div className="text-[13px] font-semibold">API 客户端访问控制</div>
             <div className="flex items-center justify-between gap-4">
@@ -401,7 +634,14 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                   默认开启。只放行 Codex CLI 与 OpenAI 官方 SDK，拒绝 Claude Code、浏览器、curl 等其他客户端。
                 </div>
               </div>
-              <Switch checked={enforceAllowedClients} onChange={setEnforceAllowedClients} ariaLabel="仅允许 Codex CLI / OpenAI SDK 访问" />
+              <Switch
+                checked={enforceAllowedClients}
+                onChange={(v) => {
+                  setEnforceAllowedClients(v);
+                  setRuntimeDirty(true);
+                }}
+                ariaLabel="仅允许 Codex CLI / OpenAI SDK 访问"
+              />
             </div>
             <div className="flex items-center justify-between gap-4">
               <div>
@@ -410,7 +650,14 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                   默认关闭。开启后连 OpenAI SDK 也会拦截，只放行 Codex 官方客户端（用于风控收紧期保号）；关闭时以各账号独立开关为准。
                 </div>
               </div>
-              <Switch checked={enforceCodexCliOnly} onChange={setEnforceCodexCliOnly} ariaLabel="严格模式：全局仅允许 Codex 官方客户端" />
+              <Switch
+                checked={enforceCodexCliOnly}
+                onChange={(v) => {
+                  setEnforceCodexCliOnly(v);
+                  setRuntimeDirty(true);
+                }}
+                ariaLabel="严格模式：全局仅允许 Codex 官方客户端"
+              />
             </div>
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] pt-1">
               <span className="text-[13px] font-medium text-[var(--text-primary)]">
@@ -418,7 +665,10 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </span>
               <select
                 value={defaultFingerprintMode}
-                onChange={(e) => setDefaultFingerprintMode(e.target.value)}
+                onChange={(e) => {
+                  setDefaultFingerprintMode(e.target.value);
+                  setRuntimeDirty(true);
+                }}
                 className="g-input text-[13px] mt-0.5"
               >
                 <option value="off">关闭（off — 默认显式关闭，避免对存量账号产生额外指纹改写）</option>
@@ -428,6 +678,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </select>
             </label>
           </div>
+
           <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
             <div>
               <div className="text-[13px] font-semibold">全局 OpenAI 账号配额自动暂停默认阈值（%）</div>
@@ -442,9 +693,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                   type="number"
                   min="0"
                   max="100"
-                  step="1"
+                  step="any"
                   value={defaultPause5h}
-                  onChange={(e) => setDefaultPause5h(e.target.value)}
+                  onChange={(e) => {
+                    setDefaultPause5h(e.target.value);
+                    setRuntimeDirty(true);
+                  }}
                   className="g-input font-mono-num text-[13px]"
                 />
               </label>
@@ -454,34 +708,50 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                   type="number"
                   min="0"
                   max="100"
-                  step="1"
+                  step="any"
                   value={defaultPause7d}
-                  onChange={(e) => setDefaultPause7d(e.target.value)}
+                  onChange={(e) => {
+                    setDefaultPause7d(e.target.value);
+                    setRuntimeDirty(true);
+                  }}
                   className="g-input font-mono-num text-[13px]"
                 />
               </label>
             </div>
           </div>
+
           <div className="flex flex-wrap items-center gap-2.5 pt-2">
-            <button type="button" disabled={savingRuntime || !settings} onClick={saveRuntimeSettings} className="g-btn-primary px-4 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+            <button
+              type="button"
+              disabled={savingRuntime || !settings}
+              onClick={() => void saveRuntimeSettings()}
+              className="g-btn-primary px-4 py-2 text-[13px] cursor-pointer disabled:opacity-50"
+            >
               {savingRuntime ? '保存中…' : '保存并热生效'}
             </button>
             <select
-              value={simGroupId || (groups[0]?.id ? String(groups[0].id) : '1')}
-              onChange={(e) => setSimGroupId(e.target.value)}
+              value={simGroupId}
+              onChange={(e) => {
+                setSimGroupId(e.target.value);
+                setSimResult(null);
+              }}
               className="g-input py-1.5 px-3 text-[13px] w-auto"
               aria-label="选择试算目标路由池"
             >
               {groups.length === 0 ? (
-                <option value="1">试算目标池：默认池 (#1)</option>
+                <option value="">暂无可用路由池</option>
               ) : (
-                groups.map((g) => <option key={g.id} value={g.id}>试算目标池：{g.name}</option>)
+                groups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    试算目标池：{g.name}
+                  </option>
+                ))
               )}
             </select>
             <button
               type="button"
-              disabled={simBusy}
-              onClick={runSimulation}
+              disabled={simBusy || groups.length === 0}
+              onClick={() => void runSimulation()}
               className="g-btn-tonal px-4 py-2 text-[13px] cursor-pointer disabled:opacity-50"
             >
               {simBusy ? '正在试算…' : '试算流量分配比例'}
@@ -490,7 +760,9 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
 
           {simResult !== null && (
             <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-2">
-              <div className="text-[12px] font-semibold text-[var(--text-secondary)]">账号流量分配试算结果（不影响线上流量）</div>
+              <div className="text-[12px] font-semibold text-[var(--text-secondary)]">
+                账号流量分配试算结果（不影响线上流量）
+              </div>
               {simResult.length === 0 ? (
                 <div className="text-[12px] text-[var(--text-tertiary)] py-2">
                   该路由池内暂无可调度的活跃 OpenAI 账号，请先在「OpenAI 账号池」中绑定账号。
@@ -498,7 +770,9 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               ) : (
                 simResult.map((r) => (
                   <div key={r.account_id} className="flex items-center gap-3 text-[12px] font-mono-num">
-                    <span className="w-40 truncate">{r.account_name} (P{r.priority})</span>
+                    <span title={r.account_name} className="w-40 truncate">
+                      {r.account_name} (P{r.priority})
+                    </span>
                     <div className="flex-1 h-2 rounded-full bg-[var(--bg-surface-alt)] overflow-hidden">
                       <div className="h-full bg-[var(--brand-primary)]" style={{ width: `${(r.probability * 100).toFixed(1)}%` }} />
                     </div>
@@ -515,7 +789,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
 
   return (
     <div className="flex flex-col gap-5">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-[22px] font-semibold tracking-tight">全局日志与审计</h1>
         <div className="inline-flex rounded-full bg-[var(--bg-surface-alt)] p-0.5 border border-[var(--border-hairline)]">
           {(['usage', 'errors', 'audit'] as const).map((t) => (
@@ -544,6 +818,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 className="g-input text-[13px]"
               >
                 <option value="">全部用户</option>
+                {hasGhostUser && <option value={fUserId}>已删除或不在列表中的用户 (#{fUserId})</option>}
                 {adminUsers.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.username} ({u.email})
@@ -559,6 +834,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 className="g-input text-[13px]"
               >
                 <option value="">全部 API 密钥</option>
+                {hasGhostKey && <option value={fKeyId}>已删除或不在列表中的密钥 (#{fKeyId})</option>}
                 {adminKeys.map((k) => (
                   <option key={k.id} value={k.id}>
                     {k.name} ({k.masked_key})
@@ -575,7 +851,9 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               >
                 <option value="">全部模型</option>
                 {adminModelOptions.map((m) => (
-                  <option key={m} value={m}>{m}</option>
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
                 ))}
               </select>
             </label>
@@ -587,8 +865,11 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 className="g-input text-[13px]"
               >
                 <option value="">全部账号</option>
+                {hasGhostAcc && <option value={fAccountId}>已删除或不在列表中的账号 (#{fAccountId})</option>}
                 {adminAccounts.map((a) => (
-                  <option key={a.id} value={a.id}>{a.name}</option>
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
                 ))}
               </select>
             </label>
@@ -600,8 +881,11 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 className="g-input text-[13px]"
               >
                 <option value="">全部分组</option>
+                {hasGhostGroup && <option value={fGroupId}>已删除或不在列表中的分组 (#{fGroupId})</option>}
                 {groups.map((g) => (
-                  <option key={g.id} value={g.id}>{g.name}</option>
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
                 ))}
               </select>
             </label>
@@ -614,7 +898,9 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               >
                 <option value="">全部端点</option>
                 {adminEndpointOptions.map((ep) => (
-                  <option key={ep} value={ep}>{ep}</option>
+                  <option key={ep} value={ep}>
+                    {ep}
+                  </option>
                 ))}
               </select>
             </label>
@@ -644,14 +930,14 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </select>
             </label>
           </div>
-          <div className="flex items-center justify-between gap-2 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <span className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
-              共 {usageLogs?.total ?? (usageLogs?.items?.length ?? 0)} 条记录
+              共 {adminTotal} 条记录
             </span>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => refetchAdminUsage()}
+                onClick={() => void refetchAdminUsage()}
                 className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${usageFetching ? 'animate-spin' : ''}`} />
@@ -660,8 +946,15 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               <button
                 type="button"
                 onClick={() => {
-                  setFUserId(''); setFKeyId(''); setFModel(''); setFAccountId('');
-                  setFGroupId(''); setFEndpoint(''); setFStream('all'); setFRange('7d'); setFPage(1);
+                  setFUserId('');
+                  setFKeyId('');
+                  setFModel('');
+                  setFAccountId('');
+                  setFGroupId('');
+                  setFEndpoint('');
+                  setFStream('all');
+                  setFRange('7d');
+                  setFPage(1);
                 }}
                 className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
               >
@@ -673,269 +966,387 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         </div>
       )}
 
-      <div className="g-card overflow-x-auto">
-        {logTab === 'usage' && (() => {
-          const adminTotal = usageLogs?.total ?? (usageLogs?.items?.length ?? 0);
-          const adminPages = Math.max(1, Math.ceil(adminTotal / 30));
-          return (
-          <>
-          <table className="w-full text-left border-collapse text-[13px]">
-            <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th className="py-2.5 px-4 font-medium">时间</th>
-                <th className="py-2.5 px-4 font-medium">用户</th>
-                <th className="py-2.5 px-4 font-medium">API 密钥</th>
-                <th className="py-2.5 px-4 font-medium">账号 / 分组</th>
-                <th className="py-2.5 px-4 font-medium">模型 / 类型</th>
-                <th className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
-                <th className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
-                <th className="py-2.5 px-4 font-medium text-right">实扣</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-hairline)]">
-              {usageError ? (
-                <tr>
-                  <td colSpan={8} className="py-10 text-center text-[var(--sem-red)]">
-                    加载调用记录失败：{usageErrObj instanceof Error ? usageErrObj.message : '请重试'}{' '}
-                    <button type="button" onClick={() => refetchAdminUsage()} className="underline ml-2 cursor-pointer">
-                      重试
-                    </button>
-                  </td>
-                </tr>
-              ) : usageLoading ? (
-                <tr>
-                  <td colSpan={8} className="py-10 text-center text-[var(--text-secondary)]">
-                    加载调用记录中…
-                  </td>
-                </tr>
-              ) : (usageLogs?.items ?? []).length === 0 ? (
-                <tr>
-                  <td colSpan={8}>
-                    <EmptyState icon={<FileText className="w-5 h-5" />} title="暂无匹配的调用记录" description="请调整上方筛选条件，或等待团队成员发起新请求。" />
-                  </td>
-                </tr>
-              ) : (
-                (usageLogs?.items ?? []).map((it) => (
-                  <tr key={String(it.id)} className="hover:bg-[var(--bg-surface-hover)]">
-                    <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">{formatRelativeTime(String(it.created_at ?? ''))}</td>
-                    <td className="py-2.5 px-4 text-[12px]">
-                      <div className="font-medium">{String(it.username ?? '')}</div>
-                      <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">{String(it.user_email ?? '')}</div>
-                    </td>
-                    <td className="py-2.5 px-4 text-[12px] whitespace-nowrap">{String(it.api_key_name ?? `#${it.api_key_id ?? ''}`)}</td>
-                    <td className="py-2.5 px-4 text-[12px]">
-                      <div>{String(it.account_name ?? it.account_id ?? '')}</div>
-                      {Boolean(it.group_name) && (
-                        <span className="inline-block mt-0.5 px-1.5 py-0.2 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
-                          {String(it.group_name)}
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        <span>{String(it.model ?? '')}</span>
-                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
-                          {it.stream ? '流式' : '非流式'}
-                        </span>
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
-                      {formatCompactNumber(Number(it.input_tokens ?? 0))} /{' '}
-                      <span className="text-[var(--sem-green)]">{formatCompactNumber(Number(it.cache_read_tokens ?? 0))}</span> /{' '}
-                      {formatCompactNumber(Number(it.output_tokens ?? 0))}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                      {formatDurationMs(it.first_token_ms != null ? Number(it.first_token_ms) : null)} / {formatDurationMs(Number(it.duration_ms ?? 0))}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">{formatUsd(String(it.actual_cost ?? '0'), 4)}</td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-          {adminPages > 1 && (
-            <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-              <span className="font-mono-num">第 {fPage} / {adminPages} 页（共 {adminTotal} 条）</span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={fPage <= 1}
-                  onClick={() => setFPage((p) => Math.max(1, p - 1))}
-                  className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" /> 上一页
-                </button>
-                <button
-                  type="button"
-                  disabled={fPage >= adminPages}
-                  onClick={() => setFPage((p) => Math.min(adminPages, p + 1))}
-                  className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-                >
-                  下一页 <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          )}
-          </>
-          );
-        })()}
+      {logTab === 'errors' && (
+        <div className="g-card p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              aria-label="按错误时间范围筛选"
+              value={errRange}
+              onChange={(e) => { setErrRange(e.target.value as 'all' | '24h' | '7d' | '30d'); setErrPage(1); }}
+              className="g-input py-1.5 px-3 text-[13px]"
+            >
+              <option value="24h">最近 24 小时</option>
+              <option value="7d">最近 7 天</option>
+              <option value="30d">最近 30 天</option>
+              <option value="all">全部保留期</option>
+            </select>
+            <select
+              aria-label="按状态码筛选"
+              value={errStatusFilter}
+              onChange={(e) => { setErrStatusFilter(e.target.value); setErrPage(1); }}
+              className="g-input py-1.5 px-3 text-[13px]"
+            >
+              <option value="">全部状态码</option>
+              <option value="401">401 鉴权失败</option>
+              <option value="403">403 拒绝访问</option>
+              <option value="429">429 配额/限流</option>
+              <option value="502">502 上游网关错误</option>
+              <option value="503">503 上游过载/无可用号</option>
+              <option value="504">504 上游超时</option>
+            </select>
+            <span className="text-[12px] text-[var(--text-tertiary)] inline-flex items-center gap-1">
+              <Info className="w-3.5 h-3.5 shrink-0" />
+              异常日志保留最近 30 天自动滚动清理
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-[12px] font-mono-num text-[var(--text-tertiary)]">共 {errTotal} 条</span>
+            <button
+              type="button"
+              onClick={() => void refetchErrLogs()}
+              className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${errFetching ? 'animate-spin' : ''}`} />
+              刷新
+            </button>
+          </div>
+        </div>
+      )}
 
-        {logTab === 'errors' && (
-          <table className="w-full text-left border-collapse text-[13px]">
-            <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th className="py-2.5 px-4 font-medium">时间</th>
-                <th className="py-2.5 px-4 font-medium">状态 / 阶段</th>
-                <th className="py-2.5 px-4 font-medium">端点 / 模型</th>
-                <th className="py-2.5 px-4 font-medium">内部诊断详情</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-hairline)]">
-              {errError ? (
-                <tr>
-                  <td colSpan={4} className="py-10 text-center text-[var(--sem-red)]">
-                    加载异常诊断失败：{errErrObj instanceof Error ? errErrObj.message : '请重试'}{' '}
-                    <button type="button" onClick={() => refetchErrLogs()} className="underline ml-2 cursor-pointer">
-                      重试
-                    </button>
-                  </td>
+      {logTab === 'audit' && (
+        <div className="g-card p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[200px]">
+            <input
+              aria-label="按审计动作过滤"
+              value={auditActionFilter}
+              onChange={(e) => { setAuditActionFilter(e.target.value); setAuditPage(1); }}
+              placeholder="按动作过滤（如 settings.update / user.delete）…"
+              className="g-input py-1.5 px-3 text-[13px] min-w-[240px] flex-1 max-w-sm"
+            />
+            <span className="text-[12px] text-[var(--text-tertiary)] inline-flex items-center gap-1">
+              <Info className="w-3.5 h-3.5 shrink-0" />
+              审计日志保留最近 30 天自动滚动清理
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-[12px] font-mono-num text-[var(--text-tertiary)]">共 {auditTotal} 条</span>
+            <button
+              type="button"
+              onClick={() => void refetchAuditLogs()}
+              className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${auditFetching ? 'animate-spin' : ''}`} />
+              刷新
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="g-card overflow-x-auto">
+        {logTab === 'usage' && (
+          <>
+            <table aria-label="全局调用明细日志" className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">用户</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">API 密钥</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">账号 / 分组</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">模型 / 类型</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">实扣</th>
                 </tr>
-              ) : errLoading ? (
-                <tr>
-                  <td colSpan={4} className="py-10 text-center text-[var(--text-secondary)]">
-                    加载异常诊断中…
-                  </td>
-                </tr>
-              ) : (errLogs?.items ?? []).length === 0 ? (
-                <tr>
-                  <td colSpan={4}>
-                    <EmptyState icon={<FileText className="w-5 h-5" />} title="暂无异常记录" description="网关与上游当前运行平稳，无错误事件。" />
-                  </td>
-                </tr>
-              ) : (
-                (errLogs?.items ?? []).map((e) => (
-                  <tr key={String(e.id)}>
-                    <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">{formatRelativeTime(String(e.created_at ?? ''))}</td>
-                    <td className="py-2.5 px-4 whitespace-nowrap"><span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">{String(e.status_code ?? '')} · {String(e.error_phase ?? '')}</span></td>
-                    <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">{String(e.endpoint ?? '')} · {String(e.model ?? '—')}</td>
-                    <td className="py-2.5 px-4 text-[12px] font-mono-num break-all">{String(e.internal_message ?? e.user_safe_message ?? '')}</td>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {usageError ? (
+                  <tr>
+                    <td colSpan={8} className="py-10 text-center text-[var(--sem-red)]">
+                      加载调用记录失败：{usageErrObj instanceof Error ? usageErrObj.message : '请重试'}{' '}
+                      <button type="button" onClick={() => void refetchAdminUsage()} className="underline ml-2 cursor-pointer">
+                        重试
+                      </button>
+                    </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : usageLoading ? (
+                  <tr>
+                    <td colSpan={8} className="py-10 text-center text-[var(--text-secondary)]">
+                      加载调用记录中…
+                    </td>
+                  </tr>
+                ) : (usageLogs?.items ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={8}>
+                      <EmptyState
+                        icon={<FileText className="w-5 h-5" />}
+                        title="暂无匹配的调用记录"
+                        description="请调整上方筛选条件，或等待团队成员发起新请求。"
+                      />
+                    </td>
+                  </tr>
+                ) : (
+                  (usageLogs?.items ?? []).map((it) => (
+                    <tr key={it.id} className="hover:bg-[var(--bg-surface-hover)]">
+                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                        <RelativeTime iso={it.created_at} />
+                      </td>
+                      <td className="py-2.5 px-4 text-[12px]">
+                        <div className="font-medium">{it.username || '—'}</div>
+                        <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                          {it.user_email || '—'}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 text-[12px] whitespace-nowrap">
+                        {it.api_key_name ?? (it.api_key_id != null ? `#${it.api_key_id}` : '—')}
+                      </td>
+                      <td className="py-2.5 px-4 text-[12px]">
+                        <div>{it.account_name ?? (it.account_id != null ? `#${it.account_id}` : '—')}</div>
+                        {it.group_name && (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                            {it.group_name}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <span>{it.model || '—'}</span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                            {it.stream ? '流式' : '非流式'}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
+                        {formatCompactNumber(it.input_tokens ?? 0)} /{' '}
+                        <span className="text-[var(--sem-green)]">
+                          {formatCompactNumber(it.cache_read_tokens ?? 0)}
+                        </span>{' '}
+                        / {formatCompactNumber(it.output_tokens ?? 0)}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                        {formatDurationMs(it.first_token_ms)} / {formatDurationMs(it.duration_ms)}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">
+                        {formatUsd(it.actual_cost ?? '0', 4)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+            {(adminPages > 1 || fPage > 1) && (
+              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+                <span className="font-mono-num">
+                  第 {fPage} / {adminPages} 页（共 {adminTotal} 条）
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={fPage <= 1 || usagePlaceholder}
+                    onClick={() => setFPage((p) => Math.max(1, p - 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={fPage >= adminPages || usagePlaceholder}
+                    onClick={() => setFPage((p) => Math.min(adminPages, p + 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    下一页 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
 
-        {logTab === 'errors' && errTotalPages > 1 && (
-          <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-            <span className="font-mono-num">第 {errPage} / {errTotalPages} 页（共 {errTotal} 条）</span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={errPage <= 1}
-                onClick={() => setErrPage((p) => Math.max(1, p - 1))}
-                className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" /> 上一页
-              </button>
-              <button
-                type="button"
-                disabled={errPage >= errTotalPages}
-                onClick={() => setErrPage((p) => Math.min(errTotalPages, p + 1))}
-                className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-              >
-                下一页 <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
+        {logTab === 'errors' && (
+          <>
+            <table aria-label="全局异常诊断日志" className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">状态 / 阶段</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">端点 / 模型</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">内部诊断详情</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {errError ? (
+                  <tr>
+                    <td colSpan={4} className="py-10 text-center text-[var(--sem-red)]">
+                      加载异常诊断失败：{errErrObj instanceof Error ? errErrObj.message : '请重试'}{' '}
+                      <button type="button" onClick={() => void refetchErrLogs()} className="underline ml-2 cursor-pointer">
+                        重试
+                      </button>
+                    </td>
+                  </tr>
+                ) : errLoading ? (
+                  <tr>
+                    <td colSpan={4} className="py-10 text-center text-[var(--text-secondary)]">
+                      加载异常诊断中…
+                    </td>
+                  </tr>
+                ) : (errLogs?.items ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={4}>
+                      <EmptyState
+                        icon={<FileText className="w-5 h-5" />}
+                        title="暂无异常记录"
+                        description="网关与上游当前运行平稳，无错误事件。"
+                      />
+                    </td>
+                  </tr>
+                ) : (
+                  (errLogs?.items ?? []).map((e) => (
+                    <tr key={e.id}>
+                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                        <RelativeTime iso={e.created_at} />
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
+                          {e.status_code} · {e.error_phase || e.category || 'error'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
+                        {e.endpoint || '—'} · {e.model || '—'}
+                      </td>
+                      <td className="py-2.5 px-4 text-[12px] font-mono-num break-all">
+                        {e.internal_message || e.user_safe_message || e.message || '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+            {(errTotalPages > 1 || errPage > 1) && (
+              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+                <span className="font-mono-num">
+                  第 {errPage} / {errTotalPages} 页（共 {errTotal} 条）
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={errPage <= 1 || errPlaceholder}
+                    onClick={() => setErrPage((p) => Math.max(1, p - 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={errPage >= errTotalPages || errPlaceholder}
+                    onClick={() => setErrPage((p) => Math.min(errTotalPages, p + 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    下一页 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         {logTab === 'audit' && (
-          <table className="w-full text-left border-collapse text-[13px]">
-            <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th className="py-2.5 px-4 font-medium">时间</th>
-                <th className="py-2.5 px-4 font-medium">操作人</th>
-                <th className="py-2.5 px-4 font-medium">动作 / 目标</th>
-                <th className="py-2.5 px-4 font-medium">变更详情</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-hairline)]">
-              {auditError ? (
-                <tr>
-                  <td colSpan={4} className="py-10 text-center text-[var(--sem-red)]">
-                    加载审计日志失败：{auditErrObj instanceof Error ? auditErrObj.message : '请重试'}{' '}
-                    <button type="button" onClick={() => refetchAuditLogs()} className="underline ml-2 cursor-pointer">
-                      重试
-                    </button>
-                  </td>
+          <>
+            <table aria-label="管理员审计日志" className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">操作人</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">动作 / 目标</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">变更详情</th>
                 </tr>
-              ) : auditLoading ? (
-                <tr>
-                  <td colSpan={4} className="py-10 text-center text-[var(--text-secondary)]">
-                    加载审计日志中…
-                  </td>
-                </tr>
-              ) : (auditLogs?.items ?? []).length === 0 ? (
-                <tr>
-                  <td colSpan={4}>
-                    <EmptyState icon={<FileText className="w-5 h-5" />} title="暂无审计日志" description="管理员变更记录将自动归档展示于此。" />
-                  </td>
-                </tr>
-              ) : (
-                (auditLogs?.items ?? []).map((a) => (
-                <tr key={String(a.id)}>
-                  <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">{formatRelativeTime(String(a.created_at ?? ''))}</td>
-                  <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">{String(a.actor_email ?? '')}</td>
-                  <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">{String(a.action ?? '')} ({String(a.target_type ?? '')}:{String(a.target_id ?? '')})</td>
-                  <td className="py-2.5 px-4 font-mono-num text-[11px] text-[var(--text-secondary)] max-w-md">
-                    {a.detail && typeof a.detail === 'object' && !Array.isArray(a.detail) ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {Object.entries(a.detail as Record<string, unknown>).map(([k, v]) => (
-                          <span
-                            key={k}
-                            className="inline-flex items-baseline gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] break-words"
-                          >
-                            <span className="text-[var(--text-tertiary)]">{k}:</span>
-                            <span className="text-[var(--text-primary)]">
-                              {typeof v === 'object' ? JSON.stringify(v) : String(v ?? '—')}
-                            </span>
-                          </span>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="break-words">{String(a.detail ?? '—')}</span>
-                    )}
-                  </td>
-                </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        )}
-
-        {logTab === 'audit' && auditTotalPages > 1 && (
-          <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-            <span className="font-mono-num">第 {auditPage} / {auditTotalPages} 页（共 {auditTotal} 条）</span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={auditPage <= 1}
-                onClick={() => setAuditPage((p) => Math.max(1, p - 1))}
-                className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" /> 上一页
-              </button>
-              <button
-                type="button"
-                disabled={auditPage >= auditTotalPages}
-                onClick={() => setAuditPage((p) => Math.min(auditTotalPages, p + 1))}
-                className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-              >
-                下一页 <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {auditError ? (
+                  <tr>
+                    <td colSpan={4} className="py-10 text-center text-[var(--sem-red)]">
+                      加载审计日志失败：{auditErrObj instanceof Error ? auditErrObj.message : '请重试'}{' '}
+                      <button type="button" onClick={() => void refetchAuditLogs()} className="underline ml-2 cursor-pointer">
+                        重试
+                      </button>
+                    </td>
+                  </tr>
+                ) : auditLoading ? (
+                  <tr>
+                    <td colSpan={4} className="py-10 text-center text-[var(--text-secondary)]">
+                      加载审计日志中…
+                    </td>
+                  </tr>
+                ) : (auditLogs?.items ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={4}>
+                      <EmptyState
+                        icon={<FileText className="w-5 h-5" />}
+                        title="暂无审计日志"
+                        description="管理员变更记录将自动归档展示于此。"
+                      />
+                    </td>
+                  </tr>
+                ) : (
+                  (auditLogs?.items ?? []).map((a) => (
+                    <tr key={a.id}>
+                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                        <RelativeTime iso={a.created_at} />
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
+                        {a.actor_email || '—'}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
+                        {a.action} ({a.target_type}:{a.target_id})
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-[11px] text-[var(--text-secondary)] max-w-md">
+                        {a.detail !== null && typeof a.detail === 'object' && !Array.isArray(a.detail) ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {Object.entries(a.detail as Record<string, unknown>).map(([k, v]) => (
+                              <span
+                                key={k}
+                                className="inline-flex items-baseline gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] break-words"
+                              >
+                                <span className="text-[var(--text-tertiary)]">{k}:</span>
+                                <span className="text-[var(--text-primary)]">
+                                  {v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v ?? '—')}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="break-words">{a.detail != null ? String(a.detail) : '—'}</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+            {(auditTotalPages > 1 || auditPage > 1) && (
+              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+                <span className="font-mono-num">
+                  第 {auditPage} / {auditTotalPages} 页（共 {auditTotal} 条）
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={auditPage <= 1 || auditPlaceholder}
+                    onClick={() => setAuditPage((p) => Math.max(1, p - 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={auditPage >= auditTotalPages || auditPlaceholder}
+                    onClick={() => setAuditPage((p) => Math.min(auditTotalPages, p + 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    下一页 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
