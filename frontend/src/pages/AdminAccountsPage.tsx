@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ExternalLink, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
+import { Check, Copy, ExternalLink, KeyRound, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
@@ -36,6 +36,7 @@ export function AdminAccountsPage() {
   const [oauthCode, setOauthCode] = useState('');
   const [oauthName, setOauthName] = useState('');
   const [oauthBusy, setOauthBusy] = useState(false);
+  const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -70,8 +71,21 @@ export function AdminAccountsPage() {
       setOauthModal({ url: res.auth_url, state: res.state });
       setOauthCode('');
       setOauthName('');
+      setCopiedAuthUrl(false);
     } catch (ex) {
       toast.error(ex, '生成 OAuth 授权链接失败');
+    }
+  };
+
+  const copyAuthUrl = async () => {
+    if (!oauthModal) return;
+    try {
+      await navigator.clipboard.writeText(oauthModal.url);
+      setCopiedAuthUrl(true);
+      toast.success('已复制授权链接，可直接分享给账号持有人');
+      setTimeout(() => setCopiedAuthUrl(false), 2000);
+    } catch {
+      toast.error(new Error('复制失败，请手动选中链接复制'));
     }
   };
 
@@ -311,12 +325,12 @@ export function AdminAccountsPage() {
         >
           <form
             onSubmit={completeOAuth}
-            className="g-card w-full max-w-lg p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
+            className="g-card w-full max-w-2xl p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
             style={{ boxShadow: 'var(--shadow-popover)' }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[16px] font-semibold">
+              <div className="flex items-center gap-2 text-[17px] font-semibold">
                 <ShieldAlert className="w-5 h-5 text-[var(--brand-primary)]" />
                 OpenAI OAuth PKCE 授权接入
               </div>
@@ -330,64 +344,126 @@ export function AdminAccountsPage() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
-              1. 点击下方链接登录 OpenAI 账号；2. 复制回调地址中的 <code className="font-mono-num">code</code>（或直接粘贴整段回调 URL，系统会自动提取）并提交完成接入。
-            </p>
-            <a
-              href={oauthModal.url}
-              target="_blank"
-              rel="noreferrer"
-              className="g-btn-tonal py-2.5 px-4 text-center text-[13px] font-medium inline-flex items-center justify-center gap-1.5"
-            >
-              <ExternalLink className="w-4 h-4" /> 打开 OpenAI 授权页面 ↗
-            </a>
-            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-              账号别名
-              <input
-                required
-                value={oauthName}
-                onChange={(e) => setOauthName(e.target.value)}
-                placeholder="如 codex-pro-01"
-                className="g-input text-[13px]"
-              />
-            </label>
-            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-              授权回调 Code（支持粘贴完整回调 URL）
-              <input
-                required
-                value={oauthCode}
-                onChange={(e) => setOauthCode(e.target.value)}
-                placeholder="粘贴 code 或 http://localhost:1455/auth/callback?code=..."
-                className="g-input text-[13px] font-mono-num"
-              />
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                绑定出口代理
-                <select value={proxyId} onChange={(e) => setProxyId(e.target.value)} className="g-input text-[13px]">
-                  <option value="">直连（无代理）</option>
-                  {proxies.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                绑定路由池
-                <select value={groupId || (groups[0]?.id ? String(groups[0].id) : '')} onChange={(e) => setGroupId(e.target.value)} className="g-input text-[13px]">
-                  {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                优先级（1 最高）
-                <input type="number" min="1" max="100" value={priority} onChange={(e) => setPriority(e.target.value)} className="g-input text-[13px] font-mono-num" />
-              </label>
-              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                并发上限
-                <input type="number" min="1" max="200" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} className="g-input text-[13px] font-mono-num" />
-              </label>
+
+            {/* Step 1: Copy & share auth link */}
+            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/50 p-4 flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[13px] font-semibold">
+                  <span className="w-5 h-5 rounded-full bg-[var(--brand-primary)] text-white text-[11px] flex items-center justify-center shrink-0">1</span>
+                  复制授权链接（可分享给他人打开授权）
+                </div>
+                <button
+                  type="button"
+                  onClick={startOAuth}
+                  className="text-[12px] text-[var(--text-secondary)] hover:text-[var(--brand-primary)] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" /> 重新生成
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  readOnly
+                  value={oauthModal.url}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="g-input font-mono-num text-[12px] flex-1 bg-[var(--bg-surface)]"
+                />
+                <button
+                  type="button"
+                  onClick={copyAuthUrl}
+                  className="g-btn-primary px-3.5 py-2 text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                >
+                  {copiedAuthUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedAuthUrl ? '已复制' : '复制链接'}
+                </button>
+                <a
+                  href={oauthModal.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="g-btn-outline px-3 py-2 text-[12px] inline-flex items-center gap-1 shrink-0 whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" /> 打开
+                </a>
+              </div>
+              <div className="text-[11px] text-[var(--text-tertiary)]">
+                链接 30 分钟内有效；如需代他人接入，将上方链接发给账号持有人在浏览器中完成登录授权即可。
+              </div>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button type="button" disabled={oauthBusy} onClick={() => setOauthModal(null)} className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer">取消</button>
-              <button type="submit" disabled={oauthBusy} className="g-btn-primary px-4 py-1.5 text-[13px] cursor-pointer disabled:opacity-50">
-                {oauthBusy ? '正在换取 Token…' : '换取 Token 并接入'}
+
+            {/* Step 2: Browser authorization hint */}
+            <div className="rounded-xl border border-[var(--sem-amber)]/30 bg-[var(--sem-amber-bg)] px-4 py-2.5 text-[12px] text-[var(--sem-amber)] flex items-start gap-2 leading-relaxed">
+              <span className="w-5 h-5 rounded-full bg-[var(--sem-amber)] text-white text-[11px] font-semibold flex items-center justify-center shrink-0 mt-0.5">2</span>
+              <span>
+                完成 OpenAI 授权后，浏览器会跳转到 <code className="font-mono-num">http://localhost:1455/auth/callback?code=...</code>（页面显示“无法访问”属正常现象），直接复制浏览器地址栏的完整链接发回即可。
+              </span>
+            </div>
+
+            {/* Step 3: Paste callback URL or Code + account metadata */}
+            <div className="rounded-xl border border-[var(--border-hairline)] p-4 flex flex-col gap-3">
+              <div className="flex items-center gap-2 text-[13px] font-semibold">
+                <span className="w-5 h-5 rounded-full bg-[var(--brand-primary)] text-white text-[11px] flex items-center justify-center shrink-0">3</span>
+                粘贴回调链接或 Code，并配置账号信息
+              </div>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                <span className="inline-flex items-center gap-1">
+                  <KeyRound className="w-3.5 h-3.5 text-[var(--brand-primary)]" />
+                  授权回调链接或 Code
+                </span>
+                <textarea
+                  required
+                  rows={3}
+                  value={oauthCode}
+                  onChange={(e) => setOauthCode(e.target.value)}
+                  placeholder={`方式 1：粘贴完整回调链接（http://localhost:1455/auth/callback?code=...）\n方式 2：仅粘贴 code 参数的值`}
+                  className="g-input text-[12px] font-mono-num resize-y leading-relaxed"
+                />
+                {oauthCode.trim() && (
+                  <span className="text-[11px] text-[var(--sem-green)]">
+                    已识别授权码：{extractOAuthCode(oauthCode).slice(0, 12)}…
+                  </span>
+                )}
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  账号别名
+                  <input
+                    required
+                    value={oauthName}
+                    onChange={(e) => setOauthName(e.target.value)}
+                    placeholder="如 codex-pro-01"
+                    className="g-input text-[13px]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  绑定路由池
+                  <select value={groupId || (groups[0]?.id ? String(groups[0].id) : '')} onChange={(e) => setGroupId(e.target.value)} className="g-input text-[13px]">
+                    {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  绑定出口代理
+                  <select value={proxyId} onChange={(e) => setProxyId(e.target.value)} className="g-input text-[13px]">
+                    <option value="">直连（无代理）</option>
+                    {proxies.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                  </select>
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    优先级（1 最高）
+                    <input type="number" min="1" max="100" value={priority} onChange={(e) => setPriority(e.target.value)} className="g-input text-[13px] font-mono-num" />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    并发上限
+                    <input type="number" min="1" max="200" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} className="g-input text-[13px] font-mono-num" />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" disabled={oauthBusy} onClick={() => setOauthModal(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">取消</button>
+              <button type="submit" disabled={oauthBusy || !extractOAuthCode(oauthCode)} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+                {oauthBusy ? '正在换取 Token…' : '完成授权并接入'}
               </button>
             </div>
           </form>

@@ -252,7 +252,7 @@ impl AppState {
     pub fn build_oauth_states() -> Cache<String, (String, String)> {
         Cache::builder()
             .max_capacity(1024)
-            .time_to_live(Duration::from_secs(600))
+            .time_to_live(Duration::from_secs(1800))
             .build()
     }
 }
