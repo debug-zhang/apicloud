@@ -28,7 +28,7 @@ memchr = "2"
 
 # Database & Redis (pure rustls/ring — zero openssl-sys / aws-lc-sys)
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "json", "rust_decimal", "macros", "migrate", "ipnetwork"] }
-redis = { version = "0.28", default-features = false, features = ["tokio-comp", "connection-manager", "script", "aio"] }
+redis = { version = "0.28", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager", "script", "aio"] }
 
 # Unified BoringSSL Firefox fingerprint + standard HTTP/2 + WebSocket client
 wreq = { version = "0.16", default-features = false, features = ["tokio-rt", "gzip", "brotli", "deflate", "zstd", "json", "form", "multipart", "socks", "stream", "ws", "hickory-dns", "webpki-roots"] }
@@ -82,4 +82,4 @@ lto = "thin"
 codegen-units = 16
 strip = true
 opt-level = 3
-panic = "abort"
+panic = "unwind"

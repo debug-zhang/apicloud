@@ -79,7 +79,7 @@
 
 ### 为什么适合小型团队自托管？
 
-- **极低服务器成本**：单 Rust 静态二进制 + 内嵌前端，Docker 实测稳态内存仅 **~4–6 MiB RSS**（`linux/amd64` + `tikv-jemallocator`），入门级 VPS 即可轻松运行。
+- **极低服务器成本**：单 Rust 静态二进制 + 内嵌前端，Docker 稳态内存占用极低（`linux/amd64` + `tikv-jemallocator`），入门级 VPS 即可轻松运行。
 - **零拷贝低延迟热路径**：单遍 `bytes::Bytes` 解析、`memchr` SSE 扫描、`BodyMemoryBudget` 内存守卫与 PostgreSQL `UNNEST` 事务微批落库，高并发编程会话下尾延迟稳定。
 - **零商业包袱**：无钱包、无支付回调、无计费工单，专注让小团队稳定、公平、安全地协作使用 OpenAI 能力。
 
@@ -150,7 +150,7 @@ curl -fsS http://127.0.0.1:8080/health
 
 ```toml
 model_provider = "OpenAI"
-model = "gpt-6.3-astra"
+model = "gpt-5.4"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
@@ -179,7 +179,7 @@ client = OpenAI(
 )
 
 resp = client.responses.create(
-    model="gpt-6.3-astra",
+    model="gpt-5.4",
     input="总结零拷贝流式转发的核心优势。",
 )
 print(resp.output_text)
@@ -202,7 +202,9 @@ print(resp.output_text)
 | `JWT_SECRET` | 是 | — | 64 位十六进制密钥（`openssl rand -hex 32` 生成） |
 | `ENCRYPTION_KEY` | 是 | — | 64 位十六进制 AES-256-GCM 密钥（加密存储的令牌与代理密码） |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | 是 | — | 首次启动自动初始化的超级管理员账号 |
-| `TRUST_PROXY_HEADERS` | 否 | `false` | 是否信任反向代理 `X-Forwarded-*` 请求头（`deploy/docker-compose.yml` 中默认开启） |
+| `TRUST_PROXY_HEADERS` | 否 | `false` | 是否信任反向代理 `X-Forwarded-*` 请求头（仅在受信任的 Nginx/Cloudflare 后设为 `true`） |
+| `CORS_ALLOWED_ORIGINS` | 否 | *(空)* | 可选跨域 Origin 白名单（逗号分隔；同源访问无需配置） |
+| `PUBLIC_BASE_URL` | 否 | *(空)* | 可选规范公网根地址（用于生成一键配置脚本链接） |
 | `AUTH_EMAIL_VERIFICATION_MODE` | 否 | `smtp` | 邮箱验证模式：`smtp` 真实发信，`dev_log` 本地开发日志输出 |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` | 否 | `587` | 可选 SMTP 配置（用于注册验证码发信） |
 
@@ -217,11 +219,11 @@ apicloud/
 ├── backend/
 │   ├── crates/
 │   │   ├── apicloud-core/        # 配置、定价核算、客户端门禁、AES/JWT、校验工具
-│   │   ├── apicloud-db/          # SQLx PostgreSQL 19 连接池、内嵌迁移、按月分区管理
+│   │   ├── apicloud-db/          # SQLx PostgreSQL 19 连接池、内嵌迁移、事务微批落库与按月分区管理
 │   │   ├── apicloud-redis/       # 原子 Lua 限额/并发脚本与 Pub/Sub 集群广播
 │   │   ├── apicloud-scheduler/   # ArcSwap 快照、FIFO 粘性队列、过载逃逸、自适应并发
 │   │   ├── apicloud-openai/      # 隔离 HTTP/WSS 连接池、协议转换、错误分类器、OAuth PKCE
-│   │   └── apicloud-server/      # Axum 0.8 网关、三级 RBAC API、微批落库与全栈 E2E 测试
+│   │   └── apicloud-server/      # Axum 0.8 网关、三级 RBAC API 与全栈 E2E 测试
 │   └── migrations/               # 内嵌 SQL 数据库迁移脚本
 ├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite + Vitest
 ├── deploy/                       # 本地自建 Dockerfile、CI 打包用 Dockerfile.prebuilt 与 Docker Compose 模板

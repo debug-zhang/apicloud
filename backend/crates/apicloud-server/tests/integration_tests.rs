@@ -21,13 +21,55 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+fn assert_safe_test_targets(db_url: &str, redis_url: &str) {
+    let allow_destructive = std::env::var("APICLOUD_ALLOW_DESTRUCTIVE_TESTS")
+        .ok()
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    if allow_destructive {
+        return;
+    }
+    let db_name = db_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    assert!(
+        !db_name.is_empty() && db_name != "apicloud",
+        "Refusing to run destructive integration tests against default database '{db_name}' (F-055). \
+         Use an isolated TEST_DATABASE_URL (e.g. .../apicloud_test) or set APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1."
+    );
+    let redis_db = redis_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("0")
+        .split('?')
+        .next()
+        .unwrap_or("0");
+    assert!(
+        !redis_db.is_empty() && redis_db != "0",
+        "Refusing to run destructive integration tests against Redis DB 0 (F-055). \
+         Use an isolated TEST_REDIS_URL (e.g. .../15) or set APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1."
+    );
+}
+
 fn test_bootstrap_config() -> BootstrapConfig {
+    let test_db_url = std::env::var("TEST_DATABASE_URL").expect(
+        "TEST_DATABASE_URL must be explicitly set for destructive integration tests (F-055)",
+    );
+    let test_redis_url = std::env::var("TEST_REDIS_URL").expect(
+        "TEST_REDIS_URL must be explicitly set for destructive integration tests (F-055)",
+    );
+    assert_safe_test_targets(&test_db_url, &test_redis_url);
+
     let mut cfg = BootstrapConfig::from_env().unwrap_or_else(|_| BootstrapConfig {
         server_host: "127.0.0.1".into(),
         server_port: 0,
-        database_url: "postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud".into(),
+        database_url: test_db_url.clone(),
         database_max_connections: 10,
-        redis_url: "redis://:apicloud_dev_redis_pass@127.0.0.1:6389/0".into(),
+        redis_url: test_redis_url.clone(),
         jwt_secret: "test-jwt-secret-0123456789abcdef0123456789abcdef".into(),
         jwt_expire_hours: 24,
         encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
@@ -44,11 +86,8 @@ fn test_bootstrap_config() -> BootstrapConfig {
         cors_allowed_origins: Vec::new(),
         public_base_url: None,
     });
-    cfg.database_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
-        "postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud".into()
-    });
-    cfg.redis_url = std::env::var("TEST_REDIS_URL")
-        .unwrap_or_else(|_| "redis://:apicloud_dev_redis_pass@127.0.0.1:6389/0".into());
+    cfg.database_url = test_db_url;
+    cfg.redis_url = test_redis_url;
     cfg.admin_email = "admin@test.local".into();
     cfg.admin_password = "AdminPassword123!".into();
     cfg.static_dir = "/nonexistent-static".into();
@@ -1612,6 +1651,374 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         idx_cnt, 2,
         "Standalone created_at DESC indexes from migration 0003 must exist"
     );
+
+    // -------------------------------------------------------------------------
+    // 4p. Audit P0-P3 Hardening Regression Suite
+    // -------------------------------------------------------------------------
+    // F-031: channel-monitor?range=3d explicitly reports ttft_metric_kind="avg" and null percentiles
+    assert_eq!(cm_3d["ttft_metric_kind"], "avg", "{cm_3d}");
+    assert!(rollup_row["ttft_p50_ms"].is_null(), "{rollup_row}");
+    assert!(rollup_row["ttft_p90_ms"].is_null(), "{rollup_row}");
+    assert!(
+        (rollup_row["ttft_avg_ms"].as_f64().unwrap_or(0.0) - 1000.0).abs() < 1e-3,
+        "{rollup_row}"
+    );
+
+    // F-078: invalidate_auth_key_hex safely ignores 64-byte multi-byte UTF-8 without panicking
+    let utf8_64 = format!("{}a", "中".repeat(21));
+    assert_eq!(utf8_64.len(), 64);
+    state.caches.invalidate_auth_key_hex(&utf8_64);
+
+    // F-030: embedded pricing must not have zero-price chat models
+    let pricing_catalog = apicloud_core::pricing::PricingCatalog::load_embedded();
+    let astra_card = pricing_catalog.resolve("gpt-astra-latest");
+    assert!(
+        astra_card.input_cost_per_token > Decimal::ZERO
+            && astra_card.output_cost_per_token > Decimal::ZERO,
+        "gpt-astra-latest must have non-zero pricing"
+    );
+
+    // F-037: extreme pagination page numbers must not overflow/panic
+    let (st, huge_pg) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/admin/audit-logs?page=999999999999999999&page_size=50",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{huge_pg}");
+
+    // F-010: SSRF filter blocks IANA reserved ranges & IPv4-mapped IPv6
+    for bad_host in ["0.1.2.3", "203.0.113.10", "198.18.0.1", "::ffff:127.0.0.1", "64:ff9b::127.0.0.1"] {
+        let (st, ssrf_res) = req_json(
+            &app,
+            Method::POST,
+            "/api/v1/admin/proxies",
+            Some(&admin_tok),
+            Some(json!({
+                "name": format!("ssrf-{bad_host}"),
+                "protocol": "http",
+                "host": bad_host,
+                "port": 8080
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "SSRF must reject {bad_host}: {ssrf_res}");
+        assert_eq!(ssrf_res["error"]["code"], "FORBIDDEN_PROXY_HOST", "{ssrf_res}");
+    }
+
+    // F-029 & F-040: partial settings patch preserves registration allowlist & validates weights
+    let (st, patch_ok) = req_json(
+        &app,
+        Method::PUT,
+        "/api/v1/admin/settings",
+        Some(&admin_tok),
+        Some(json!({ "log_level": "debug" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patch_ok}");
+    assert!(
+        !state.settings.load().registration.allowed_email_domains.is_empty(),
+        "Partial PUT /admin/settings must preserve registration.allowed_email_domains (F-029)"
+    );
+    let (st, bad_weight) = req_json(
+        &app,
+        Method::PUT,
+        "/api/v1/admin/settings",
+        Some(&admin_tok),
+        Some(json!({ "scheduler": { "weight_priority": -5.0 } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_weight}");
+
+    // F-002: disabled Bob cannot self-reactivate via switch-team
+    let (st, dis_sw) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/switch-team",
+        Some(&bob_tok),
+        Some(json!({ "team_id": team_b_id })),
+    )
+    .await;
+    assert!(
+        st == StatusCode::FORBIDDEN || st == StatusCode::UNAUTHORIZED,
+        "Disabled user switch-team must fail: {st} {dis_sw}"
+    );
+    let bob_status_db: String = sqlx::query_scalar("SELECT status FROM users WHERE id = $1")
+        .bind(bob_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(bob_status_db, "disabled");
+
+    // Register Dave to verify F-001, F-079, F-003, F-005, F-008, F-009, F-033, F-043, F-046
+    let dave_code = "654321";
+    let dave_code_hash = hmac_sha256(&state.aes_key, &format!("dave@corp.test:register:{dave_code}"));
+    sqlx::query(
+        "INSERT INTO email_verifications (email, purpose, code_hash, expires_at) VALUES ('dave@corp.test', 'register', $1, $2)",
+    )
+    .bind(&dave_code_hash)
+    .bind(Utc::now() + Duration::minutes(10))
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let (st, dave_reg) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/register",
+        None,
+        Some(json!({
+            "email": "dave@corp.test",
+            "username": "Dave",
+            "password": "DavePassword123!",
+            "verification_code": dave_code
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dave_reg}");
+    let mut dave_tok = dave_reg["token"].as_str().unwrap().to_string();
+    let dave_id = dave_reg["user"]["id"].as_i64().unwrap();
+
+    // F-033: short multi-byte UTF-8 password (3 chars = 9 bytes) rejected; valid password rotates token_version
+    let (st, weak_utf8_pw) = req_json(
+        &app,
+        Method::PUT,
+        "/api/v1/auth/password",
+        Some(&dave_tok),
+        Some(json!({ "current_password": "DavePassword123!", "new_password": "密码啊" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{weak_utf8_pw}");
+    assert_eq!(weak_utf8_pw["error"]["code"], "WEAK_PASSWORD");
+
+    let old_dave_tok = dave_tok.clone();
+    let (st, pw_ok) = req_json(
+        &app,
+        Method::PUT,
+        "/api/v1/auth/password",
+        Some(&dave_tok),
+        Some(json!({ "current_password": "DavePassword123!", "new_password": "DavePassword456!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pw_ok}");
+    dave_tok = pw_ok["token"].as_str().expect("rotated JWT required").to_string();
+    let (st, old_tok_res) = req_json(&app, Method::GET, "/api/v1/auth/me", Some(&old_dave_tok), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "Old JWT must be revoked after password change: {old_tok_res}");
+    let (st, new_tok_res) = req_json(&app, Method::GET, "/api/v1/auth/me", Some(&dave_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{new_tok_res}");
+
+    // F-001 & F-079: open(inherit=false) team must NOT clear explicit admin quota_limit_7d to NULL
+    let (st, t_open_noinh) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/admin/teams",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "Team Open NoInherit",
+            "slug": "team-open-noinh",
+            "join_policy": "open",
+            "inherit_default_quota_on_open_join": false,
+            "default_group_id": 1,
+            "group_ids": [1]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t_open_noinh}");
+    let team_noinh_id = t_open_noinh["id"].as_i64().unwrap();
+
+    // Admin explicitly sets Dave's 7d limit to $12 (marks quota_customized=true)
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{dave_id}/quota"),
+        Some(&admin_tok),
+        Some(json!({ "quota_limit_7d": "12" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Dave joins open(no-inherit) team, then switches to approval team C, then back to open(no-inherit)
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/join-team",
+        Some(&dave_tok),
+        Some(json!({ "team_id": team_noinh_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/switch-team",
+        Some(&dave_tok),
+        Some(json!({ "team_id": team_c_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/switch-team",
+        Some(&dave_tok),
+        Some(json!({ "team_id": team_noinh_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dave_q7: Option<Decimal> = sqlx::query_scalar("SELECT quota_limit_7d FROM users WHERE id = $1")
+        .bind(dave_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        dave_q7,
+        Some(Decimal::from(12)),
+        "F-001/F-079: two-step team switch must NEVER erase admin quota_limit_7d to NULL"
+    );
+
+    // F-046: duplicate top-level JSON keys rejected by gateway
+    let (st, dave_key_res) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/keys",
+        Some(&dave_tok),
+        Some(json!({ "name": "dave-key", "group_id": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dave_key_res}");
+    let dave_ak = dave_key_res["key"].as_str().unwrap().to_string();
+    let dave_ak_id = dave_key_res["id"].as_i64().unwrap();
+    let dup_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::AUTHORIZATION, format!("Bearer {dave_ak}"))
+        .header(header::USER_AGENT, "codex_cli_rs/0.105.0 (Mac OS 15.0; arm64)")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"model":"gpt-5.4","model":"gpt-4o","input":"hi"}"#))
+        .unwrap();
+    let dup_resp = app.clone().oneshot(dup_req).await.unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::BAD_REQUEST, "F-046: duplicate top-level key must be 400");
+
+    // F-005: reassign_user_team with migrate_keys_to_default_group=true when target default_group_id=NULL disables old active key
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{dave_id}/team"),
+        Some(&admin_tok),
+        Some(json!({ "team_id": team_c_id, "migrate_keys_to_default_group": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dave_key_status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = $1")
+        .bind(dave_ak_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(dave_key_status, "disabled", "F-005: out-of-team active key must be disabled when target default_group_id is NULL");
+
+    // F-043: update_team with group_ids: [] clears default_group_id
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/teams/{team_noinh_id}"),
+        Some(&admin_tok),
+        Some(json!({ "group_ids": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cleared_noinh_gid: Option<i64> =
+        sqlx::query_scalar("SELECT default_group_id FROM teams WHERE id = $1")
+            .bind(team_noinh_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(cleared_noinh_gid.is_none(), "F-043: empty group_ids must clear default_group_id");
+
+    // F-008 & F-009: delete_team disables members' active keys; approving on deleted team fails
+    let (st, t_del) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/admin/teams",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "Team To Delete",
+            "slug": "team-to-delete",
+            "join_policy": "join_code",
+            "join_code": "SECRET123",
+            "default_group_id": 1,
+            "group_ids": [1]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t_del}");
+    let team_del_id = t_del["id"].as_i64().unwrap();
+
+    // F-003: brute-forcing join_code triggers 429 rate limit
+    let mut got_429 = false;
+    for _ in 0..12 {
+        let (st, _) = req_json(
+            &app,
+            Method::POST,
+            "/api/v1/me/switch-team",
+            Some(&dave_tok),
+            Some(json!({ "team_id": team_del_id, "join_code": "WRONG" })),
+        )
+        .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "F-003: repeated wrong join_code must hit 429 rate limit");
+
+    // Admin puts Dave in Team To Delete, Dave creates a key, then Admin deletes the team -> key disabled!
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{dave_id}/team"),
+        Some(&admin_tok),
+        Some(json!({ "team_id": team_del_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, dk2) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/keys",
+        Some(&dave_tok),
+        Some(json!({ "name": "dave-del-team-key", "group_id": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dk2}");
+    let dk2_id = dk2["id"].as_i64().unwrap();
+
+    let (st, _) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/admin/teams/{team_del_id}"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dk2_status: String = sqlx::query_scalar("SELECT status FROM api_keys WHERE id = $1")
+        .bind(dk2_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(dk2_status, "disabled", "F-008: deleting team must disable former members' active keys");
+
+    let (st, approve_deleted) = req_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/admin/teams/{team_del_id}/members/{dave_id}/approve"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "F-009: approving member on deleted team must 404: {approve_deleted}");
 
     // Graceful shutdown drains batcher cleanly
     state.batcher.shutdown().await;

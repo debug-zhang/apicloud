@@ -80,13 +80,15 @@ jobs:
         with:
           workspaces: backend
           key: test-backend
-      - name: Clippy & Full Unit + E2E Tests
+      - name: Clippy, Setup Script Check & Full Unit + E2E Tests
         working-directory: backend
         env:
           RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
           TEST_DATABASE_URL: postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud
-          TEST_REDIS_URL: redis://127.0.0.1:6389/0
+          TEST_REDIS_URL: redis://127.0.0.1:6389/15
+          APICLOUD_ALLOW_DESTRUCTIVE_TESTS: "1"
         run: |
+          /bin/bash -n crates/apicloud-server/assets/codex-apicloud-setup.sh
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace -- --nocapture
 

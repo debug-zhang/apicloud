@@ -9,9 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /app
 
 WORKDIR /app
-COPY prebuilt/apicloud /app/apicloud
-COPY prebuilt/static /app/static
-RUN chmod +x /app/apicloud && chown -R 1000:1000 /app
+COPY --chown=root:root prebuilt/apicloud /app/apicloud
+COPY --chown=root:root prebuilt/static /app/static
+RUN chmod 0555 /app/apicloud && chmod -R a+rX,go-w,u-w /app/static
 
 USER 1000:1000
 ENV SERVER_HOST=0.0.0.0 \

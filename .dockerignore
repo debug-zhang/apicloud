@@ -9,8 +9,12 @@ data
 tmp
 benchmarks
 *.dump
+*.sql.bak
 *.pem
+*.key
 *.log
+.idea
+.vscode
 .env
 .env.*
 deploy/.env

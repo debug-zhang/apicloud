@@ -45,9 +45,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin apicloud
 
 WORKDIR /app
-COPY --from=backend-builder /out/apicloud /app/apicloud
-COPY --from=frontend-builder /src/frontend/dist /app/static
-RUN chown -R apicloud:apicloud /app
+COPY --from=backend-builder --chown=root:root /out/apicloud /app/apicloud
+COPY --from=frontend-builder --chown=root:root /src/frontend/dist /app/static
+RUN chmod 0555 /app/apicloud && chmod -R a+rX,go-w,u-w /app/static
 
 USER 1000:1000
 ENV SERVER_HOST=0.0.0.0 \

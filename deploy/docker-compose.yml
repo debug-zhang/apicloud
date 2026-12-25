@@ -9,6 +9,7 @@ services:
       dockerfile: deploy/Dockerfile
     container_name: apicloud
     restart: unless-stopped
+    stop_grace_period: 30s
     security_opt:
       - no-new-privileges:true
     ulimits:
@@ -32,7 +33,9 @@ services:
       BODY_MEMORY_BUDGET_MB: ${BODY_MEMORY_BUDGET_MB:-512}
       MALLOC_CONF: dirty_decay_ms:1000,muzzy_decay_ms:1000
       RUST_LOG: ${RUST_LOG:-info}
-      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       AUTH_EMAIL_VERIFICATION_MODE: ${AUTH_EMAIL_VERIFICATION_MODE:-smtp}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}

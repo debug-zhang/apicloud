@@ -79,7 +79,7 @@ Unlike commercial or public-facing multi-provider relay platforms, APICloud is d
 
 ### Why Lightweight Rust for Small Teams?
 
-- **Minimal Server Cost**: Single static binary + embedded UI running at **~4–6 MiB idle RSS** in Docker (measured on `linux/amd64` with `tikv-jemallocator`), easily hosted on an entry-level team VPS.
+- **Minimal Server Cost**: Single static binary + embedded UI with low idle memory footprint in Docker (`linux/amd64` with `tikv-jemallocator`), easily hosted on an entry-level team VPS.
 - **Zero-Copy Hot Path**: Single-pass `bytes::Bytes` ingress, `memchr` SSE scanning, bounded `BodyMemoryBudget`, and transactional PostgreSQL `UNNEST` micro-batching keep tail latency low under bursty team coding sessions.
 - **Zero Financial Bloat**: No wallets, payment integrations, or commercial billing tables to maintain or audit.
 
@@ -150,7 +150,7 @@ curl -fsS http://127.0.0.1:8080/health
 
 ```toml
 model_provider = "OpenAI"
-model = "gpt-6.3-astra"
+model = "gpt-5.4"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
@@ -179,7 +179,7 @@ client = OpenAI(
 )
 
 resp = client.responses.create(
-    model="gpt-6.3-astra",
+    model="gpt-5.4",
     input="Summarize the key benefits of zero-copy streaming.",
 )
 print(resp.output_text)
@@ -202,7 +202,9 @@ All runtime environment variables are listed in [deploy/.env.example](deploy/.en
 | `JWT_SECRET` | Yes | — | 64-char hex secret (`openssl rand -hex 32`) |
 | `ENCRYPTION_KEY` | Yes | — | 64-char hex AES-256-GCM key for stored tokens & proxy passwords |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Yes | — | Initial super-admin bootstrap account |
-| `TRUST_PROXY_HEADERS` | No | `false` | Trust `X-Forwarded-For` / `X-Forwarded-Host` / `X-Forwarded-Proto` (enabled in `deploy/docker-compose.yml` behind Nginx/Cloudflare) |
+| `TRUST_PROXY_HEADERS` | No | `false` | Trust `X-Forwarded-For` / `X-Forwarded-Host` / `X-Forwarded-Proto` (set `true` only behind trusted Nginx/Cloudflare) |
+| `CORS_ALLOWED_ORIGINS` | No | *(empty)* | Optional comma-separated CORS origin allowlist (same-origin works without setting this) |
+| `PUBLIC_BASE_URL` | No | *(empty)* | Optional canonical public base URL for setup script links |
 | `AUTH_EMAIL_VERIFICATION_MODE` | No | `smtp` | `smtp` for real email delivery, `dev_log` for local development |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` | No | `587` | Optional SMTP server for registration OTP verification |
 
@@ -217,11 +219,11 @@ apicloud/
 ├── backend/
 │   ├── crates/
 │   │   ├── apicloud-core/        # Config, pricing, billing, client gate, AES/JWT, validation
-│   │   ├── apicloud-db/          # SQLx PostgreSQL 19 pool, embedded migrations, monthly partitions
+│   │   ├── apicloud-db/          # SQLx PostgreSQL 19 pool, embedded migrations, micro-batcher, monthly partitions
 │   │   ├── apicloud-redis/       # Atomic Lua quota/concurrency scripts & Pub/Sub invalidation
 │   │   ├── apicloud-scheduler/   # ArcSwap snapshots, FIFO sticky queue, overload escape, adaptive limits
 │   │   ├── apicloud-openai/      # Isolated HTTP/WSS pools, protocol transforms, error classifier, OAuth PKCE
-│   │   └── apicloud-server/      # Axum 0.8 gateway, RBAC APIs, micro-batcher, E2E integration tests
+│   │   └── apicloud-server/      # Axum 0.8 gateway, RBAC APIs, E2E integration tests
 │   └── migrations/               # Embedded SQL migrations
 ├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite + Vitest
 ├── deploy/                       # Self-build Dockerfile, CI Dockerfile.prebuilt & Docker Compose stacks
