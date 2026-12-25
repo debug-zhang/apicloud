@@ -52,13 +52,31 @@ export function MemberDashboardPage({
   onOpenCodexGuide: () => void;
   onGoKeys: () => void;
 }) {
-  const { data, isLoading } = useQuery<DashboardResponse>({
+  const { data, isLoading, isError, error, refetch } = useQuery<DashboardResponse>({
     queryKey: ['member-dashboard'],
     queryFn: () => apiFetch<DashboardResponse>('/api/v1/me/dashboard'),
     enabled: Boolean(getStoredToken()),
     refetchInterval: () => (getStoredToken() ? 60_000 : false),
     refetchIntervalInBackground: false,
   });
+
+  if (isError && !data) {
+    return (
+      <div className="g-card p-8 flex flex-col items-center text-center gap-3">
+        <div className="text-[15px] font-semibold text-[var(--text-primary)]">加载个人概览失败</div>
+        <div className="text-[13px] text-[var(--text-secondary)]">
+          {error instanceof Error ? error.message : '服务暂时不可达，请稍后重试'}
+        </div>
+        <button
+          type="button"
+          onClick={() => refetch()}
+          className="g-btn-tonal px-4 py-1.5 text-[13px] cursor-pointer"
+        >
+          重试
+        </button>
+      </div>
+    );
+  }
 
   if (isLoading || !data) {
     return <PageSkeleton cards={4} rows={4} />;

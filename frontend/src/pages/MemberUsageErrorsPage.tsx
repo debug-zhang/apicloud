@@ -44,6 +44,8 @@ export function MemberUsageErrorsPage() {
     data: usageData,
     isLoading: loadingUsage,
     isFetching: fetchingUsage,
+    isError: usageError,
+    error: usageErrObj,
     refetch: refetchUsage,
   } = useQuery<{
     items: Array<Record<string, unknown>>;
@@ -66,7 +68,7 @@ export function MemberUsageErrorsPage() {
   const modelOptions = model && !rawModelOptions.includes(model) ? [model, ...rawModelOptions] : rawModelOptions;
   const endpointOptions = endpoint && !rawEndpointOptions.includes(endpoint) ? [endpoint, ...rawEndpointOptions] : rawEndpointOptions;
 
-  const { data: errData, isLoading: loadingErr } = useQuery<{
+  const { data: errData, isLoading: loadingErr, isError: errListError, error: errListErrObj, refetch: refetchErrs } = useQuery<{
     items: Array<Record<string, unknown>>;
     total?: number;
   }>({
@@ -250,7 +252,16 @@ export function MemberUsageErrorsPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
-                {loadingUsage ? (
+                {usageError ? (
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-[var(--sem-red)]">
+                      加载调用明细失败：{usageErrObj instanceof Error ? usageErrObj.message : '请重试'}{' '}
+                      <button type="button" onClick={() => refetchUsage()} className="underline ml-2 cursor-pointer">
+                        重试
+                      </button>
+                    </td>
+                  </tr>
+                ) : loadingUsage ? (
                   <tr><td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">加载中…</td></tr>
                 ) : (usageData?.items ?? []).length === 0 ? (
                   <tr><td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">未找到匹配的调用记录</td></tr>
@@ -282,7 +293,7 @@ export function MemberUsageErrorsPage() {
                         / {formatCompactNumber(Number(item.output_tokens ?? 0))}
                       </td>
                       <td className="py-2.5 px-4 font-mono-num text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                        {formatDurationMs(item.first_token_ms ? Number(item.first_token_ms) : null)} /{' '}
+                        {formatDurationMs(item.first_token_ms != null ? Number(item.first_token_ms) : null)} /{' '}
                         {formatDurationMs(Number(item.duration_ms ?? 0))}
                       </td>
                       <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">
@@ -332,7 +343,16 @@ export function MemberUsageErrorsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {loadingErr ? (
+              {errListError ? (
+                <tr>
+                  <td colSpan={4} className="py-8 text-center text-[var(--sem-red)]">
+                    加载错误记录失败：{errListErrObj instanceof Error ? errListErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchErrs()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : loadingErr ? (
                 <tr><td colSpan={4} className="py-8 text-center text-[var(--text-secondary)]">加载中…</td></tr>
               ) : (errData?.items ?? []).length === 0 ? (
                 <tr><td colSpan={4} className="py-8 text-center text-[var(--text-secondary)]">近期无错误记录</td></tr>

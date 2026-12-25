@@ -29,13 +29,31 @@ interface AdminOverviewData {
 }
 
 export function AdminOverviewPage({ onGoSettings }: { onGoSettings: () => void }) {
-  const { data } = useQuery<AdminOverviewData>({
+  const { data, isError, error, refetch } = useQuery<AdminOverviewData>({
     queryKey: ['admin-overview'],
     queryFn: () => apiFetch<AdminOverviewData>('/api/v1/admin/overview'),
     enabled: Boolean(getStoredToken()),
     refetchInterval: () => (getStoredToken() ? 30_000 : false),
     refetchIntervalInBackground: false,
   });
+
+  if (isError && !data) {
+    return (
+      <div className="g-card p-8 flex flex-col items-center text-center gap-3">
+        <div className="text-[15px] font-semibold text-[var(--text-primary)]">加载平台全局概览失败</div>
+        <div className="text-[13px] text-[var(--text-secondary)]">
+          {error instanceof Error ? error.message : '服务暂时不可达，请稍后重试'}
+        </div>
+        <button
+          type="button"
+          onClick={() => refetch()}
+          className="g-btn-tonal px-4 py-1.5 text-[13px] cursor-pointer"
+        >
+          重试
+        </button>
+      </div>
+    );
+  }
 
   if (!data) {
     return <PageSkeleton cards={4} rows={3} />;

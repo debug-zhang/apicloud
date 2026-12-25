@@ -38,6 +38,10 @@ export function StatusPage() {
   const pricing = data?.pricing ?? [];
   const totalReqs = (kpis?.success_count ?? 0) + (kpis?.error_count ?? 0);
   const hasTraffic = totalReqs > 0;
+  const isAvgTtft = data?.ttft_metric_kind === 'avg' || range === '3d';
+  const ttftValue = isAvgTtft
+    ? (kpis?.ttft_avg_ms ?? kpis?.ttft_p50_ms)
+    : kpis?.ttft_p50_ms;
 
   return (
     <div className="flex flex-col gap-6">
@@ -91,9 +95,9 @@ export function StatusPage() {
           accent={hasTraffic ? 'green' : 'gray'}
         />
         <KpiCard
-          label="P50 首字延迟 (TTFT)"
-          value={hasTraffic ? formatDurationMs(kpis?.ttft_p50_ms) : '—'}
-          subtext={hasTraffic ? '实时流式响应首包' : '等待请求样本'}
+          label={isAvgTtft ? '平均首字延迟 (TTFT)' : 'P50 首字延迟 (TTFT)'}
+          value={hasTraffic ? formatDurationMs(ttftValue) : '—'}
+          subtext={hasTraffic ? (isAvgTtft ? '小时级聚合平均首包' : '实时流式响应首包') : '等待请求样本'}
           icon={<Clock className="w-4 h-4" />}
           accent={hasTraffic ? 'blue' : 'gray'}
         />

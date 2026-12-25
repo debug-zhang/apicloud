@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
+import { modalStack } from './ModalDialog';
 
 export interface CommandItem {
   id: string;
@@ -36,13 +37,32 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
         e.preventDefault();
         setOpen((v) => !v);
         setQuery('');
-      } else if (e.key === 'Escape') {
-        setOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const token = Symbol('command-palette');
+    modalStack.push(token);
+    const prevActive = document.activeElement as HTMLElement | null;
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && modalStack[modalStack.length - 1] === token) {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => {
+      window.removeEventListener('keydown', onEscape);
+      const idx = modalStack.lastIndexOf(token);
+      if (idx !== -1) modalStack.splice(idx, 1);
+      prevActive?.focus?.();
+    };
+  }, [open]);
 
   if (!open) return null;
 

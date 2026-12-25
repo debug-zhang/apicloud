@@ -17,9 +17,17 @@ export function deriveErrorViewState(hasData: boolean, error?: Error | null): Er
   return hasData ? 'stale' : 'empty_error';
 }
 
+export function successRateColorClass(rate: number, hasReqs: boolean): string {
+  if (!hasReqs) return 'text-[var(--text-tertiary)]';
+  if (rate >= 0.99) return 'text-[var(--sem-green)]';
+  if (rate >= 0.95) return 'text-[var(--sem-amber)]';
+  return 'text-[var(--sem-red)]';
+}
+
 export function PulseMatrix({ data, error, isFetching, onRetry }: PulseMatrixProps) {
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const viewState = deriveErrorViewState(Boolean(data), error);
+  const isAvgTtft = data?.ttft_metric_kind === 'avg' || data?.range === '3d';
 
   if (viewState === 'empty_error') {
     return (
@@ -77,7 +85,7 @@ export function PulseMatrix({ data, error, isFetching, onRetry }: PulseMatrixPro
           <div className="pulse-grid px-4 py-2.5 border-b border-[var(--border-hairline)] text-[11px] font-medium uppercase tracking-wider text-[var(--text-tertiary)]">
             <div>模型通道</div>
             <div className="text-right">可用率</div>
-            <div className="text-right">P50 / P90 TTFT</div>
+            <div className="text-right">{isAvgTtft ? '平均 TTFT' : 'P50 / P90 TTFT'}</div>
             <div className="text-right">缓存命中</div>
             <div className="text-right">请求数</div>
             <div className="text-right">RPM</div>
@@ -116,15 +124,15 @@ export function PulseMatrix({ data, error, isFetching, onRetry }: PulseMatrixPro
                     {m.model}
                   </div>
                   <div
-                    className={`font-mono-num text-right text-[13px] font-semibold ${
-                      hasReqs ? 'text-[var(--sem-green)]' : 'text-[var(--text-tertiary)]'
-                    }`}
+                    className={`font-mono-num text-right text-[13px] font-semibold ${successRateColorClass(m.success_rate, hasReqs)}`}
                   >
                     {hasReqs ? formatPct(m.success_rate, 1) : '—'}
                   </div>
                   <div className="font-mono-num text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
                     {hasReqs
-                      ? `${formatDurationMs(m.ttft_p50_ms)} / ${formatDurationMs(m.ttft_p90_ms)}`
+                      ? isAvgTtft
+                        ? formatDurationMs(m.ttft_avg_ms ?? m.ttft_p50_ms)
+                        : `${formatDurationMs(m.ttft_p50_ms)} / ${formatDurationMs(m.ttft_p90_ms)}`
                       : '—'}
                   </div>
                   <div className="font-mono-num text-right text-[12px] text-[var(--text-secondary)]">

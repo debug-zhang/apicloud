@@ -92,7 +92,13 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
             return (
               <div
                 key={team.id}
-                onClick={() => setSelectedId(team.id)}
+                onClick={() => {
+                  if (selectedId !== team.id) {
+                    setSelectedId(team.id);
+                    setJoinCode('');
+                    setError(null);
+                  }
+                }}
                 className={`g-card p-5 flex flex-col justify-between gap-3 cursor-pointer transition-all ${
                   active ? 'border-[var(--brand-primary)] ring-2 ring-[var(--brand-pill-bg)]' : ''
                 }`}
@@ -134,7 +140,11 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
                     )}
                     <button
                       type="button"
-                      disabled={submitting || isCurrentPending}
+                      disabled={
+                        submitting ||
+                        isCurrentPending ||
+                        (team.join_policy === 'join_code' && !joinCode.trim())
+                      }
                       onClick={(e) => {
                         e.stopPropagation();
                         handleJoin(team);

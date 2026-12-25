@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   Activity,
   BarChart3,
@@ -55,6 +55,18 @@ export function AppShell({
 }: AppShellProps) {
   const { t } = useI18n();
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMobileOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileOpen]);
 
   const isAdmin = user?.role === 'admin';
   const isTeamLead = Boolean(user?.team && user.team.join_status === 'active' && user.team.team_role === 'tl');
@@ -125,7 +137,10 @@ export function AppShell({
       <div className="h-14 px-4 flex items-center justify-between border-b border-[var(--border-hairline)]">
         <button
           type="button"
-          onClick={() => onNavigate('status')}
+          onClick={() => {
+            onNavigate('status');
+            setMobileOpen(false);
+          }}
           className="flex items-center gap-2.5 cursor-pointer"
         >
           <img src="/favicon.svg" alt="APICloud" className="w-8 h-8 rounded-xl shrink-0" />
@@ -138,6 +153,7 @@ export function AppShell({
         </button>
         <button
           type="button"
+          aria-label="关闭导航"
           onClick={() => setMobileOpen(false)}
           className="lg:hidden p-1.5 rounded-lg hover:bg-[var(--bg-surface-alt)]"
         >
@@ -194,9 +210,13 @@ export function AppShell({
             </div>
             <button
               type="button"
-              onClick={onLogout}
+              onClick={() => {
+                setMobileOpen(false);
+                onLogout();
+              }}
               className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--sem-red)] cursor-pointer shrink-0"
               title={t('signOut')}
+              aria-label={t('signOut')}
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -205,7 +225,10 @@ export function AppShell({
           <div className="flex flex-col gap-2">
             <button
               type="button"
-              onClick={() => onNavigate('login')}
+              onClick={() => {
+                onNavigate('login');
+                setMobileOpen(false);
+              }}
               className="g-btn-primary py-2 text-[13px] inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <LogIn className="w-4 h-4" />
@@ -213,7 +236,10 @@ export function AppShell({
             </button>
             <button
               type="button"
-              onClick={() => onNavigate('register')}
+              onClick={() => {
+                onNavigate('register');
+                setMobileOpen(false);
+              }}
               className="g-btn-outline py-1.5 text-[12px] inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <UserPlus className="w-3.5 h-3.5" />
@@ -235,6 +261,9 @@ export function AppShell({
       {/* Mobile Drawer */}
       {mobileOpen && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="导航菜单"
           className="fixed inset-0 z-40 lg:hidden bg-black/45"
           onClick={() => setMobileOpen(false)}
         >

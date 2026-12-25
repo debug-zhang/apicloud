@@ -35,6 +35,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [simGroupId, setSimGroupId] = useState<string>('');
   const [simResult, setSimResult] = useState<SimAccount[] | null>(null);
   const [simBusy, setSimBusy] = useState(false);
+  const [savingReg, setSavingReg] = useState(false);
+  const [savingRuntime, setSavingRuntime] = useState(false);
   const [logTab, setLogTab] = useState<'usage' | 'errors' | 'audit'>('usage');
   // Admin usage dropdown filters
   const [fUserId, setFUserId] = useState('');
@@ -52,7 +54,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [cachedAdminModels, setCachedAdminModels] = useState<string[]>([]);
   const [cachedAdminEndpoints, setCachedAdminEndpoints] = useState<string[]>([]);
 
-  const { data: settings } = useQuery<Record<string, unknown>>({
+  const {
+    data: settings,
+    isError: settingsError,
+    error: settingsErrObj,
+    refetch: refetchSettings,
+  } = useQuery<Record<string, unknown>>({
     queryKey: ['admin-settings'],
     queryFn: () => apiFetch('/api/v1/admin/settings'),
     enabled: mode === 'settings',
@@ -141,6 +148,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     data: usageLogs,
     isLoading: usageLoading,
     isFetching: usageFetching,
+    isError: usageError,
+    error: usageErrObj,
     refetch: refetchAdminUsage,
   } = useQuery<{
     items: Array<Record<string, unknown>>;
@@ -173,7 +182,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const rawAdminEndpointOptions = usageLogs?.filter_options?.endpoints ?? cachedAdminEndpoints;
   const adminModelOptions = fModel && !rawAdminModelOptions.includes(fModel) ? [fModel, ...rawAdminModelOptions] : rawAdminModelOptions;
   const adminEndpointOptions = fEndpoint && !rawAdminEndpointOptions.includes(fEndpoint) ? [fEndpoint, ...rawAdminEndpointOptions] : rawAdminEndpointOptions;
-  const { data: errLogs, isLoading: errLoading } = useQuery<{
+  const { data: errLogs, isLoading: errLoading, isError: errError, error: errErrObj, refetch: refetchErrLogs } = useQuery<{
     items: Array<Record<string, unknown>>;
     total?: number;
   }>({
@@ -185,7 +194,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const errTotal = errLogs?.total ?? (errLogs?.items?.length ?? 0);
   const errTotalPages = Math.max(1, Math.ceil(errTotal / LOG_PAGE_SIZE));
 
-  const { data: auditLogs, isLoading: auditLoading } = useQuery<{
+  const { data: auditLogs, isLoading: auditLoading, isError: auditError, error: auditErrObj, refetch: refetchAuditLogs } = useQuery<{
     items: Array<Record<string, unknown>>;
     total?: number;
   }>({
@@ -199,6 +208,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
 
   const saveRegistrationDomains = async (e: FormEvent) => {
     e.preventDefault();
+    setSavingReg(true);
     try {
       const domains = domainsText
         .split(/[,;\n\s]+/)
@@ -213,50 +223,63 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
       toast.success('企业邮箱注册域名白名单已持久化写入数据库并实时生效');
     } catch (ex) {
       toast.error(ex, '保存注册域名策略失败');
+    } finally {
+      setSavingReg(false);
     }
   };
 
   const saveRuntimeSettings = async () => {
-    if (!settings) return;
     const p5 = Number(defaultPause5h);
     const p7 = Number(defaultPause7d);
     if (!Number.isFinite(p5) || p5 < 0 || p5 > 100 || !Number.isFinite(p7) || p7 < 0 || p7 > 100) {
       toast.error(new Error('全局配额暂停阈值需在 0–100 之间（0 表示关闭该窗口自动暂停）'));
       return;
     }
+    const wp = weightPriority.trim() === '' ? Number.NaN : Number(weightPriority);
+    const wl = weightLoad.trim() === '' ? Number.NaN : Number(weightLoad);
+    if (!Number.isFinite(wp) || wp < 0 || wp > 100 || !Number.isFinite(wl) || wl < 0 || wl > 100) {
+      toast.error(new Error('优先级权重与负载权重需为 0–100 之间的合法数值'));
+      return;
+    }
+    setSavingRuntime(true);
     try {
-      const next = {
-        ...settings,
+      // Send only patched runtime sections (F-029) so concurrent edits to `registration` are never overwritten.
+      const patch = {
         log_level: logLevel,
         codex_client: {
-          ...(settings.codex_client as Record<string, unknown>),
           enforce_allowed_clients: enforceAllowedClients,
           enforce_codex_cli_only: enforceCodexCliOnly,
           default_fingerprint_mode: defaultFingerprintMode,
         },
         quota_auto_pause: {
-          ...(settings.quota_auto_pause as Record<string, unknown>),
           default_threshold_5h: p5,
           default_threshold_7d: p7,
         },
         scheduler: {
-          ...(settings.scheduler as Record<string, unknown>),
           weighted_enabled: weightedEnabled,
           adaptive_concurrency_enabled: adaptiveConcurrency,
-          weight_priority: Number(weightPriority) || 3.0,
-          weight_load: Number(weightLoad) || 2.0,
+          weight_priority: wp,
+          weight_load: wl,
         },
       };
-      await apiFetch('/api/v1/admin/settings', { method: 'PUT', body: JSON.stringify(next) });
+      await apiFetch('/api/v1/admin/settings', { method: 'PUT', body: JSON.stringify(patch) });
       qc.invalidateQueries({ queryKey: ['admin-settings'] });
       qc.invalidateQueries({ queryKey: ['admin-accounts'] });
       toast.success('运行时设置已保存并热生效（含全局配额暂停阈值与日志级别重载）');
     } catch (ex) {
       toast.error(ex, '保存运行时设置失败');
+    } finally {
+      setSavingRuntime(false);
     }
   };
 
   const runSimulation = async () => {
+    const wp = weightPriority.trim() === '' ? Number.NaN : Number(weightPriority);
+    const wl = weightLoad.trim() === '' ? Number.NaN : Number(weightLoad);
+    if (!Number.isFinite(wp) || wp < 0 || wp > 100 || !Number.isFinite(wl) || wl < 0 || wl > 100) {
+      toast.error(new Error('优先级权重与负载权重需为 0–100 之间的合法数值'));
+      return;
+    }
     const targetGid = simGroupId ? Number(simGroupId) : (groups[0]?.id ?? 1);
     setSimBusy(true);
     try {
@@ -269,8 +292,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
             scheduler: {
               ...(settings?.scheduler as Record<string, unknown> | undefined),
               weighted_enabled: weightedEnabled,
-              weight_priority: Number(weightPriority) || 3.0,
-              weight_load: Number(weightLoad) || 2.0,
+              weight_priority: wp,
+              weight_load: wl,
             },
           }),
         },
@@ -296,6 +319,15 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
           </p>
         </div>
 
+        {settingsError && (
+          <div className="rounded-xl border border-[var(--sem-red)] bg-[var(--sem-red-bg)] px-4 py-3 text-[13px] text-[var(--sem-red)] flex items-center justify-between gap-3">
+            <span>加载系统配置失败：{settingsErrObj instanceof Error ? settingsErrObj.message : '请重试'}</span>
+            <button type="button" onClick={() => refetchSettings()} className="underline font-medium cursor-pointer shrink-0">
+              重试
+            </button>
+          </div>
+        )}
+
         <form onSubmit={saveRegistrationDomains} className="g-card p-5 flex flex-col gap-4">
           <div className="flex items-center gap-2 text-[15px] font-semibold">
             <Mail className="w-4 h-4 text-[var(--brand-primary)]" />
@@ -317,8 +349,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               className="g-input font-mono-num text-[13px]"
             />
           </label>
-          <button type="submit" className="g-btn-primary px-4 py-2 text-[13px] self-start inline-flex items-center gap-1.5 cursor-pointer">
-            <Save className="w-4 h-4" /> 保存注册域名策略
+          <button type="submit" disabled={savingReg} className="g-btn-primary px-4 py-2 text-[13px] self-start inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
+            <Save className="w-4 h-4" /> {savingReg ? '保存中…' : '保存注册域名策略'}
           </button>
         </form>
 
@@ -430,8 +462,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 pt-2">
-            <button type="button" onClick={saveRuntimeSettings} className="g-btn-primary px-4 py-2 text-[13px] cursor-pointer">
-              保存并热生效
+            <button type="button" disabled={savingRuntime} onClick={saveRuntimeSettings} className="g-btn-primary px-4 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+              {savingRuntime ? '保存中…' : '保存并热生效'}
             </button>
             <select
               value={simGroupId || (groups[0]?.id ? String(groups[0].id) : '1')}
@@ -660,7 +692,16 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {usageLoading ? (
+              {usageError ? (
+                <tr>
+                  <td colSpan={8} className="py-10 text-center text-[var(--sem-red)]">
+                    加载调用记录失败：{usageErrObj instanceof Error ? usageErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchAdminUsage()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : usageLoading ? (
                 <tr>
                   <td colSpan={8} className="py-10 text-center text-[var(--text-secondary)]">
                     加载调用记录中…
@@ -703,7 +744,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                       {formatCompactNumber(Number(it.output_tokens ?? 0))}
                     </td>
                     <td className="py-2.5 px-4 font-mono-num text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                      {formatDurationMs(it.first_token_ms ? Number(it.first_token_ms) : null)} / {formatDurationMs(Number(it.duration_ms ?? 0))}
+                      {formatDurationMs(it.first_token_ms != null ? Number(it.first_token_ms) : null)} / {formatDurationMs(Number(it.duration_ms ?? 0))}
                     </td>
                     <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">{formatUsd(String(it.actual_cost ?? '0'), 4)}</td>
                   </tr>
@@ -749,7 +790,16 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {errLoading ? (
+              {errError ? (
+                <tr>
+                  <td colSpan={4} className="py-10 text-center text-[var(--sem-red)]">
+                    加载异常诊断失败：{errErrObj instanceof Error ? errErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchErrLogs()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : errLoading ? (
                 <tr>
                   <td colSpan={4} className="py-10 text-center text-[var(--text-secondary)]">
                     加载异常诊断中…
@@ -810,7 +860,16 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {auditLoading ? (
+              {auditError ? (
+                <tr>
+                  <td colSpan={4} className="py-10 text-center text-[var(--sem-red)]">
+                    加载审计日志失败：{auditErrObj instanceof Error ? auditErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchAuditLogs()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : auditLoading ? (
                 <tr>
                   <td colSpan={4} className="py-10 text-center text-[var(--text-secondary)]">
                     加载审计日志中…

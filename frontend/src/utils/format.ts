@@ -48,6 +48,7 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
   const diffSec = Math.floor((Date.now() - ts) / 1000);
+  if (diffSec < 0) return '刚刚';
   if (diffSec < 10) return '刚刚';
   if (diffSec < 60) return `${diffSec} 秒前`;
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
@@ -133,6 +134,20 @@ export interface ParsedQuickProxy {
  * - `192.168.1.1:8080` or `192.168.1.1:8080:user:pass` (defaults to http)
  * Optional trailing `#alias` sets custom proxy name.
  */
+function safeDecodeUriComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseStrictPort(raw: string): number {
+  const s = raw.trim();
+  if (!/^\d{1,5}$/.test(s)) return Number.NaN;
+  return Number(s);
+}
+
 export function parseQuickProxyLines(text: string): {
   valid: ParsedQuickProxy[];
   errors: Array<{ line: number; raw: string; reason: string }>;
@@ -144,25 +159,26 @@ export function parseQuickProxyLines(text: string): {
   const lines = text.split(/\r?\n/);
   lines.forEach((orig, idx) => {
     const trimmed = orig.trim();
-    if (!trimmed) return;
+    if (!trimmed || trimmed.startsWith('#')) return;
 
+    // Only treat whitespace-preceded `#alias` as trailing alias so passwords containing `#` stay intact (F-049).
     let body = trimmed;
     let customAlias = '';
-    const hashPos = trimmed.indexOf('#');
-    if (hashPos > 0) {
-      body = trimmed.slice(0, hashPos).trim();
-      customAlias = trimmed.slice(hashPos + 1).trim();
+    const aliasMatch = trimmed.match(/^(.*?)\s+#(.*)$/);
+    if (aliasMatch && aliasMatch[1].trim()) {
+      body = aliasMatch[1].trim();
+      customAlias = aliasMatch[2].trim();
     }
     if (!body) return;
 
     let protocol: ParsedQuickProxy['protocol'] = 'http';
     let host = '';
-    let port = 0;
+    let port = Number.NaN;
     let username: string | null = null;
     let password: string | null = null;
 
     if (body.includes('://')) {
-      const m = body.match(/^([a-zA-Z0-9]+):\/\/(.+)$/);
+      const m = body.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.+)$/);
       if (!m) {
         errors.push({ line: idx + 1, raw: trimmed, reason: '协议格式无效' });
         return;
@@ -173,48 +189,92 @@ export function parseQuickProxyLines(text: string): {
         return;
       }
       protocol = protoLower as ParsedQuickProxy['protocol'];
-      let rest = m[2].replace(/\/.*$/, '');
-      const atIdx = rest.lastIndexOf('@');
+
+      // Split userinfo@authority using the LAST `@` so passwords containing `/`, `#`, or `@` are preserved safely.
+      let authority = m[2];
+      const atIdx = authority.lastIndexOf('@');
       if (atIdx !== -1) {
-        const auth = rest.slice(0, atIdx);
-        rest = rest.slice(atIdx + 1);
+        const auth = authority.slice(0, atIdx);
+        authority = authority.slice(atIdx + 1);
         const colonIdx = auth.indexOf(':');
         if (colonIdx !== -1) {
-          username = decodeURIComponent(auth.slice(0, colonIdx)) || null;
-          password = decodeURIComponent(auth.slice(colonIdx + 1)) || null;
+          const decU = safeDecodeUriComponent(auth.slice(0, colonIdx));
+          const decP = safeDecodeUriComponent(auth.slice(colonIdx + 1));
+          if (decU === null || decP === null) {
+            errors.push({ line: idx + 1, raw: trimmed, reason: '用户名或密码包含无效的 URL 百分号编码' });
+            return;
+          }
+          username = decU || null;
+          password = decP || null;
         } else {
-          username = decodeURIComponent(auth) || null;
+          const decU = safeDecodeUriComponent(auth);
+          if (decU === null) {
+            errors.push({ line: idx + 1, raw: trimmed, reason: '用户名包含无效的 URL 百分号编码' });
+            return;
+          }
+          username = decU || null;
         }
       }
-      const lastColon = rest.lastIndexOf(':');
-      if (lastColon <= 0) {
-        errors.push({ line: idx + 1, raw: trimmed, reason: '缺少端口' });
+      // Strip any path/query suffix ONLY from the host:port authority part (never from password).
+      const hostPort = authority.replace(/[/?#].*$/, '').trim();
+      if (hostPort.startsWith('[')) {
+        const closeBracket = hostPort.indexOf(']');
+        if (closeBracket <= 1 || hostPort[closeBracket + 1] !== ':') {
+          errors.push({ line: idx + 1, raw: trimmed, reason: 'IPv6 主机或端口格式无效' });
+          return;
+        }
+        host = hostPort.slice(1, closeBracket).trim();
+        port = parseStrictPort(hostPort.slice(closeBracket + 2));
+      } else {
+        const lastColon = hostPort.lastIndexOf(':');
+        if (lastColon <= 0) {
+          errors.push({ line: idx + 1, raw: trimmed, reason: '缺少端口' });
+          return;
+        }
+        host = hostPort.slice(0, lastColon).trim();
+        port = parseStrictPort(hostPort.slice(lastColon + 1));
+      }
+    } else if (body.startsWith('[')) {
+      const closeBracket = body.indexOf(']');
+      if (closeBracket <= 1 || body[closeBracket + 1] !== ':') {
+        errors.push({ line: idx + 1, raw: trimmed, reason: 'IPv6 主机或端口格式无效' });
         return;
       }
-      host = rest.slice(0, lastColon).trim();
-      port = Number(rest.slice(lastColon + 1).trim());
+      host = body.slice(1, closeBracket).trim();
+      const restParts = body.slice(closeBracket + 2).split(':');
+      if (restParts.length === 1) {
+        port = parseStrictPort(restParts[0]);
+      } else if (restParts.length >= 3) {
+        port = parseStrictPort(restParts[0]);
+        username = restParts[1].trim() || null;
+        password = restParts.slice(2).join(':') || null;
+      } else {
+        errors.push({ line: idx + 1, raw: trimmed, reason: '格式应为 协议://[用户名:密码@]主机:端口' });
+        return;
+      }
     } else {
       const parts = body.split(':');
       if (parts.length === 2) {
         host = parts[0].trim();
-        port = Number(parts[1].trim());
-      } else if (parts.length === 4) {
+        port = parseStrictPort(parts[1]);
+      } else if (parts.length >= 4) {
         host = parts[0].trim();
-        port = Number(parts[1].trim());
+        port = parseStrictPort(parts[1]);
         username = parts[2].trim() || null;
-        password = parts[3].trim() || null;
+        password = parts.slice(3).join(':') || null;
       } else {
         errors.push({ line: idx + 1, raw: trimmed, reason: '格式应为 协议://[用户名:密码@]主机:端口' });
         return;
       }
     }
 
-    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+    if (!host || /\s/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) {
       errors.push({ line: idx + 1, raw: trimmed, reason: '主机或端口无效 (1–65535)' });
       return;
     }
 
-    const name = customAlias || `${protocol}-${host}:${port}`;
+    const hostLabel = host.includes(':') ? `[${host}]` : host;
+    const name = customAlias || `${protocol}-${hostLabel}:${port}`;
     valid.push({ name, protocol, host, port, username, password });
   });
 

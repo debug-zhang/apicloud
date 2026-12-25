@@ -1,6 +1,25 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Check, Copy, Terminal } from 'lucide-react';
 import { ModalDialog } from './ModalDialog';
+import { useToast } from './ToastProvider';
+
+const CODEX_MODEL_PRESETS = [
+  'gpt-5.4',
+  'gpt-5.4-mini',
+  'gpt-5.3-codex',
+  'gpt-5.3-codex-spark',
+  'gpt-5.2-codex',
+  'gpt-5.2',
+  'gpt-5.1-codex-max',
+] as const;
+
+export function escapeTomlBasicString(val: string): string {
+  return val
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '')
+    .replace(/\n/g, '');
+}
 
 interface CodexConfigModalProps {
   open: boolean;
@@ -15,7 +34,16 @@ export function CodexConfigModal({
   apiBaseUrl = typeof window !== 'undefined' ? `${window.location.origin}/v1` : 'https://api.example.com/v1',
   keyHint,
 }: CodexConfigModalProps) {
+  const toast = useToast();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [selectedModel, setSelectedModel] = useState<string>(CODEX_MODEL_PRESETS[0]);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
 
   if (!open) return null;
 
@@ -24,13 +52,13 @@ export function CodexConfigModal({
   const origin = apiBaseUrl.replace(/\/v1\/?$/, '');
 
   const codexToml = `model_provider = "OpenAI"
-model = "gpt-6.3-astra"
+model = "${escapeTomlBasicString(selectedModel)}"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
-base_url = "${apiBaseUrl}"
-experimental_bearer_token = "${effectiveKey}"
-model_catalog_url = "${apiBaseUrl}/models"
+base_url = "${escapeTomlBasicString(apiBaseUrl)}"
+experimental_bearer_token = "${escapeTomlBasicString(effectiveKey)}"
+model_catalog_url = "${escapeTomlBasicString(apiBaseUrl)}/models"
 name = "OpenAI"
 requires_openai_auth = false
 wire_api = "responses"`;
@@ -43,9 +71,10 @@ wire_api = "responses"`;
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(id);
-      setTimeout(() => setCopiedKey(null), 1800);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopiedKey(null), 1800);
     } catch {
-      // ignore clipboard errors
+      toast.error(new Error('无法访问剪贴板，请手动选中上方内容复制'));
     }
   };
 
@@ -81,16 +110,30 @@ wire_api = "responses"`;
       )}
 
       <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between text-[12px] font-medium text-[var(--text-secondary)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] font-medium text-[var(--text-secondary)]">
           <span>~/.codex/config.toml</span>
-          <button
-            type="button"
-            onClick={() => copyText('toml', codexToml)}
-            className="g-btn-outline px-2.5 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer"
-          >
-            {copiedKey === 'toml' ? <Check className="w-3.5 h-3.5 text-[var(--sem-green)]" /> : <Copy className="w-3.5 h-3.5" />}
-            {copiedKey === 'toml' ? '已复制' : '复制配置'}
-          </button>
+          <div className="flex items-center gap-2">
+            <select
+              aria-label="选择默认模型"
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              className="g-input py-1 px-2 text-[12px] font-mono-num"
+            >
+              {CODEX_MODEL_PRESETS.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => copyText('toml', codexToml)}
+              className="g-btn-outline px-2.5 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+            >
+              {copiedKey === 'toml' ? <Check className="w-3.5 h-3.5 text-[var(--sem-green)]" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedKey === 'toml' ? '已复制' : '复制配置'}
+            </button>
+          </div>
         </div>
         <pre className="p-3.5 rounded-xl bg-[var(--bg-surface-alt)] font-mono-num text-[12px] whitespace-pre-wrap break-all border border-[var(--border-hairline)]">
           {codexToml}

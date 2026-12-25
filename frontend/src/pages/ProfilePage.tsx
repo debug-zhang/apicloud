@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeftRight, Lock, User } from 'lucide-react';
-import { apiFetch } from '../api/client';
+import { apiFetch, setStoredToken } from '../api/client';
+import { saveMatchingAuthSnapshot } from '../App';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastProvider';
 import type { TeamItem, UserProfile } from '../types';
@@ -105,16 +106,21 @@ export function ProfilePage({ user }: { user: UserProfile }) {
     setSaving(true);
     setMsg(null);
     try {
-      await apiFetch('/api/v1/auth/password', {
+      const res = await apiFetch<{ updated: boolean; token?: string }>('/api/v1/auth/password', {
         method: 'PUT',
         body: JSON.stringify({
           current_password: currentPassword,
           new_password: newPassword,
         }),
       });
+      // Backend rotates token_version on password change (F-033); persist the fresh JWT so this session stays active.
+      if (res.token) {
+        setStoredToken(res.token);
+        saveMatchingAuthSnapshot(user);
+      }
       setCurrentPassword('');
       setNewPassword('');
-      setMsg({ type: 'ok', text: '密码已更新成功' });
+      setMsg({ type: 'ok', text: '密码已更新成功，其他设备的旧会话已自动失效' });
     } catch (err) {
       setMsg({ type: 'err', text: err instanceof Error ? err.message : '修改密码失败' });
     } finally {
@@ -287,9 +293,10 @@ export function ProfilePage({ user }: { user: UserProfile }) {
             autoComplete="new-password"
             required
             minLength={8}
+            maxLength={128}
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
-            placeholder="输入新密码（至少 8 位）"
+            placeholder="输入新密码（8–128 个字符）"
             className="g-input text-[13px]"
           />
         </label>

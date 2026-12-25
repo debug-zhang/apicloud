@@ -36,7 +36,7 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
   const allowedDomains = settings?.allowed_email_domains ?? [];
   const registrationOpen = settings
     ? settings.registration_enabled && allowedDomains.length > 0
-    : true;
+    : false;
 
   const handleSendOtp = async () => {
     setSendingOtp(true);
@@ -180,7 +180,7 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
           </div>
 
           <div className="flex flex-col gap-1">
-            <label htmlFor="reg-password" className="text-[12px] font-medium text-[var(--text-secondary)]">设置密码（至少 8 位）</label>
+            <label htmlFor="reg-password" className="text-[12px] font-medium text-[var(--text-secondary)]">设置密码（8–128 位）</label>
             <div className="relative">
               <Lock className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -189,6 +189,7 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
                 autoComplete="new-password"
                 required
                 minLength={8}
+                maxLength={128}
                 disabled={!registrationOpen}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}

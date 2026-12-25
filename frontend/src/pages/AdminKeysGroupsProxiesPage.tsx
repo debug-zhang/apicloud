@@ -73,7 +73,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     setEditGroup(null);
   }, [mode]);
 
-  const { data: rawKeys = [] } = useQuery<ApiKeyItem[]>({
+  const { data: rawKeys = [], isError: keysError, error: keysErrObj, refetch: refetchKeys } = useQuery<ApiKeyItem[]>({
     queryKey: ['admin-keys'],
     queryFn: async () => (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys')).keys ?? [],
     enabled: mode === 'keys',
@@ -81,7 +81,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
   });
   const keys = useMemo(() => sortApiKeysByUsage(rawKeys), [rawKeys]);
 
-  const { data: groups = [] } = useQuery<GroupItem[]>({
+  const { data: groups = [], isError: groupsError, error: groupsErrObj, refetch: refetchGroups } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
     queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
     enabled: mode === 'groups',
@@ -109,7 +109,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     );
   }, [accounts, egAccSearch]);
 
-  const { data: proxies = [] } = useQuery<ProxyItem[]>({
+  const { data: proxies = [], isError: proxiesError, error: proxiesErrObj, refetch: refetchProxies } = useQuery<ProxyItem[]>({
     queryKey: ['admin-proxies'],
     queryFn: async () => (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies')).proxies ?? [],
     enabled: mode === 'proxies',
@@ -316,7 +316,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     if (parsedQuick.valid.length === 0) return;
     setQuickImporting(true);
     let okCount = 0;
-    let failCount = 0;
+    const failReasons: string[] = [];
     try {
       for (const item of parsedQuick.valid) {
         try {
@@ -325,19 +325,23 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             body: JSON.stringify(item),
           });
           okCount += 1;
-        } catch {
-          failCount += 1;
+        } catch (ex) {
+          const msg = ex instanceof Error ? ex.message : '导入失败';
+          failReasons.push(`${item.name}: ${msg}`);
         }
       }
       qc.invalidateQueries({ queryKey: ['admin-proxies'] });
-      if (okCount > 0 && failCount === 0) {
+      if (okCount > 0 && failReasons.length === 0) {
         toast.success(`已成功导入 ${okCount} 个出口代理`);
         setQuickText('');
         setProxyModalOpen(false);
       } else if (okCount > 0) {
-        toast.toast(`已导入 ${okCount} 个代理，${failCount} 个失败`, 'info');
+        toast.toast(
+          `已导入 ${okCount} 个代理，${failReasons.length} 个失败（${failReasons.slice(0, 2).join('；')}）`,
+          'info',
+        );
       } else {
-        toast.error(new Error('批量导入代理失败，请检查代理格式或名称是否重复'));
+        toast.error(new Error(failReasons[0] || '批量导入代理失败，请检查代理格式或名称是否重复'));
       }
     } finally {
       setQuickImporting(false);
@@ -390,7 +394,16 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {keys.map((k) => (
+              {keysError ? (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-[var(--sem-red)]">
+                    加载 API Key 失败：{keysErrObj instanceof Error ? keysErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchKeys()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : keys.map((k) => (
                 <tr key={k.id} className="hover:bg-[var(--bg-surface-hover)]">
                   <td className="py-3 px-4">
                     <div className="font-medium">{k.user_email}</div>
@@ -439,7 +452,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
           </label>
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
             计费倍率
-            <input type="number" step="0.1" min="0.1" value={gMult} onChange={(e) => setGMult(e.target.value)} placeholder="1.0" className="g-input text-[13px] font-mono-num" />
+            <input type="number" step="0.1" min="0" value={gMult} onChange={(e) => setGMult(e.target.value)} placeholder="1.0" className="g-input text-[13px] font-mono-num" />
           </label>
           <button type="submit" className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1 cursor-pointer justify-center whitespace-nowrap">
             <Plus className="w-4 h-4" /> 新建分组
@@ -456,7 +469,16 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {groups.map((g) => {
+              {groupsError ? (
+                <tr>
+                  <td colSpan={4} className="py-10 text-center text-[var(--sem-red)]">
+                    加载路由分组失败：{groupsErrObj instanceof Error ? groupsErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchGroups()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : groups.map((g) => {
                 const boundIds = g.account_ids ?? [];
                 return (
                   <tr key={g.id} className="hover:bg-[var(--bg-surface-hover)]">
@@ -777,7 +799,16 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-hairline)]">
-            {proxies.length === 0 ? (
+            {proxiesError ? (
+              <tr>
+                <td colSpan={5} className="py-10 text-center text-[var(--sem-red)]">
+                  加载出口代理失败：{proxiesErrObj instanceof Error ? proxiesErrObj.message : '请重试'}{' '}
+                  <button type="button" onClick={() => refetchProxies()} className="underline ml-2 cursor-pointer">
+                    重试
+                  </button>
+                </td>
+              </tr>
+            ) : proxies.length === 0 ? (
               <tr>
                 <td colSpan={5}>
                   <EmptyState

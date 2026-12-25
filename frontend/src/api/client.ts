@@ -14,16 +14,22 @@ export class ApiError extends Error {
 const TOKEN_KEY = 'apicloud_token_v1';
 const SNAP_PREFIX = 'apicloud_snap_v1:';
 const PUBLIC_SNAP_PREFIX = 'apicloud_snap_v1:channel-monitor:';
-const SESSION_INVALID_401_CODES = new Set([
+export const SESSION_INVALID_401_CODES = new Set([
   'AUTH_REQUIRED',
   'INVALID_AUTH_SCHEME',
   'INVALID_TOKEN',
   'USER_NOT_FOUND',
+  'USER_DISABLED',
   'HTTP_401',
 ]);
 
+export function isSessionInvalidError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401 && SESSION_INVALID_401_CODES.has(err.code);
+}
+
 let unauthorizedHandler: (() => void) | null = null;
 let unauthorizedPending = false;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 export function registerUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
@@ -55,6 +61,9 @@ export function getStoredToken(): string | null {
 }
 
 export function setStoredToken(token: string | null): void {
+  if (token) {
+    unauthorizedPending = false;
+  }
   try {
     if (token) {
       localStorage.setItem(TOKEN_KEY, token);
@@ -73,8 +82,12 @@ const ERROR_CODE_ZH: Record<string, string> = {
   PROXY_HOST_DNS_TIMEOUT: '代理域名 DNS 解析超时，请检查域名是否可正常解析',
   PROXY_HOST_UNRESOLVABLE: '代理域名无法解析出公网 IP 地址',
   PROXY_IN_USE: '该代理仍绑定有活跃账号，请先解除账号绑定后再删除',
+  PROXY_REFERENCED_AS_BACKUP: '该代理正作为其他代理的备用节点引用，请先解除引用',
+  PROXY_PROBE_RATE_LIMITED: '代理探测过于频繁，请稍后再试',
   INVALID_CREDENTIALS: '邮箱或密码不正确',
-  USER_DISABLED: '当前账号已被管理员停用，无法登录',
+  USER_DISABLED: '当前账号已被管理员停用，无法操作',
+  CANNOT_PROMOTE_DISABLED_USER: '不能将已停用的用户设为超级管理员',
+  REGISTRATION_DOMAIN_NOT_CONFIGURED: '管理员尚未配置允许注册的企业邮箱域名白名单',
   EMAIL_DOMAIN_NOT_ALLOWED: '该邮箱域名不在允许注册的白名单范围内',
   EMAIL_ALREADY_REGISTERED: '该邮箱已注册过账号，请直接登录',
   OTP_REQUIRED: '请先获取 6 位邮箱验证码',
@@ -84,6 +97,7 @@ const ERROR_CODE_ZH: Record<string, string> = {
   OTP_MAX_ATTEMPTS: '验证码错误次数过多，请重新获取',
   LOGIN_RATE_LIMITED: '登录尝试过于频繁，请稍后再试',
   OTP_RATE_LIMITED: '验证码发送过于频繁，请 60 秒后再试',
+  JOIN_CODE_RATE_LIMITED: '邀请码验证尝试过于频繁，请稍后再试',
   TEAM_REQUIRED: '请先加入已激活的团队后再创建 API Key',
   TEAM_NOT_FOUND: '目标团队不存在或已被删除',
   ALREADY_IN_TEAM: '您已加入团队，无需重复提交',
@@ -93,6 +107,14 @@ const ERROR_CODE_ZH: Record<string, string> = {
   GROUP_NOT_FOUND: '目标路由分组不存在或已被删除',
   GROUP_NOT_ALLOWED: '所选路由池未分配给当前团队',
   INVALID_KEY_NAME: 'API Key 名称长度需在 1–80 个字符之间',
+  INVALID_EXPIRY: '过期时间必须晚于当前时间',
+  INVALID_IP_ACL: 'IP 黑白名单格式无效或超出数量限制',
+  IP_ACL_CONFLICT: '同一 IP 不能同时出现在白名单与黑名单中',
+  INVALID_SCHEDULER_WEIGHT: '调度权重参数无效，请填写合法的有限非负数值',
+  INVALID_QUOTA_THRESHOLD: '配额自动暂停阈值必须在 0–100 之间',
+  INVALID_CONCURRENCY: '并发上限超出允许范围',
+  INVALID_MULTIPLIER: '倍率参数无效，需为非负有限数值',
+  DUPLICATE_JSON_KEY: '请求 JSON 包含重复字段',
   INVALID_USERNAME: '展示名称长度需在 1–64 个字符之间',
   INVALID_ROLE: '无效的系统角色',
   CANNOT_DEMOTE_SELF: '不能取消自己的超级管理员权限',
@@ -107,20 +129,45 @@ const ERROR_CODE_ZH: Record<string, string> = {
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit & { skipAuth?: boolean } = {},
+  options: RequestInit & { skipAuth?: boolean; timeoutMs?: number } = {},
 ): Promise<T> {
-  const headers = new Headers(options.headers);
-  if (!headers.has('Content-Type') && options.body && !(options.body instanceof FormData)) {
+  const { skipAuth, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal: callerSignal, ...fetchOpts } = options;
+  const headers = new Headers(fetchOpts.headers);
+  if (!headers.has('Content-Type') && fetchOpts.body && !(fetchOpts.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
-  if (!options.skipAuth) {
-    const token = getStoredToken();
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
-    }
+  const reqToken = !skipAuth ? getStoredToken() : null;
+  if (reqToken) {
+    headers.set('Authorization', `Bearer ${reqToken}`);
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => controller.abort(new Error('REQUEST_TIMEOUT')), timeoutMs)
+      : null;
+
+  let res: Response;
+  try {
+    res = await fetch(path, { ...fetchOpts, headers, signal: controller.signal });
+  } catch (err) {
+    if (controller.signal.aborted && !callerSignal?.aborted) {
+      throw new ApiError(408, 'REQUEST_TIMEOUT', '请求超时，请检查网络连接后重试');
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+  }
+
   const contentType = res.headers.get('content-type') || '';
   const isJson = contentType.includes('application/json');
   const payload = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '');
@@ -134,16 +181,24 @@ export async function apiFetch<T>(
     const code = String(rec.code || `HTTP_${res.status}`);
     const rawMessage = String(rec.message || (typeof payload === 'string' && payload) || res.statusText);
     const message = ERROR_CODE_ZH[code] ?? rawMessage;
-    if (res.status === 401 && !options.skipAuth && SESSION_INVALID_401_CODES.has(code)) {
+    // Compare request token against current stored token so a stale 401 from a previous
+    // account cannot kick out a newly signed-in session (F-050).
+    if (
+      res.status === 401 &&
+      !skipAuth &&
+      reqToken !== null &&
+      reqToken === getStoredToken() &&
+      SESSION_INVALID_401_CODES.has(code)
+    ) {
       setStoredToken(null);
       if (unauthorizedHandler && !unauthorizedPending) {
         unauthorizedPending = true;
         try {
           unauthorizedHandler();
         } finally {
-          queueMicrotask(() => {
+          setTimeout(() => {
             unauthorizedPending = false;
-          });
+          }, 50);
         }
       }
     }
@@ -172,8 +227,12 @@ export function loadSnapshotWithMeta<T>(
     const raw = localStorage.getItem(`${SNAP_PREFIX}${key}`);
     if (!raw) return undefined;
     const parsed = JSON.parse(raw) as { ts?: unknown; data?: T };
-    if (typeof parsed.ts !== 'number' || parsed.data === undefined) return undefined;
-    if (Date.now() - parsed.ts > maxAgeMs) return undefined;
+    if (typeof parsed.ts !== 'number' || !Number.isFinite(parsed.ts) || parsed.data === undefined) {
+      return undefined;
+    }
+    const now = Date.now();
+    // Guard against client clock rollback (parsed.ts in the future) as well as normal expiration (F-076).
+    if (parsed.ts > now + 60_000 || now - parsed.ts > maxAgeMs) return undefined;
     return { data: parsed.data, ts: parsed.ts };
   } catch {
     return undefined;

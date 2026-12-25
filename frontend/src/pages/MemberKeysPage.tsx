@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, KeyRound, Plus, Terminal, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../api/client';
@@ -30,8 +30,15 @@ export function MemberKeysPage({
   const [copied, setCopied] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ApiKeyItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const { data: rawKeys = [], isLoading } = useQuery<ApiKeyItem[]>({
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const { data: rawKeys = [], isLoading, isError: keysError, error: keysErrObj, refetch: refetchKeys } = useQuery<ApiKeyItem[]>({
     queryKey: ['member-keys'],
     queryFn: async () => {
       const res = await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys');
@@ -98,10 +105,15 @@ export function MemberKeysPage({
 
   const copyNewKey = async () => {
     if (!newPlainKey) return;
-    await navigator.clipboard.writeText(newPlainKey);
-    setCopied(true);
-    toast.success('已复制 API Key 到剪贴板');
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard.writeText(newPlainKey);
+      setCopied(true);
+      toast.success('已复制 API Key 到剪贴板');
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
+    } catch {
+      toast.error(new Error('无法访问剪贴板，请手动选中密钥复制'));
+    }
   };
 
   return (
@@ -272,7 +284,16 @@ export function MemberKeysPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {isLoading ? (
+              {keysError ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-[var(--sem-red)]">
+                    加载 API Key 失败：{keysErrObj instanceof Error ? keysErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchKeys()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : isLoading ? (
                 <tr>
                   <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
                     加载中…

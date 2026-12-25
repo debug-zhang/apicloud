@@ -24,10 +24,24 @@ export function QuotaBar({ label, used, limit, compact = false }: QuotaBarProps)
     barColor = 'bg-[var(--sem-green)]';
   }
 
+  const valueText = isUnlimited
+    ? `${formatUsd(used)} / 不限额`
+    : isBlocked
+      ? `${formatUsd(used)} / $0（已封禁）`
+      : `${formatUsd(used)} / ${formatUsd(limit)} (${pct}%)`;
+
   return (
     <div className={`quota-bar-track ${compact ? 'text-[11px]' : 'text-[12px]'}`}>
       <span className="font-mono-num font-medium text-[var(--text-secondary)]">{label}</span>
-      <div className="relative h-2 rounded-full bg-[var(--bg-surface-alt)] overflow-hidden">
+      <div
+        role="progressbar"
+        aria-label={`${label} 额度使用进度`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={isUnlimited ? undefined : isBlocked ? 100 : Math.min(100, pct)}
+        aria-valuetext={valueText}
+        className="relative h-2 rounded-full bg-[var(--bg-surface-alt)] overflow-hidden"
+      >
         {!isUnlimited && (
           <div
             className={`h-full rounded-full transition-all duration-300 ${barColor}`}

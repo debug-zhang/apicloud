@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import appSource from '../App.tsx?raw';
 import teamPortalSource from '../pages/TeamPortalPage.tsx?raw';
 import {
   ApiError,
@@ -6,14 +7,17 @@ import {
   clearPrivateSnapshots,
   getStoredToken,
   getTokenFingerprint,
+  isSessionInvalidError,
   loadSnapshotWithMeta,
   registerUnauthorizedHandler,
   saveSnapshot,
   setStoredToken,
   shouldRetryQuery,
 } from '../api/client';
-import { deriveErrorViewState } from '../components/PulseMatrix';
+import { escapeTomlBasicString } from '../components/CodexConfigModal';
+import { deriveErrorViewState, successRateColorClass } from '../components/PulseMatrix';
 import {
+  formatRelativeTime,
   parseQuickProxyLines,
   pulseColorVar,
   sortAccountsByHealth,
@@ -256,6 +260,130 @@ describe('APICloud Frontend Core Logic', () => {
       expect(loadSnapshotWithMeta('auth-me', 60_000)).toBeUndefined();
     } finally {
       registerUnauthorizedHandler(null);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('guards quick proxy parser against malformed % encodings, passwords with # or /, and IPv6 literals (F-022, F-049)', () => {
+    const res = parseQuickProxyLines(`
+      # comment line should be ignored
+      http://alice:p#ss/w@rd@proxy.example.com:8080 #alias-one
+      socks5://bob:bad%ZZpass@1.2.3.4:1080
+      https://[2001:db8::1]:443 #ipv6-node
+      http://1.2.3.4:80abc
+    `);
+    expect(res.valid).toEqual([
+      {
+        name: 'alias-one',
+        protocol: 'http',
+        host: 'proxy.example.com',
+        port: 8080,
+        username: 'alice',
+        password: 'p#ss/w@rd',
+      },
+      {
+        name: 'ipv6-node',
+        protocol: 'https',
+        host: '2001:db8::1',
+        port: 443,
+        username: null,
+        password: null,
+      },
+    ]);
+    expect(res.errors).toHaveLength(2);
+    expect(res.errors[0].reason).toContain('百分号编码');
+    expect(res.errors[1].reason).toContain('端口无效');
+  });
+
+  it('ignores stale 401 from an old session token after account switch (F-050)', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      get length() {
+        return store.size;
+      },
+      key: (i: number) => Array.from(store.keys())[i] ?? null,
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      clear: () => {
+        store.clear();
+      },
+    });
+    const on401 = vi.fn();
+    registerUnauthorizedHandler(on401);
+    try {
+      setStoredToken('TOKEN_OLD_SESSION');
+      let resolveFetch!: (res: Response) => void;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockImplementation(
+          () =>
+            new Promise<Response>((resolve) => {
+              resolveFetch = resolve;
+            }),
+        ),
+      );
+      const pending = apiFetch('/api/v1/me/keys');
+      // User switches account before old request returns 401
+      setStoredToken('TOKEN_NEW_SESSION');
+      resolveFetch(
+        new Response(JSON.stringify({ error: { code: 'INVALID_TOKEN', message: 'expired' } }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await expect(pending).rejects.toMatchObject({ status: 401, code: 'INVALID_TOKEN' });
+      expect(getStoredToken()).toBe('TOKEN_NEW_SESSION');
+      expect(on401).not.toHaveBeenCalled();
+    } finally {
+      registerUnauthorizedHandler(null);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('rejects future snapshot timestamps, classifies session 401s, colors low success rate red, and escapes TOML (F-020, F-076, F-077, F-088)', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      get length() {
+        return store.size;
+      },
+      key: (i: number) => Array.from(store.keys())[i] ?? null,
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      clear: () => {
+        store.clear();
+      },
+    });
+    try {
+      store.set(
+        'apicloud_snap_v1:clock-skew',
+        JSON.stringify({ ts: Date.now() + 300_000, data: { ok: true } }),
+      );
+      expect(loadSnapshotWithMeta('clock-skew', 120_000)).toBeUndefined();
+      expect(formatRelativeTime(new Date(Date.now() + 60_000).toISOString())).toBe('刚刚');
+
+      expect(isSessionInvalidError(new ApiError(401, 'INVALID_TOKEN', 'expired'))).toBe(true);
+      expect(isSessionInvalidError(new ApiError(401, 'WRONG_PASSWORD', 'wrong'))).toBe(false);
+      expect(isSessionInvalidError(new ApiError(503, 'SERVICE_UNAVAILABLE', 'down'))).toBe(false);
+
+      expect(successRateColorClass(0, true)).toContain('--sem-red');
+      expect(successRateColorClass(0.96, true)).toContain('--sem-amber');
+      expect(successRateColorClass(0.995, true)).toContain('--sem-green');
+      expect(successRateColorClass(0, false)).toContain('--text-tertiary');
+
+      expect(escapeTomlBasicString('sk-a"b\\c\n\r')).toBe('sk-a\\"b\\\\c');
+      expect(appSource).toContain('PageErrorBoundary');
+      expect(appSource).toContain('clearPrivateSnapshots()');
+    } finally {
       vi.unstubAllGlobals();
     }
   });

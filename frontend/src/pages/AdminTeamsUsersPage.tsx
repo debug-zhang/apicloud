@@ -19,6 +19,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const [joinCode, setJoinCode] = useState('');
   const [default7d, setDefault7d] = useState('50');
   const [defaultGroupId, setDefaultGroupId] = useState('');
+  const [creatingTeam, setCreatingTeam] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const [editUserId, setEditUserId] = useState<number | null>(null);
@@ -44,7 +45,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
-  const { data: teams = [] } = useQuery<TeamItem[]>({
+  const { data: teams = [], isError: teamsError, error: teamsErrObj, refetch: refetchTeams } = useQuery<TeamItem[]>({
     queryKey: ['admin-teams'],
     queryFn: async () => (await apiFetch<{ teams: TeamItem[] }>('/api/v1/admin/teams')).teams ?? [],
     staleTime: META_STALE_TIME,
@@ -57,7 +58,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
     staleTime: META_STALE_TIME,
   });
 
-  const { data: users = [] } = useQuery<Array<Record<string, unknown>>>({
+  const { data: users = [], isError: usersError, error: usersErrObj, refetch: refetchUsers } = useQuery<Array<Record<string, unknown>>>({
     queryKey: ['admin-users'],
     queryFn: async () => (await apiFetch<{ users: Array<Record<string, unknown>> }>('/api/v1/admin/users')).users ?? [],
     enabled: mode === 'users',
@@ -71,6 +72,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
       setErr('选择「邀请码加入」策略时必须填写邀请码');
       return;
     }
+    setCreatingTeam(true);
     try {
       const gid = defaultGroupId ? Number(defaultGroupId) : groups[0]?.id;
       await apiFetch('/api/v1/admin/teams', {
@@ -80,7 +82,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
           join_policy: joinPolicy,
           join_code: joinPolicy === 'join_code' ? joinCode.trim() : null,
           inherit_default_quota_on_open_join: true,
-          default_quota_7d: default7d.trim() || '0',
+          default_quota_7d: default7d.trim() === '' ? null : default7d.trim(),
           default_concurrency: 5,
           default_group_id: gid ?? null,
           group_ids: gid ? [gid] : [],
@@ -92,6 +94,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
       toast.success('团队创建成功');
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '创建团队失败');
+    } finally {
+      setCreatingTeam(false);
     }
   };
 
@@ -159,6 +163,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
       onConfirm: async () => {
         await apiFetch(`/api/v1/admin/teams/${id}`, { method: 'DELETE' });
         qc.invalidateQueries({ queryKey: ['admin-teams'] });
+        qc.invalidateQueries({ queryKey: ['admin-users'] });
+        qc.invalidateQueries({ queryKey: ['admin-keys'] });
         toast.success(`已删除团队「${name}」`);
       },
     });
@@ -266,6 +272,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
       });
       qc.invalidateQueries({ queryKey: ['admin-users'] });
       qc.invalidateQueries({ queryKey: ['admin-teams'] });
+      qc.invalidateQueries({ queryKey: ['admin-keys'] });
       toast.success('已更新用户所属团队');
     } catch (ex) {
       toast.error(ex, '变更所属团队失败');
@@ -336,8 +343,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
             新成员默认周限额 (USD / 7d)
             <input type="number" step="0.01" min="0" value={default7d} onChange={(e) => setDefault7d(e.target.value)} placeholder="如 50（留空不限）" className="g-input text-[13px] font-mono-num" />
           </label>
-          <button type="submit" className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1 cursor-pointer justify-center whitespace-nowrap">
-            <Plus className="w-4 h-4" /> 新建团队
+          <button type="submit" disabled={creatingTeam} className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1 cursor-pointer justify-center whitespace-nowrap disabled:opacity-50">
+            <Plus className="w-4 h-4" /> {creatingTeam ? '创建中…' : '新建团队'}
           </button>
           {err && <div className="sm:col-span-2 lg:col-span-5 text-[13px] text-[var(--sem-red)]">{err}</div>}
         </form>
@@ -355,7 +362,16 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {teams.map((t) => (
+              {teamsError ? (
+                <tr>
+                  <td colSpan={6} className="py-10 text-center text-[var(--sem-red)]">
+                    加载团队列表失败：{teamsErrObj instanceof Error ? teamsErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchTeams()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : teams.map((t) => (
                 <tr key={t.id} className="hover:bg-[var(--bg-surface-hover)]">
                   <td className="py-3 px-4 font-medium">{t.name}</td>
                   <td className="py-3 px-4 text-[12px]">
@@ -556,7 +572,16 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-hairline)]">
-            {users.map((u) => {
+            {usersError ? (
+              <tr>
+                <td colSpan={4} className="py-10 text-center text-[var(--sem-red)]">
+                  加载用户列表失败：{usersErrObj instanceof Error ? usersErrObj.message : '请重试'}{' '}
+                  <button type="button" onClick={() => refetchUsers()} className="underline ml-2 cursor-pointer">
+                    重试
+                  </button>
+                </td>
+              </tr>
+            ) : users.map((u) => {
               const uid = Number(u.id);
               const tid = u.team_id ? Number(u.team_id) : null;
               const isEditing = editUserId === uid;
@@ -567,6 +592,9 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                       {String(u.username ?? '')}
                       {u.role === 'admin' && (
                         <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]">Admin</span>
+                      )}
+                      {u.status === 'disabled' && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">已停用</span>
                       )}
                     </div>
                     <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">{String(u.email ?? '')}</div>

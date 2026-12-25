@@ -30,17 +30,17 @@ export function TeamPortalPage({
   teamId: number;
   tab: TeamViewTab;
 }) {
-  const { data: overview, isLoading: overviewLoading } = useQuery<Record<string, unknown>>({
+  const { data: overview, isLoading: overviewLoading, isError: overviewError, error: overviewErrObj, refetch: refetchOverview } = useQuery<Record<string, unknown>>({
     queryKey: ['team-overview', teamId],
     queryFn: () => apiFetch(`/api/v1/team/${teamId}/overview`),
     enabled: tab === 'overview',
   });
-  const { data: membersRes, isLoading: membersLoading } = useQuery<{ members: Array<Record<string, unknown>> }>({
+  const { data: membersRes, isLoading: membersLoading, isError: membersError, error: membersErrObj, refetch: refetchMembers } = useQuery<{ members: Array<Record<string, unknown>> }>({
     queryKey: ['team-members', teamId],
     queryFn: () => apiFetch(`/api/v1/team/${teamId}/members`),
     enabled: tab === 'members' || tab === 'overview' || tab === 'logs',
   });
-  const { data: keysRes, isLoading: keysLoading } = useQuery<{ keys: ApiKeyItem[] }>({
+  const { data: keysRes, isLoading: keysLoading, isError: keysError, error: keysErrObj, refetch: refetchKeys } = useQuery<{ keys: ApiKeyItem[] }>({
     queryKey: ['team-keys', teamId],
     queryFn: () => apiFetch<{ keys: ApiKeyItem[] }>(`/api/v1/team/${teamId}/keys`),
     enabled: tab === 'keys' || tab === 'logs',
@@ -61,6 +61,18 @@ export function TeamPortalPage({
   const [cachedLogModels, setCachedLogModels] = useState<string[]>([]);
   const [cachedLogEndpoints, setCachedLogEndpoints] = useState<string[]>([]);
 
+  // Reset team-scoped cached filter options & pagination when switching teamId (F-084).
+  useEffect(() => {
+    setCachedLogModels([]);
+    setCachedLogEndpoints([]);
+    setLogUserId('');
+    setLogKeyId('');
+    setLogModel('');
+    setLogEndpoint('');
+    setLogPage(1);
+    setErrPage(1);
+  }, [teamId]);
+
   const buildTeamUsageParams = () => {
     const p = new URLSearchParams();
     p.set('page', String(logPage));
@@ -78,6 +90,8 @@ export function TeamPortalPage({
     data: usageRes,
     isLoading: usageLoading,
     isFetching: usageFetching,
+    isError: usageError,
+    error: usageErrObj,
     refetch: refetchTeamUsage,
   } = useQuery<{
     items: Array<Record<string, unknown>>;
@@ -152,6 +166,22 @@ export function TeamPortalPage({
           团队 TL · 仅查看（只读）
         </span>
       </div>
+
+      {tab === 'overview' && overviewError && !overview && (
+        <div className="g-card p-8 flex flex-col items-center text-center gap-3">
+          <div className="text-[15px] font-semibold text-[var(--text-primary)]">加载团队总览失败</div>
+          <div className="text-[13px] text-[var(--text-secondary)]">
+            {overviewErrObj instanceof Error ? overviewErrObj.message : '服务暂时不可达，请重试'}
+          </div>
+          <button
+            type="button"
+            onClick={() => refetchOverview()}
+            className="g-btn-tonal px-4 py-1.5 text-[13px] cursor-pointer"
+          >
+            重试
+          </button>
+        </div>
+      )}
 
       {tab === 'overview' && overviewLoading && !overview && (
         <div className="flex flex-col gap-5">
@@ -279,7 +309,16 @@ export function TeamPortalPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {membersLoading ? (
+              {membersError ? (
+                <tr>
+                  <td colSpan={5} className="py-10 text-center text-[var(--sem-red)]">
+                    加载团队成员失败：{membersErrObj instanceof Error ? membersErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchMembers()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : membersLoading ? (
                 <tr>
                   <td colSpan={5} className="py-10 text-center text-[var(--text-secondary)]">
                     加载团队成员中…
@@ -354,7 +393,16 @@ export function TeamPortalPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
-              {keysLoading ? (
+              {keysError ? (
+                <tr>
+                  <td colSpan={5} className="py-10 text-center text-[var(--sem-red)]">
+                    加载团队 Key 失败：{keysErrObj instanceof Error ? keysErrObj.message : '请重试'}{' '}
+                    <button type="button" onClick={() => refetchKeys()} className="underline ml-2 cursor-pointer">
+                      重试
+                    </button>
+                  </td>
+                </tr>
+              ) : keysLoading ? (
                 <tr>
                   <td colSpan={5} className="py-10 text-center text-[var(--text-secondary)]">
                     加载团队 Key 中…
@@ -529,7 +577,16 @@ export function TeamPortalPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
-                {usageLoading ? (
+                {usageError ? (
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-[var(--sem-red)]">
+                      加载团队调用记录失败：{usageErrObj instanceof Error ? usageErrObj.message : '请重试'}{' '}
+                      <button type="button" onClick={() => refetchTeamUsage()} className="underline ml-2 cursor-pointer">
+                        重试
+                      </button>
+                    </td>
+                  </tr>
+                ) : usageLoading ? (
                   <tr>
                     <td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">
                       加载团队调用记录中…
@@ -564,7 +621,7 @@ export function TeamPortalPage({
                         {formatCompactNumber(Number(it.output_tokens ?? 0))}
                       </td>
                       <td className="py-2 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
-                        {formatDurationMs(it.first_token_ms ? Number(it.first_token_ms) : null)} / {formatDurationMs(Number(it.duration_ms ?? 0))}
+                        {formatDurationMs(it.first_token_ms != null ? Number(it.first_token_ms) : null)} / {formatDurationMs(Number(it.duration_ms ?? 0))}
                       </td>
                       <td className="py-2 px-4 font-mono-num text-right font-medium whitespace-nowrap">{formatUsd(String(it.actual_cost ?? '0'), 4)}</td>
                     </tr>

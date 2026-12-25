@@ -114,7 +114,7 @@ export function AdminAccountsPage() {
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
-  const { data: rawAccounts = [], isLoading: accountsLoading } = useQuery<AccountItem[]>({
+  const { data: rawAccounts = [], isLoading: accountsLoading, isError: accountsError, error: accountsErrObj, refetch: refetchAccounts } = useQuery<AccountItem[]>({
     queryKey: ['admin-accounts'],
     queryFn: async () =>
       (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts')).accounts ?? [],
@@ -456,7 +456,16 @@ export function AdminAccountsPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-hairline)]">
-            {accountsLoading ? (
+            {accountsError ? (
+              <tr>
+                <td colSpan={7} className="py-10 text-center text-[var(--sem-red)]">
+                  加载 OpenAI 账号池失败：{accountsErrObj instanceof Error ? accountsErrObj.message : '请重试'}{' '}
+                  <button type="button" onClick={() => refetchAccounts()} className="underline ml-2 cursor-pointer">
+                    重试
+                  </button>
+                </td>
+              </tr>
+            ) : accountsLoading ? (
               <TableRowsSkeleton cols={7} rows={5} />
             ) : accounts.length === 0 ? (
               <tr>
@@ -681,9 +690,19 @@ export function AdminAccountsPage() {
                             description: `确认重置账号「${a.name}」的运行状态？将清空报错记录、限流/过载冷却与临时不可调度标记，并恢复为正常可调度状态。`,
                             confirmLabel: '确认重置',
                             onConfirm: async () => {
-                              await apiFetch(`/api/v1/admin/accounts/${a.id}/reset-status`, { method: 'POST' });
+                              const res = await apiFetch<{ reset: boolean; quota_paused?: boolean }>(
+                                `/api/v1/admin/accounts/${a.id}/reset-status`,
+                                { method: 'POST' },
+                              );
                               qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-                              toast.success(`已重置账号「${a.name}」运行状态`);
+                              if (res.quota_paused) {
+                                toast.toast(
+                                  `已重置账号「${a.name}」的异常与冷却状态，但该账号当前仍处于配额自动暂停，待窗口重置后自动恢复`,
+                                  'info',
+                                );
+                              } else {
+                                toast.success(`已重置账号「${a.name}」运行状态`);
+                              }
                             },
                           })
                         }

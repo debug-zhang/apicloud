@@ -1,10 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   apiFetch,
   clearPrivateSnapshots,
   getStoredToken,
   getTokenFingerprint,
+  isSessionInvalidError,
   loadSnapshotWithMeta,
   registerUnauthorizedHandler,
   saveSnapshot,
@@ -70,7 +71,60 @@ export function loadMatchingAuthSnapshot(): { data: UserProfile; ts: number } | 
   return { data: snap.data.profile, ts: snap.ts };
 }
 
-function saveMatchingAuthSnapshot(profile: UserProfile): void {
+class PageErrorBoundary extends Component<
+  { children: ReactNode; resetKey?: string },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: { resetKey?: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('PageErrorBoundary caught render error:', error, info);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="g-card p-8 max-w-lg mx-auto mt-10 flex flex-col items-center text-center gap-3">
+          <div className="text-[16px] font-semibold text-[var(--text-primary)]">
+            页面渲染遇到意外错误
+          </div>
+          <div className="text-[13px] text-[var(--text-secondary)]">
+            {this.state.error.message || '请尝试重试或刷新页面。'}
+          </div>
+          <div className="flex items-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => this.setState({ error: null })}
+              className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
+            >
+              重试当前页
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="g-btn-primary px-4 py-1.5 text-[13px] cursor-pointer"
+            >
+              刷新页面
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function saveMatchingAuthSnapshot(profile: UserProfile): void {
   const fp = getTokenFingerprint();
   if (!fp) return;
   saveSnapshot<AuthMeSnapshot>(AUTH_SNAPSHOT_KEY, { tokenFp: fp, profile });
@@ -204,11 +258,15 @@ function AppContent() {
         const profile = await apiFetch<UserProfile>('/api/v1/auth/me');
         saveMatchingAuthSnapshot(profile);
         return profile;
-      } catch {
-        setStoredToken(null);
-        clearPrivateSnapshots();
-        qc.setQueryData(['auth-me'], null);
-        return null;
+      } catch (err) {
+        // Only invalidate session on explicit auth 401 codes; transient 5xx/network errors must NOT log the user out (F-020).
+        if (isSessionInvalidError(err)) {
+          setStoredToken(null);
+          clearPrivateSnapshots();
+          qc.setQueryData(['auth-me'], null);
+          return null;
+        }
+        throw err;
       }
     },
     enabled: hasToken,
@@ -235,6 +293,17 @@ function AppContent() {
   );
 
   const handleAuthSuccess = (profile: UserProfile) => {
+    // Clear any previous user's private snapshots & query cache before switching account (F-021).
+    clearPrivateSnapshots();
+    void qc.cancelQueries({
+      predicate: (q) => q.queryKey[0] !== 'channel-monitor' && q.queryKey[0] !== 'public-settings',
+    });
+    qc.removeQueries({
+      predicate: (q) =>
+        q.queryKey[0] !== 'channel-monitor' &&
+        q.queryKey[0] !== 'public-settings' &&
+        q.queryKey[0] !== 'auth-me',
+    });
     saveMatchingAuthSnapshot(profile);
     qc.setQueryData(['auth-me'], profile);
     if (profile.role === 'admin') {
@@ -381,7 +450,9 @@ function AppContent() {
         dark={dark}
         onToggleDark={() => setDark((d) => !d)}
       >
-        <Suspense fallback={<PageSkeleton cards={4} rows={4} />}>{renderPage()}</Suspense>
+        <PageErrorBoundary resetKey={route}>
+          <Suspense fallback={<PageSkeleton cards={4} rows={4} />}>{renderPage()}</Suspense>
+        </PageErrorBoundary>
       </AppShell>
       <CodexConfigModal
         open={codexModal.open}

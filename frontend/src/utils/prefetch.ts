@@ -97,7 +97,12 @@ export function prefetchRouteData(
 
   if (route.startsWith('team-')) {
     const teamId = user?.team?.team_id;
-    if (!teamId) return;
+    const canTeam = Boolean(
+      teamId &&
+        user?.team?.join_status === 'active' &&
+        (user.team.team_role === 'tl' || user.role === 'admin'),
+    );
+    if (!canTeam || !teamId) return;
     if (route === 'team-overview') {
       void qc.prefetchQuery({
         queryKey: ['team-overview', teamId],

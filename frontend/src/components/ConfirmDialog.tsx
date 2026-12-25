@@ -25,6 +25,7 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const onCancelRef = useRef(onCancel);
   const busyRef = useRef(busy);
 
@@ -37,6 +38,8 @@ export function ConfirmDialog({
     if (!open) return;
     const token = Symbol('confirm-modal');
     modalStack.push(token);
+    const prevActive = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !busyRef.current && modalStack[modalStack.length - 1] === token) {
         e.preventDefault();
@@ -49,6 +52,7 @@ export function ConfirmDialog({
       window.removeEventListener('keydown', onKey);
       const idx = modalStack.lastIndexOf(token);
       if (idx !== -1) modalStack.splice(idx, 1);
+      prevActive?.focus?.();
     };
   }, [open]);
 
@@ -58,11 +62,14 @@ export function ConfirmDialog({
     <div
       role="dialog"
       aria-modal="true"
+      aria-label={title}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onClick={() => !busy && onCancel()}
     >
       <div
-        className="g-card w-full max-w-md p-6 flex flex-col gap-4"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="g-card w-full max-w-md p-6 flex flex-col gap-4 outline-none"
         style={{ boxShadow: 'var(--shadow-popover)' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -77,6 +84,7 @@ export function ConfirmDialog({
           </div>
           <button
             type="button"
+            aria-label="关闭"
             disabled={busy}
             onClick={onCancel}
             className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"

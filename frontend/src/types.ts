@@ -53,16 +53,19 @@ export interface ChannelMonitorSlot {
   requests: number;
   errors: number;
   success_rate: number;
-  ttft_p50_ms: number;
+  ttft_p50_ms: number | null;
+  ttft_avg_ms?: number | null;
 }
 
 export interface ChannelMonitorResponse {
   range: string;
   observed_at: string;
+  ttft_metric_kind?: 'percentile' | 'avg';
   kpis: {
     success_rate: number;
     error_rate: number;
-    ttft_p50_ms: number;
+    ttft_p50_ms: number | null;
+    ttft_avg_ms?: number | null;
     tokens_per_sec: number;
     tpm: number;
     cache_rate: number;
@@ -79,8 +82,9 @@ export interface ChannelMonitorResponse {
     error_count: number;
     success_rate: number;
     error_rate: number;
-    ttft_p50_ms: number;
-    ttft_p90_ms: number;
+    ttft_p50_ms: number | null;
+    ttft_p90_ms: number | null;
+    ttft_avg_ms?: number | null;
     tokens_per_sec: number;
     cache_rate: number;
     cache_read_tokens: number;

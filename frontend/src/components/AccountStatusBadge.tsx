@@ -60,7 +60,19 @@ const STYLE_MAP: Record<string, { bg: string; dot: string; key: I18nKey }> = {
 
 export function AccountStatusBadge({ status }: { status: string }) {
   const { t } = useI18n();
-  const cfg = STYLE_MAP[status.toLowerCase()] ?? STYLE_MAP.disabled;
+  const normalized = status.trim().toLowerCase();
+  const cfg = STYLE_MAP[normalized];
+  if (!cfg) {
+    return (
+      <span
+        title={`未知运行状态: ${status}`}
+        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium whitespace-nowrap bg-[var(--sem-gray-bg)] text-[var(--text-secondary)]"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-[var(--text-tertiary)]" />
+        {status.trim() || '未知状态'}
+      </span>
+    );
+  }
   return (
     <span
       className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium whitespace-nowrap ${cfg.bg}`}

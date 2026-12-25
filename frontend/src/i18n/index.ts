@@ -1,5 +1,7 @@
 import { createContext, useContext } from 'react';
 
+// APICloud UI is intentionally Simplified Chinese (zh-CN) primary; en-US entries
+// remain for navigation/badge dictionary consistency without exposing an incomplete switcher (F-025).
 export type Locale = 'zh-CN' | 'en-US';
 
 const dict = {
