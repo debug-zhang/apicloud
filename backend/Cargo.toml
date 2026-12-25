@@ -50,7 +50,7 @@ zstd = "0.13"
 
 # Security & Crypto
 argon2 = "0.5"
-jsonwebtoken = "9"
+jsonwebtoken = "10"
 aes-gcm = "0.10"
 sha2 = "0.10"
 hmac = "0.12"
