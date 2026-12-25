@@ -45,6 +45,9 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [fStream, setFStream] = useState<'all' | 'true' | 'false'>('all');
   const [fRange, setFRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [fPage, setFPage] = useState(1);
+  const [errPage, setErrPage] = useState(1);
+  const [auditPage, setAuditPage] = useState(1);
+  const LOG_PAGE_SIZE = 50;
   const [cachedAdminModels, setCachedAdminModels] = useState<string[]>([]);
   const [cachedAdminEndpoints, setCachedAdminEndpoints] = useState<string[]>([]);
 
@@ -162,16 +165,29 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
 
   const adminModelOptions = usageLogs?.filter_options?.models ?? cachedAdminModels;
   const adminEndpointOptions = usageLogs?.filter_options?.endpoints ?? cachedAdminEndpoints;
-  const { data: errLogs, isLoading: errLoading } = useQuery<{ items: Array<Record<string, unknown>> }>({
-    queryKey: ['admin-errors'],
-    queryFn: () => apiFetch('/api/v1/admin/errors?page=1&page_size=50'),
+  const { data: errLogs, isLoading: errLoading } = useQuery<{
+    items: Array<Record<string, unknown>>;
+    total?: number;
+  }>({
+    queryKey: ['admin-errors', errPage],
+    queryFn: () => apiFetch(`/api/v1/admin/errors?page=${errPage}&page_size=${LOG_PAGE_SIZE}`),
     enabled: mode === 'logs' && logTab === 'errors',
+    placeholderData: keepPreviousData,
   });
-  const { data: auditLogs, isLoading: auditLoading } = useQuery<{ items: Array<Record<string, unknown>> }>({
-    queryKey: ['admin-audit'],
-    queryFn: () => apiFetch('/api/v1/admin/audit-logs?page=1&page_size=50'),
+  const errTotal = errLogs?.total ?? (errLogs?.items?.length ?? 0);
+  const errTotalPages = Math.max(1, Math.ceil(errTotal / LOG_PAGE_SIZE));
+
+  const { data: auditLogs, isLoading: auditLoading } = useQuery<{
+    items: Array<Record<string, unknown>>;
+    total?: number;
+  }>({
+    queryKey: ['admin-audit', auditPage],
+    queryFn: () => apiFetch(`/api/v1/admin/audit-logs?page=${auditPage}&page_size=${LOG_PAGE_SIZE}`),
     enabled: mode === 'logs' && logTab === 'audit',
+    placeholderData: keepPreviousData,
   });
+  const auditTotal = auditLogs?.total ?? (auditLogs?.items?.length ?? 0);
+  const auditTotalPages = Math.max(1, Math.ceil(auditTotal / LOG_PAGE_SIZE));
 
   const saveRegistrationDomains = async (e: FormEvent) => {
     e.preventDefault();
@@ -751,6 +767,30 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
           </table>
         )}
 
+        {logTab === 'errors' && errTotalPages > 1 && (
+          <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+            <span className="font-mono-num">第 {errPage} / {errTotalPages} 页（共 {errTotal} 条）</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={errPage <= 1}
+                onClick={() => setErrPage((p) => Math.max(1, p - 1))}
+                className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+              </button>
+              <button
+                type="button"
+                disabled={errPage >= errTotalPages}
+                onClick={() => setErrPage((p) => Math.min(errTotalPages, p + 1))}
+                className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+              >
+                下一页 <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {logTab === 'audit' && (
           <table className="w-full text-left border-collapse text-[13px]">
             <thead>
@@ -804,6 +844,30 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               )}
             </tbody>
           </table>
+        )}
+
+        {logTab === 'audit' && auditTotalPages > 1 && (
+          <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+            <span className="font-mono-num">第 {auditPage} / {auditTotalPages} 页（共 {auditTotal} 条）</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={auditPage <= 1}
+                onClick={() => setAuditPage((p) => Math.max(1, p - 1))}
+                className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+              </button>
+              <button
+                type="button"
+                disabled={auditPage >= auditTotalPages}
+                onClick={() => setAuditPage((p) => Math.min(auditTotalPages, p + 1))}
+                className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+              >
+                下一页 <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
         )}
       </div>
     </div>

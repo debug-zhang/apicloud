@@ -147,6 +147,7 @@ pub async fn list_teams(
     let rows = sqlx::query(
         r#"
         SELECT t.id, t.name, t.slug, t.description, t.status, t.join_policy,
+               (t.join_code_hash IS NOT NULL) AS has_join_code,
                t.inherit_default_quota_on_open_join,
                t.default_quota_5h, t.default_quota_1d, t.default_quota_7d, t.default_quota_total,
                t.default_concurrency, t.default_rpm_limit, t.default_group_id,
@@ -175,6 +176,7 @@ pub async fn list_teams(
                 "description": r.get::<String, _>("description"),
                 "status": r.get::<String, _>("status"),
                 "join_policy": r.get::<String, _>("join_policy"),
+                "has_join_code": r.get::<bool, _>("has_join_code"),
                 "inherit_default_quota_on_open_join": r.get::<bool, _>("inherit_default_quota_on_open_join"),
                 "default_quota_5h": r.get::<Option<Decimal>, _>("default_quota_5h"),
                 "default_quota_1d": r.get::<Option<Decimal>, _>("default_quota_1d"),
@@ -336,6 +338,7 @@ pub async fn create_team(
 pub struct UpdateTeamReq {
     pub name: Option<String>,
     pub join_policy: Option<String>,
+    pub join_code: Option<String>,
     pub default_group_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub default_quota_1d: Option<Option<Decimal>>,
@@ -356,7 +359,7 @@ pub async fn update_team(
     user.require_admin()?;
     let cur = sqlx::query(
         r#"
-        SELECT name, join_policy, default_group_id, default_quota_1d, default_quota_7d, default_concurrency
+        SELECT name, join_policy, join_code_hash, default_group_id, default_quota_1d, default_quota_7d, default_concurrency
         FROM teams
         WHERE id = $1 AND deleted_at IS NULL
         "#,
@@ -384,6 +387,22 @@ pub async fn update_team(
             .into());
         }
         None => cur.get("join_policy"),
+    };
+    let existing_join_code_hash: Option<Vec<u8>> = cur.get("join_code_hash");
+    let next_join_code_hash: Option<Vec<u8>> = if join_policy == "join_code" {
+        if let Some(code) = req.join_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hmac_sha256(&state.aes_key, &format!("team_join:{team_id}:{code}")))
+        } else if existing_join_code_hash.is_some() {
+            existing_join_code_hash
+        } else {
+            return Err(AppError::bad_request(
+                "JOIN_CODE_REQUIRED",
+                "A non-empty join_code is required when join_policy is 'join_code'",
+            )
+            .into());
+        }
+    } else {
+        None
     };
     let prev_default_group_id: Option<i64> = cur.get("default_group_id");
     let default_group_id: Option<i64> = req.default_group_id.or(prev_default_group_id);
@@ -426,10 +445,11 @@ pub async fn update_team(
         UPDATE teams SET
             name = $2,
             join_policy = $3,
-            default_group_id = $4,
-            default_quota_1d = $5,
-            default_quota_7d = $6,
-            default_concurrency = $7,
+            join_code_hash = $4,
+            default_group_id = $5,
+            default_quota_1d = $6,
+            default_quota_7d = $7,
+            default_concurrency = $8,
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
         "#,
@@ -437,6 +457,7 @@ pub async fn update_team(
     .bind(team_id)
     .bind(&name)
     .bind(&join_policy)
+    .bind(&next_join_code_hash)
     .bind(default_group_id)
     .bind(q1)
     .bind(q7)
@@ -446,7 +467,8 @@ pub async fn update_team(
     .map_err(|e| AppError::Database(e.to_string()))?;
 
     if let Some(gid) = default_group_id {
-        if req.default_group_id.is_some() && prev_default_group_id != Some(gid) {
+        let group_changed = req.default_group_id.is_some() && prev_default_group_id != Some(gid);
+        if group_changed {
             sqlx::query("DELETE FROM team_groups WHERE team_id = $1")
                 .bind(team_id)
                 .execute(&mut *tx)
@@ -461,6 +483,32 @@ pub async fn update_team(
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+        if group_changed {
+            // Disable non-admin members' active keys that are still bound to groups no longer permitted by this team
+            sqlx::query(
+                r#"
+                UPDATE api_keys k
+                SET status = 'disabled', updated_at = now()
+                FROM team_members tm
+                JOIN users u ON u.id = tm.user_id
+                WHERE tm.team_id = $1
+                  AND k.user_id = tm.user_id
+                  AND u.role != 'admin'
+                  AND k.deleted_at IS NULL
+                  AND k.status = 'active'
+                  AND k.group_id NOT IN (
+                      SELECT group_id FROM team_groups WHERE team_id = $1
+                      UNION
+                      SELECT default_group_id FROM teams WHERE id = $1 AND default_group_id IS NOT NULL
+                  )
+                "#,
+            )
+            .bind(team_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
     }
 
     let mut synced_members: Vec<(i64, Option<Decimal>, Option<Decimal>)> = Vec::new();
@@ -714,15 +762,15 @@ pub async fn approve_team_member(
         let updated_row = sqlx::query(
             r#"
             UPDATE users SET
-                status = 'active',
-                quota_limit_5h = COALESCE(quota_limit_5h, $2),
-                quota_limit_1d = COALESCE(quota_limit_1d, $3),
-                quota_limit_7d = CASE WHEN quota_limit_7d = 0 THEN $4 ELSE quota_limit_7d END,
-                quota_limit_total = COALESCE(quota_limit_total, $5),
-                concurrency_limit = GREATEST(concurrency_limit, $6),
-                rpm_limit = COALESCE(rpm_limit, $7),
+                status = CASE WHEN status = 'pending_team' THEN 'active' ELSE status END,
+                quota_limit_5h = $2,
+                quota_limit_1d = $3,
+                quota_limit_7d = $4,
+                quota_limit_total = $5,
+                concurrency_limit = $6,
+                rpm_limit = $7,
                 updated_at = now()
-            WHERE id = $1 AND status = 'pending_team'
+            WHERE id = $1 AND status <> 'disabled'
             RETURNING quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total
             "#,
         )
@@ -898,6 +946,35 @@ pub async fn set_user_system_role(
     .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // When demoting an admin to regular member, disable any active API keys bound to pools
+    // outside their current active team (or all active keys if they have no active team).
+    if old_role == "admin" && next_role != "admin" {
+        sqlx::query(
+            r#"
+            UPDATE api_keys k
+            SET status = 'disabled', updated_at = now()
+            WHERE k.user_id = $1
+              AND k.deleted_at IS NULL
+              AND k.status = 'active'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM team_members tm
+                  JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL
+                  WHERE tm.user_id = $1
+                    AND tm.join_status = 'active'
+                    AND (
+                        t.default_group_id = k.group_id
+                        OR EXISTS (SELECT 1 FROM team_groups tg WHERE tg.team_id = tm.team_id AND tg.group_id = k.group_id)
+                    )
+              )
+            "#,
+        )
+        .bind(target_user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    }
 
     tx.commit()
         .await
@@ -1206,6 +1283,19 @@ pub async fn reassign_user_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    // Lock target user row to avoid concurrent status/team races
+    let target_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(target_user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if target_status.is_none() {
+        return Err(AppError::not_found("USER_NOT_FOUND", "User not found").into());
+    }
+
     sqlx::query("DELETE FROM team_members WHERE user_id = $1")
         .bind(target_user_id)
         .execute(&mut *tx)
@@ -1225,8 +1315,8 @@ pub async fn reassign_user_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // If activating a pending_team user (who started with fail-closed quota_limit_7d = 0),
-        // apply the target team's default quota & concurrency limits so they are not stuck at $0.
+        // Apply the target team's default quota & concurrency limits when assigning/moving a non-disabled user
+        // (never reactivate a disabled user).
         let team_defaults = sqlx::query(
             "SELECT default_quota_5h, default_quota_1d, default_quota_7d, default_quota_total, default_concurrency, default_rpm_limit FROM teams WHERE id = $1",
         )
@@ -1239,15 +1329,15 @@ pub async fn reassign_user_team(
             sqlx::query(
                 r#"
                 UPDATE users
-                SET status = 'active',
-                    quota_limit_5h = COALESCE(quota_limit_5h, $2),
-                    quota_limit_1d = COALESCE(quota_limit_1d, $3),
-                    quota_limit_7d = CASE WHEN quota_limit_7d IS NULL OR quota_limit_7d = 0 THEN $4 ELSE quota_limit_7d END,
-                    quota_limit_total = COALESCE(quota_limit_total, $5),
-                    concurrency_limit = GREATEST(concurrency_limit, $6),
-                    rpm_limit = COALESCE(rpm_limit, $7),
+                SET status = CASE WHEN status = 'pending_team' THEN 'active' ELSE status END,
+                    quota_limit_5h = $2,
+                    quota_limit_1d = $3,
+                    quota_limit_7d = $4,
+                    quota_limit_total = $5,
+                    concurrency_limit = $6,
+                    rpm_limit = $7,
                     updated_at = now()
-                WHERE id = $1 AND status = 'pending_team'
+                WHERE id = $1 AND status <> 'disabled'
                 "#,
             )
             .bind(target_user_id)
@@ -1308,8 +1398,10 @@ pub async fn reassign_user_team(
             .map_err(|e| AppError::Database(e.to_string()))?;
         }
     } else {
-        // Removed from all teams -> disable all active keys
-        sqlx::query("UPDATE users SET status = 'pending_team', updated_at = now() WHERE id = $1 AND role != 'admin'")
+        // Removed from all teams -> disable all active keys; never unban disabled users
+        sqlx::query(
+            "UPDATE users SET status = 'pending_team', updated_at = now() WHERE id = $1 AND role != 'admin' AND status <> 'disabled'",
+        )
             .bind(target_user_id)
             .execute(&mut *tx)
             .await
@@ -2912,7 +3004,7 @@ pub async fn update_account(
     .bind(account_id)
     .bind(req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(req.priority.map(|p| p.clamp(1, 100)))
-    .bind(req.concurrency.map(|c| c.clamp(1, 200)))
+    .bind(req.concurrency.map(|c| c.clamp(1, 500)))
     .bind(req.rate_multiplier)
     .bind(req.schedulable)
     .bind(&req.status)
@@ -3143,7 +3235,7 @@ pub async fn openai_oauth_exchange(
     .bind(&initial_extra)
     .bind(req.proxy_id)
     .bind(req.priority.unwrap_or(2).clamp(1, 100))
-    .bind(req.concurrency.unwrap_or(3).clamp(1, 200))
+    .bind(req.concurrency.unwrap_or(3).clamp(1, 500))
     .bind(sub_exp)
     .fetch_one(&state.db)
     .await
@@ -3360,9 +3452,9 @@ pub async fn list_admin_usage(
 
     let user_like = crate::routes::member_routes::normalize_opt_like(q.user_q.as_deref());
     let key_like = crate::routes::member_routes::normalize_opt_like(q.api_key_name.as_deref());
-    let model_like = crate::routes::member_routes::normalize_opt_like(q.model.as_deref());
+    let model_exact = crate::routes::member_routes::normalize_opt_exact(q.model.as_deref());
     let account_like = crate::routes::member_routes::normalize_opt_like(q.account_q.as_deref());
-    let endpoint_like = crate::routes::member_routes::normalize_opt_like(q.endpoint.as_deref());
+    let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
     let since_days = crate::routes::member_routes::range_to_interval_days(q.range.as_deref());
 
     let (total,): (i64,) = sqlx::query_as(
@@ -3376,11 +3468,11 @@ pub async fn list_admin_usage(
           AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
           AND ($3::bigint IS NULL OR l.api_key_id = $3)
           AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
-          AND ($5::text IS NULL OR l.model ILIKE $5 ESCAPE '\')
+          AND ($5::text IS NULL OR l.model = $5)
           AND ($6::bigint IS NULL OR l.account_id = $6)
           AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
           AND ($8::bigint IS NULL OR l.group_id = $8)
-          AND ($9::text IS NULL OR l.inbound_endpoint ILIKE $9 ESCAPE '\')
+          AND ($9::text IS NULL OR l.inbound_endpoint = $9)
           AND ($10::bool IS NULL OR l.stream = $10)
           AND ($11::int IS NULL OR l.created_at >= now() - ($11 || ' days')::interval)
         "#,
@@ -3389,11 +3481,11 @@ pub async fn list_admin_usage(
     .bind(&user_like)
     .bind(q.api_key_id)
     .bind(&key_like)
-    .bind(&model_like)
+    .bind(&model_exact)
     .bind(q.account_id)
     .bind(&account_like)
     .bind(q.group_id)
-    .bind(&endpoint_like)
+    .bind(&endpoint_exact)
     .bind(q.stream)
     .bind(since_days)
     .fetch_one(&state.db)
@@ -3418,11 +3510,11 @@ pub async fn list_admin_usage(
           AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
           AND ($3::bigint IS NULL OR l.api_key_id = $3)
           AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
-          AND ($5::text IS NULL OR l.model ILIKE $5 ESCAPE '\')
+          AND ($5::text IS NULL OR l.model = $5)
           AND ($6::bigint IS NULL OR l.account_id = $6)
           AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
           AND ($8::bigint IS NULL OR l.group_id = $8)
-          AND ($9::text IS NULL OR l.inbound_endpoint ILIKE $9 ESCAPE '\')
+          AND ($9::text IS NULL OR l.inbound_endpoint = $9)
           AND ($10::bool IS NULL OR l.stream = $10)
           AND ($11::int IS NULL OR l.created_at >= now() - ($11 || ' days')::interval)
         ORDER BY l.created_at DESC
@@ -3433,11 +3525,11 @@ pub async fn list_admin_usage(
     .bind(&user_like)
     .bind(q.api_key_id)
     .bind(&key_like)
-    .bind(&model_like)
+    .bind(&model_exact)
     .bind(q.account_id)
     .bind(&account_like)
     .bind(q.group_id)
-    .bind(&endpoint_like)
+    .bind(&endpoint_exact)
     .bind(q.stream)
     .bind(since_days)
     .bind(limit)
@@ -3478,15 +3570,17 @@ pub async fn list_admin_usage(
         .collect();
     let filter_options = if page == 1 {
         let models: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT model FROM usage_logs WHERE created_at >= now() - interval '30 days' ORDER BY model ASC LIMIT 100",
+            "SELECT DISTINCT model FROM usage_logs WHERE ($1::int IS NULL OR created_at >= now() - ($1 || ' days')::interval) ORDER BY model ASC LIMIT 100",
         )
+        .bind(since_days)
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
 
         let endpoints: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE created_at >= now() - interval '30 days' ORDER BY inbound_endpoint ASC LIMIT 50",
+            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE ($1::int IS NULL OR created_at >= now() - ($1 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
         )
+        .bind(since_days)
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
@@ -3517,6 +3611,11 @@ pub async fn list_admin_errors(
     let page = q.page.max(1);
     let limit = q.page_size.clamp(1, 100);
     let offset = (page - 1) * limit;
+
+    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM ops_error_logs")
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let rows = sqlx::query(
         r#"
@@ -3561,7 +3660,7 @@ pub async fn list_admin_errors(
             })
         })
         .collect();
-    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+    Ok(Json(json!({ "items": items, "total": total, "page": page, "page_size": limit })))
 }
 
 pub async fn list_audit_logs(
@@ -3573,6 +3672,11 @@ pub async fn list_audit_logs(
     let page = q.page.max(1);
     let limit = q.page_size.clamp(1, 100);
     let offset = (page - 1) * limit;
+
+    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*)::bigint FROM audit_logs")
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let rows = sqlx::query(
         r#"
@@ -3602,5 +3706,5 @@ pub async fn list_audit_logs(
             })
         })
         .collect();
-    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+    Ok(Json(json!({ "items": items, "total": total, "page": page, "page_size": limit })))
 }

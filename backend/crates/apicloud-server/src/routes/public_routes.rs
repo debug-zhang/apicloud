@@ -431,7 +431,7 @@ pub async fn build_key_usage_payload(
 
     let daily_rows = sqlx::query(
         r#"
-        SELECT to_char(date_trunc('day', created_at), 'YYYY-MM-DD') AS day,
+        SELECT to_char(date_trunc('day', created_at AT TIME ZONE $3), 'YYYY-MM-DD') AS day,
                COUNT(*) AS requests,
                COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
                COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
@@ -446,6 +446,7 @@ pub async fn build_key_usage_payload(
     )
     .bind(snap.api_key_id)
     .bind(days)
+    .bind(state.cfg.timezone.name())
     .fetch_all(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;

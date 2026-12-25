@@ -1,5 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
+import { modalStack } from './ModalDialog';
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -24,14 +25,32 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  const onCancelRef = useRef(onCancel);
+  const busyRef = useRef(busy);
+
+  useEffect(() => {
+    onCancelRef.current = onCancel;
+    busyRef.current = busy;
+  });
+
   useEffect(() => {
     if (!open) return;
+    const token = Symbol('confirm-modal');
+    modalStack.push(token);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onCancel();
+      if (e.key === 'Escape' && !busyRef.current && modalStack[modalStack.length - 1] === token) {
+        e.preventDefault();
+        e.stopPropagation();
+        onCancelRef.current();
+      }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, busy, onCancel]);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      const idx = modalStack.lastIndexOf(token);
+      if (idx !== -1) modalStack.splice(idx, 1);
+    };
+  }, [open]);
 
   if (!open) return null;
 

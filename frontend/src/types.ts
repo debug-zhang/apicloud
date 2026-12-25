@@ -136,6 +136,7 @@ export interface TeamItem {
   description: string;
   status?: string;
   join_policy: string;
+  has_join_code?: boolean;
   inherit_default_quota_on_open_join?: boolean;
   default_quota_5h?: string | null;
   default_quota_1d?: string | null;

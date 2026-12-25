@@ -113,7 +113,7 @@ wire_api = "responses"`;
           {oneClickScriptCmd}
         </pre>
         <p className="text-[12px] text-[var(--text-tertiary)]">
-          支持无损合并现有 ~/.codex/config.toml（保留 MCP、profiles 等其他配置），交互隐藏输入密钥不留命令历史：1–7 切换模型，8 恢复原始备份。
+          支持无损合并现有 ~/.codex/config.toml（保留 MCP、profiles 等其他配置），交互隐藏输入密钥不留命令历史：1–7 切换模型，8 无损移除 APICloud 配置并保留其余用户配置。
         </p>
       </div>
     </ModalDialog>

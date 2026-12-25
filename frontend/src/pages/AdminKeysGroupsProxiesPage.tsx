@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, AlertTriangle, Check, Globe, ListPlus, Pencil, Plus, RotateCcw, Search, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { Activity, AlertTriangle, Check, Globe, ListPlus, Pencil, Plus, RotateCcw, Search, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
+import { ModalDialog } from '../components/ModalDialog';
 import { QuotaBar } from '../components/QuotaBar';
 import { useToast } from '../components/ToastProvider';
 import type { AccountItem, ApiKeyItem, GroupItem, ProxyItem } from '../types';
@@ -537,36 +538,37 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
           </table>
         </div>
 
-        {editGroup && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="编辑路由分组"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-            onClick={() => !egSaving && setEditGroup(null)}
-          >
-            <form
-              onSubmit={handleUpdateGroup}
-              className="g-card w-full max-w-2xl flex flex-col max-h-[85vh] overflow-hidden"
-              style={{ boxShadow: 'var(--shadow-popover)' }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-2 text-[17px] font-semibold min-w-0">
-                  <SlidersHorizontal className="w-5 h-5 text-[var(--brand-primary)] shrink-0" />
-                  <span className="truncate">编辑路由分组 — {editGroup.name}</span>
-                </div>
-                <button
-                  type="button"
-                  aria-label="关闭"
-                  disabled={egSaving}
-                  onClick={() => setEditGroup(null)}
-                  className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="px-6 py-5 overflow-y-auto flex-1 flex flex-col gap-4">
+        <ModalDialog
+          open={Boolean(editGroup)}
+          onClose={() => setEditGroup(null)}
+          title={`编辑路由分组 — ${editGroup?.name ?? ''}`}
+          icon={<SlidersHorizontal className="w-5 h-5 text-[var(--brand-primary)] shrink-0" />}
+          ariaLabel="编辑路由分组"
+          maxWidth="max-w-2xl"
+          busy={egSaving}
+          onSubmit={handleUpdateGroup}
+          footer={
+            <>
+              <button
+                type="button"
+                disabled={egSaving}
+                onClick={() => setEditGroup(null)}
+                className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={egSaving}
+                className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50"
+              >
+                {egSaving ? '保存中…' : '保存修改'}
+              </button>
+            </>
+          }
+        >
+          {editGroup && (
+            <>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
@@ -714,28 +716,9 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                   </div>
                 )}
               </div>
-              </div>
-
-              <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-end gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={egSaving}
-                  onClick={() => setEditGroup(null)}
-                  className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={egSaving}
-                  className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50"
-                >
-                  {egSaving ? '保存中…' : '保存修改'}
-                </button>
-              </div>
-            </form>
-          </div>
-        )}
+            </>
+          )}
+        </ModalDialog>
         {confirmDialogEl}
       </div>
     );
@@ -935,31 +918,14 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
         </table>
       </div>
 
-      {proxyModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="添加代理"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          onClick={() => !quickImporting && setProxyModalOpen(false)}
-        >
-          <div
-            className="g-card w-full max-w-xl p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
-            style={{ boxShadow: 'var(--shadow-popover)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[17px] font-semibold">添加代理</h2>
-              <button
-                type="button"
-                aria-label="关闭"
-                disabled={quickImporting}
-                onClick={() => setProxyModalOpen(false)}
-                className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      <ModalDialog
+        open={proxyModalOpen}
+        onClose={() => setProxyModalOpen(false)}
+        title="添加代理"
+        ariaLabel="添加代理"
+        maxWidth="max-w-xl"
+        busy={quickImporting}
+      >
 
             <div className="flex items-center gap-6 border-b border-[var(--border-hairline)]">
               <button
@@ -1077,36 +1043,27 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                 </div>
               </form>
             )}
-          </div>
-        </div>
-      )}
+      </ModalDialog>
 
-      {editProxy && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="编辑出口代理"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          onClick={() => !eSaving && setEditProxy(null)}
-        >
-          <form
-            onSubmit={handleUpdateProxy}
-            className="g-card w-full max-w-lg p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
-            style={{ boxShadow: 'var(--shadow-popover)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[17px] font-semibold">编辑代理 — {editProxy.name}</h2>
-              <button
-                type="button"
-                aria-label="关闭"
-                disabled={eSaving}
-                onClick={() => setEditProxy(null)}
-                className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      <ModalDialog
+        open={Boolean(editProxy)}
+        onClose={() => setEditProxy(null)}
+        title={`编辑代理 — ${editProxy?.name ?? ''}`}
+        ariaLabel="编辑出口代理"
+        maxWidth="max-w-lg"
+        busy={eSaving}
+        onSubmit={handleUpdateProxy}
+        footer={
+          <>
+            <button type="button" disabled={eSaving} onClick={() => setEditProxy(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
+              取消
+            </button>
+            <button type="submit" disabled={eSaving} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+              {eSaving ? '保存中…' : '保存修改'}
+            </button>
+          </>
+        }
+      >
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 代理名称
@@ -1142,17 +1099,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                 <input required type="number" min="1" max="100" value={eMaxAccounts} onChange={(e) => setEMaxAccounts(e.target.value)} className="g-input text-[13px] font-mono-num" />
               </label>
             </div>
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <button type="button" disabled={eSaving} onClick={() => setEditProxy(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
-                取消
-              </button>
-              <button type="submit" disabled={eSaving} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
-                {eSaving ? '保存中…' : '保存修改'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      </ModalDialog>
 
       {confirmDialogEl}
     </div>

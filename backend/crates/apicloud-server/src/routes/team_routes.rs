@@ -238,8 +238,8 @@ pub async fn team_usage_logs(
 
     let user_like = crate::routes::member_routes::normalize_opt_like(q.user_q.as_deref());
     let key_like = crate::routes::member_routes::normalize_opt_like(q.api_key_name.as_deref());
-    let model_like = crate::routes::member_routes::normalize_opt_like(q.model.as_deref());
-    let endpoint_like = crate::routes::member_routes::normalize_opt_like(q.endpoint.as_deref());
+    let model_exact = crate::routes::member_routes::normalize_opt_exact(q.model.as_deref());
+    let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
     let since_days = crate::routes::member_routes::range_to_interval_days(q.range.as_deref());
 
     let (total,): (i64,) = sqlx::query_as(
@@ -253,8 +253,8 @@ pub async fn team_usage_logs(
           AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
           AND ($4::bigint IS NULL OR l.api_key_id = $4)
           AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
-          AND ($6::text IS NULL OR l.model ILIKE $6 ESCAPE '\')
-          AND ($7::text IS NULL OR l.inbound_endpoint ILIKE $7 ESCAPE '\')
+          AND ($6::text IS NULL OR l.model = $6)
+          AND ($7::text IS NULL OR l.inbound_endpoint = $7)
           AND ($8::bool IS NULL OR l.stream = $8)
           AND ($9::int IS NULL OR l.created_at >= now() - ($9 || ' days')::interval)
         "#,
@@ -264,8 +264,8 @@ pub async fn team_usage_logs(
     .bind(&user_like)
     .bind(q.api_key_id)
     .bind(&key_like)
-    .bind(&model_like)
-    .bind(&endpoint_like)
+    .bind(&model_exact)
+    .bind(&endpoint_exact)
     .bind(q.stream)
     .bind(since_days)
     .fetch_one(&state.db)
@@ -289,8 +289,8 @@ pub async fn team_usage_logs(
           AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
           AND ($4::bigint IS NULL OR l.api_key_id = $4)
           AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
-          AND ($6::text IS NULL OR l.model ILIKE $6 ESCAPE '\')
-          AND ($7::text IS NULL OR l.inbound_endpoint ILIKE $7 ESCAPE '\')
+          AND ($6::text IS NULL OR l.model = $6)
+          AND ($7::text IS NULL OR l.inbound_endpoint = $7)
           AND ($8::bool IS NULL OR l.stream = $8)
           AND ($9::int IS NULL OR l.created_at >= now() - ($9 || ' days')::interval)
         ORDER BY l.created_at DESC
@@ -302,8 +302,8 @@ pub async fn team_usage_logs(
     .bind(&user_like)
     .bind(q.api_key_id)
     .bind(&key_like)
-    .bind(&model_like)
-    .bind(&endpoint_like)
+    .bind(&model_exact)
+    .bind(&endpoint_exact)
     .bind(q.stream)
     .bind(since_days)
     .bind(limit)
@@ -342,17 +342,19 @@ pub async fn team_usage_logs(
 
     let filter_options = if page == 1 {
         let models: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND created_at >= now() - interval '30 days' ORDER BY model ASC LIMIT 100",
+            "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY model ASC LIMIT 100",
         )
         .bind(team_id)
+        .bind(since_days)
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
 
         let endpoints: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 AND created_at >= now() - interval '30 days' ORDER BY inbound_endpoint ASC LIMIT 50",
+            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
         )
         .bind(team_id)
+        .bind(since_days)
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
@@ -385,6 +387,14 @@ pub async fn team_error_logs(
     let page = q.page.max(1);
     let limit = q.page_size.clamp(1, 100);
     let offset = (page - 1) * limit;
+
+    let (total,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint FROM ops_error_logs WHERE team_id = $1",
+    )
+    .bind(team_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     let rows = sqlx::query(
         r#"
@@ -425,7 +435,7 @@ pub async fn team_error_logs(
         })
         .collect();
 
-    Ok(Json(json!({ "readonly": true, "items": items, "page": page, "page_size": limit })))
+    Ok(Json(json!({ "readonly": true, "items": items, "total": total, "page": page, "page_size": limit })))
 }
 
 /// Strictly anonymized pool health for Team TL:

@@ -17,6 +17,8 @@ export function MemberUsageErrorsPage() {
   const [stream, setStream] = useState<'all' | 'true' | 'false'>('all');
   const [range, setRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [page, setPage] = useState(1);
+  const [errPage, setErrPage] = useState(1);
+  const ERR_PAGE_SIZE = 30;
   const [cachedModels, setCachedModels] = useState<string[]>([]);
   const [cachedEndpoints, setCachedEndpoints] = useState<string[]>([]);
 
@@ -62,11 +64,17 @@ export function MemberUsageErrorsPage() {
   const modelOptions = usageData?.filter_options?.models ?? cachedModels;
   const endpointOptions = usageData?.filter_options?.endpoints ?? cachedEndpoints;
 
-  const { data: errData, isLoading: loadingErr } = useQuery<{ items: Array<Record<string, unknown>> }>({
-    queryKey: ['member-errors'],
-    queryFn: () => apiFetch('/api/v1/me/errors?page=1&page_size=50'),
+  const { data: errData, isLoading: loadingErr } = useQuery<{
+    items: Array<Record<string, unknown>>;
+    total?: number;
+  }>({
+    queryKey: ['member-errors', errPage],
+    queryFn: () => apiFetch(`/api/v1/me/errors?page=${errPage}&page_size=${ERR_PAGE_SIZE}`),
     enabled: tab === 'errors',
+    placeholderData: keepPreviousData,
   });
+  const errTotal = errData?.total ?? (errData?.items?.length ?? 0);
+  const errTotalPages = Math.max(1, Math.ceil(errTotal / ERR_PAGE_SIZE));
 
   const resetFilters = () => {
     setApiKeyId('');
@@ -346,6 +354,29 @@ export function MemberUsageErrorsPage() {
               )}
             </tbody>
           </table>
+          {errTotalPages > 1 && (
+            <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+              <span className="font-mono-num">第 {errPage} / {errTotalPages} 页（共 {errTotal} 条）</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={errPage <= 1}
+                  onClick={() => setErrPage((p) => Math.max(1, p - 1))}
+                  className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                </button>
+                <button
+                  type="button"
+                  disabled={errPage >= errTotalPages}
+                  onClick={() => setErrPage((p) => Math.min(errTotalPages, p + 1))}
+                  className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                >
+                  下一页 <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

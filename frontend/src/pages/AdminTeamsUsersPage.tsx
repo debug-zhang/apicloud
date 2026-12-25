@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Plus, RotateCcw, Shield, Trash2, X } from 'lucide-react';
+import { Check, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { ModalDialog } from '../components/ModalDialog';
 import { QuotaBar } from '../components/QuotaBar';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
@@ -14,6 +15,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const toast = useToast();
   const [teamName, setTeamName] = useState('');
   const [joinPolicy, setJoinPolicy] = useState('approval');
+  const [joinCode, setJoinCode] = useState('');
   const [default7d, setDefault7d] = useState('50');
   const [defaultGroupId, setDefaultGroupId] = useState('');
   const [err, setErr] = useState<string | null>(null);
@@ -29,6 +31,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const [tQ7, setTQ7] = useState('');
   const [tConc, setTConc] = useState('5');
   const [tJoinPolicy, setTJoinPolicy] = useState('approval');
+  const [tJoinCode, setTJoinCode] = useState('');
   const [tSyncMembers, setTSyncMembers] = useState(true);
   const [tSaving, setTSaving] = useState(false);
   const [confirmState, setConfirmState] = useState<{
@@ -58,6 +61,10 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const createTeam = async (e: FormEvent) => {
     e.preventDefault();
     setErr(null);
+    if (joinPolicy === 'join_code' && !joinCode.trim()) {
+      setErr('选择「邀请码加入」策略时必须填写邀请码');
+      return;
+    }
     try {
       const gid = defaultGroupId ? Number(defaultGroupId) : groups[0]?.id;
       await apiFetch('/api/v1/admin/teams', {
@@ -65,6 +72,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
         body: JSON.stringify({
           name: teamName.trim(),
           join_policy: joinPolicy,
+          join_code: joinPolicy === 'join_code' ? joinCode.trim() : null,
           inherit_default_quota_on_open_join: true,
           default_quota_7d: default7d.trim() || '0',
           default_concurrency: 5,
@@ -73,6 +81,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
         }),
       });
       setTeamName('');
+      setJoinCode('');
       qc.invalidateQueries({ queryKey: ['admin-teams'] });
       toast.success('团队创建成功');
     } catch (ex) {
@@ -88,6 +97,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
     setTQ7(t.default_quota_7d != null && t.default_quota_7d !== '' ? String(Number(t.default_quota_7d)) : '');
     setTConc(String(t.default_concurrency ?? 5));
     setTJoinPolicy(t.join_policy);
+    setTJoinCode('');
     setTSyncMembers(false);
   };
 
@@ -99,6 +109,10 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
       toast.error(new Error('团队名称不能为空'));
       return;
     }
+    if (tJoinPolicy === 'join_code' && !tJoinCode.trim() && !editTeam.has_join_code) {
+      toast.error(new Error('切换到「邀请码加入」策略时必须设置邀请码'));
+      return;
+    }
     setTSaving(true);
     try {
       const res = await apiFetch<{ synced_member_count?: number }>(`/api/v1/admin/teams/${editTeam.id}`, {
@@ -107,6 +121,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
           name: trimmedName,
           default_group_id: tDefaultGroupId ? Number(tDefaultGroupId) : undefined,
           join_policy: tJoinPolicy,
+          join_code: tJoinPolicy === 'join_code' && tJoinCode.trim() ? tJoinCode.trim() : undefined,
           default_quota_1d: tQ1.trim() === '' ? null : tQ1.trim(),
           default_quota_7d: tQ7.trim() === '' ? null : tQ7.trim(),
           default_concurrency: Number(tConc) || 5,
@@ -279,9 +294,16 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
             <select value={joinPolicy} onChange={(e) => setJoinPolicy(e.target.value)} className="g-input text-[13px]">
               <option value="approval">需管理员审批</option>
               <option value="open">开放加入</option>
+              <option value="join_code">邀请码加入</option>
               <option value="closed">关闭自助加入</option>
             </select>
           </label>
+          {joinPolicy === 'join_code' && (
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              团队邀请码
+              <input required value={joinCode} onChange={(e) => setJoinCode(e.target.value)} placeholder="设置团队入队邀请码" className="g-input text-[13px] font-mono-num" />
+            </label>
+          )}
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
             默认路由池
             <select value={defaultGroupId || (groups[0]?.id ? String(groups[0].id) : '')} onChange={(e) => setDefaultGroupId(e.target.value)} className="g-input text-[13px]">
@@ -373,125 +395,119 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
           </table>
         </div>
 
-        {editTeam && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="调整团队额度"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-            onClick={() => !tSaving && setEditTeam(null)}
-          >
-            <form
-              onSubmit={saveTeamQuota}
-              className="g-card w-full max-w-lg flex flex-col max-h-[85vh] overflow-hidden"
-              style={{ boxShadow: 'var(--shadow-popover)' }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
-                <h2 className="text-[16px] font-semibold truncate">编辑团队与额度 — {editTeam.name}</h2>
-                <button
-                  type="button"
-                  aria-label="关闭"
-                  disabled={tSaving}
-                  onClick={() => setEditTeam(null)}
-                  className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="px-6 py-5 overflow-y-auto flex-1 flex flex-col gap-4">
-              <div className="grid grid-cols-2 gap-3">
-                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  团队名称
-                  <input
-                    required
-                    value={tName}
-                    onChange={(e) => setTName(e.target.value)}
-                    className="g-input text-[13px]"
-                  />
-                </label>
-                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  默认路由池
-                  <select
-                    value={tDefaultGroupId}
-                    onChange={(e) => setTDefaultGroupId(e.target.value)}
-                    className="g-input text-[13px]"
-                  >
-                    <option value="">未指定</option>
-                    {groups.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  默认 1d 日限额 (USD)
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={tQ1}
-                    onChange={(e) => setTQ1(e.target.value)}
-                    placeholder="留空不限，0=封禁"
-                    className="g-input text-[13px] font-mono-num"
-                  />
-                </label>
-                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  默认 7d 周限额 (USD)
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={tQ7}
-                    onChange={(e) => setTQ7(e.target.value)}
-                    placeholder="留空不限，0=封禁"
-                    className="g-input text-[13px] font-mono-num"
-                  />
-                </label>
-                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  默认并发上限
-                  <input
-                    type="number"
-                    min="1"
-                    max="1000"
-                    value={tConc}
-                    onChange={(e) => setTConc(e.target.value)}
-                    className="g-input text-[13px] font-mono-num"
-                  />
-                </label>
-                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  入队策略
-                  <select value={tJoinPolicy} onChange={(e) => setTJoinPolicy(e.target.value)} className="g-input text-[13px]">
-                    <option value="approval">需管理员审批</option>
-                    <option value="open">开放加入</option>
-                    <option value="closed">关闭自助加入</option>
-                  </select>
-                </label>
-              </div>
-              <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
-                <div>
-                  <div className="text-[13px] font-medium">同步应用到该团队现有成员</div>
-                  <div className="text-[11px] text-[var(--text-secondary)]">
-                    {tSyncMembers
-                      ? `警告：保存后将覆盖本团队现有 ${editTeam.member_count ?? 0} 名成员的自定义 1d / 7d 限额与并发上限。`
-                      : '默认关闭（仅影响后续新入队成员，保留现有成员自定义额度）。'}
-                  </div>
-                </div>
-                <Switch checked={tSyncMembers} onChange={setTSyncMembers} ariaLabel="同步应用到现有成员" />
-              </div>
-              </div>
-              <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-end gap-2 shrink-0">
-                <button type="button" disabled={tSaving} onClick={() => setEditTeam(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
-                  取消
-                </button>
-                <button type="submit" disabled={tSaving} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
-                  {tSaving ? '保存中…' : '保存并生效'}
-                </button>
-              </div>
-            </form>
+        <ModalDialog
+          open={Boolean(editTeam)}
+          onClose={() => setEditTeam(null)}
+          title={`编辑团队与额度 — ${editTeam?.name ?? ''}`}
+          ariaLabel="调整团队额度"
+          maxWidth="max-w-lg"
+          busy={tSaving}
+          onSubmit={saveTeamQuota}
+          footer={
+            <>
+              <button type="button" disabled={tSaving} onClick={() => setEditTeam(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
+                取消
+              </button>
+              <button type="submit" disabled={tSaving} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+                {tSaving ? '保存中…' : '保存并生效'}
+              </button>
+            </>
+          }
+        >
+          <div className="grid grid-cols-2 gap-3">
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              团队名称
+              <input
+                required
+                value={tName}
+                onChange={(e) => setTName(e.target.value)}
+                className="g-input text-[13px]"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              默认路由池
+              <select
+                value={tDefaultGroupId}
+                onChange={(e) => setTDefaultGroupId(e.target.value)}
+                className="g-input text-[13px]"
+              >
+                <option value="">未指定</option>
+                {groups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              默认 1d 日限额 (USD)
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={tQ1}
+                onChange={(e) => setTQ1(e.target.value)}
+                placeholder="留空不限，0=封禁"
+                className="g-input text-[13px] font-mono-num"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              默认 7d 周限额 (USD)
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={tQ7}
+                onChange={(e) => setTQ7(e.target.value)}
+                placeholder="留空不限，0=封禁"
+                className="g-input text-[13px] font-mono-num"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              默认并发上限
+              <input
+                type="number"
+                min="1"
+                max="1000"
+                value={tConc}
+                onChange={(e) => setTConc(e.target.value)}
+                className="g-input text-[13px] font-mono-num"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              入队策略
+              <select value={tJoinPolicy} onChange={(e) => setTJoinPolicy(e.target.value)} className="g-input text-[13px]">
+                <option value="approval">需管理员审批</option>
+                <option value="open">开放加入</option>
+                <option value="join_code">邀请码加入</option>
+                <option value="closed">关闭自助加入</option>
+              </select>
+            </label>
+            {tJoinPolicy === 'join_code' && (
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] col-span-2">
+                {editTeam?.has_join_code ? '重置邀请码（留空保持原邀请码）' : '团队邀请码（必填）'}
+                <input
+                  required={!editTeam?.has_join_code}
+                  value={tJoinCode}
+                  onChange={(e) => setTJoinCode(e.target.value)}
+                  placeholder={editTeam?.has_join_code ? '留空保持当前邀请码' : '请输入新邀请码'}
+                  className="g-input text-[13px] font-mono-num"
+                />
+              </label>
+            )}
           </div>
-        )}
+          <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
+            <div>
+              <div className="text-[13px] font-medium">同步应用到该团队现有成员</div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {tSyncMembers
+                  ? `警告：保存后将覆盖本团队现有 ${editTeam?.member_count ?? 0} 名成员的自定义 1d / 7d 限额与并发上限。`
+                  : '默认关闭（仅影响后续新入队成员，保留现有成员自定义额度）。'}
+              </div>
+            </div>
+            <Switch checked={tSyncMembers} onChange={setTSyncMembers} ariaLabel="同步应用到现有成员" />
+          </div>
+        </ModalDialog>
 
         {confirmDialogEl}
       </div>

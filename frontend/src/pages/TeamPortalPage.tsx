@@ -55,6 +55,8 @@ export function TeamPortalPage({
   const [logStream, setLogStream] = useState<'all' | 'true' | 'false'>('all');
   const [logRange, setLogRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [logPage, setLogPage] = useState(1);
+  const [errPage, setErrPage] = useState(1);
+  const ERR_PAGE_SIZE = 30;
   const [cachedLogModels, setCachedLogModels] = useState<string[]>([]);
   const [cachedLogEndpoints, setCachedLogEndpoints] = useState<string[]>([]);
 
@@ -94,11 +96,17 @@ export function TeamPortalPage({
 
   const teamModelOptions = usageRes?.filter_options?.models ?? cachedLogModels;
   const teamEndpointOptions = usageRes?.filter_options?.endpoints ?? cachedLogEndpoints;
-  const { data: errRes } = useQuery<{ items: Array<Record<string, unknown>> }>({
-    queryKey: ['team-errors', teamId],
-    queryFn: () => apiFetch(`/api/v1/team/${teamId}/errors?page=1&page_size=30`),
+  const { data: errRes } = useQuery<{
+    items: Array<Record<string, unknown>>;
+    total?: number;
+  }>({
+    queryKey: ['team-errors', teamId, errPage],
+    queryFn: () => apiFetch(`/api/v1/team/${teamId}/errors?page=${errPage}&page_size=${ERR_PAGE_SIZE}`),
     enabled: tab === 'logs',
+    placeholderData: keepPreviousData,
   });
+  const teamErrTotal = errRes?.total ?? (errRes?.items?.length ?? 0);
+  const teamErrPages = Math.max(1, Math.ceil(teamErrTotal / ERR_PAGE_SIZE));
   const { data: poolsRes } = useQuery<{
     pools: Array<{
       group_id: number;
@@ -587,8 +595,9 @@ export function TeamPortalPage({
           </div>
 
           <div className="g-card overflow-x-auto">
-            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold">
-              团队错误诊断（最近 30 条）
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold flex items-center justify-between">
+              <span>团队错误诊断</span>
+              <span className="text-[12px] font-normal font-mono-num text-[var(--text-secondary)]">共 {teamErrTotal} 条</span>
             </div>
             <table className="w-full text-left border-collapse text-[13px]">
               <thead>
@@ -614,6 +623,29 @@ export function TeamPortalPage({
                 )}
               </tbody>
             </table>
+            {teamErrPages > 1 && (
+              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+                <span className="font-mono-num">第 {errPage} / {teamErrPages} 页（共 {teamErrTotal} 条）</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={errPage <= 1}
+                    onClick={() => setErrPage((p) => Math.max(1, p - 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={errPage >= teamErrPages}
+                    onClick={() => setErrPage((p) => Math.min(teamErrPages, p + 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    下一页 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
         );

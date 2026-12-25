@@ -175,6 +175,16 @@ pub async fn load_api_key_auth_by_hash(
             u.quota_limit_5h AS user_quota_limit_5h, u.quota_limit_1d AS user_quota_limit_1d,
             u.quota_limit_7d AS user_quota_limit_7d, u.quota_limit_total AS user_quota_limit_total,
             tm.team_id AS team_id,
+            (
+                u.role = 'admin'
+                OR (
+                    tm.team_id IS NOT NULL
+                    AND (
+                        EXISTS (SELECT 1 FROM team_groups tg WHERE tg.team_id = tm.team_id AND tg.group_id = k.group_id)
+                        OR EXISTS (SELECT 1 FROM teams t2 WHERE t2.id = tm.team_id AND t2.deleted_at IS NULL AND t2.default_group_id = k.group_id)
+                    )
+                )
+            ) AS group_permitted_for_team,
             g.id AS group_id, g.name AS group_name, g.status AS group_status,
             g.rate_multiplier, g.peak_rate_enabled, g.peak_start, g.peak_end, g.peak_rate_multiplier,
             g.rpm_limit AS group_rpm_limit, g.long_context_pricing_enabled,
@@ -267,6 +277,7 @@ pub async fn load_api_key_auth_by_hash(
         user_quota_limit_7d: r.get("user_quota_limit_7d"),
         user_quota_limit_total: r.get("user_quota_limit_total"),
         team_id: r.get("team_id"),
+        group_permitted_for_team: r.get("group_permitted_for_team"),
         group,
     }))
 }

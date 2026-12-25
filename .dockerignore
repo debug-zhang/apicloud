@@ -12,4 +12,10 @@ benchmarks
 *.pem
 *.log
 .env
+.env.*
 deploy/.env
+deploy/.env.*
+ops
+ops/
+.cloudflare
+.cloudflare/

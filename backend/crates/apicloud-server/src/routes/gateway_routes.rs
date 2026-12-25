@@ -2303,6 +2303,108 @@ pub async fn anthropic_count_tokens() -> ApiResult<Json<Value>> {
     .into())
 }
 
+fn extract_multipart_text_field(body: &[u8], boundary: &str, field_name: &str) -> Option<String> {
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+    let needle = format!("name=\"{field_name}\"");
+    let needle_bytes = needle.as_bytes();
+    let mut pos = 0;
+    while pos < body.len() {
+        let Some(rel) = body[pos..].windows(delim_bytes.len()).position(|w| w == delim_bytes) else {
+            break;
+        };
+        let part_start = pos + rel + delim_bytes.len();
+        if part_start + 2 <= body.len() && &body[part_start..part_start + 2] == b"--" {
+            break;
+        }
+        let next_start = body[part_start..]
+            .windows(delim_bytes.len())
+            .position(|w| w == delim_bytes)
+            .map(|r| part_start + r)
+            .unwrap_or(body.len());
+        let part = &body[part_start..next_start];
+        if let Some(hdr_end) = part.windows(4).position(|w| w == b"\r\n\r\n") {
+            let hdr = &part[..hdr_end];
+            if hdr.windows(needle_bytes.len()).any(|w| w == needle_bytes) {
+                let val_bytes = &part[hdr_end + 4..];
+                let trimmed = val_bytes
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| val_bytes.strip_suffix(b"\n"))
+                    .unwrap_or(val_bytes);
+                if trimmed.len() <= 256
+                    && let Ok(s) = std::str::from_utf8(trimmed)
+                {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+        }
+        pos = next_start;
+    }
+    None
+}
+
+fn extract_image_request_params(headers: &HeaderMap, raw_body: &[u8]) -> (String, Option<String>, usize) {
+    if let Ok(v) = serde_json::from_slice::<Value>(raw_body) {
+        let model = v
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gpt-image-1")
+            .to_string();
+        let size = v
+            .get("size")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_string());
+        let n = v
+            .get("n")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(1)
+            .clamp(1, 10) as usize;
+        return (model, size, n);
+    }
+
+    if let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+        && let Some(boundary) = ct
+            .split(';')
+            .map(str::trim)
+            .find_map(|p| p.strip_prefix("boundary="))
+            .map(|b| b.trim_matches('"'))
+            .filter(|b| !b.is_empty())
+    {
+        let model = extract_multipart_text_field(raw_body, boundary, "model")
+            .unwrap_or_else(|| "gpt-image-1".into());
+        let size = extract_multipart_text_field(raw_body, boundary, "size");
+        let n = extract_multipart_text_field(raw_body, boundary, "n")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 10);
+        return (model, size, n);
+    }
+
+    ("gpt-image-1".into(), None, 1)
+}
+
+fn select_image_unit_price(group: &apicloud_core::domain::GroupSnapshot, size: Option<&str>) -> rust_decimal::Decimal {
+    let max_dim = size
+        .and_then(|s| {
+            s.split(['x', 'X'])
+                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .max()
+        })
+        .unwrap_or(1024);
+    if max_dim > 2048 {
+        group.image_price_4k
+    } else if max_dim > 1024 {
+        group.image_price_2k
+    } else {
+        group.image_price_1k
+    }
+}
+
 async fn proxy_apikey_json_endpoint(
     state: AppState,
     headers: HeaderMap,
@@ -2326,10 +2428,15 @@ async fn proxy_apikey_json_endpoint(
     }
     let _permit = state.body_budget.try_acquire(raw_body.len())?;
 
-    let model = serde_json::from_slice::<Value>(&raw_body)
-        .ok()
-        .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(ToString::to_string))
-        .unwrap_or_else(|| "gpt-image-1".into());
+    let (model, req_image_size, req_image_n) = if require_image_gen {
+        extract_image_request_params(&headers, &raw_body)
+    } else {
+        let m = serde_json::from_slice::<Value>(&raw_body)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(ToString::to_string))
+            .unwrap_or_else(|| "gpt-image-1".into());
+        (m, None, 1)
+    };
     if !snap.group.model_allowlist.allows(&model) {
         return Err(AppError::not_found("MODEL_NOT_ALLOWED", "Model not allowed in group").into());
     }
@@ -2426,10 +2533,74 @@ async fn proxy_apikey_json_endpoint(
     }
 
     let mut usage = TokenUsage::default();
-    if let Ok(v) = serde_json::from_slice::<Value>(&resp_bytes) {
+    let resp_json = serde_json::from_slice::<Value>(&resp_bytes).ok();
+    if let Some(ref v) = resp_json {
         extract_usage_from_value(v.get("usage"), &mut usage);
     }
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(ToString::to_string);
+    if require_image_gen {
+        let image_count = resp_json
+            .as_ref()
+            .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| a.len()))
+            .filter(|&n| n > 0)
+            .unwrap_or(req_image_n);
+        let unit_price = select_image_unit_price(&snap.group, req_image_size.as_deref());
+        let base_image_cost = unit_price * rust_decimal::Decimal::from(image_count as u64);
+        if base_image_cost > rust_decimal::Decimal::ZERO {
+            let now = Utc::now();
+            let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone);
+            let eff_mult = (snap.group.rate_multiplier * peak).round_dp(4);
+            let actual_cost = (base_image_cost * eff_mult).round_dp(8);
+            let actual_micros = decimal_usd_to_micros(actual_cost).unwrap_or(0);
+            let settle_midnight = guard.params.today_midnight_tz_sec;
+            let settle_week_monday = guard.params.week_monday_midnight_tz_sec;
+            guard.settle_now(actual_micros).await;
+            state
+                .batcher
+                .enqueue_usage(UsageSettlementEvent {
+                    id: Uuid::now_v7(),
+                    request_id: req_id,
+                    upstream_request_id: None,
+                    session_id: None,
+                    user_id: snap.user_id,
+                    team_id: snap.team_id,
+                    api_key_id: snap.api_key_id,
+                    account_id: acc.id,
+                    group_id: snap.group.id,
+                    model: model.clone(),
+                    requested_model: model.clone(),
+                    upstream_model: model,
+                    inbound_endpoint: inbound_ep.to_string(),
+                    upstream_endpoint: url,
+                    stream: false,
+                    openai_ws_mode: None,
+                    service_tier: None,
+                    reasoning_effort: None,
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    cache_read_tokens: usage.cache_read_tokens,
+                    cache_creation_tokens: usage.cache_creation_tokens,
+                    input_cost: rust_decimal::Decimal::ZERO,
+                    output_cost: base_image_cost,
+                    cache_read_cost: rust_decimal::Decimal::ZERO,
+                    cache_creation_cost: rust_decimal::Decimal::ZERO,
+                    total_cost: base_image_cost,
+                    actual_cost,
+                    account_cost: base_image_cost,
+                    rate_multiplier: eff_mult,
+                    long_context_applied: false,
+                    duration_ms: started.elapsed().as_millis() as i32,
+                    first_token_ms: Some(started.elapsed().as_millis() as i32),
+                    user_agent: ua,
+                    ip_address: Some(client_ip),
+                    settled_at: now,
+                    today_midnight_epoch: settle_midnight,
+                    week_monday_midnight_epoch: settle_week_monday,
+                })
+                .await;
+            return Ok((status, [(header::CONTENT_TYPE, "application/json")], resp_bytes).into_response());
+        }
+    }
     settle_and_record_usage(
         &state,
         guard,

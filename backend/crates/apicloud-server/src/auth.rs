@@ -311,6 +311,12 @@ pub async fn authenticate_api_key(
                 "Routing group is disabled",
             ));
         }
+        if !snap.group_permitted_for_team {
+            return Err(AppError::forbidden(
+                "GROUP_NOT_PERMITTED",
+                "API key routing group is not permitted for your current team",
+            ));
+        }
     }
 
     Ok(snap)

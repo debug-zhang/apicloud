@@ -17,6 +17,7 @@ import {
 import { apiFetch } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
+import { ModalDialog } from '../components/ModalDialog';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
 import { AccountStatusBadge } from '../components/AccountStatusBadge';
@@ -711,38 +712,38 @@ export function AdminAccountsPage() {
         </table>
       </div>
 
-      {/* Edit Account Modal — M3 3-part Dialog (sticky header + scrollable body + sticky footer) */}
-      {editAcc && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="编辑 OpenAI 账号"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          onClick={() => !editBusy && setEditAcc(null)}
-        >
-          <form
-            onSubmit={saveAccountEdit}
-            className="g-card w-full max-w-xl flex flex-col max-h-[85vh] overflow-hidden"
-            style={{ boxShadow: 'var(--shadow-popover)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2 text-[17px] font-semibold">
-                <SlidersHorizontal className="w-5 h-5 text-[var(--brand-primary)]" />
-                编辑账号配置
-              </div>
-              <button
-                type="button"
-                aria-label="关闭"
-                disabled={editBusy}
-                onClick={() => setEditAcc(null)}
-                className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="px-6 py-4 flex-1 overflow-y-auto flex flex-col gap-4">
+      {/* Edit Account Modal — unified ModalDialog */}
+      <ModalDialog
+        open={Boolean(editAcc)}
+        onClose={() => setEditAcc(null)}
+        title="编辑账号配置"
+        icon={<SlidersHorizontal className="w-5 h-5 text-[var(--brand-primary)] shrink-0" />}
+        ariaLabel="编辑 OpenAI 账号"
+        maxWidth="max-w-xl"
+        busy={editBusy}
+        onSubmit={saveAccountEdit}
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={editBusy}
+              onClick={() => setEditAcc(null)}
+              className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={editBusy}
+              className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50"
+            >
+              {editBusy ? '保存中…' : '保存修改'}
+            </button>
+          </>
+        }
+      >
+        {editAcc && (
+          <>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
@@ -953,29 +954,9 @@ export function AdminAccountsPage() {
                 </div>
               )}
             </div>
-
-            </div>
-
-            <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] flex justify-end gap-2 shrink-0 bg-[var(--bg-surface)]">
-              <button
-                type="button"
-                disabled={editBusy}
-                onClick={() => setEditAcc(null)}
-                className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={editBusy}
-                className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50"
-              >
-                {editBusy ? '保存中…' : '保存修改'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+          </>
+        )}
+      </ModalDialog>
 
       <ConfirmDialog
         open={Boolean(confirmState)}
@@ -999,35 +980,26 @@ export function AdminAccountsPage() {
         }}
       />
 
-      {oauthModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="OpenAI OAuth PKCE 授权接入"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          onClick={() => !oauthBusy && setOauthModal(null)}
-        >
-          <form
-            onSubmit={completeOAuth}
-            className="g-card w-full max-w-2xl p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
-            style={{ boxShadow: 'var(--shadow-popover)' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[17px] font-semibold">
-                <ShieldAlert className="w-5 h-5 text-[var(--brand-primary)]" />
-                OpenAI OAuth PKCE 授权接入
-              </div>
-              <button
-                type="button"
-                aria-label="关闭"
-                disabled={oauthBusy}
-                onClick={() => setOauthModal(null)}
-                className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      <ModalDialog
+        open={Boolean(oauthModal)}
+        onClose={() => setOauthModal(null)}
+        title="OpenAI OAuth PKCE 授权接入"
+        icon={<ShieldAlert className="w-5 h-5 text-[var(--brand-primary)] shrink-0" />}
+        ariaLabel="OpenAI OAuth PKCE 授权接入"
+        maxWidth="max-w-2xl"
+        busy={oauthBusy}
+        onSubmit={completeOAuth}
+        footer={
+          <>
+            <button type="button" disabled={oauthBusy} onClick={() => setOauthModal(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">取消</button>
+            <button type="submit" disabled={oauthBusy || !extractOAuthCode(oauthCode)} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+              {oauthBusy ? '正在换取 Token…' : '完成授权并接入'}
+            </button>
+          </>
+        }
+      >
+        {oauthModal && (
+          <>
 
             {/* Step 1: Copy & share auth link */}
             <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/50 p-4 flex flex-col gap-2.5">
@@ -1138,21 +1110,14 @@ export function AdminAccountsPage() {
                   </label>
                   <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                     并发上限（推荐 2–4）
-                    <input type="number" min="1" max="200" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} className="g-input text-[13px] font-mono-num" />
+                    <input type="number" min="1" max="500" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} className="g-input text-[13px] font-mono-num" />
                   </label>
                 </div>
               </div>
             </div>
-
-            <div className="flex justify-end gap-2 pt-1">
-              <button type="button" disabled={oauthBusy} onClick={() => setOauthModal(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">取消</button>
-              <button type="submit" disabled={oauthBusy || !extractOAuthCode(oauthCode)} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
-                {oauthBusy ? '正在换取 Token…' : '完成授权并接入'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+          </>
+        )}
+      </ModalDialog>
     </div>
   );
 }

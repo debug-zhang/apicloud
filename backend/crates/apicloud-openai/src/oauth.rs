@@ -346,9 +346,24 @@ pub async fn fetch_subscription_expiry(
 }
 
 fn clip(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
     } else {
-        format!("{}...", &s[..max])
+        prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip;
+
+    #[test]
+    fn clip_handles_multibyte_utf8_safely() {
+        let zh = "代理返回错误：访问受限，请检查账号状态与网络配置！";
+        let out = clip(zh, 6);
+        assert_eq!(out, "代理返回错误...");
+        assert_eq!(clip("short", 10), "short");
     }
 }

@@ -184,28 +184,46 @@ PY
       }
       function is_table_header(line) {
         # Match any valid TOML table header [a.b] or ["quoted/path"] or [[array.table]],
-        # including paths with `/`, `:`, spaces, etc. (excluding assignments containing `=` outside quotes).
+        # including paths with `/`, `:`, spaces, etc.
         if (line ~ /^[[:space:]]*\[\[[^][]+\]\][[:space:]]*(#.*)?$/) return 1
-        if (line ~ /^[[:space:]]*\[[^][]+\][[:space:]]*(#.*)?$/) {
-          # Guard against array element lines like `["foo", "bar"],` which end with `,` (already excluded by end anchor)
-          # and inline key=value inside brackets.
-          return 1
-        }
+        if (line ~ /^[[:space:]]*\[[^][]+\][[:space:]]*(#.*)?$/) return 1
         return 0
+      }
+      function update_bracket_depth(line, depth,    i, ch, in_q, qch, esc) {
+        # Track unquoted [ and ] outside strings and comments so nested multiline arrays
+        # in the top-level section (e.g. `foo = [\n  ["a", "b"]\n]`) are never mistaken for table headers.
+        in_q = 0
+        qch = ""
+        esc = 0
+        for (i = 1; i <= length(line); i++) {
+          ch = substr(line, i, 1)
+          if (esc) { esc = 0; continue }
+          if (in_q) {
+            if (ch == "\\" && qch == "\"") { esc = 1 }
+            else if (ch == qch) { in_q = 0 }
+            continue
+          }
+          if (ch == "#") break
+          if (ch == "\"" || ch == "\x27") { in_q = 1; qch = ch; continue }
+          if (ch == "[") depth++
+          else if (ch == "]" && depth > 0) depth--
+        }
+        return depth
       }
       BEGIN {
         in_section = 0
         skip_openai = 0
         in_dq = 0
         in_sq = 0
+        bracket_depth = 0
       }
       {
         line = $0
         in_multiline = (in_dq || in_sq)
 
-        if (!in_multiline && is_table_header(line)) {
+        if (!in_multiline && bracket_depth == 0 && is_table_header(line)) {
           in_section = 1
-          if (line ~ /^[[:space:]]*\[[[:space:]]*model_providers\.OpenAI[[:space:]]*\][[:space:]]*(#.*)?$/) {
+          if (line ~ /^[[:space:]]*\[[[:space:]]*model_providers\.OpenAI([[:space:]]*\]|\.[^][]+\])[[:space:]]*(#.*)?$/) {
             skip_openai = 1
             next
           } else {
@@ -215,7 +233,7 @@ PY
 
         if (skip_openai == 0) {
           if (in_section == 0) {
-            if (!in_multiline && (line ~ /^[[:space:]]*(model_provider|model|model_reasoning_effort)[[:space:]]*=/ || line ~ /^# Managed by APICloud/)) {
+            if (!in_multiline && bracket_depth == 0 && (line ~ /^[[:space:]]*(model_provider|model|model_reasoning_effort)[[:space:]]*=/ || line ~ /^# Managed by APICloud/)) {
               # skip APICloud-managed top-level key
             } else {
               print line >> top_file
@@ -223,6 +241,10 @@ PY
           } else {
             print line >> sec_file
           }
+        }
+
+        if (!in_multiline && in_section == 0) {
+          bracket_depth = update_bracket_depth(line, bracket_depth)
         }
 
         # Update multiline string state after processing this line

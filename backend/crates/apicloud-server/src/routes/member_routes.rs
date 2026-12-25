@@ -88,32 +88,9 @@ pub struct JoinTeamReq {
 pub async fn join_team(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: axum::http::HeaderMap,
     Json(req): Json<JoinTeamReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let existing: Option<(i64, String)> =
-        sqlx::query_as("SELECT team_id, join_status FROM team_members WHERE user_id = $1")
-            .bind(user.user_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-    if let Some((existing_team_id, existing_status)) = existing {
-        if existing_status == "active" {
-            return Err(AppError::conflict(
-                "ALREADY_IN_TEAM",
-                "You already belong to a team; contact an administrator to change teams",
-            )
-            .into());
-        }
-        if existing_team_id == req.team_id {
-            let profile = load_user_profile_json(&state, user.user_id).await?;
-            return Ok(Json(json!({
-                "joined": true,
-                "join_status": existing_status,
-                "user": profile,
-            })));
-        }
-    }
-
     let team = sqlx::query(
         r#"
         SELECT id, join_policy, join_code_hash, inherit_default_quota_on_open_join,
@@ -164,6 +141,46 @@ pub async fn join_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    // Serialize concurrent join attempts per user to avoid unique constraint races
+    let (prev_user_status, user_role): (String, String) = sqlx::query_as(
+        "SELECT status, role FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(user.user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT team_id, join_status FROM team_members WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(user.user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if let Some((existing_team_id, existing_status)) = existing {
+        if existing_status == "active" {
+            return Err(AppError::conflict(
+                "ALREADY_IN_TEAM",
+                "You already belong to a team; contact an administrator to change teams",
+            )
+            .into());
+        }
+        if existing_team_id == req.team_id {
+            tx.rollback().await.ok();
+            let profile = load_user_profile_json(&state, user.user_id).await?;
+            return Ok(Json(json!({
+                "joined": true,
+                "join_status": existing_status,
+                "user": profile,
+            })));
+        }
+    }
+
+    // Super-admins bypass pending approval so they never self-lock their own status
+    let effective_join_status = if user_role == "admin" { "active" } else { join_status };
+    let effective_user_status = if user_role == "admin" { "active" } else { user_status };
+
     // Withdraw any previous pending join request before joining the newly selected team
     sqlx::query("DELETE FROM team_members WHERE user_id = $1 AND join_status = 'pending'")
         .bind(user.user_id)
@@ -179,7 +196,7 @@ pub async fn join_team(
     )
     .bind(req.team_id)
     .bind(user.user_id)
-    .bind(join_status)
+    .bind(effective_join_status)
     .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -188,7 +205,7 @@ pub async fn join_team(
         sqlx::query(
             r#"
             UPDATE users SET
-                status = $2,
+                status = CASE WHEN role = 'admin' THEN status ELSE $2 END,
                 quota_limit_5h = $3,
                 quota_limit_1d = $4,
                 quota_limit_7d = $5,
@@ -200,7 +217,7 @@ pub async fn join_team(
             "#,
         )
         .bind(user.user_id)
-        .bind(user_status)
+        .bind(effective_user_status)
         .bind(t.get::<Option<Decimal>, _>("default_quota_5h"))
         .bind(t.get::<Option<Decimal>, _>("default_quota_1d"))
         .bind(t.get::<Option<Decimal>, _>("default_quota_7d"))
@@ -210,10 +227,29 @@ pub async fn join_team(
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+    } else if effective_join_status == "active" {
+        // Lift initial fail-closed quota_limit_7d = 0 when activating into an open team
+        // that does not inherit default quotas.
+        let lift_pending_zero = prev_user_status == "pending_team";
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET status = CASE WHEN role = 'admin' THEN status ELSE $2 END,
+                quota_limit_7d = CASE WHEN $3 AND quota_limit_7d = 0 THEN NULL ELSE quota_limit_7d END,
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(user.user_id)
+        .bind(effective_user_status)
+        .bind(lift_pending_zero)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     } else {
         sqlx::query("UPDATE users SET status = $2, updated_at = now() WHERE id = $1")
             .bind(user.user_id)
-            .bind(user_status)
+            .bind(effective_user_status)
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -227,10 +263,26 @@ pub async fn join_team(
     state.caches.invalidate_all_auth();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
 
+    let ip = crate::auth::extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = apicloud_db::repos::record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "team.join",
+        "user",
+        Some(&user.user_id.to_string()),
+        json!({
+            "team_id": req.team_id,
+            "join_status": effective_join_status,
+        }),
+        Some(&ip),
+    )
+    .await;
+
     let profile = load_user_profile_json(&state, user.user_id).await?;
     Ok(Json(json!({
         "joined": true,
-        "join_status": join_status,
+        "join_status": effective_join_status,
         "user": profile,
     })))
 }
@@ -295,13 +347,17 @@ pub async fn switch_team(
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Serialize concurrent team switch attempts per user to prevent unique constraint races
-    let prev_user_status: String = sqlx::query_scalar(
-        "SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    let (prev_user_status, user_role): (String, String) = sqlx::query_as(
+        "SELECT status, role FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(user.user_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Super-admins join directly as active so switching to an approval team never self-locks quota_limit_7d = 0
+    let effective_join_status = if user_role == "admin" { "active" } else { join_status };
+    let effective_user_status = if user_role == "admin" { "active" } else { user_status };
 
     let existing: Option<(i64, String, String)> = sqlx::query_as(
         "SELECT team_id, join_status, team_role FROM team_members WHERE user_id = $1 FOR UPDATE",
@@ -339,13 +395,16 @@ pub async fn switch_team(
     )
     .bind(req.team_id)
     .bind(user.user_id)
-    .bind(join_status)
+    .bind(effective_join_status)
     .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    // Disable keys bound to groups not permitted by the new team (or all keys if pending approval)
-    let disabled_key_hashes: Vec<Vec<u8>> = if join_status == "active" {
+    // Disable keys bound to groups not permitted by the new team (or all keys if pending approval).
+    // Super-admins can access all pools, so only disable for non-admin users.
+    let disabled_key_hashes: Vec<Vec<u8>> = if user_role == "admin" {
+        Vec::new()
+    } else if effective_join_status == "active" {
         sqlx::query_scalar(
             r#"
             UPDATE api_keys k
@@ -397,7 +456,7 @@ pub async fn switch_team(
             "#,
         )
         .bind(user.user_id)
-        .bind(user_status)
+        .bind(effective_user_status)
         .bind(t.get::<Option<Decimal>, _>("default_quota_5h"))
         .bind(t.get::<Option<Decimal>, _>("default_quota_1d"))
         .bind(t.get::<Option<Decimal>, _>("default_quota_7d"))
@@ -407,14 +466,14 @@ pub async fn switch_team(
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-    } else if join_status == "pending" {
+    } else if effective_join_status == "pending" {
         sqlx::query(
             r#"
             UPDATE users SET
-                status = CASE WHEN role = 'admin' THEN status ELSE 'pending_team' END,
+                status = 'pending_team',
                 quota_limit_7d = 0,
                 updated_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND role != 'admin'
             "#,
         )
         .bind(user.user_id)
@@ -435,7 +494,7 @@ pub async fn switch_team(
             "#,
         )
         .bind(user.user_id)
-        .bind(user_status)
+        .bind(effective_user_status)
         .bind(lift_pending_zero)
         .execute(&mut *tx)
         .await
@@ -468,7 +527,7 @@ pub async fn switch_team(
             "old_team_id": old_team_id,
             "old_team_role": old_team_role,
             "new_team_id": req.team_id,
-            "join_status": join_status,
+            "join_status": effective_join_status,
             "disabled_key_count": disabled_key_count,
         }),
         Some(&ip),
@@ -478,7 +537,7 @@ pub async fn switch_team(
     let profile = load_user_profile_json(&state, user.user_id).await?;
     Ok(Json(json!({
         "switched": true,
-        "join_status": join_status,
+        "join_status": effective_join_status,
         "disabled_key_count": disabled_key_count,
         "user": profile,
     })))
@@ -918,7 +977,20 @@ pub struct PageQuery {
 pub fn normalize_opt_like(val: Option<&str>) -> Option<String> {
     val.map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", s.replace('%', "\\%").replace('_', "\\_")))
+        .map(|s| {
+            format!(
+                "%{}%",
+                s.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            )
+        })
+}
+
+pub fn normalize_opt_exact(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 pub fn range_to_interval_days(range: Option<&str>) -> Option<i32> {
@@ -947,8 +1019,8 @@ pub async fn list_member_usage(
     let limit = q.page_size.clamp(1, 100);
     let offset = (page - 1) * limit;
 
-    let model_like = normalize_opt_like(q.model.as_deref());
-    let endpoint_like = normalize_opt_like(q.endpoint.as_deref());
+    let model_exact = normalize_opt_exact(q.model.as_deref());
+    let endpoint_exact = normalize_opt_exact(q.endpoint.as_deref());
     let key_name_like = normalize_opt_like(q.api_key_name.as_deref());
     let since_days = range_to_interval_days(q.range.as_deref());
 
@@ -960,8 +1032,8 @@ pub async fn list_member_usage(
         WHERE l.user_id = $1
           AND ($2::bigint IS NULL OR l.api_key_id = $2)
           AND ($3::text IS NULL OR k.name ILIKE $3 ESCAPE '\')
-          AND ($4::text IS NULL OR l.model ILIKE $4 ESCAPE '\')
-          AND ($5::text IS NULL OR l.inbound_endpoint ILIKE $5 ESCAPE '\')
+          AND ($4::text IS NULL OR l.model = $4)
+          AND ($5::text IS NULL OR l.inbound_endpoint = $5)
           AND ($6::bool IS NULL OR l.stream = $6)
           AND ($7::int IS NULL OR l.created_at >= now() - ($7 || ' days')::interval)
         "#,
@@ -969,8 +1041,8 @@ pub async fn list_member_usage(
     .bind(user.user_id)
     .bind(q.api_key_id)
     .bind(&key_name_like)
-    .bind(&model_like)
-    .bind(&endpoint_like)
+    .bind(&model_exact)
+    .bind(&endpoint_exact)
     .bind(q.stream)
     .bind(since_days)
     .fetch_one(&state.db)
@@ -990,8 +1062,8 @@ pub async fn list_member_usage(
         WHERE l.user_id = $1
           AND ($2::bigint IS NULL OR l.api_key_id = $2)
           AND ($3::text IS NULL OR k.name ILIKE $3 ESCAPE '\')
-          AND ($4::text IS NULL OR l.model ILIKE $4 ESCAPE '\')
-          AND ($5::text IS NULL OR l.inbound_endpoint ILIKE $5 ESCAPE '\')
+          AND ($4::text IS NULL OR l.model = $4)
+          AND ($5::text IS NULL OR l.inbound_endpoint = $5)
           AND ($6::bool IS NULL OR l.stream = $6)
           AND ($7::int IS NULL OR l.created_at >= now() - ($7 || ' days')::interval)
         ORDER BY l.created_at DESC
@@ -1001,8 +1073,8 @@ pub async fn list_member_usage(
     .bind(user.user_id)
     .bind(q.api_key_id)
     .bind(&key_name_like)
-    .bind(&model_like)
-    .bind(&endpoint_like)
+    .bind(&model_exact)
+    .bind(&endpoint_exact)
     .bind(q.stream)
     .bind(since_days)
     .bind(limit)
@@ -1038,17 +1110,19 @@ pub async fn list_member_usage(
 
     let filter_options = if page == 1 {
         let models: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT model FROM usage_logs WHERE user_id = $1 AND created_at >= now() - interval '30 days' ORDER BY model ASC LIMIT 100",
+            "SELECT DISTINCT model FROM usage_logs WHERE user_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY model ASC LIMIT 100",
         )
         .bind(user.user_id)
+        .bind(since_days)
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
 
         let endpoints: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE user_id = $1 AND created_at >= now() - interval '30 days' ORDER BY inbound_endpoint ASC LIMIT 50",
+            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE user_id = $1 AND ($2::int IS NULL OR created_at >= now() - ($2 || ' days')::interval) ORDER BY inbound_endpoint ASC LIMIT 50",
         )
         .bind(user.user_id)
+        .bind(since_days)
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
@@ -1085,6 +1159,15 @@ pub async fn list_member_errors(
         _ => 7,
     };
 
+    let (total,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint FROM ops_error_logs WHERE user_id = $1 AND created_at >= now() - ($2 || ' days')::interval",
+    )
+    .bind(user.user_id)
+    .bind(days)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
     let rows = sqlx::query(
         r#"
         SELECT id, request_id, model, endpoint, status_code,
@@ -1120,5 +1203,5 @@ pub async fn list_member_errors(
         })
         .collect();
 
-    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+    Ok(Json(json!({ "items": items, "total": total, "page": page, "page_size": limit })))
 }

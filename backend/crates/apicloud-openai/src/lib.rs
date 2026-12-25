@@ -1,4 +1,3 @@
-pub mod anthropic_bridge;
 pub mod catalog;
 pub mod fingerprint;
 pub mod oauth;

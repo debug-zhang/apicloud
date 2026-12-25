@@ -381,7 +381,13 @@ pub struct ApiKeyAuthSnapshot {
     pub user_quota_limit_7d: Option<Decimal>,
     pub user_quota_limit_total: Option<Decimal>,
     pub team_id: Option<i64>,
+    #[serde(default = "default_true_flag")]
+    pub group_permitted_for_team: bool,
     pub group: GroupSnapshot,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

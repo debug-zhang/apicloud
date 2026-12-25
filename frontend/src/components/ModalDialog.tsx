@@ -1,8 +1,8 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, type FormEvent, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
-// Stack of currently open ModalDialog instances so Escape only dismisses the topmost dialog.
-const modalStack: symbol[] = [];
+// Stack of currently open dialogs (ModalDialog & ConfirmDialog) so Escape only dismisses the topmost one.
+export const modalStack: symbol[] = [];
 
 interface ModalDialogProps {
   open: boolean;
@@ -12,6 +12,7 @@ interface ModalDialogProps {
   ariaLabel: string;
   maxWidth?: string;
   busy?: boolean;
+  onSubmit?: (e: FormEvent<HTMLFormElement>) => void;
   footer?: ReactNode;
   children: ReactNode;
 }
@@ -28,6 +29,7 @@ export function ModalDialog({
   ariaLabel,
   maxWidth = 'max-w-2xl',
   busy = false,
+  onSubmit,
   footer,
   children,
 }: ModalDialogProps) {
@@ -65,6 +67,36 @@ export function ModalDialog({
 
   if (!open) return null;
 
+  const inner = (
+    <>
+      <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-2 text-[17px] font-semibold min-w-0">
+          {icon}
+          <span className="truncate">{title}</span>
+        </div>
+        <button
+          type="button"
+          aria-label="关闭"
+          disabled={busy}
+          onClick={onClose}
+          className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer shrink-0 disabled:opacity-50"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="px-6 py-5 overflow-y-auto flex-1 flex flex-col gap-4">
+        {children}
+      </div>
+
+      {footer && (
+        <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-end gap-2 shrink-0">
+          {footer}
+        </div>
+      )}
+    </>
+  );
+
   return (
     <div
       role="dialog"
@@ -73,39 +105,28 @@ export function ModalDialog({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onClick={() => !busy && onClose()}
     >
-      <div
-        ref={dialogRef}
-        tabIndex={-1}
-        className={`g-card w-full ${maxWidth} flex flex-col max-h-[85vh] overflow-hidden outline-none`}
-        style={{ boxShadow: 'var(--shadow-popover)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2 text-[17px] font-semibold min-w-0">
-            {icon}
-            <span className="truncate">{title}</span>
+      {onSubmit ? (
+        <form
+          onSubmit={onSubmit}
+          className={`g-card w-full ${maxWidth} flex flex-col max-h-[85vh] overflow-hidden outline-none`}
+          style={{ boxShadow: 'var(--shadow-popover)' }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div ref={dialogRef} tabIndex={-1} className="flex flex-col flex-1 min-h-0 outline-none">
+            {inner}
           </div>
-          <button
-            type="button"
-            aria-label="关闭"
-            disabled={busy}
-            onClick={onClose}
-            className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer shrink-0 disabled:opacity-50"
-          >
-            <X className="w-4 h-4" />
-          </button>
+        </form>
+      ) : (
+        <div
+          ref={dialogRef}
+          tabIndex={-1}
+          className={`g-card w-full ${maxWidth} flex flex-col max-h-[85vh] overflow-hidden outline-none`}
+          style={{ boxShadow: 'var(--shadow-popover)' }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {inner}
         </div>
-
-        <div className="px-6 py-5 overflow-y-auto flex-1 flex flex-col gap-4">
-          {children}
-        </div>
-
-        {footer && (
-          <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-end gap-2 shrink-0">
-            {footer}
-          </div>
-        )}
-      </div>
+      )}
     </div>
   );
 }

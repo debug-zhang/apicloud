@@ -5,7 +5,7 @@ export type Locale = 'zh-CN' | 'en-US';
 const dict = {
   'zh-CN': {
     appTitle: 'APICloud',
-    appSubtitle: 'OpenAI 企业级中转网关',
+    appSubtitle: '团队内部 OpenAI 协作网关',
     navPublic: '公共视图',
     navStatus: '通道状态监控',
     navKeyLookup: 'AK 额度查询',
@@ -57,7 +57,7 @@ const dict = {
   },
   'en-US': {
     appTitle: 'APICloud',
-    appSubtitle: 'Enterprise OpenAI API Gateway',
+    appSubtitle: 'Internal Team OpenAI Gateway',
     navPublic: 'Public',
     navStatus: 'Channel Status Monitor',
     navKeyLookup: 'API Key Lookup',
@@ -71,7 +71,7 @@ const dict = {
     navTeamMembers: 'Team Members',
     navTeamKeys: 'Team Keys',
     navTeamLogs: 'Team Usage & Errors',
-    navTeamPools: 'Pool Health (Anonymized)',
+    navTeamPools: 'Pool Health',
     navAdmin: 'Admin Console',
     navAdminOverview: 'Global Overview',
     navAdminTeams: 'Teams & Leads',
