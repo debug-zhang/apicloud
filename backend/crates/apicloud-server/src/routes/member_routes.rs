@@ -628,7 +628,9 @@ pub struct PageQuery {
     pub stream: Option<bool>,
     pub api_key_id: Option<i64>,
     pub api_key_name: Option<String>,
+    pub user_id: Option<i64>,
     pub user_q: Option<String>,
+    pub account_id: Option<i64>,
     pub account_q: Option<String>,
     pub group_id: Option<i64>,
 }
@@ -754,7 +756,32 @@ pub async fn list_member_usage(
         })
         .collect();
 
-    Ok(Json(json!({ "items": items, "total": total, "page": page, "page_size": limit })))
+    let models: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT model FROM usage_logs WHERE user_id = $1 ORDER BY model ASC LIMIT 100",
+    )
+    .bind(user.user_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let endpoints: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE user_id = $1 ORDER BY inbound_endpoint ASC LIMIT 50",
+    )
+    .bind(user.user_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": limit,
+        "filter_options": {
+            "models": models,
+            "endpoints": endpoints,
+        }
+    })))
 }
 
 /// Strictly sanitized member error logs (zero account/proxy/upstream leakage).

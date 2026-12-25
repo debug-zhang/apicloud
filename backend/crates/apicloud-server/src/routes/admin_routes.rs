@@ -3176,19 +3176,25 @@ pub async fn list_admin_usage(
         LEFT JOIN users u ON u.id = l.user_id
         LEFT JOIN api_keys k ON k.id = l.api_key_id
         LEFT JOIN accounts a ON a.id = l.account_id
-        WHERE ($1::text IS NULL OR u.email ILIKE $1 ESCAPE '\' OR u.username ILIKE $1 ESCAPE '\')
-          AND ($2::text IS NULL OR k.name ILIKE $2 ESCAPE '\')
-          AND ($3::text IS NULL OR l.model ILIKE $3 ESCAPE '\')
-          AND ($4::text IS NULL OR a.name ILIKE $4 ESCAPE '\')
-          AND ($5::bigint IS NULL OR l.group_id = $5)
-          AND ($6::text IS NULL OR l.inbound_endpoint ILIKE $6 ESCAPE '\')
-          AND ($7::bool IS NULL OR l.stream = $7)
-          AND ($8::int IS NULL OR l.created_at >= now() - ($8 || ' days')::interval)
+        WHERE ($1::bigint IS NULL OR l.user_id = $1)
+          AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
+          AND ($3::bigint IS NULL OR l.api_key_id = $3)
+          AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
+          AND ($5::text IS NULL OR l.model ILIKE $5 ESCAPE '\')
+          AND ($6::bigint IS NULL OR l.account_id = $6)
+          AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
+          AND ($8::bigint IS NULL OR l.group_id = $8)
+          AND ($9::text IS NULL OR l.inbound_endpoint ILIKE $9 ESCAPE '\')
+          AND ($10::bool IS NULL OR l.stream = $10)
+          AND ($11::int IS NULL OR l.created_at >= now() - ($11 || ' days')::interval)
         "#,
     )
+    .bind(q.user_id)
     .bind(&user_like)
+    .bind(q.api_key_id)
     .bind(&key_like)
     .bind(&model_like)
+    .bind(q.account_id)
     .bind(&account_like)
     .bind(q.group_id)
     .bind(&endpoint_like)
@@ -3212,21 +3218,27 @@ pub async fn list_admin_usage(
         LEFT JOIN api_keys k ON k.id = l.api_key_id
         LEFT JOIN accounts a ON a.id = l.account_id
         LEFT JOIN groups g ON g.id = l.group_id
-        WHERE ($1::text IS NULL OR u.email ILIKE $1 ESCAPE '\' OR u.username ILIKE $1 ESCAPE '\')
-          AND ($2::text IS NULL OR k.name ILIKE $2 ESCAPE '\')
-          AND ($3::text IS NULL OR l.model ILIKE $3 ESCAPE '\')
-          AND ($4::text IS NULL OR a.name ILIKE $4 ESCAPE '\')
-          AND ($5::bigint IS NULL OR l.group_id = $5)
-          AND ($6::text IS NULL OR l.inbound_endpoint ILIKE $6 ESCAPE '\')
-          AND ($7::bool IS NULL OR l.stream = $7)
-          AND ($8::int IS NULL OR l.created_at >= now() - ($8 || ' days')::interval)
+        WHERE ($1::bigint IS NULL OR l.user_id = $1)
+          AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
+          AND ($3::bigint IS NULL OR l.api_key_id = $3)
+          AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
+          AND ($5::text IS NULL OR l.model ILIKE $5 ESCAPE '\')
+          AND ($6::bigint IS NULL OR l.account_id = $6)
+          AND ($7::text IS NULL OR a.name ILIKE $7 ESCAPE '\')
+          AND ($8::bigint IS NULL OR l.group_id = $8)
+          AND ($9::text IS NULL OR l.inbound_endpoint ILIKE $9 ESCAPE '\')
+          AND ($10::bool IS NULL OR l.stream = $10)
+          AND ($11::int IS NULL OR l.created_at >= now() - ($11 || ' days')::interval)
         ORDER BY l.created_at DESC
-        LIMIT $9 OFFSET $10
+        LIMIT $12 OFFSET $13
         "#,
     )
+    .bind(q.user_id)
     .bind(&user_like)
+    .bind(q.api_key_id)
     .bind(&key_like)
     .bind(&model_like)
+    .bind(q.account_id)
     .bind(&account_like)
     .bind(q.group_id)
     .bind(&endpoint_like)
@@ -3268,7 +3280,30 @@ pub async fn list_admin_usage(
             })
         })
         .collect();
-    Ok(Json(json!({ "items": items, "total": total, "page": page, "page_size": limit })))
+    let models: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT model FROM usage_logs ORDER BY model ASC LIMIT 100",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let endpoints: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT inbound_endpoint FROM usage_logs ORDER BY inbound_endpoint ASC LIMIT 50",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": limit,
+        "filter_options": {
+            "models": models,
+            "endpoints": endpoints,
+        }
+    })))
 }
 
 pub async fn list_admin_errors(

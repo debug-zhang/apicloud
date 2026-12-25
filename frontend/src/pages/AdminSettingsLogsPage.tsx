@@ -35,12 +35,13 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [simResult, setSimResult] = useState<SimAccount[] | null>(null);
   const [simBusy, setSimBusy] = useState(false);
   const [logTab, setLogTab] = useState<'usage' | 'errors' | 'audit'>('usage');
-  // Admin usage filters
-  const [fUserQ, setFUserQ] = useState('');
-  const [fKeyName, setFKeyName] = useState('');
+  // Admin usage dropdown filters
+  const [fUserId, setFUserId] = useState('');
+  const [fKeyId, setFKeyId] = useState('');
   const [fModel, setFModel] = useState('');
-  const [fAccountQ, setFAccountQ] = useState('');
+  const [fAccountId, setFAccountId] = useState('');
   const [fGroupId, setFGroupId] = useState('');
+  const [fEndpoint, setFEndpoint] = useState('');
   const [fStream, setFStream] = useState<'all' | 'true' | 'false'>('all');
   const [fRange, setFRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [fPage, setFPage] = useState(1);
@@ -55,6 +56,27 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     queryKey: ['admin-groups'],
     queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
     enabled: mode === 'settings' || (mode === 'logs' && logTab === 'usage'),
+  });
+
+  const { data: adminUsers = [] } = useQuery<Array<{ id: number; email: string; username: string }>>({
+    queryKey: ['admin-users-filter'],
+    queryFn: async () =>
+      (await apiFetch<{ users: Array<{ id: number; email: string; username: string }> }>('/api/v1/admin/users')).users ?? [],
+    enabled: mode === 'logs' && logTab === 'usage',
+  });
+
+  const { data: adminKeys = [] } = useQuery<Array<{ id: number; name: string; masked_key: string }>>({
+    queryKey: ['admin-keys-filter'],
+    queryFn: async () =>
+      (await apiFetch<{ keys: Array<{ id: number; name: string; masked_key: string }> }>('/api/v1/admin/keys')).keys ?? [],
+    enabled: mode === 'logs' && logTab === 'usage',
+  });
+
+  const { data: adminAccounts = [] } = useQuery<Array<{ id: number; name: string }>>({
+    queryKey: ['admin-accounts-filter'],
+    queryFn: async () =>
+      (await apiFetch<{ accounts: Array<{ id: number; name: string }> }>('/api/v1/admin/accounts')).accounts ?? [],
+    enabled: mode === 'logs' && logTab === 'usage',
   });
 
   useEffect(() => {
@@ -94,11 +116,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     p.set('page', String(fPage));
     p.set('page_size', '30');
     if (fRange !== 'all') p.set('range', fRange);
-    if (fUserQ.trim()) p.set('user_q', fUserQ.trim());
-    if (fKeyName.trim()) p.set('api_key_name', fKeyName.trim());
-    if (fModel.trim()) p.set('model', fModel.trim());
-    if (fAccountQ.trim()) p.set('account_q', fAccountQ.trim());
+    if (fUserId) p.set('user_id', fUserId);
+    if (fKeyId) p.set('api_key_id', fKeyId);
+    if (fModel) p.set('model', fModel);
+    if (fAccountId) p.set('account_id', fAccountId);
     if (fGroupId) p.set('group_id', fGroupId);
+    if (fEndpoint) p.set('endpoint', fEndpoint);
     if (fStream !== 'all') p.set('stream', fStream);
     return p.toString();
   };
@@ -108,16 +131,21 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     isLoading: usageLoading,
     isFetching: usageFetching,
     refetch: refetchAdminUsage,
-  } = useQuery<{ items: Array<Record<string, unknown>>; total?: number }>({
+  } = useQuery<{
+    items: Array<Record<string, unknown>>;
+    total?: number;
+    filter_options?: { models?: string[]; endpoints?: string[] };
+  }>({
     queryKey: [
       'admin-usage',
       fPage,
       fRange,
-      fUserQ.trim(),
-      fKeyName.trim(),
-      fModel.trim(),
-      fAccountQ.trim(),
+      fUserId,
+      fKeyId,
+      fModel,
+      fAccountId,
       fGroupId,
+      fEndpoint,
       fStream,
     ],
     queryFn: () => apiFetch(`/api/v1/admin/usage?${buildAdminUsageParams()}`),
@@ -443,39 +471,59 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
               用户
-              <input
-                value={fUserQ}
-                onChange={(e) => { setFUserQ(e.target.value); setFPage(1); }}
-                placeholder="按邮箱或展示名搜索…"
+              <select
+                value={fUserId}
+                onChange={(e) => { setFUserId(e.target.value); setFPage(1); }}
                 className="g-input text-[13px]"
-              />
+              >
+                <option value="">全部用户</option>
+                {adminUsers.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.username} ({u.email})
+                  </option>
+                ))}
+              </select>
             </label>
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
               API 密钥
-              <input
-                value={fKeyName}
-                onChange={(e) => { setFKeyName(e.target.value); setFPage(1); }}
-                placeholder="按名称搜索 API 密钥…"
+              <select
+                value={fKeyId}
+                onChange={(e) => { setFKeyId(e.target.value); setFPage(1); }}
                 className="g-input text-[13px]"
-              />
+              >
+                <option value="">全部 API 密钥</option>
+                {adminKeys.map((k) => (
+                  <option key={k.id} value={k.id}>
+                    {k.name} ({k.masked_key})
+                  </option>
+                ))}
+              </select>
             </label>
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
               模型
-              <input
+              <select
                 value={fModel}
                 onChange={(e) => { setFModel(e.target.value); setFPage(1); }}
-                placeholder="如 gpt-6.3-astra"
                 className="g-input text-[13px]"
-              />
+              >
+                <option value="">全部模型</option>
+                {(usageLogs?.filter_options?.models ?? []).map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
             </label>
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
               上游账号
-              <input
-                value={fAccountQ}
-                onChange={(e) => { setFAccountQ(e.target.value); setFPage(1); }}
-                placeholder="按名称搜索账号…"
+              <select
+                value={fAccountId}
+                onChange={(e) => { setFAccountId(e.target.value); setFPage(1); }}
                 className="g-input text-[13px]"
-              />
+              >
+                <option value="">全部账号</option>
+                {adminAccounts.map((a) => (
+                  <option key={a.id} value={a.id}>{a.name}</option>
+                ))}
+              </select>
             </label>
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
               路由分组
@@ -487,6 +535,19 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 <option value="">全部分组</option>
                 {groups.map((g) => (
                   <option key={g.id} value={g.id}>{g.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              端点
+              <select
+                value={fEndpoint}
+                onChange={(e) => { setFEndpoint(e.target.value); setFPage(1); }}
+                className="g-input text-[13px]"
+              >
+                <option value="">全部端点</option>
+                {(usageLogs?.filter_options?.endpoints ?? []).map((ep) => (
+                  <option key={ep} value={ep}>{ep}</option>
                 ))}
               </select>
             </label>
@@ -515,11 +576,16 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 <option value="all">全部时间</option>
               </select>
             </label>
-            <div className="flex items-end justify-end gap-2">
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
+              共 {usageLogs?.total ?? (usageLogs?.items?.length ?? 0)} 条记录
+            </span>
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => refetchAdminUsage()}
-                className="g-btn-outline px-3 py-2 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+                className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${usageFetching ? 'animate-spin' : ''}`} />
                 刷新
@@ -527,10 +593,10 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               <button
                 type="button"
                 onClick={() => {
-                  setFUserQ(''); setFKeyName(''); setFModel(''); setFAccountQ('');
-                  setFGroupId(''); setFStream('all'); setFRange('7d'); setFPage(1);
+                  setFUserId(''); setFKeyId(''); setFModel(''); setFAccountId('');
+                  setFGroupId(''); setFEndpoint(''); setFStream('all'); setFRange('7d'); setFPage(1);
                 }}
-                className="g-btn-outline px-3 py-2 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+                className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 重置

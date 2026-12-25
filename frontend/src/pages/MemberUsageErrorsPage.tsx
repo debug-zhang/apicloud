@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { ChevronLeft, ChevronRight, RefreshCw, RotateCcw, Search } from 'lucide-react';
+import { ChevronLeft, ChevronRight, RefreshCw, RotateCcw } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import type { ApiKeyItem } from '../types';
 import { formatCompactNumber, formatDurationMs, formatRelativeTime, formatUsd } from '../utils/format';
@@ -41,8 +41,12 @@ export function MemberUsageErrorsPage() {
     isLoading: loadingUsage,
     isFetching: fetchingUsage,
     refetch: refetchUsage,
-  } = useQuery<{ items: Array<Record<string, unknown>>; total?: number }>({
-    queryKey: ['member-usage', page, range, apiKeyId, model.trim(), endpoint.trim(), stream],
+  } = useQuery<{
+    items: Array<Record<string, unknown>>;
+    total?: number;
+    filter_options?: { models?: string[]; endpoints?: string[] };
+  }>({
+    queryKey: ['member-usage', page, range, apiKeyId, model, endpoint, stream],
     queryFn: () => apiFetch(`/api/v1/me/usage?${buildUsageParams()}`),
     enabled: tab === 'usage',
     placeholderData: keepPreviousData,
@@ -121,30 +125,39 @@ export function MemberUsageErrorsPage() {
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 模型
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    value={model}
-                    onChange={(e) => {
-                      setModel(e.target.value);
-                      setPage(1);
-                    }}
-                    placeholder="如 gpt-6.3-astra"
-                    className="g-input w-full pl-8 text-[13px]"
-                  />
-                </div>
+                <select
+                  value={model}
+                  onChange={(e) => {
+                    setModel(e.target.value);
+                    setPage(1);
+                  }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="">全部模型</option>
+                  {(usageData?.filter_options?.models ?? []).map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 端点
-                <input
+                <select
                   value={endpoint}
                   onChange={(e) => {
                     setEndpoint(e.target.value);
                     setPage(1);
                   }}
-                  placeholder="如 /v1/responses"
                   className="g-input text-[13px]"
-                />
+                >
+                  <option value="">全部端点</option>
+                  {(usageData?.filter_options?.endpoints ?? []).map((ep) => (
+                    <option key={ep} value={ep}>
+                      {ep}
+                    </option>
+                  ))}
+                </select>
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 请求类型

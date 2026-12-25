@@ -249,16 +249,20 @@ pub async fn team_usage_logs(
         LEFT JOIN users u ON u.id = l.user_id
         LEFT JOIN api_keys k ON k.id = l.api_key_id
         WHERE l.team_id = $1
-          AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
-          AND ($3::text IS NULL OR k.name ILIKE $3 ESCAPE '\')
-          AND ($4::text IS NULL OR l.model ILIKE $4 ESCAPE '\')
-          AND ($5::text IS NULL OR l.inbound_endpoint ILIKE $5 ESCAPE '\')
-          AND ($6::bool IS NULL OR l.stream = $6)
-          AND ($7::int IS NULL OR l.created_at >= now() - ($7 || ' days')::interval)
+          AND ($2::bigint IS NULL OR l.user_id = $2)
+          AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
+          AND ($4::bigint IS NULL OR l.api_key_id = $4)
+          AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
+          AND ($6::text IS NULL OR l.model ILIKE $6 ESCAPE '\')
+          AND ($7::text IS NULL OR l.inbound_endpoint ILIKE $7 ESCAPE '\')
+          AND ($8::bool IS NULL OR l.stream = $8)
+          AND ($9::int IS NULL OR l.created_at >= now() - ($9 || ' days')::interval)
         "#,
     )
     .bind(team_id)
+    .bind(q.user_id)
     .bind(&user_like)
+    .bind(q.api_key_id)
     .bind(&key_like)
     .bind(&model_like)
     .bind(&endpoint_like)
@@ -281,18 +285,22 @@ pub async fn team_usage_logs(
         LEFT JOIN api_keys k ON k.id = l.api_key_id
         LEFT JOIN groups g ON g.id = l.group_id
         WHERE l.team_id = $1
-          AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
-          AND ($3::text IS NULL OR k.name ILIKE $3 ESCAPE '\')
-          AND ($4::text IS NULL OR l.model ILIKE $4 ESCAPE '\')
-          AND ($5::text IS NULL OR l.inbound_endpoint ILIKE $5 ESCAPE '\')
-          AND ($6::bool IS NULL OR l.stream = $6)
-          AND ($7::int IS NULL OR l.created_at >= now() - ($7 || ' days')::interval)
+          AND ($2::bigint IS NULL OR l.user_id = $2)
+          AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
+          AND ($4::bigint IS NULL OR l.api_key_id = $4)
+          AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
+          AND ($6::text IS NULL OR l.model ILIKE $6 ESCAPE '\')
+          AND ($7::text IS NULL OR l.inbound_endpoint ILIKE $7 ESCAPE '\')
+          AND ($8::bool IS NULL OR l.stream = $8)
+          AND ($9::int IS NULL OR l.created_at >= now() - ($9 || ' days')::interval)
         ORDER BY l.created_at DESC
-        LIMIT $8 OFFSET $9
+        LIMIT $10 OFFSET $11
         "#,
     )
     .bind(team_id)
+    .bind(q.user_id)
     .bind(&user_like)
+    .bind(q.api_key_id)
     .bind(&key_like)
     .bind(&model_like)
     .bind(&endpoint_like)
@@ -332,7 +340,33 @@ pub async fn team_usage_logs(
         })
         .collect();
 
-    Ok(Json(json!({ "readonly": true, "items": items, "total": total, "page": page, "page_size": limit })))
+    let models: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 ORDER BY model ASC LIMIT 100",
+    )
+    .bind(team_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let endpoints: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 ORDER BY inbound_endpoint ASC LIMIT 50",
+    )
+    .bind(team_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    Ok(Json(json!({
+        "readonly": true,
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": limit,
+        "filter_options": {
+            "models": models,
+            "endpoints": endpoints,
+        }
+    })))
 }
 
 pub async fn team_error_logs(

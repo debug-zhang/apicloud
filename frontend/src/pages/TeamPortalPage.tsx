@@ -38,7 +38,7 @@ export function TeamPortalPage({
   const { data: membersRes, isLoading: membersLoading } = useQuery<{ members: Array<Record<string, unknown>> }>({
     queryKey: ['team-members', teamId],
     queryFn: () => apiFetch(`/api/v1/team/${teamId}/members`),
-    enabled: tab === 'members' || tab === 'overview',
+    enabled: tab === 'members' || tab === 'overview' || tab === 'logs',
   });
   const { data: keysRes, isLoading: keysLoading } = useQuery<{ keys: ApiKeyItem[] }>({
     queryKey: ['team-keys', teamId],
@@ -46,11 +46,12 @@ export function TeamPortalPage({
       const r = await apiFetch<{ keys: ApiKeyItem[] }>(`/api/v1/team/${teamId}/keys`);
       return { keys: sortApiKeysByUsage(r.keys ?? []) };
     },
-    enabled: tab === 'keys',
+    enabled: tab === 'keys' || tab === 'logs',
   });
-  const [logUserQ, setLogUserQ] = useState('');
-  const [logKeyName, setLogKeyName] = useState('');
+  const [logUserId, setLogUserId] = useState('');
+  const [logKeyId, setLogKeyId] = useState('');
   const [logModel, setLogModel] = useState('');
+  const [logEndpoint, setLogEndpoint] = useState('');
   const [logStream, setLogStream] = useState<'all' | 'true' | 'false'>('all');
   const [logRange, setLogRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [logPage, setLogPage] = useState(1);
@@ -60,9 +61,10 @@ export function TeamPortalPage({
     p.set('page', String(logPage));
     p.set('page_size', '30');
     if (logRange !== 'all') p.set('range', logRange);
-    if (logUserQ.trim()) p.set('user_q', logUserQ.trim());
-    if (logKeyName.trim()) p.set('api_key_name', logKeyName.trim());
-    if (logModel.trim()) p.set('model', logModel.trim());
+    if (logUserId) p.set('user_id', logUserId);
+    if (logKeyId) p.set('api_key_id', logKeyId);
+    if (logModel) p.set('model', logModel);
+    if (logEndpoint) p.set('endpoint', logEndpoint);
     if (logStream !== 'all') p.set('stream', logStream);
     return p.toString();
   };
@@ -72,8 +74,12 @@ export function TeamPortalPage({
     isLoading: usageLoading,
     isFetching: usageFetching,
     refetch: refetchTeamUsage,
-  } = useQuery<{ items: Array<Record<string, unknown>>; total?: number }>({
-    queryKey: ['team-usage', teamId, logPage, logRange, logUserQ.trim(), logKeyName.trim(), logModel.trim(), logStream],
+  } = useQuery<{
+    items: Array<Record<string, unknown>>;
+    total?: number;
+    filter_options?: { models?: string[]; endpoints?: string[] };
+  }>({
+    queryKey: ['team-usage', teamId, logPage, logRange, logUserId, logKeyId, logModel, logEndpoint, logStream],
     queryFn: () => apiFetch(`/api/v1/team/${teamId}/usage?${buildTeamUsageParams()}`),
     enabled: tab === 'logs',
     placeholderData: keepPreviousData,
@@ -374,33 +380,62 @@ export function TeamPortalPage({
         return (
         <div className="flex flex-col gap-4">
           <div className="g-card p-4 flex flex-col gap-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                成员（邮箱/展示名）
-                <input
-                  value={logUserQ}
-                  onChange={(e) => { setLogUserQ(e.target.value); setLogPage(1); }}
-                  placeholder="按邮箱或名称搜索…"
+                成员
+                <select
+                  value={logUserId}
+                  onChange={(e) => { setLogUserId(e.target.value); setLogPage(1); }}
                   className="g-input text-[13px]"
-                />
+                >
+                  <option value="">全部成员</option>
+                  {(membersRes?.members ?? []).map((m) => (
+                    <option key={String(m.user_id)} value={String(m.user_id)}>
+                      {String(m.username ?? '')} ({String(m.email ?? '')})
+                    </option>
+                  ))}
+                </select>
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                API 密钥名称
-                <input
-                  value={logKeyName}
-                  onChange={(e) => { setLogKeyName(e.target.value); setLogPage(1); }}
-                  placeholder="按密钥名称搜索…"
+                API 密钥
+                <select
+                  value={logKeyId}
+                  onChange={(e) => { setLogKeyId(e.target.value); setLogPage(1); }}
                   className="g-input text-[13px]"
-                />
+                >
+                  <option value="">全部 API 密钥</option>
+                  {(keysRes?.keys ?? []).map((k) => (
+                    <option key={k.id} value={k.id}>
+                      {k.name} ({k.masked_key})
+                    </option>
+                  ))}
+                </select>
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 模型
-                <input
+                <select
                   value={logModel}
                   onChange={(e) => { setLogModel(e.target.value); setLogPage(1); }}
-                  placeholder="如 gpt-6.3-astra"
                   className="g-input text-[13px]"
-                />
+                >
+                  <option value="">全部模型</option>
+                  {(usageRes?.filter_options?.models ?? []).map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                端点
+                <select
+                  value={logEndpoint}
+                  onChange={(e) => { setLogEndpoint(e.target.value); setLogPage(1); }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="">全部端点</option>
+                  {(usageRes?.filter_options?.endpoints ?? []).map((ep) => (
+                    <option key={ep} value={ep}>{ep}</option>
+                  ))}
+                </select>
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 请求类型
@@ -444,7 +479,7 @@ export function TeamPortalPage({
                 <button
                   type="button"
                   onClick={() => {
-                    setLogUserQ(''); setLogKeyName(''); setLogModel('');
+                    setLogUserId(''); setLogKeyId(''); setLogModel(''); setLogEndpoint('');
                     setLogStream('all'); setLogRange('7d'); setLogPage(1);
                   }}
                   className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
