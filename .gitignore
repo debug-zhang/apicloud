@@ -16,6 +16,8 @@ frontend/.vite/
 .env.local
 .env.*.local
 deploy/.env
+.cloudflare/
+ops/
 *.pem
 *.key
 *.dump
