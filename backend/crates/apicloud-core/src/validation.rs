@@ -185,20 +185,22 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Match a client IP string against an IP or CIDR rule with canonical IPv4/IPv6 comparison (SEC-09, CR-B-09).
+/// Match a client IP string against an IP or CIDR rule with canonical IPv4/IPv6 comparison (SEC-09, CR-B-09, CR-B2-01).
 pub fn ip_matches_acl_entry(client_ip: &str, entry: &str) -> bool {
     let Ok(raw_client) = client_ip.trim().parse::<IpAddr>() else {
         return client_ip.trim() == entry.trim();
     };
-    let client = canonical_ip(raw_client);
+    let client_canon = canonical_ip(raw_client);
     let rule = entry.trim();
     if let Some((ip_part, prefix_part)) = rule.split_once('/') {
         let (Ok(raw_net_ip), Ok(prefix)) = (ip_part.parse::<IpAddr>(), prefix_part.parse::<u8>()) else {
             return false;
         };
-        let net_ip = canonical_ip(raw_net_ip);
-        match (client, net_ip) {
-            (IpAddr::V4(c), IpAddr::V4(n)) if prefix <= 32 => {
+        match raw_net_ip {
+            IpAddr::V4(n) if prefix <= 32 => {
+                let IpAddr::V4(c) = client_canon else {
+                    return false;
+                };
                 let mask = if prefix == 0 {
                     0u32
                 } else {
@@ -206,18 +208,39 @@ pub fn ip_matches_acl_entry(client_ip: &str, entry: &str) -> bool {
                 };
                 (u32::from(c) & mask) == (u32::from(n) & mask)
             }
-            (IpAddr::V6(c), IpAddr::V6(n)) if prefix <= 128 => {
-                let mask = if prefix == 0 {
-                    0u128
+            IpAddr::V6(n) if prefix <= 128 => {
+                // Only convert IPv4-mapped IPv6 CIDRs with prefix >= 96 into IPv4 CIDRs (prefix - 96).
+                // Shorter IPv6 prefixes (e.g. ::ffff:10.0.0.0/24) stay strictly 128-bit IPv6 masks.
+                if let Some(n4) = n.to_ipv4_mapped()
+                    && prefix >= 96
+                {
+                    let IpAddr::V4(c4) = client_canon else {
+                        return false;
+                    };
+                    let v4_prefix = prefix - 96;
+                    let mask = if v4_prefix == 0 {
+                        0u32
+                    } else {
+                        !0u32 << (32 - v4_prefix)
+                    };
+                    (u32::from(c4) & mask) == (u32::from(n4) & mask)
                 } else {
-                    !0u128 << (128 - prefix)
-                };
-                (u128::from(c) & mask) == (u128::from(n) & mask)
+                    let c6 = match raw_client {
+                        IpAddr::V6(v6) => v6,
+                        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                    };
+                    let mask = if prefix == 0 {
+                        0u128
+                    } else {
+                        !0u128 << (128 - prefix)
+                    };
+                    (u128::from(c6) & mask) == (u128::from(n) & mask)
+                }
             }
             _ => false,
         }
     } else if let Ok(target) = rule.parse::<IpAddr>() {
-        client == canonical_ip(target)
+        client_canon == canonical_ip(target)
     } else {
         false
     }
@@ -378,9 +401,17 @@ mod tests {
         assert_eq!(effective_rolling_5h_usage(u, Some(thu_23), expired_5h), Decimal::ZERO);
         assert_eq!(effective_rolling_5h_usage(u, None, within_5h), Decimal::ZERO);
 
-        // CR-B-09: CIDR matching normalizes IPv4-mapped IPv6 addresses
+        // CR-B-09 / CR-B2-01: CIDR matching handles IPv4-mapped IPv6 accurately across prefix boundaries
         assert!(ip_matches_acl_entry("::ffff:10.0.0.1", "10.0.0.0/8"));
         assert!(ip_matches_acl_entry("10.0.0.1", "::ffff:10.0.0.1"));
         assert!(!ip_matches_acl_entry("::ffff:192.168.1.1", "10.0.0.0/8"));
+        assert!(ip_matches_acl_entry("10.0.0.1", "::ffff:10.0.0.0/104"));
+        assert!(ip_matches_acl_entry("::ffff:10.0.0.1", "::ffff:10.0.0.0/104"));
+        assert!(ip_matches_acl_entry("10.0.0.1", "::ffff:10.0.0.1/128"));
+        assert!(ip_matches_acl_entry("::ffff:10.0.0.1", "::ffff:10.0.0.1/128"));
+        assert!(!ip_matches_acl_entry("10.0.0.2", "::ffff:10.0.0.1/128"));
+        // ::ffff:10.0.0.0/24 masks the top 24 IPv6 zero bits, NOT IPv4 10.0.0.0/24
+        assert!(ip_matches_acl_entry("192.168.1.1", "::ffff:10.0.0.0/24"));
+        assert!(!ip_matches_acl_entry("2001:db8::1", "::ffff:10.0.0.0/24"));
     }
 }

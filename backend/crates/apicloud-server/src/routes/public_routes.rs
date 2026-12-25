@@ -3,6 +3,7 @@ use apicloud_core::crypto::mask_api_key;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
+    effective_rolling_5h_usage,
 };
 use apicloud_redis::state::check_ip_rate_limit;
 use axum::extract::{Query, State};
@@ -665,7 +666,11 @@ pub async fn build_key_usage_payload(
             "limit_1d": uk_row.get::<Option<Decimal>, _>("quota_limit_1d"),
             "limit_7d": uk_row.get::<Option<Decimal>, _>("quota_limit_7d"),
             "limit_total": uk_row.get::<Option<Decimal>, _>("quota_limit_total"),
-            "usage_5h": uk_row.get::<Decimal, _>("u_usage_5h"),
+            "usage_5h": effective_rolling_5h_usage(
+                uk_row.get::<Decimal, _>("u_usage_5h"),
+                uk_row.get::<Option<DateTime<Utc>>, _>("u_window_5h_start"),
+                now_eff,
+            ),
             "usage_1d": effective_calendar_usage(uk_row.get::<Decimal, _>("u_usage_1d"), uw1, day_start),
             "usage_7d": effective_calendar_usage(uk_row.get::<Decimal, _>("u_usage_7d"), uw7, week_start),
             "usage_total": uk_row.get::<Decimal, _>("usage_total"),
@@ -679,7 +684,11 @@ pub async fn build_key_usage_payload(
             "limit_5h": uk_row.get::<Option<Decimal>, _>("rate_limit_5h"),
             "limit_1d": uk_row.get::<Option<Decimal>, _>("rate_limit_1d"),
             "limit_7d": uk_row.get::<Option<Decimal>, _>("rate_limit_7d"),
-            "usage_5h": uk_row.get::<Decimal, _>("k_usage_5h"),
+            "usage_5h": effective_rolling_5h_usage(
+                uk_row.get::<Decimal, _>("k_usage_5h"),
+                uk_row.get::<Option<DateTime<Utc>>, _>("k_window_5h_start"),
+                now_eff,
+            ),
             "usage_1d": effective_calendar_usage(uk_row.get::<Decimal, _>("k_usage_1d"), kw1, day_start),
             "usage_7d": effective_calendar_usage(uk_row.get::<Decimal, _>("k_usage_7d"), kw7, week_start),
             "window_5h_start": uk_row.get::<Option<DateTime<Utc>>, _>("k_window_5h_start"),

@@ -2059,6 +2059,17 @@ pub struct UpsertGroupReq {
     pub require_oauth_only: Option<bool>,
 }
 
+fn validate_model_allowlist_value(raw: serde_json::Value) -> Result<serde_json::Value, AppError> {
+    let parsed: ModelAllowlist = serde_json::from_value(raw).map_err(|e| {
+        AppError::bad_request(
+            "INVALID_MODEL_ALLOWLIST",
+            format!("model_allowlist must be {{ enabled: bool, models: string[] }}: {e}"),
+        )
+    })?;
+    serde_json::to_value(parsed)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize model_allowlist: {e}")))
+}
+
 pub async fn create_group(
     State(state): State<AppState>,
     user: AuthUser,
@@ -2075,6 +2086,10 @@ pub async fn create_group(
     {
         return Err(AppError::bad_request("INVALID_MULTIPLIER", "rate_multiplier must be >= 0").into());
     }
+    let validated_allowlist = match req.model_allowlist {
+        Some(raw) => Some(validate_model_allowlist_value(raw)?),
+        None => None,
+    };
     let r = sqlx::query(
         r#"
         INSERT INTO groups (
@@ -2092,7 +2107,7 @@ pub async fn create_group(
     .bind(req.allow_image_generation)
     .bind(req.allow_alpha_search)
     .bind(req.allow_messages_dispatch)
-    .bind(&req.model_allowlist)
+    .bind(&validated_allowlist)
     .bind(req.require_oauth_only)
     .fetch_one(&state.db)
     .await
@@ -2210,17 +2225,7 @@ pub async fn update_group(
         .allow_messages_dispatch
         .unwrap_or_else(|| cur.get("allow_messages_dispatch"));
     let model_allowlist: serde_json::Value = match req.model_allowlist {
-        Some(raw) => {
-            // Strictly validate ModelAllowlist schema before persisting so data-plane never fails open/corrupts (CR-B-05).
-            let parsed: ModelAllowlist = serde_json::from_value(raw).map_err(|e| {
-                AppError::bad_request(
-                    "INVALID_MODEL_ALLOWLIST",
-                    format!("model_allowlist must be {{ enabled: bool, models: string[] }}: {e}"),
-                )
-            })?;
-            serde_json::to_value(parsed)
-                .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize model_allowlist: {e}")))?
-        }
+        Some(raw) => validate_model_allowlist_value(raw)?,
         None => cur.get("model_allowlist"),
     };
     let req_oauth: bool = req

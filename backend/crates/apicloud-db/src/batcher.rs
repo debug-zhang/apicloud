@@ -801,20 +801,11 @@ async fn commit_error_batch(
         uas.push(ev.user_agent.as_deref());
         rays.push(ev.cf_ray.as_deref());
         created_ats.push(ev.created_at);
-
-        if let (Some(gid), Some(model)) = (ev.group_id, &ev.model) {
-            let hour_ts = ev.created_at.timestamp() - ev.created_at.timestamp().rem_euclid(3600);
-            let hour_bucket = Utc
-                .timestamp_opt(hour_ts, 0)
-                .single()
-                .unwrap_or(ev.created_at);
-            *err_rollups
-                .entry((hour_bucket, ev.team_id.unwrap_or(0), gid, model.clone()))
-                .or_insert(0) += 1;
-        }
     }
 
-    sqlx::query(
+    // Idempotent insert via ON CONFLICT (id, created_at) DO NOTHING prevents poison-pill retries
+    // and ensures usage_rollups_hourly error_count is never double-counted (CR-B2-03).
+    let inserted_ids: HashSet<Uuid> = sqlx::query_scalar(
         r#"
         INSERT INTO ops_error_logs (
             id, request_id, user_id, team_id, api_key_id, group_id, account_id, proxy_id,
@@ -828,6 +819,8 @@ async fn commit_error_batch(
             $13::text[], $14::text[], $15::text[], $16::text[], $17::text[],
             $18::int[], $19::text[], $20::text[], $21::text[], $22::timestamptz[]
         )
+        ON CONFLICT (id, created_at) DO NOTHING
+        RETURNING id
         "#,
     )
     .bind(&ids)
@@ -852,8 +845,26 @@ async fn commit_error_batch(
     .bind(&uas)
     .bind(&rays)
     .bind(&created_ats)
-    .execute(&mut *tx)
-    .await?;
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+
+    for ev in &errs {
+        if !inserted_ids.contains(&ev.id) {
+            continue;
+        }
+        if let (Some(gid), Some(model)) = (ev.group_id, &ev.model) {
+            let hour_ts = ev.created_at.timestamp() - ev.created_at.timestamp().rem_euclid(3600);
+            let hour_bucket = Utc
+                .timestamp_opt(hour_ts, 0)
+                .single()
+                .unwrap_or(ev.created_at);
+            *err_rollups
+                .entry((hour_bucket, ev.team_id.unwrap_or(0), gid, model.clone()))
+                .or_insert(0) += 1;
+        }
+    }
 
     if !err_rollups.is_empty() {
         let mut r_hours: Vec<DateTime<Utc>> = Vec::with_capacity(err_rollups.len());

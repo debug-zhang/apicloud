@@ -355,7 +355,10 @@ function AppContent() {
               </button>
               <button
                 type="button"
-                onClick={handleLogout}
+                onClick={() => {
+                  handleLogout();
+                  navigate('login');
+                }}
                 className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
               >
                 退出重新登录

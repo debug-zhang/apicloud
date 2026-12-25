@@ -2566,7 +2566,7 @@ pub async fn alpha_search(
     let is_codex_client = matches!(client_kind, InboundClientKind::CodexOfficial);
 
     let mut excluded: HashSet<i64> = HashSet::new();
-    for attempt in 0..2 {
+    for _attempt in 0..2 {
         guard.release_current_account().await;
         let sched = match state
             .scheduler
@@ -2707,12 +2707,12 @@ pub async fn alpha_search(
                 }
                 _ => false,
             };
+            // Always failover & return unified sanitized 503 if exhausted so sensitive upstream
+            // 401/403/IP messages never leak to callers (CR-B2-02).
             if should_failover {
                 state.reload_scheduler_snapshot().await;
-                if attempt == 0 {
-                    excluded.insert(acc.id);
-                    continue;
-                }
+                excluded.insert(acc.id);
+                continue;
             }
             let app_err = AppError::Api {
                 status: code_u16,
@@ -2829,6 +2829,7 @@ pub async fn alpha_search(
         &client_ip,
         &headers,
     );
+    guard.settle_now(0).await;
     Err(err.into())
 }
 
@@ -3140,6 +3141,27 @@ async fn proxy_apikey_json_endpoint(
                     state.ewma.record_error(acc.id);
                     true
                 }
+                UpstreamErrorAction::IpNotAuthorized { cooldown_secs, snippet } => {
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(*cooldown_secs as i64),
+                        &format!("proxy_ip_rejected: {snippet}"),
+                    )
+                    .await;
+                    state.ewma.record_error(acc.id);
+                    true
+                }
+                UpstreamErrorAction::CloudflareHtml403 { cooldown_secs } => {
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(*cooldown_secs as i64),
+                        "cloudflare_html_403",
+                    )
+                    .await;
+                    true
+                }
                 UpstreamErrorAction::UsageLimitOrQuota { retry_after_secs } => {
                     let ra = retry_after_secs
                         .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
@@ -3161,18 +3183,21 @@ async fn proxy_apikey_json_endpoint(
                     let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
                     true
                 }
-                UpstreamErrorAction::OAuthTokenInvalid { .. } => {
+                UpstreamErrorAction::OAuthTokenInvalid { snippet, .. } => {
+                    if !acc.auth_type.is_codex_oauth_like() {
+                        let _ = set_account_error(&state.db, acc.id, &format!("Upstream 401: {snippet}")).await;
+                    }
                     state.ewma.record_error(acc.id);
                     true
                 }
                 _ => false,
             };
+            // Always failover & return unified sanitized 503 if exhausted so sensitive upstream
+            // 401/403/API-key/IP messages never leak to callers (CR-B2-02).
             if should_failover {
                 state.reload_scheduler_snapshot().await;
-                if attempt == 0 {
-                    excluded.insert(acc.id);
-                    continue;
-                }
+                excluded.insert(acc.id);
+                continue;
             }
             let app_err = AppError::Api {
                 status: code_u16,
@@ -3304,13 +3329,28 @@ async fn proxy_apikey_json_endpoint(
         return Ok((status, [(header::CONTENT_TYPE, "application/json")], resp_bytes).into_response());
     }
 
-    Err(AppError::service_unavailable(
+    let err = AppError::service_unavailable(
         ErrorPhase::Upstream,
         "UPSTREAM_FAILOVER_EXHAUSTED",
         "All candidate OpenAI accounts failed to complete the request",
         Some(5),
-    )
-    .into())
+    );
+    record_gateway_error(
+        &state,
+        &req_id,
+        &snap,
+        None,
+        None,
+        Some(&model),
+        inbound_ep,
+        &err,
+        None,
+        started,
+        &client_ip,
+        &headers,
+    );
+    guard.settle_now(0).await;
+    Err(err.into())
 }
 
 // =============================================================================
