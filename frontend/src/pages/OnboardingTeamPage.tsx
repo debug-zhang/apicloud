@@ -2,14 +2,16 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { CheckCircle2, Clock, Users } from 'lucide-react';
 import { apiFetch } from '../api/client';
+import { useToast } from '../components/ToastProvider';
 import type { TeamItem, UserProfile } from '../types';
 
 interface OnboardingTeamPageProps {
   user: UserProfile;
-  onJoined: () => void;
+  onJoined: (profile?: UserProfile) => void;
 }
 
 export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) {
+  const toast = useToast();
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [joinCode, setJoinCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -27,14 +29,19 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
     setSubmitting(true);
     setError(null);
     try {
-      await apiFetch('/api/v1/me/join-team', {
+      const res = await apiFetch<{ join_status: string; user?: UserProfile }>('/api/v1/me/join-team', {
         method: 'POST',
         body: JSON.stringify({
           team_id: team.id,
           join_code: team.join_policy === 'join_code' ? joinCode.trim() : undefined,
         }),
       });
-      onJoined();
+      if (res.join_status === 'active') {
+        toast.success(`已成功加入团队「${team.name}」`);
+      } else {
+        toast.success(`已提交「${team.name}」入队申请，请等待管理员审批`);
+      }
+      onJoined(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加入团队失败');
     } finally {

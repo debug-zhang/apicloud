@@ -187,12 +187,29 @@ function AppContent() {
       return <LoginPage onSuccess={handleAuthSuccess} onGoRegister={() => navigate('register')} />;
     }
 
-    if (route === 'onboarding' || (needsTeamOnboarding && route === 'me-keys')) {
-      return <OnboardingTeamPage user={user} onJoined={() => refetchMe()} />;
+    if ((route === 'onboarding' && needsTeamOnboarding) || (needsTeamOnboarding && route === 'me-keys')) {
+      return (
+        <OnboardingTeamPage
+          user={user}
+          onJoined={async (updatedProfile) => {
+            if (updatedProfile) {
+              qc.setQueryData(['auth-me'], updatedProfile);
+              if (updatedProfile.team?.join_status === 'active') {
+                navigate('me-dashboard');
+                return;
+              }
+            }
+            const refreshed = await refetchMe();
+            if (refreshed.data?.team?.join_status === 'active') {
+              navigate('me-dashboard');
+            }
+          }}
+        />
+      );
     }
 
     // Member workspace
-    if (route === 'me-dashboard') {
+    if (route === 'me-dashboard' || route === 'onboarding') {
       return (
         <MemberDashboardPage
           onOpenCodexGuide={() => setCodexModal({ open: true })}
