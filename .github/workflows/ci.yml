@@ -5,13 +5,74 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect changed areas
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          backend="false"
+          frontend="false"
+          changed=""
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            backend="true"
+            frontend="true"
+          elif [ "${EVENT_NAME}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            changed="$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD)"
+          elif [ "${EVENT_NAME}" = "push" ] \
+            && [ -n "${PUSH_BEFORE}" ] \
+            && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            changed="$(git -c core.quotePath=false diff --no-renames --name-only "${PUSH_BEFORE}" HEAD)"
+          else
+            # Fail safe to full suite when diff base is unavailable (e.g. initial or force push)
+            backend="true"
+            frontend="true"
+          fi
+
+          if [ -n "${changed}" ]; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(backend/|\.github/workflows/ci\.yml$)'; then
+              backend="true"
+            fi
+            if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|\.github/workflows/ci\.yml$)'; then
+              frontend="true"
+            fi
+          fi
+
+          echo "backend=${backend}" >> "${GITHUB_OUTPUT}"
+          echo "frontend=${frontend}" >> "${GITHUB_OUTPUT}"
+          echo "Detected changes: backend=${backend}, frontend=${frontend}"
+
   backend:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     services:
       postgres:
         image: postgres:19-alpine
@@ -38,10 +99,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install native build deps for BoringSSL (wreq)
-        run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev build-essential perl pkg-config
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends
+          cmake clang libclang-dev lld build-essential perl pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend -> target
@@ -57,7 +121,10 @@ jobs:
           cargo test --workspace -- --nocapture
 
   frontend:
-    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -75,3 +142,32 @@ jobs:
           pnpm run typecheck
           pnpm run test
           pnpm run build
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, backend, frontend]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      BACKEND_RESULT: ${{ needs.backend.result }}
+      FRONTEND_RESULT: ${{ needs.frontend.result }}
+    steps:
+      - name: Verify required checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} backend=${BACKEND_RESULT} frontend=${FRONTEND_RESULT}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "Change detection job did not succeed." >&2
+            exit 1
+          fi
+          case "${BACKEND_RESULT}" in
+            success|skipped) ;;
+            *) echo "Backend job failed (${BACKEND_RESULT})." >&2; exit 1 ;;
+          esac
+          case "${FRONTEND_RESULT}" in
+            success|skipped) ;;
+            *) echo "Frontend job failed (${FRONTEND_RESULT})." >&2; exit 1 ;;
+          esac

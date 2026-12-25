@@ -3,6 +3,9 @@ contact_links:
   - name: Report a Security Vulnerability
     url: https://github.com/debug-zhang/apicloud/security/advisories/new
     about: Please report security issues privately via GitHub Security Advisories instead of opening a public issue.
+  - name: Q&A & Community Discussions
+    url: https://github.com/debug-zhang/apicloud/discussions
+    about: Ask deployment questions, share team workflows, or discuss ideas in GitHub Discussions.
   - name: Documentation & Quick Start
     url: https://github.com/debug-zhang/apicloud/blob/main/README.md
     about: Check the README for deployment steps, configuration reference, and client setup guides.
