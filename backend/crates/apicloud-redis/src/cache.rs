@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::client::RedisPool;
 
@@ -45,7 +45,7 @@ pub struct GatewayCaches {
     pub response_owner_l1: Cache<(i64, String), (i64, i64, i64)>,
     /// Turn-state provenance: (api_key_id, client_session_id) -> minting_account_id
     pub turn_state_provenance: Cache<(i64, String), i64>,
-    /// Per-entity async RwLock: normal settle holds read lock; CACHE_MISS hydration holds write lock
+    /// Per-entity async RwLock: normal settle holds read lock; CACHE_MISS hydration & limit updates hold write lock
     quota_locks: DashMap<QuotaEntityKey, Arc<RwLock<()>>>,
     /// Per-account sticky wakeup notifiers fed by global PSUBSCRIBE apicloud:slot_released:*
     slot_notifiers: DashMap<i64, Arc<Notify>>,
@@ -86,7 +86,6 @@ impl GatewayCaches {
     }
 
     pub fn quota_lock(&self, key: QuotaEntityKey) -> Arc<RwLock<()>> {
-        // Bound map growth by pruning unreferenced locks occasionally when large (QUOTA-13)
         if self.quota_locks.len() > 8192 {
             self.quota_locks.retain(|_, v| Arc::strong_count(v) > 1);
         }
@@ -106,9 +105,10 @@ impl GatewayCaches {
             .clone()
     }
 
+    /// Wake a single waiter instead of thundering-herd `notify_waiters()` (R2-067).
     pub fn notify_slot_released(&self, account_id: i64) {
         if let Some(n) = self.slot_notifiers.get(&account_id) {
-            n.notify_waiters();
+            n.notify_one();
         }
     }
 
@@ -138,7 +138,25 @@ fn hex_decode_32(s: &str) -> Result<[u8; 32], ()> {
 }
 
 pub async fn publish_invalidation(redis: &RedisPool, event: &InvalidationEvent) -> AppResult<()> {
-    let payload = serde_json::to_string(event)
+    publish_invalidation_from(redis, event, None).await
+}
+
+/// Publish an invalidation event optionally tagged with `origin_node_id` so the originating node
+/// skips redundant self-echo full DB/AES reloads while still keeping backward compatibility with
+/// raw manual `PUBLISH apicloud:invalidate '{"kind":"scheduler"}'` commands (R2-192).
+pub async fn publish_invalidation_from(
+    redis: &RedisPool,
+    event: &InvalidationEvent,
+    origin_node_id: Option<&str>,
+) -> AppResult<()> {
+    let mut val = serde_json::to_value(event)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize invalidation: {e}")))?;
+    if let Some(origin) = origin_node_id
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("origin".to_string(), serde_json::Value::String(origin.to_string()));
+    }
+    let payload = serde_json::to_string(&val)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize invalidation: {e}")))?;
     let mut conn = redis.manager();
     let _: i64 = redis::cmd("PUBLISH")
@@ -146,13 +164,162 @@ pub async fn publish_invalidation(redis: &RedisPool, event: &InvalidationEvent) 
         .arg(payload)
         .query_async(&mut conn)
         .await
-        .map_err(|e| AppError::Redis(format!("Publish invalidation failed: {e}")))?;
+        .map_err(|e| AppError::Redis(format!("Publish invalidation failed: {:?}", e.kind())))?;
     Ok(())
 }
 
-/// Spawn persistent global Redis Pub/Sub listener for BOTH:
-/// 1. `apicloud:slot_released:*` -> instant sticky queue wakeup
-/// 2. `apicloud:invalidate` -> cross-node L1 cache invalidation & callback
+/// Spawn persistent global Redis Pub/Sub listener with:
+/// 1. Active 30s heartbeat PING (5s timeout) to break half-open TCP deadlocks (R2-192)
+/// 2. Self-echo filtering via `origin` node tag (R2-192)
+/// 3. Full state resync callback (`on_reconnect`) whenever reconnecting after any disconnect (R2-193)
+pub fn spawn_pubsub_listener_with_resync<F, R>(
+    redis: Arc<RedisPool>,
+    caches: Arc<GatewayCaches>,
+    node_id: String,
+    on_invalidation: F,
+    on_reconnect: R,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(InvalidationEvent) + Send + Sync + 'static,
+    R: Fn() + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let mut ever_connected = false;
+        loop {
+            let connect_res =
+                tokio::time::timeout(Duration::from_secs(10), redis.client().get_async_pubsub())
+                    .await;
+            match connect_res {
+                Ok(Ok(mut pubsub)) => {
+                    if let Err(e) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        pubsub.psubscribe("apicloud:slot_released:*"),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(redis::RedisError::from((
+                            redis::ErrorKind::IoError,
+                            "PSUBSCRIBE timed out",
+                        )))
+                    }) {
+                        warn!("PSUBSCRIBE slot_released failed: {e}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    if let Err(e) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        pubsub.subscribe(INVALIDATE_CHANNEL),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(redis::RedisError::from((
+                            redis::ErrorKind::IoError,
+                            "SUBSCRIBE timed out",
+                        )))
+                    }) {
+                        warn!("SUBSCRIBE invalidate failed: {e}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+
+                    if ever_connected {
+                        info!("Redis Pub/Sub reconnected; triggering full cache & snapshot resync");
+                        caches.invalidate_all_auth();
+                        on_reconnect();
+                    } else {
+                        ever_connected = true;
+                        debug!("Global Redis Pub/Sub listener connected");
+                    }
+
+                    let (mut sink, mut stream) = pubsub.split();
+                    let mut hb = tokio::time::interval(Duration::from_secs(30));
+                    hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    hb.tick().await; // consume initial immediate tick
+
+                    loop {
+                        tokio::select! {
+                            maybe_msg = stream.next() => {
+                                let Some(msg) = maybe_msg else {
+                                    break;
+                                };
+                                let ch = msg.get_channel_name();
+                                if let Some(aid_str) = ch.strip_prefix("apicloud:slot_released:") {
+                                    if let Ok(aid) = aid_str.parse::<i64>() {
+                                        caches.notify_slot_released(aid);
+                                    }
+                                } else if ch == INVALIDATE_CHANNEL {
+                                    match msg.get_payload::<String>() {
+                                        Ok(payload) => match serde_json::from_str::<serde_json::Value>(&payload) {
+                                            Ok(val) => {
+                                                // Skip self-echo events originated by this node (R2-192)
+                                                if val.get("origin").and_then(|v| v.as_str()) == Some(node_id.as_str()) {
+                                                    continue;
+                                                }
+                                                match serde_json::from_value::<InvalidationEvent>(val) {
+                                                    Ok(ev) => {
+                                                        match &ev {
+                                                            InvalidationEvent::AuthAll => caches.invalidate_all_auth(),
+                                                            InvalidationEvent::AuthKey { key_hash_hex } => {
+                                                                caches.invalidate_auth_key_hex(key_hash_hex);
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                        on_invalidation(ev);
+                                                    }
+                                                    Err(e) => {
+                                                        warn!(
+                                                            error = %e,
+                                                            payload_len = payload.len(),
+                                                            "Ignored malformed Redis invalidation event payload"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                warn!(
+                                                    error = %e,
+                                                    payload_len = payload.len(),
+                                                    "Ignored non-JSON Redis invalidation event payload"
+                                                );
+                                            }
+                                        },
+                                        Err(e) => {
+                                            warn!(error = %e, "Failed to read Redis invalidation payload");
+                                        }
+                                    }
+                                }
+                            }
+                            _ = hb.tick() => {
+                                // Active heartbeat PING to detect half-open TCP connections (R2-192)
+                                match tokio::time::timeout(Duration::from_secs(5), sink.ping::<String>()).await {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(e)) => {
+                                        warn!("Redis Pub/Sub heartbeat PING failed: {e}, reconnecting...");
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        warn!("Redis Pub/Sub heartbeat PING timed out (5s), reconnecting...");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    warn!("Redis Pub/Sub stream closed, reconnecting...");
+                }
+                Ok(Err(e)) => {
+                    warn!("Redis Pub/Sub connect failed: {e}");
+                }
+                Err(_) => {
+                    warn!("Redis Pub/Sub connect timed out (10s)");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+}
+
+/// Backward-compatible wrapper for callers not requiring reconnect resync or custom node_id.
 pub fn spawn_pubsub_listener<F>(
     redis: Arc<RedisPool>,
     caches: Arc<GatewayCaches>,
@@ -160,62 +327,11 @@ pub fn spawn_pubsub_listener<F>(
 ) where
     F: Fn(InvalidationEvent) + Send + Sync + 'static,
 {
-    tokio::spawn(async move {
-        loop {
-            match redis.client().get_async_pubsub().await {
-                Ok(mut pubsub) => {
-                    if let Err(e) = pubsub.psubscribe("apicloud:slot_released:*").await {
-                        warn!("PSUBSCRIBE slot_released failed: {e}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                    if let Err(e) = pubsub.subscribe(INVALIDATE_CHANNEL).await {
-                        warn!("SUBSCRIBE invalidate failed: {e}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                    debug!("Global Redis Pub/Sub listener connected");
-                    let mut stream = pubsub.on_message();
-                    while let Some(msg) = stream.next().await {
-                        let ch = msg.get_channel_name();
-                        if let Some(aid_str) = ch.strip_prefix("apicloud:slot_released:") {
-                            if let Ok(aid) = aid_str.parse::<i64>() {
-                                caches.notify_slot_released(aid);
-                            }
-                        } else if ch == INVALIDATE_CHANNEL {
-                            match msg.get_payload::<String>() {
-                                Ok(payload) => match serde_json::from_str::<InvalidationEvent>(&payload) {
-                                    Ok(ev) => {
-                                        match &ev {
-                                            InvalidationEvent::AuthAll => caches.invalidate_all_auth(),
-                                            InvalidationEvent::AuthKey { key_hash_hex } => {
-                                                caches.invalidate_auth_key_hex(key_hash_hex);
-                                            }
-                                            _ => {}
-                                        }
-                                        on_invalidation(ev);
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            error = %e,
-                                            payload_len = payload.len(),
-                                            "Ignored malformed Redis invalidation event payload"
-                                        );
-                                    }
-                                },
-                                Err(e) => {
-                                    warn!(error = %e, "Failed to read Redis invalidation payload");
-                                }
-                            }
-                        }
-                    }
-                    warn!("Redis Pub/Sub stream closed, reconnecting...");
-                }
-                Err(e) => {
-                    warn!("Redis Pub/Sub connect failed: {e}");
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    });
+    drop(spawn_pubsub_listener_with_resync(
+        redis,
+        caches,
+        String::new(),
+        on_invalidation,
+        || {},
+    ));
 }

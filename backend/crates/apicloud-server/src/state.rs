@@ -1,19 +1,26 @@
 use apicloud_core::budget::BodyMemoryBudget;
 use apicloud_core::config::{BootstrapConfig, RuntimeSettings};
 use apicloud_core::crypto::{decrypt_secret, encrypt_secret};
+use apicloud_core::domain::ProxySnapshot;
+use apicloud_core::error::{AppError, AppResult};
 use apicloud_core::pricing::PricingCatalog;
 use apicloud_db::batcher::SettlementBatcher;
 use apicloud_db::repos::{
     load_api_key_quota_state, load_model_pricing_overrides, load_runtime_settings,
     load_scheduler_pool_data, load_user_quota_state,
 };
-use apicloud_openai::oauth::{parse_id_token_claims, refresh_oauth_token};
+use apicloud_openai::oauth::{
+    clamp_oauth_expires_in, parse_id_token_claims, refresh_oauth_token,
+};
 use apicloud_openai::pool::UpstreamClientPool;
 use apicloud_openai::ws::UpstreamWsPool;
-use apicloud_redis::cache::{GatewayCaches, InvalidationEvent, QuotaEntityKey, publish_invalidation};
+use apicloud_redis::cache::{
+    GatewayCaches, InvalidationEvent, QuotaEntityKey, publish_invalidation_from,
+};
 use apicloud_redis::client::RedisPool;
 use apicloud_redis::lua::{
-    QuotaHydration, api_key_quota_key, hydrate_quota_cache, user_quota_key,
+    QuotaHydration, api_key_quota_key, hydrate_quota_cache, update_quota_limits_in_place,
+    user_quota_key,
 };
 use apicloud_redis::state::{acquire_oauth_refresh_lock, release_oauth_refresh_lock};
 use apicloud_scheduler::ewma::EwmaTracker;
@@ -24,15 +31,55 @@ use dashmap::DashMap;
 use moka::sync::Cache;
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 pub type LogReloadFn = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Explicit outcome of an OAuth token refresh attempt so callers NEVER disable accounts on
+/// transient network/lock/timeout errors (R2-013, R2-124, R2-194, R2-228).
+#[derive(Debug, Clone)]
+pub enum OAuthRefreshOutcome {
+    Refreshed(String),
+    InProgressOrTransient(String),
+    PermanentlyRejected(String),
+}
+
+struct OAuthLockGuard {
+    redis: Arc<RedisPool>,
+    account_id: i64,
+    lock_token: String,
+    released: bool,
+}
+
+impl OAuthLockGuard {
+    async fn release(mut self) {
+        self.released = true;
+        let _ = release_oauth_refresh_lock(&self.redis, self.account_id, &self.lock_token).await;
+    }
+}
+
+impl Drop for OAuthLockGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let redis = self.redis.clone();
+            let account_id = self.account_id;
+            let lock_token = self.lock_token.clone();
+            tokio::spawn(async move {
+                let _ = release_oauth_refresh_lock(&redis, account_id, &lock_token).await;
+            });
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
+    pub node_id: String,
     pub cfg: Arc<BootstrapConfig>,
     pub db: PgPool,
     pub redis: Arc<RedisPool>,
@@ -46,44 +93,92 @@ pub struct AppState {
     pub ws_pool: Arc<UpstreamWsPool>,
     pub body_budget: BodyMemoryBudget,
     pub settings: Arc<ArcSwap<RuntimeSettings>>,
-    pub aes_key: [u8; 32],
-    pub jwt_secret: String,
+    pub aes_key: Arc<Zeroizing<[u8; 32]>>,
+    pub jwt_secret: Arc<Zeroizing<String>>,
     pub log_reloader: LogReloadFn,
+    pub shutdown_token: CancellationToken,
+    pub bg_tasks: TaskTracker,
+    /// Singleflight + coalescing state for `reload_scheduler_snapshot` (R2-047, R2-193, R2-230)
+    pub scheduler_reload_lock: Arc<Mutex<()>>,
+    pub scheduler_reload_pending: Arc<AtomicBool>,
     /// L1 Codex models manifest cache: cache_key -> (etag, body_json_string)
     pub models_l1: Cache<String, (String, String)>,
-    /// Singleflight locks for upstream Codex manifest fetches (bounded via strong_count pruning)
+    /// Singleflight locks for upstream Codex manifest fetches
     pub models_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
-    /// OAuth PKCE transient state map: state -> (code_verifier, redirect_uri, expires_at)
-    pub oauth_states: Cache<String, (String, String)>,
-    /// Short-TTL cache for `/api/v1/public/channel-monitor` keyed by range + pricing rev + curated models
+    /// Short-TTL cache for `/api/v1/public/channel-monitor`
     pub channel_monitor_l1: Cache<String, serde_json::Value>,
-    /// Persistent singleflight locks for channel-monitor cache population (prevents moka TTL eviction stampede)
+    /// Persistent singleflight locks for channel-monitor cache population
     pub channel_monitor_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
-    /// Monotonic revision counter bumped whenever pricing overrides reload (ADMIN-17)
+    /// Monotonic revision counter bumped whenever pricing overrides reload
     pub pricing_rev: Arc<AtomicU64>,
     /// Short-TTL cache for usage log filter options (`models` / `endpoints`) keyed by scope + range
     pub filter_options_l1: Cache<String, serde_json::Value>,
+    /// Singleflight locks for filter_options_l1 (R2-260)
+    pub filter_options_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
     /// Short-TTL cache for per-account cumulative usage summary on `/api/v1/admin/accounts`
     pub account_usage_l1: Cache<(), Arc<std::collections::HashMap<i64, serde_json::Value>>>,
+    /// Singleflight lock for account_usage_l1 (R2-054)
+    pub account_usage_sf: Arc<Mutex<()>>,
+    /// Per-account singleflight lock for manual `refresh_account_quota` (R2-136)
+    pub account_quota_refresh_sf: Arc<DashMap<i64, Arc<Mutex<()>>>>,
 }
 
 impl AppState {
+    pub fn aes_key_ref(&self) -> &[u8; 32] {
+        &self.aes_key
+    }
+
+    /// Broadcast a cluster invalidation event tagged with `self.node_id` (skipping self-echo)
+    /// and log any transport failure instead of silently swallowing it (R2-015, R2-192).
+    pub async fn publish_invalidation_cluster(&self, event: &InvalidationEvent) {
+        if let Err(e) = publish_invalidation_from(&self.redis, event, Some(&self.node_id)).await {
+            warn!(?event, error = %e, "Failed to publish Redis cluster invalidation event");
+        }
+    }
+
+    /// Coalesced singleflight reload of the in-memory scheduler snapshot with monotonic generation fencing
+    /// so stale slow DB reads can never overwrite fresher snapshots (R2-047, R2-193, R2-230).
     pub async fn reload_scheduler_snapshot(&self) {
-        match load_scheduler_pool_data(&self.db, &self.aes_key).await {
-            Ok((accounts, proxies)) => {
-                let count = accounts.len();
-                self.snapshots
-                    .swap(SchedulerPoolSnapshot::build(accounts, proxies));
-                info!(accounts = count, "Scheduler snapshot reloaded");
+        self.scheduler_reload_pending.store(true, Ordering::SeqCst);
+        let _guard = self.scheduler_reload_lock.lock().await;
+        while self.scheduler_reload_pending.swap(false, Ordering::SeqCst) {
+            let gen_id = self.snapshots.next_generation();
+            match load_scheduler_pool_data(&self.db, self.aes_key_ref()).await {
+                Ok((accounts, proxies)) => {
+                    let count = accounts.len();
+                    let snap = SchedulerPoolSnapshot::build(accounts, proxies);
+                    if self.snapshots.swap_if_latest(gen_id, snap) {
+                        info!(accounts = count, generation = gen_id, "Scheduler snapshot reloaded");
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to reload scheduler snapshot: {e}");
+                    break;
+                }
             }
-            Err(e) => warn!("Failed to reload scheduler snapshot: {e}"),
+        }
+    }
+
+    /// Non-blocking coalesced trigger for data-plane account status updates: reloads locally and broadcasts
+    /// `InvalidationEvent::Scheduler` to peer cluster nodes (R2-230).
+    pub fn trigger_scheduler_reload_and_broadcast(&self) {
+        let already_pending = self.scheduler_reload_pending.swap(true, Ordering::SeqCst);
+        let st = self.clone();
+        if !already_pending {
+            tokio::spawn(async move {
+                st.reload_scheduler_snapshot().await;
+                st.publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+                    .await;
+            });
         }
     }
 
     pub async fn reload_runtime_settings(&self) {
         match load_runtime_settings(&self.db).await {
             Ok(s) => {
-                (self.log_reloader)(&s.log_level);
+                if !s.log_level.trim().is_empty() {
+                    (self.log_reloader)(&s.log_level);
+                }
                 self.settings.store(Arc::new(s));
                 self.channel_monitor_l1.invalidate_all();
                 info!("Runtime settings reloaded from PostgreSQL");
@@ -100,22 +195,19 @@ impl AppState {
         }
     }
 
-    /// Close the 200ms micro-batch lag & 1ms flush->hydrate race:
-    /// 1. Acquires per-entity async WRITE lock (normal settles hold READ lock!)
-    /// 2. Calls `batcher.flush_now().await` so PG reflects 100% of completed requests
-    /// 3. Reads authoritative PG usage + windows
-    /// 4. Atomically hydrates Redis via HSETNX (`hydrate_quota_cache.lua`)
+    /// Close the 200ms micro-batch lag & 1ms flush->hydrate race (R2-016, R2-017, R2-043):
+    /// Fails closed if `batcher.flush_now()` returns an error so stale PG balances are NEVER hydrated.
     pub async fn hydrate_missing_quota(
         &self,
         which: &str,
         user_id: i64,
         api_key_id: i64,
-    ) -> apicloud_core::error::AppResult<()> {
+    ) -> AppResult<()> {
         debug!(which, user_id, api_key_id, "Hydrating missing quota cache from PostgreSQL");
         if which == "user" || which == "both" {
             let lock = self.caches.quota_lock(QuotaEntityKey::User(user_id));
             let _write_guard = lock.write().await;
-            self.batcher.flush_now().await;
+            self.batcher.flush_now().await?;
             let st = load_user_quota_state(&self.db, user_id).await?;
             let h = QuotaHydration {
                 limit_5h: st.limit_5h,
@@ -129,13 +221,14 @@ impl AppState {
                 win_5h: st.win_5h,
                 win_1d: st.win_1d,
                 win_7d: st.win_7d,
+                reset_at: st.reset_at,
             };
             hydrate_quota_cache(&self.redis, &user_quota_key(user_id), &h, 604_800).await?;
         }
         if which == "key" || which == "both" {
             let lock = self.caches.quota_lock(QuotaEntityKey::ApiKey(api_key_id));
             let _write_guard = lock.write().await;
-            self.batcher.flush_now().await;
+            self.batcher.flush_now().await?;
             let st = load_api_key_quota_state(&self.db, api_key_id).await?;
             let h = QuotaHydration {
                 limit_5h: st.limit_5h,
@@ -149,26 +242,165 @@ impl AppState {
                 win_5h: st.win_5h,
                 win_1d: st.win_1d,
                 win_7d: st.win_7d,
+                reset_at: st.reset_at,
             };
             hydrate_quota_cache(&self.redis, &api_key_quota_key(api_key_id), &h, 604_800).await?;
         }
         Ok(())
     }
 
-    /// Refresh an OAuth account's `access_token` using a distributed Redis lock,
-    /// encrypt and persist the updated credentials back to PostgreSQL, broadcast cluster invalidation,
-    /// and reload the in-memory scheduler snapshot.
-    pub async fn refresh_and_persist_oauth_token(
+    /// Update a user's Redis quota limits in-place under `quota_lock.write()` so concurrent hydration
+    /// cannot race and overwrite fresh limits with old values (R2-016, R2-246).
+    pub async fn sync_user_quota_limits_in_place(
         &self,
-        account_id: i64,
-    ) -> apicloud_core::error::AppResult<Option<String>> {
+        user_id: i64,
+        limit_5h: i64,
+        limit_1d: i64,
+        limit_7d: i64,
+        limit_total: i64,
+    ) {
+        let lock = self.caches.quota_lock(QuotaEntityKey::User(user_id));
+        let _write_guard = lock.write().await;
+        if let Err(e) = update_quota_limits_in_place(
+            &self.redis,
+            &user_quota_key(user_id),
+            limit_5h,
+            limit_1d,
+            limit_7d,
+            limit_total,
+        )
+        .await
+        {
+            warn!(user_id, error = %e, "Failed to update user quota limits in Redis");
+        }
+    }
+
+    /// Convenience wrapper accepting `Option<rust_decimal::Decimal>` USD limits (R2-016).
+    pub async fn sync_user_quota_decimals_in_place(
+        &self,
+        user_id: i64,
+        limit_5h: Option<rust_decimal::Decimal>,
+        limit_1d: Option<rust_decimal::Decimal>,
+        limit_7d: Option<rust_decimal::Decimal>,
+        limit_total: Option<rust_decimal::Decimal>,
+    ) {
+        use apicloud_core::validation::optional_limit_to_redis_micros;
+        let (Ok(l5), Ok(l1), Ok(l7), Ok(lt)) = (
+            optional_limit_to_redis_micros(limit_5h),
+            optional_limit_to_redis_micros(limit_1d),
+            optional_limit_to_redis_micros(limit_7d),
+            optional_limit_to_redis_micros(limit_total),
+        ) else {
+            warn!(user_id, "Skipping Redis quota limit sync due to decimal conversion overflow");
+            return;
+        };
+        self.sync_user_quota_limits_in_place(user_id, l5, l1, l7, lt)
+            .await;
+    }
+
+    /// Update an API key's Redis quota limits in-place under `quota_lock.write()` (R2-016, R2-246).
+    pub async fn sync_key_quota_limits_in_place(
+        &self,
+        key_id: i64,
+        limit_5h: i64,
+        limit_1d: i64,
+        limit_7d: i64,
+        limit_total: i64,
+    ) {
+        let lock = self.caches.quota_lock(QuotaEntityKey::ApiKey(key_id));
+        let _write_guard = lock.write().await;
+        if let Err(e) = update_quota_limits_in_place(
+            &self.redis,
+            &api_key_quota_key(key_id),
+            limit_5h,
+            limit_1d,
+            limit_7d,
+            limit_total,
+        )
+        .await
+        {
+            warn!(key_id, error = %e, "Failed to update API key quota limits in Redis");
+        }
+    }
+
+    /// Load an active proxy directly from PostgreSQL (fail-closed if configured proxy is missing/disabled/corrupt)
+    /// so OAuth refresh and quota refresh NEVER silently bypass a configured proxy with direct origin IP (R2-136, R2-194, R2-222).
+    pub async fn load_active_proxy_from_db(&self, proxy_id: i64) -> AppResult<ProxySnapshot> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, name, protocol, host, port, username, password_encrypted, status,
+                   backup_proxy_id, fallback_mode
+            FROM proxies
+            WHERE id = $1 AND deleted_at IS NULL
+            "#,
+        )
+        .bind(proxy_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        let Some(r) = row else {
+            return Err(AppError::service_unavailable(
+                apicloud_core::error::ErrorPhase::Upstream,
+                "PROXY_NOT_FOUND",
+                "Configured proxy does not exist or was deleted",
+                Some(30),
+            ));
+        };
+        let status: String = r.get("status");
+        if status != "active" {
+            return Err(AppError::service_unavailable(
+                apicloud_core::error::ErrorPhase::Upstream,
+                "PROXY_DISABLED",
+                "Configured proxy is currently disabled",
+                Some(30),
+            ));
+        }
+        let pw_enc: Option<String> = r.get("password_encrypted");
+        let password_plain = match pw_enc {
+            Some(ref enc) if !enc.is_empty() => Some(decrypt_secret(self.aes_key_ref(), enc)?),
+            _ => None,
+        };
+        Ok(ProxySnapshot {
+            id: r.get("id"),
+            name: r.get("name"),
+            protocol: r.get("protocol"),
+            host: r.get("host"),
+            port: r.get("port"),
+            username: r.get("username"),
+            password_plain,
+            status,
+            backup_proxy_id: r.get("backup_proxy_id"),
+            fallback_mode: r.get("fallback_mode"),
+        })
+    }
+
+    /// Spawn-detached OAuth token refresh & persistence (R2-013, R2-124, R2-194, R2-228, R2-237):
+    /// - Runs inside an independent `tokio::spawn` task so client TCP disconnect or caller timeout
+    ///   NEVER cancels PostgreSQL persistence after OpenAI consumes a single-use rotated `refresh_token`.
+    /// - Uses a RAII `OAuthLockGuard` so distributed Redis locks are always released on panic/cancel.
+    /// - Returns explicit `OAuthRefreshOutcome` distinguishing permanent rejection from transient/in-progress.
+    pub async fn refresh_and_persist_oauth_token(&self, account_id: i64) -> OAuthRefreshOutcome {
+        let st = self.clone();
+        let handle = tokio::spawn(async move { st.refresh_and_persist_oauth_token_inner(account_id).await });
+        match handle.await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                warn!(account_id, error = %e, "Detached OAuth refresh task panicked");
+                OAuthRefreshOutcome::InProgressOrTransient("OAuth refresh task failed".to_string())
+            }
+        }
+    }
+
+    async fn refresh_and_persist_oauth_token_inner(&self, account_id: i64) -> OAuthRefreshOutcome {
         let lock_token = uuid::Uuid::new_v4().to_string();
         let locked = acquire_oauth_refresh_lock(&self.redis, account_id, &lock_token)
             .await
             .unwrap_or(false);
         debug!(account_id, lock_acquired = locked, "Starting OAuth token refresh");
+
         if !locked {
-            // Another worker is refreshing this account; wait briefly (up to 3.5s) until token rotates.
+            // Another worker is refreshing this account; wait up to 10s for rotation (R2-013).
             let prev_tok = self
                 .snapshots
                 .load()
@@ -177,22 +409,17 @@ impl AppState {
                 .and_then(|a| a.credentials.get("access_token"))
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
-            let initial_updated_at: Option<chrono::DateTime<chrono::Utc>> = match sqlx::query_scalar(
+            let initial_updated_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
                 "SELECT updated_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
             )
             .bind(account_id)
             .fetch_optional(&self.db)
             .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!(account_id, error = %e, "Failed to probe initial updated_at before OAuth wait");
-                    None
-                }
-            };
+            .ok()
+            .flatten();
 
-            for _ in 0..10 {
-                tokio::time::sleep(Duration::from_millis(350)).await;
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
                 let mem_tok = self
                     .snapshots
                     .load()
@@ -201,8 +428,10 @@ impl AppState {
                     .and_then(|a| a.credentials.get("access_token"))
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string);
-                if mem_tok.is_some() && mem_tok != prev_tok {
-                    return Ok(mem_tok);
+                if let Some(tok) = mem_tok
+                    && prev_tok.as_deref() != Some(tok.as_str())
+                {
+                    return OAuthRefreshOutcome::Refreshed(tok);
                 }
 
                 if let Some(init_ts) = initial_updated_at
@@ -223,12 +452,13 @@ impl AppState {
                         .and_then(|a| a.credentials.get("access_token"))
                         .and_then(|v| v.as_str())
                         .map(ToString::to_string);
-                    if fresh_tok.is_some() && fresh_tok != prev_tok {
-                        return Ok(fresh_tok);
+                    if let Some(tok) = fresh_tok
+                        && prev_tok.as_deref() != Some(tok.as_str())
+                    {
+                        return OAuthRefreshOutcome::Refreshed(tok);
                     }
                 }
             }
-            // Final authoritative DB reload before giving up; never return stale expired token (F-026)
             self.reload_scheduler_snapshot().await;
             let final_tok = self
                 .snapshots
@@ -238,79 +468,174 @@ impl AppState {
                 .and_then(|a| a.credentials.get("access_token"))
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
-            if final_tok.is_some() && final_tok != prev_tok {
-                return Ok(final_tok);
+            if let Some(tok) = final_tok
+                && prev_tok.as_deref() != Some(tok.as_str())
+            {
+                return OAuthRefreshOutcome::Refreshed(tok);
             }
-            return Ok(None);
+            return OAuthRefreshOutcome::InProgressOrTransient(
+                "Concurrent OAuth refresh did not complete in time".to_string(),
+            );
         }
 
-        let result = async {
-            // Read authoritative credentials_encrypted + updated_at directly from PG (ADMIN-07)
-            let db_row = sqlx::query(
-                "SELECT credentials_encrypted, proxy_id, updated_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
+        let lock_guard = OAuthLockGuard {
+            redis: self.redis.clone(),
+            account_id,
+            lock_token,
+            released: false,
+        };
+
+        let outcome = self.execute_locked_oauth_refresh(account_id).await;
+        lock_guard.release().await;
+        outcome
+    }
+
+    async fn execute_locked_oauth_refresh(&self, account_id: i64) -> OAuthRefreshOutcome {
+        let db_row = match sqlx::query(
+            "SELECT credentials_encrypted, proxy_id, status, expires_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(account_id)
+        .fetch_optional(&self.db)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return OAuthRefreshOutcome::InProgressOrTransient(format!(
+                    "Database lookup failed: {e}"
+                ));
+            }
+        };
+        let Some(row) = db_row else {
+            return OAuthRefreshOutcome::InProgressOrTransient("Account not found".to_string());
+        };
+        let status: String = row.get("status");
+        if status != "active" {
+            return OAuthRefreshOutcome::InProgressOrTransient(format!(
+                "Account status is {status}; skipping refresh"
+            ));
+        }
+
+        let enc_creds: String = row.get("credentials_encrypted");
+        let proxy_id: Option<i64> = row.get("proxy_id");
+        let plain_creds = match decrypt_secret(self.aes_key_ref(), &enc_creds) {
+            Ok(p) => p,
+            Err(e) => {
+                return OAuthRefreshOutcome::PermanentlyRejected(format!(
+                    "Account credentials could not be decrypted: {e}"
+                ));
+            }
+        };
+        let mut updated_creds: serde_json::Value = match serde_json::from_str(&plain_creds) {
+            Ok(v) => v,
+            Err(e) => {
+                return OAuthRefreshOutcome::PermanentlyRejected(format!(
+                    "Account credentials JSON malformed: {e}"
+                ));
+            }
+        };
+        let old_access_token = updated_creds
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+
+        let Some(rt) = updated_creds
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+        else {
+            return OAuthRefreshOutcome::PermanentlyRejected(
+                "Account has no refresh_token configured".to_string(),
+            );
+        };
+
+        // R2-194 / R2-222: Strictly verify configured proxy is active in DB; never silently fall back to direct IP.
+        let proxy = match proxy_id {
+            Some(pid) => match self.load_active_proxy_from_db(pid).await {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    return OAuthRefreshOutcome::InProgressOrTransient(format!(
+                        "Assigned proxy unavailable for OAuth refresh: {e}"
+                    ));
+                }
+            },
+            None => None,
+        };
+
+        let tok = match refresh_oauth_token(&self.http_pool, account_id, proxy.as_ref(), &rt).await
+        {
+            Ok(t) => t,
+            Err(AppError::Api { code, message, .. }) if code == "OAUTH_REFRESH_REJECTED" => {
+                return OAuthRefreshOutcome::PermanentlyRejected(message);
+            }
+            Err(e) => {
+                return OAuthRefreshOutcome::InProgressOrTransient(e.to_string());
+            }
+        };
+
+        let mut updated_plan_type: Option<String> = None;
+        if let Some(obj) = updated_creds.as_object_mut() {
+            obj.insert(
+                "access_token".into(),
+                serde_json::Value::String(tok.access_token.clone()),
+            );
+            if let Some(new_rt) = tok.refresh_token.filter(|s| !s.is_empty()) {
+                obj.insert("refresh_token".into(), serde_json::Value::String(new_rt));
+            }
+            if let Some(new_id) = tok.id_token.filter(|s| !s.is_empty()) {
+                let claims = parse_id_token_claims(&new_id);
+                if let Some(cid) = claims.chatgpt_account_id {
+                    obj.insert("chatgpt_account_id".into(), serde_json::Value::String(cid));
+                }
+                if let Some(uid) = claims.chatgpt_user_id {
+                    obj.insert("chatgpt_user_id".into(), serde_json::Value::String(uid));
+                }
+                if let Some(em) = claims.email {
+                    obj.insert("email".into(), serde_json::Value::String(em));
+                }
+                // R2-237: Persist refreshed plan_type (e.g. downgrade from pro -> free) to extra/credentials.
+                if let Some(pt) = claims.plan_type {
+                    updated_plan_type = Some(pt.clone());
+                    obj.insert("plan_type".into(), serde_json::Value::String(pt));
+                }
+                obj.insert("id_token".into(), serde_json::Value::String(new_id));
+            }
+            // R2-237: Safe clamped expires_in (prevents chrono panic and negative refresh storms).
+            let exp_secs = clamp_oauth_expires_in(tok.expires_in);
+            let exp = chrono::Utc::now() + chrono::Duration::seconds(exp_secs);
+            obj.insert(
+                "token_expires_at".into(),
+                serde_json::Value::String(exp.to_rfc3339()),
+            );
+        }
+
+        let enc = match encrypt_secret(self.aes_key_ref(), &updated_creds.to_string()) {
+            Ok(e) => e,
+            Err(e) => {
+                return OAuthRefreshOutcome::InProgressOrTransient(format!(
+                    "Failed to encrypt refreshed credentials: {e}"
+                ));
+            }
+        };
+
+        let res = if let Some(ref pt) = updated_plan_type {
+            sqlx::query(
+                r#"
+                UPDATE accounts
+                SET credentials_encrypted = $2,
+                    extra = COALESCE(extra, '{}'::jsonb) || jsonb_build_object('plan_type', $4::text),
+                    updated_at = now()
+                WHERE id = $1 AND deleted_at IS NULL AND credentials_encrypted = $3
+                "#,
             )
             .bind(account_id)
-            .fetch_optional(&self.db)
+            .bind(&enc)
+            .bind(&enc_creds)
+            .bind(pt)
+            .execute(&self.db)
             .await
-            .map_err(|e| apicloud_core::error::AppError::Database(e.to_string()))?;
-            let Some(row) = db_row else {
-                return Ok(None);
-            };
-            let enc_creds: String = row.get("credentials_encrypted");
-            let proxy_id: Option<i64> = row.get("proxy_id");
-            let plain_creds = decrypt_secret(&self.aes_key, &enc_creds)?;
-            let mut updated_creds: serde_json::Value = serde_json::from_str(&plain_creds)
-                .map_err(|e| apicloud_core::error::AppError::Internal(anyhow::anyhow!("Parse creds: {e}")))?;
-            let old_access_token = updated_creds
-                .get("access_token")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-
-            let Some(rt) = updated_creds
-                .get("refresh_token")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(ToString::to_string)
-            else {
-                return Ok(None);
-            };
-            let snap = self.snapshots.load();
-            let proxy = proxy_id.and_then(|pid| snap.proxies.get(&pid).cloned());
-            let tok = refresh_oauth_token(&self.http_pool, account_id, proxy.as_deref(), &rt).await?;
-
-            if let Some(obj) = updated_creds.as_object_mut() {
-                obj.insert(
-                    "access_token".into(),
-                    serde_json::Value::String(tok.access_token.clone()),
-                );
-                if let Some(new_rt) = tok.refresh_token.filter(|s| !s.is_empty()) {
-                    obj.insert("refresh_token".into(), serde_json::Value::String(new_rt));
-                }
-                if let Some(new_id) = tok.id_token.filter(|s| !s.is_empty()) {
-                    let claims = parse_id_token_claims(&new_id);
-                    if let Some(cid) = claims.chatgpt_account_id {
-                        obj.insert("chatgpt_account_id".into(), serde_json::Value::String(cid));
-                    }
-                    if let Some(uid) = claims.chatgpt_user_id {
-                        obj.insert("chatgpt_user_id".into(), serde_json::Value::String(uid));
-                    }
-                    if let Some(em) = claims.email {
-                        obj.insert("email".into(), serde_json::Value::String(em));
-                    }
-                    obj.insert("id_token".into(), serde_json::Value::String(new_id));
-                }
-                let exp = chrono::Utc::now()
-                    + chrono::Duration::seconds(tok.expires_in.unwrap_or(3600));
-                obj.insert(
-                    "token_expires_at".into(),
-                    serde_json::Value::String(exp.to_rfc3339()),
-                );
-            }
-
-            let enc = encrypt_secret(&self.aes_key, &updated_creds.to_string())?;
-            // CAS on credentials_encrypted (not updated_at) so concurrent hot-path metadata/cooldown
-            // updates never discard a single-use rotated refresh_token (CR-B-01).
-            let res = sqlx::query(
+        } else {
+            sqlx::query(
                 "UPDATE accounts SET credentials_encrypted = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL AND credentials_encrypted = $3",
             )
             .bind(account_id)
@@ -318,48 +643,51 @@ impl AppState {
             .bind(&enc_creds)
             .execute(&self.db)
             .await
-            .map_err(|e| apicloud_core::error::AppError::Database(e.to_string()))?;
-            if res.rows_affected() == 0 {
-                warn!(account_id, "OAuth credentials updated concurrently; reloading latest snapshot");
-                self.reload_scheduler_snapshot().await;
-                let latest = self
-                    .snapshots
-                    .load()
-                    .by_id
-                    .get(&account_id)
-                    .and_then(|a| a.credentials.get("access_token"))
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string);
-                if latest.is_some() && latest != old_access_token {
-                    return Ok(latest);
-                }
-                return Ok(None);
-            }
+        };
 
+        let res = match res {
+            Ok(r) => r,
+            Err(e) => {
+                return OAuthRefreshOutcome::InProgressOrTransient(format!(
+                    "Failed to persist refreshed OAuth token: {e}"
+                ));
+            }
+        };
+
+        if res.rows_affected() == 0 {
+            warn!(account_id, "OAuth credentials updated concurrently; reloading latest snapshot");
             self.reload_scheduler_snapshot().await;
-            if let Err(e) = publish_invalidation(&self.redis, &InvalidationEvent::Scheduler).await {
-                warn!(account_id, error = %e, "Failed to broadcast Scheduler invalidation after OAuth refresh");
+            let latest = self
+                .snapshots
+                .load()
+                .by_id
+                .get(&account_id)
+                .and_then(|a| a.credentials.get("access_token"))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            if let Some(tok_str) = latest
+                && Some(tok_str.as_str()) != old_access_token.as_deref()
+            {
+                return OAuthRefreshOutcome::Refreshed(tok_str);
             }
-            info!(account_id, "Refreshed and persisted OpenAI OAuth access_token");
-            Ok(Some(tok.access_token))
+            return OAuthRefreshOutcome::InProgressOrTransient(
+                "OAuth credentials changed concurrently".to_string(),
+            );
         }
-        .await;
 
-        let _ = release_oauth_refresh_lock(&self.redis, account_id, &lock_token).await;
-        result
+        // R2-060 / R2-205: Evict idle WS connections carrying the previous OAuth bearer token.
+        self.ws_pool.evict_account(account_id);
+        self.reload_scheduler_snapshot().await;
+        self.publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+            .await;
+        info!(account_id, "Refreshed and persisted OpenAI OAuth access_token");
+        OAuthRefreshOutcome::Refreshed(tok.access_token)
     }
 
     pub fn build_models_l1() -> Cache<String, (String, String)> {
         Cache::builder()
             .max_capacity(256)
             .time_to_live(Duration::from_secs(3600))
-            .build()
-    }
-
-    pub fn build_oauth_states() -> Cache<String, (String, String)> {
-        Cache::builder()
-            .max_capacity(1024)
-            .time_to_live(Duration::from_secs(1800))
             .build()
     }
 
@@ -376,12 +704,13 @@ impl AppState {
 
     pub fn build_filter_options_l1() -> Cache<String, serde_json::Value> {
         Cache::builder()
-            .max_capacity(256)
+            .max_capacity(512)
             .time_to_live(Duration::from_secs(60))
             .build()
     }
 
-    pub fn build_account_usage_l1() -> Cache<(), Arc<std::collections::HashMap<i64, serde_json::Value>>> {
+    pub fn build_account_usage_l1()
+    -> Cache<(), Arc<std::collections::HashMap<i64, serde_json::Value>>> {
         Cache::builder()
             .max_capacity(4)
             .time_to_live(Duration::from_secs(20))

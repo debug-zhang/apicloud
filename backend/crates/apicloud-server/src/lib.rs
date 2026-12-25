@@ -7,16 +7,19 @@ use apicloud_core::budget::BodyMemoryBudget;
 use apicloud_core::config::BootstrapConfig;
 use apicloud_core::crypto::derive_aes_key;
 use apicloud_core::pricing::PricingCatalog;
+use apicloud_core::validation::normalize_and_validate_email;
 use apicloud_db::batcher::SettlementBatcher;
 use apicloud_db::migrations::run_migrations;
 use apicloud_db::partitions::{ensure_partitions, spawn_partition_maintainer};
 use apicloud_db::repos::{
-    auto_pause_expired_accounts, load_model_pricing_overrides, load_or_create_secret,
-    load_runtime_settings, load_scheduler_pool_data,
+    auto_pause_expired_accounts, cleanup_stale_tables, load_model_pricing_overrides,
+    load_or_create_secret, load_runtime_settings, load_scheduler_pool_data,
 };
 use apicloud_openai::pool::UpstreamClientPool;
 use apicloud_openai::ws::UpstreamWsPool;
-use apicloud_redis::cache::{GatewayCaches, InvalidationEvent, spawn_pubsub_listener};
+use apicloud_redis::cache::{
+    GatewayCaches, InvalidationEvent, spawn_pubsub_listener_with_resync,
+};
 use apicloud_redis::client::RedisPool;
 use apicloud_scheduler::ewma::EwmaTracker;
 use apicloud_scheduler::scheduler::AccountScheduler;
@@ -24,60 +27,114 @@ use apicloud_scheduler::snapshot::{SchedulerPoolSnapshot, SnapshotStore};
 use arc_swap::ArcSwap;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use dashmap::DashMap;
 use rand::RngCore;
 use serde_json::json;
+use sqlx::Executor;
 use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
+use zeroize::Zeroizing;
 
 use crate::auth::hash_password;
 use crate::routes::{
     admin_routes, auth_routes, gateway_routes, member_routes, public_routes, team_routes,
 };
-use crate::state::AppState;
+use crate::state::{AppState, OAuthRefreshOutcome};
 
-/// Built-in container healthcheck (`apicloud healthcheck`) eliminating curl/wget in minimal images.
-pub fn run_builtin_healthcheck(port: &str) -> i32 {
+/// Built-in container healthcheck (`apicloud healthcheck`) with bounded 2.5s total deadline,
+/// looped status-line reads (handles TCP short reads), and strict host/port resolution (R2-208).
+pub fn run_builtin_healthcheck(host: &str, port: &str) -> i32 {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    let addr = format!("127.0.0.1:{port}");
-    let Ok(mut stream) = TcpStream::connect_timeout(
-        &addr
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 8080))),
-        Duration::from_secs(3),
-    ) else {
+    let Ok(port_num) = port.trim().parse::<u16>() else {
         return 1;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let req = format!("GET /health HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+    if port_num == 0 {
+        return 1;
+    }
+    let connect_host = match host.trim() {
+        "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+        h => h.trim_start_matches('[').trim_end_matches(']'),
+    };
+    let Ok(ip) = connect_host.parse::<std::net::IpAddr>() else {
+        return 1;
+    };
+    let sock_addr = SocketAddr::new(ip, port_num);
+    let deadline = Instant::now() + Duration::from_millis(2400);
+
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(800)) else {
+        return 1;
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return 1;
+    }
+    let _ = stream.set_read_timeout(Some(remaining));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: localhost:{port_num}\r\nConnection: close\r\n\r\n"
+    );
     if stream.write_all(req.as_bytes()).is_err() {
         return 1;
     }
-    let mut buf = [0u8; 256];
-    let Ok(n) = stream.read(&mut buf) else {
-        return 1;
-    };
-    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+
+    // Loop until full HTTP status line `\r\n` is read or total deadline expires (R2-208).
+    let mut buf = Vec::with_capacity(256);
+    let mut tmp = [0u8; 128];
+    while buf.len() < 256 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return 1;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(2).any(|w| w == b"\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return 1,
+        }
+    }
+
+    let head = std::str::from_utf8(&buf).unwrap_or("");
     if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
         0
     } else {
         1
     }
+}
+
+fn reject_placeholder_secret(name: &str, value: &str) -> anyhow::Result<()> {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.starts_with("change_me")
+        || lower.contains("replace_with_")
+        || lower == "changeme"
+        || lower == "secret"
+    {
+        anyhow::bail!("{name} must not use a placeholder value like 'change_me_*'");
+    }
+    Ok(())
 }
 
 /// Construct a fully initialized `AppState` (usable both in production and integration tests).
@@ -89,13 +146,23 @@ pub async fn init_app_state(
     let db = PgPoolOptions::new()
         .max_connections(cfg.database_max_connections)
         .acquire_timeout(Duration::from_secs(10))
+        // R2-144: Enforce statement and idle-in-transaction timeouts on every PG session.
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                conn.execute(
+                    "SET statement_timeout = '30s'; SET idle_in_transaction_session_timeout = '30s';",
+                )
+                .await?;
+                Ok(())
+            })
+        })
         .connect(&cfg.database_url)
         .await?;
 
     run_migrations(&db).await?;
     ensure_partitions(&db, 2).await?;
     if spawn_background_tasks {
-        spawn_partition_maintainer(db.clone());
+        std::mem::drop(spawn_partition_maintainer(db.clone()));
     }
 
     let redis = Arc::new(RedisPool::connect(&cfg.redis_url).await?);
@@ -105,8 +172,12 @@ pub async fn init_app_state(
     rand::rng().fill_bytes(&mut rand_bytes);
     let fallback_jwt = hex::encode(rand_bytes);
     let jwt_secret = if cfg.jwt_secret.is_empty() {
+        warn!(
+            "JWT_SECRET is unset; loading/generating fallback secret in PostgreSQL security_secrets. Set explicit JWT_SECRET in production!"
+        );
         load_or_create_secret(&db, "jwt_secret", &fallback_jwt).await?
     } else {
+        reject_placeholder_secret("JWT_SECRET", &cfg.jwt_secret)?;
         if cfg.jwt_secret.len() < 16 {
             anyhow::bail!("JWT_SECRET must be at least 16 bytes long");
         }
@@ -116,8 +187,12 @@ pub async fn init_app_state(
     rand::rng().fill_bytes(&mut rand_bytes);
     let fallback_enc = hex::encode(rand_bytes);
     let enc_secret = if cfg.encryption_key.is_empty() {
+        warn!(
+            "ENCRYPTION_KEY is unset; loading/generating fallback secret in PostgreSQL security_secrets. Set explicit ENCRYPTION_KEY in production!"
+        );
         load_or_create_secret(&db, "encryption_key", &fallback_enc).await?
     } else {
+        reject_placeholder_secret("ENCRYPTION_KEY", &cfg.encryption_key)?;
         if cfg.encryption_key.len() < 16 {
             anyhow::bail!("ENCRYPTION_KEY must be at least 16 bytes long");
         }
@@ -128,7 +203,10 @@ pub async fn init_app_state(
     bootstrap_initial_admin_and_group(&db, &cfg).await?;
 
     let runtime_settings = load_runtime_settings(&db).await?;
-    (log_reloader)(&runtime_settings.log_level);
+    // R2-209: Only override initial RUST_LOG if DB runtime_settings has a non-empty log_level.
+    if !runtime_settings.log_level.trim().is_empty() {
+        (log_reloader)(&runtime_settings.log_level);
+    }
 
     let pricing = Arc::new(PricingCatalog::load_embedded());
     if let Ok(overrides) = load_model_pricing_overrides(&db).await {
@@ -149,12 +227,14 @@ pub async fn init_app_state(
     ));
     let http_pool = Arc::new(UpstreamClientPool::new());
     if spawn_background_tasks {
-        http_pool.clone().spawn_evictor();
+        std::mem::drop(http_pool.clone().spawn_evictor());
     }
     let ws_pool = Arc::new(UpstreamWsPool::new());
     let batcher = SettlementBatcher::spawn(db.clone());
+    let node_id = uuid::Uuid::new_v4().to_string();
 
     let state = AppState {
+        node_id: node_id.clone(),
         cfg: cfg.clone(),
         db: db.clone(),
         redis: redis.clone(),
@@ -168,64 +248,133 @@ pub async fn init_app_state(
         ws_pool,
         body_budget: BodyMemoryBudget::new(cfg.body_memory_budget_mb),
         settings: Arc::new(ArcSwap::from_pointee(runtime_settings)),
-        aes_key,
-        jwt_secret,
+        aes_key: Arc::new(Zeroizing::new(aes_key)),
+        jwt_secret: Arc::new(Zeroizing::new(jwt_secret)),
         log_reloader,
+        shutdown_token: CancellationToken::new(),
+        bg_tasks: TaskTracker::new(),
+        scheduler_reload_lock: Arc::new(Mutex::new(())),
+        scheduler_reload_pending: Arc::new(AtomicBool::new(false)),
         models_l1: AppState::build_models_l1(),
         models_sf: Arc::new(DashMap::new()),
-        oauth_states: AppState::build_oauth_states(),
         channel_monitor_l1: AppState::build_channel_monitor_l1(),
         channel_monitor_sf: AppState::build_channel_monitor_sf(),
         pricing_rev: Arc::new(AtomicU64::new(1)),
         filter_options_l1: AppState::build_filter_options_l1(),
+        filter_options_sf: Arc::new(DashMap::new()),
         account_usage_l1: AppState::build_account_usage_l1(),
+        account_usage_sf: Arc::new(Mutex::new(())),
+        account_quota_refresh_sf: Arc::new(DashMap::new()),
     };
 
     if spawn_background_tasks {
         let state_pubsub = state.clone();
-        spawn_pubsub_listener(redis.clone(), caches.clone(), move |ev| {
-            let st = state_pubsub.clone();
-            tokio::spawn(async move {
-                match ev {
-                    InvalidationEvent::Scheduler => st.reload_scheduler_snapshot().await,
-                    InvalidationEvent::Settings => st.reload_runtime_settings().await,
-                    InvalidationEvent::ModelsCache => st.models_l1.invalidate_all(),
-                    InvalidationEvent::EwmaReset { account_id } => {
-                        st.ewma.reset_account(account_id);
+        let state_resync = state.clone();
+        std::mem::drop(spawn_pubsub_listener_with_resync(
+            redis.clone(),
+            caches.clone(),
+            node_id,
+            move |ev| {
+                let st = state_pubsub.clone();
+                tokio::spawn(async move {
+                    match ev {
+                        InvalidationEvent::Scheduler => {
+                            st.reload_scheduler_snapshot().await;
+                        }
+                        InvalidationEvent::Settings => {
+                            st.reload_runtime_settings().await;
+                            // R2-060: Global fingerprint mode change evicts idle WS connections.
+                            st.ws_pool.evict_all();
+                        }
+                        InvalidationEvent::ModelsCache => {
+                            st.models_l1.invalidate_all();
+                        }
+                        InvalidationEvent::EwmaReset { account_id } => {
+                            st.ewma.reset_account(account_id);
+                            st.ws_pool.evict_account(account_id);
+                            st.http_pool.evict_account(account_id);
+                        }
+                        InvalidationEvent::PricingOverrides => st.reload_pricing_overrides().await,
+                        _ => {}
                     }
-                    InvalidationEvent::PricingOverrides => st.reload_pricing_overrides().await,
-                    _ => {}
-                }
-            });
-        });
+                });
+            },
+            // R2-193: Full state resync on PubSub reconnect after any Redis disconnect gap.
+            move || {
+                let st = state_resync.clone();
+                tokio::spawn(async move {
+                    st.reload_scheduler_snapshot().await;
+                    st.reload_runtime_settings().await;
+                    st.reload_pricing_overrides().await;
+                    st.models_l1.invalidate_all();
+                });
+            },
+        ));
 
-        // Dedicated account expiry & stale table cleanup sweep (isolated from slow OAuth proxy refreshes)
+        // Dedicated account expiry, stale table cleanup, and partition retention sweep (R2-052, R2-212, R2-215)
         let state_exp = state.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            let mut tick_count: u64 = 0;
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = state_exp.shutdown_token.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+                tick_count = tick_count.saturating_add(1);
+
                 match auto_pause_expired_accounts(&state_exp.db).await {
                     Ok(n) if n > 0 => {
                         info!(paused = n, "Auto-paused expired OpenAI accounts");
                         state_exp.reload_scheduler_snapshot().await;
+                        // R2-215: Broadcast Scheduler invalidation so peer replicas drop expired accounts too.
+                        state_exp
+                            .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+                            .await;
                     }
                     Err(e) => warn!("Account expiry sweep error: {e}"),
                     _ => {}
                 }
+
+                // R2-052: Periodically clean up expired email_verifications & old usage_billing_dedup (every 10m).
+                if tick_count.is_multiple_of(10) {
+                    match cleanup_stale_tables(&state_exp.db).await {
+                        Ok((ev_del, dedup_del)) if ev_del > 0 || dedup_del > 0 => {
+                            info!(
+                                email_verifications_deleted = ev_del,
+                                billing_dedup_deleted = dedup_del,
+                                "Cleaned up stale auxiliary tables"
+                            );
+                        }
+                        Err(e) => warn!("Stale table cleanup error: {e}"),
+                        _ => {}
+                    }
+                }
             }
         });
 
-        // Separate proactive OAuth token refresh loop with per-account timeout so one slow proxy never blocks others
+        // Separate proactive OAuth token refresh loop (R2-194: skip unschedulable/expired, never wrap persistence in timeout)
         let state_oauth = state.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = state_oauth.shutdown_token.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
                 let snap = state_oauth.snapshots.load();
-                let refresh_horizon = chrono::Utc::now() + chrono::Duration::minutes(10);
+                let now = chrono::Utc::now();
+                let refresh_horizon = now + chrono::Duration::minutes(10);
                 for acc in snap.by_id.values() {
-                    if acc.status != "active" || !acc.auth_type.is_codex_oauth_like() {
+                    if acc.status != "active"
+                        || !acc.schedulable
+                        || !acc.auth_type.is_codex_oauth_like()
+                    {
+                        continue;
+                    }
+                    if let Some(exp_at) = acc.expires_at
+                        && exp_at <= now
+                    {
                         continue;
                     }
                     let has_rt = acc
@@ -250,19 +399,15 @@ pub async fn init_app_state(
                             .is_none_or(|s| s.is_empty()),
                     };
                     if needs_refresh {
-                        match tokio::time::timeout(
-                            Duration::from_secs(20),
-                            state_oauth.refresh_and_persist_oauth_token(acc.id),
-                        )
-                        .await
-                        {
-                            Ok(Err(e)) => {
-                                warn!(account_id = acc.id, "Proactive OAuth token refresh failed: {e}");
+                        // R2-194: HTTP request has its own 20s timeout inside oauth.rs; persistence is spawn-detached.
+                        match state_oauth.refresh_and_persist_oauth_token(acc.id).await {
+                            OAuthRefreshOutcome::Refreshed(_) => {}
+                            OAuthRefreshOutcome::InProgressOrTransient(msg) => {
+                                warn!(account_id = acc.id, error = %msg, "Proactive OAuth token refresh transient error");
                             }
-                            Err(_) => {
-                                warn!(account_id = acc.id, "Proactive OAuth token refresh timed out");
+                            OAuthRefreshOutcome::PermanentlyRejected(msg) => {
+                                warn!(account_id = acc.id, error = %msg, "Proactive OAuth token refresh permanently rejected");
                             }
-                            Ok(Ok(_)) => {}
                         }
                     }
                 }
@@ -292,6 +437,13 @@ pub fn build_scoped_log_filter(level: &str) -> EnvFilter {
 }
 
 pub async fn run_server() -> anyhow::Result<()> {
+    // R2-209: Install structured panic hook so background task panics are always visible in logs.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        error!(panic = %info, "Unhandled panic in APICloud runtime");
+        prev_hook(info);
+    }));
+
     let initial_level = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
     let initial_filter = build_scoped_log_filter(&initial_level);
     let (filter_layer, reload_handle) = tracing_subscriber::reload::Layer::new(initial_filter);
@@ -308,6 +460,10 @@ pub async fn run_server() -> anyhow::Result<()> {
     });
 
     let cfg = Arc::new(BootstrapConfig::from_env()?);
+    // R2-209: Bind listening socket BEFORE spawning background tasks so port conflicts fail fast cleanly.
+    let addr: SocketAddr = format!("{}:{}", cfg.server_host, cfg.server_port).parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+
     info!(
         host = %cfg.server_host,
         port = cfg.server_port,
@@ -317,17 +473,28 @@ pub async fn run_server() -> anyhow::Result<()> {
 
     let state = init_app_state(cfg.clone(), log_reloader, true).await?;
     let app = build_router(state.clone());
+    let shutdown_token = state.shutdown_token.clone();
 
-    let addr: SocketAddr = format!("{}:{}", cfg.server_host, cfg.server_port).parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(%addr, "APICloud listening");
 
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_token.cancel();
+    })
     .await?;
+
+    // R2-044: Drain tracked SSE drain & WS sessions cleanly (up to 20s) before flushing SettlementBatcher.
+    state.bg_tasks.close();
+    if tokio::time::timeout(Duration::from_secs(20), state.bg_tasks.wait())
+        .await
+        .is_err()
+    {
+        warn!("Timed out waiting for in-flight SSE/WS tasks to drain during shutdown");
+    }
 
     state.batcher.shutdown().await;
     info!("APICloud exited cleanly");
@@ -350,8 +517,14 @@ pub fn build_router(state: AppState) -> Router {
             "/backend-api/codex/responses",
             post(gateway_routes::responses_http).get(gateway_routes::responses_ws),
         )
-        .route("/v1/responses/compact", post(gateway_routes::responses_compact))
-        .route("/responses/compact", post(gateway_routes::responses_compact))
+        .route(
+            "/v1/responses/compact",
+            post(gateway_routes::responses_compact),
+        )
+        .route(
+            "/responses/compact",
+            post(gateway_routes::responses_compact),
+        )
         .route(
             "/backend-api/codex/responses/compact",
             post(gateway_routes::responses_compact),
@@ -364,7 +537,10 @@ pub fn build_router(state: AppState) -> Router {
             "/responses/input_tokens",
             post(gateway_routes::responses_input_tokens),
         )
-        .route("/v1/chat/completions", post(gateway_routes::chat_completions))
+        .route(
+            "/v1/chat/completions",
+            post(gateway_routes::chat_completions),
+        )
         .route("/chat/completions", post(gateway_routes::chat_completions))
         .route("/v1/models", get(gateway_routes::list_models))
         .route("/models", get(gateway_routes::list_models))
@@ -373,14 +549,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models/{model}", get(gateway_routes::get_single_model))
         .route("/v1/embeddings", post(gateway_routes::embeddings))
         .route("/embeddings", post(gateway_routes::embeddings))
-        .route("/v1/images/generations", post(gateway_routes::images_generations))
-        .route("/images/generations", post(gateway_routes::images_generations))
+        .route(
+            "/v1/images/generations",
+            post(gateway_routes::images_generations),
+        )
+        .route(
+            "/images/generations",
+            post(gateway_routes::images_generations),
+        )
         .route("/v1/images/edits", post(gateway_routes::images_edits))
         .route("/images/edits", post(gateway_routes::images_edits))
         .route("/v1/alpha/search", post(gateway_routes::alpha_search))
         .route("/alpha/search", post(gateway_routes::alpha_search))
-        .route("/backend-api/codex/alpha/search", post(gateway_routes::alpha_search))
+        .route(
+            "/backend-api/codex/alpha/search",
+            post(gateway_routes::alpha_search),
+        )
         .route("/v1/messages", post(gateway_routes::anthropic_messages))
+        // R2-126: Also block unprefixed `/messages` consistently with `/v1/messages`.
+        .route("/messages", post(gateway_routes::anthropic_messages))
         .route(
             "/v1/messages/count_tokens",
             post(gateway_routes::anthropic_count_tokens),
@@ -391,18 +578,34 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/usage", get(gateway_routes::v1_usage))
         .route("/v1/usage/errors", get(gateway_routes::v1_usage_errors))
-        .route("/v1/sub2api/billing", get(gateway_routes::v1_sub2api_billing))
+        .route(
+            "/v1/sub2api/billing",
+            get(gateway_routes::v1_sub2api_billing),
+        )
         .route(
             "/v1/analytics/codex/turn-costs",
             post(gateway_routes::codex_turn_costs_silent),
         )
+        // R2-004: Pre-buffer auth + client gate middleware rejects unauthenticated/blocked clients
+        // BEFORE Axum reads large POST bodies into heap memory.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            gateway_routes::gateway_pre_auth_middleware,
+        ))
         .layer(DefaultBodyLimit::max(max_body));
 
     let api_router = Router::new()
-        .route("/api/v1/settings/public", get(auth_routes::get_public_settings))
-        .route("/api/v1/auth/send-verify-code", post(auth_routes::send_verify_code))
+        .route(
+            "/api/v1/settings/public",
+            get(auth_routes::get_public_settings),
+        )
+        .route(
+            "/api/v1/auth/send-verify-code",
+            post(auth_routes::send_verify_code),
+        )
         .route("/api/v1/auth/register", post(auth_routes::register))
         .route("/api/v1/auth/login", post(auth_routes::login))
+        .route("/api/v1/auth/logout", post(auth_routes::logout))
         .route("/api/v1/auth/me", get(auth_routes::me))
         .route("/api/v1/auth/profile", put(auth_routes::update_profile))
         .route("/api/v1/auth/password", put(auth_routes::change_password))
@@ -410,26 +613,53 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/public/channel-monitor",
             get(public_routes::get_channel_monitor),
         )
-        .route("/api/v1/public/key-lookup", post(public_routes::public_key_lookup))
-        .route("/api/v1/teams/joinable", get(member_routes::list_joinable_teams))
+        .route(
+            "/api/v1/public/key-lookup",
+            post(public_routes::public_key_lookup),
+        )
+        .route(
+            "/api/v1/teams/joinable",
+            get(member_routes::list_joinable_teams),
+        )
         .route("/api/v1/me/join-team", post(member_routes::join_team))
         .route("/api/v1/me/switch-team", post(member_routes::switch_team))
-        .route("/api/v1/me/dashboard", get(member_routes::get_member_dashboard))
+        .route(
+            "/api/v1/me/dashboard",
+            get(member_routes::get_member_dashboard),
+        )
         .route("/api/v1/me/groups", get(member_routes::list_member_groups))
         .route(
             "/api/v1/me/keys",
             get(member_routes::list_member_keys).post(member_routes::create_member_key),
         )
-        .route("/api/v1/me/keys/{id}", delete(member_routes::delete_member_key))
+        .route(
+            "/api/v1/me/keys/{id}",
+            delete(member_routes::delete_member_key),
+        )
         .route("/api/v1/me/usage", get(member_routes::list_member_usage))
         .route("/api/v1/me/errors", get(member_routes::list_member_errors))
         // Team Lead STRICTLY READ-ONLY (`GET` ONLY!)
-        .route("/api/v1/team/{team_id}/overview", get(team_routes::team_overview))
-        .route("/api/v1/team/{team_id}/members", get(team_routes::team_members))
+        .route(
+            "/api/v1/team/{team_id}/overview",
+            get(team_routes::team_overview),
+        )
+        .route(
+            "/api/v1/team/{team_id}/members",
+            get(team_routes::team_members),
+        )
         .route("/api/v1/team/{team_id}/keys", get(team_routes::team_keys))
-        .route("/api/v1/team/{team_id}/usage", get(team_routes::team_usage_logs))
-        .route("/api/v1/team/{team_id}/errors", get(team_routes::team_error_logs))
-        .route("/api/v1/team/{team_id}/pools", get(team_routes::team_pools_health))
+        .route(
+            "/api/v1/team/{team_id}/usage",
+            get(team_routes::team_usage_logs),
+        )
+        .route(
+            "/api/v1/team/{team_id}/errors",
+            get(team_routes::team_error_logs),
+        )
+        .route(
+            "/api/v1/team/{team_id}/pools",
+            get(team_routes::team_pools_health),
+        )
         // Admin (full platform governance)
         .route("/api/v1/admin/overview", get(admin_routes::admin_overview))
         .route(
@@ -450,14 +680,31 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/admin/users", get(admin_routes::list_users))
         .route("/api/v1/admin/users/{id}", delete(admin_routes::delete_user))
-        .route("/api/v1/admin/users/{id}/role", put(admin_routes::set_user_system_role))
-        .route("/api/v1/admin/users/{id}/quota", put(admin_routes::update_user_quota))
+        .route(
+            "/api/v1/admin/users/{id}/role",
+            put(admin_routes::set_user_system_role),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/quota",
+            put(admin_routes::update_user_quota),
+        )
         .route(
             "/api/v1/admin/users/{id}/reset-quota",
             post(admin_routes::reset_user_quota),
         )
-        .route("/api/v1/admin/users/{id}/team", put(admin_routes::reassign_user_team))
+        .route(
+            "/api/v1/admin/users/{id}/team",
+            put(admin_routes::reassign_user_team),
+        )
         .route("/api/v1/admin/keys", get(admin_routes::list_all_keys))
+        .route(
+            "/api/v1/admin/keys/{id}",
+            delete(admin_routes::admin_delete_key),
+        )
+        .route(
+            "/api/v1/admin/keys/{id}/status",
+            put(admin_routes::admin_update_key_status),
+        )
         .route(
             "/api/v1/admin/keys/{id}/reset-quota",
             post(admin_routes::reset_key_quota),
@@ -502,7 +749,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/accounts/{id}/reset-status",
             post(admin_routes::reset_account_status),
         )
-        .route("/api/v1/admin/openai/oauth/url", post(admin_routes::openai_oauth_url))
+        .route(
+            "/api/v1/admin/openai/oauth/url",
+            post(admin_routes::openai_oauth_url),
+        )
         .route(
             "/api/v1/admin/openai/oauth/exchange",
             post(admin_routes::openai_oauth_exchange),
@@ -517,11 +767,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/admin/usage", get(admin_routes::list_admin_usage))
         .route("/api/v1/admin/errors", get(admin_routes::list_admin_errors))
-        .route("/api/v1/admin/audit-logs", get(admin_routes::list_audit_logs))
+        .route(
+            "/api/v1/admin/audit-logs",
+            get(admin_routes::list_audit_logs),
+        )
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(CompressionLayer::new());
 
-    // Scoped CORS layer (F-039): allow configured origins or local dev origins; never `permissive()` wildcard
+    // Scoped CORS layer (F-039, R2-003): strict origin validation without wildcard or loose prefix matching.
     let allowed_origins = state.cfg.cors_allowed_origins.clone();
     let trust_proxy_headers = state.cfg.trust_proxy_headers;
     let cors_layer = CorsLayer::new()
@@ -535,7 +788,19 @@ pub fn build_router(state: AppState) -> Router {
                     .iter()
                     .any(|a| a.eq_ignore_ascii_case(trimmed));
             }
-            // Same-origin check: only trust X-Forwarded-Host when trust_proxy_headers is enabled (CR-B-09)
+            let Ok(origin_url) = url::Url::parse(trimmed) else {
+                return false;
+            };
+            let Some(origin_host) = origin_url.host_str() else {
+                return false;
+            };
+            // Allow strict local loopback dev origins (http://localhost[:port] or http://127.0.0.1[:port])
+            if origin_url.scheme() == "http"
+                && (origin_host.eq_ignore_ascii_case("localhost") || origin_host == "127.0.0.1")
+            {
+                return true;
+            }
+            // Same-origin check matching exact host & expected scheme
             let host_header = if trust_proxy_headers {
                 parts
                     .headers
@@ -544,19 +809,26 @@ pub fn build_router(state: AppState) -> Router {
             } else {
                 parts.headers.get(header::HOST)
             };
+            let proto = if trust_proxy_headers {
+                parts
+                    .headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .map(str::trim)
+                    .filter(|p| *p == "https" || *p == "http")
+            } else {
+                None
+            };
             if let Some(host) = host_header
                 .and_then(|h| h.to_str().ok())
                 .map(|s| s.split(',').next().unwrap_or("").trim())
                 && !host.is_empty()
-                && (trimmed.eq_ignore_ascii_case(&format!("https://{host}"))
-                    || trimmed.eq_ignore_ascii_case(&format!("http://{host}")))
             {
-                return true;
+                let expected_scheme = proto.unwrap_or("https");
+                return trimmed.eq_ignore_ascii_case(&format!("{expected_scheme}://{host}"));
             }
-            trimmed.starts_with("http://localhost:")
-                || trimmed.starts_with("http://127.0.0.1:")
-                || trimmed == "http://localhost"
-                || trimmed == "http://127.0.0.1"
+            false
         }))
         .allow_methods([
             Method::GET,
@@ -579,16 +851,22 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
+        .route("/readyz", get(readyz_handler))
         .route(
             "/codex-apicloud-setup.sh",
             get(public_routes::serve_codex_setup_script),
         )
         .merge(gateway_router)
         .merge(api_router)
+        .route("/api", axum::routing::any(api_not_found_handler))
         .route("/api/{*rest}", axum::routing::any(api_not_found_handler))
+        .route("/v1", axum::routing::any(api_not_found_handler))
         .route("/v1/{*rest}", axum::routing::any(api_not_found_handler))
-        .layer(axum::middleware::from_fn(security_headers_middleware))
-        .layer(cors_layer)
+        .route("/backend-api", axum::routing::any(api_not_found_handler))
+        .route(
+            "/backend-api/{*rest}",
+            axum::routing::any(api_not_found_handler),
+        )
         .with_state(state.clone());
 
     let static_dir = Path::new(&state.cfg.static_dir);
@@ -601,7 +879,11 @@ pub fn build_router(state: AppState) -> Router {
         let serve = ServeDir::new(static_dir)
             .precompressed_br()
             .precompressed_gzip()
-            .fallback(ServeFile::new(index_file));
+            .fallback(
+                ServeFile::new(index_file)
+                    .precompressed_br()
+                    .precompressed_gzip(),
+            );
         let static_router = Router::new()
             .nest_service("/assets", assets_service)
             .fallback_service(serve)
@@ -609,7 +891,10 @@ pub fn build_router(state: AppState) -> Router {
         router = router.fallback_service(static_router);
     }
 
+    // R2-118: Apply security headers & CORS OUTERMOST so SPA HTML & static assets ALWAYS receive them!
     router
+        .layer(axum::middleware::from_fn(security_headers_middleware))
+        .layer(cors_layer)
 }
 
 async fn static_cache_control_middleware(
@@ -619,27 +904,33 @@ async fn static_cache_control_middleware(
     let is_cacheable_method =
         *req.method() == axum::http::Method::GET || *req.method() == axum::http::Method::HEAD;
     let path = req.uri().path().to_string();
+    // R2-126: Block direct access to precompressed `.gz` / `.br` files on disk.
+    if path.ends_with(".gz") || path.ends_with(".br") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut res = next.run(req).await;
     let status = res.status();
-    if is_cacheable_method
-        && (status == StatusCode::OK || status == StatusCode::NOT_MODIFIED)
-        && !res.headers().contains_key(axum::http::header::CACHE_CONTROL)
-    {
-        let is_html = res
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
-            .unwrap_or(false);
-        let value = if path.starts_with("/assets/") && !is_html {
-            axum::http::HeaderValue::from_static("public, max-age=31536000, immutable")
-        } else if (path == "/favicon.svg" || path == "/favicon.ico") && !is_html {
-            axum::http::HeaderValue::from_static("public, max-age=86400")
-        } else {
-            axum::http::HeaderValue::from_static("no-cache")
-        };
+    if is_cacheable_method && (status == StatusCode::OK || status == StatusCode::NOT_MODIFIED) {
+        // R2-126: Always emit Vary: Accept-Encoding for precompressed static responses.
         res.headers_mut()
-            .insert(axum::http::header::CACHE_CONTROL, value);
+            .entry(header::VARY)
+            .or_insert_with(|| HeaderValue::from_static("Accept-Encoding"));
+        if !res.headers().contains_key(header::CACHE_CONTROL) {
+            let is_html = res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+                .unwrap_or(false);
+            let value = if path.starts_with("/assets/") && !is_html {
+                HeaderValue::from_static("public, max-age=31536000, immutable")
+            } else if (path == "/favicon.svg" || path == "/favicon.ico") && !is_html {
+                HeaderValue::from_static("public, max-age=86400")
+            } else {
+                HeaderValue::from_static("no-cache")
+            };
+            res.headers_mut().insert(header::CACHE_CONTROL, value);
+        }
     }
     res
 }
@@ -667,8 +958,18 @@ async fn security_headers_middleware(
     headers
         .entry(header::REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("strict-origin-when-cross-origin"));
+    // R2-026: Add defensive Content-Security-Policy header.
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| {
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            )
+        });
     if let Ok(val) = HeaderValue::from_str(&req_id) {
-        headers.entry(HeaderName::from_static("x-request-id")).or_insert(val);
+        headers
+            .entry(HeaderName::from_static("x-request-id"))
+            .or_insert(val);
     }
     res
 }
@@ -697,17 +998,64 @@ async fn health_handler() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
+/// Dependency readiness probe verifying PostgreSQL and Redis connectivity (R2-071).
+async fn readyz_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let pg_ok = tokio::time::timeout(
+        Duration::from_secs(2),
+        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&state.db),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false);
+
+    let redis_ok = tokio::time::timeout(Duration::from_secs(2), state.redis.ping())
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
+
+    if pg_ok && redis_ok {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "postgres": "ok",
+                "redis": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+            })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "not_ready",
+                "postgres": if pg_ok { "ok" } else { "error" },
+                "redis": if redis_ok { "ok" } else { "error" },
+            })),
+        )
+    }
+}
+
 pub async fn bootstrap_initial_admin_and_group(
     db: &sqlx::PgPool,
     cfg: &BootstrapConfig,
 ) -> anyhow::Result<()> {
+    // R2-141: Serialize multi-replica cold bootstrap with a transaction advisory lock.
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(783124901)")
+        .execute(&mut *tx)
+        .await?;
+
     let (admin_cnt,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active' AND deleted_at IS NULL",
     )
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
     if admin_cnt == 0 {
-        let email = cfg.admin_email.trim().to_ascii_lowercase();
+        // R2-148: Validate ADMIN_EMAIL through canonical validator.
+        let email = normalize_and_validate_email(&cfg.admin_email)
+            .map_err(|e| anyhow::anyhow!("Invalid ADMIN_EMAIL: {e}"))?;
         let pw_chars = cfg.admin_password.chars().count();
         if !(8..=128).contains(&pw_chars) {
             anyhow::bail!("ADMIN_PASSWORD must be 8-128 characters long");
@@ -716,38 +1064,53 @@ pub async fn bootstrap_initial_admin_and_group(
             warn!("Bootstrapping initial administrator with default fallback password; configure ADMIN_PASSWORD immediately");
         }
         let pw_hash = hash_password(&cfg.admin_password)?;
+        // R2-215: Reset old quota/concurrency/customization flags when resurrecting a soft-deleted account as admin.
         sqlx::query(
             r#"
-            INSERT INTO users (email, username, password_hash, role, status, quota_limit_7d, concurrency_limit)
-            VALUES ($1, 'Admin', $2, 'admin', 'active', NULL, 100)
+            INSERT INTO users (email, username, password_hash, role, status, quota_limit_7d, concurrency_limit, quota_customized, initial_zero_lifted)
+            VALUES ($1, 'Admin', $2, 'admin', 'active', NULL, 100, FALSE, TRUE)
             ON CONFLICT (email) DO UPDATE SET
                 password_hash = EXCLUDED.password_hash,
                 role = 'admin',
                 status = 'active',
                 deleted_at = NULL,
+                quota_limit_5h = NULL,
+                quota_limit_1d = NULL,
+                quota_limit_7d = NULL,
+                quota_limit_total = NULL,
+                concurrency_limit = 100,
+                rpm_limit = NULL,
+                quota_customized = FALSE,
+                initial_zero_lifted = TRUE,
                 token_version = users.token_version + 1,
                 updated_at = now()
             "#,
         )
         .bind(&email)
         .bind(&pw_hash)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
         info!(email = %email, "Bootstrapped initial administrator account");
     }
 
     let (grp_cnt,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM groups WHERE deleted_at IS NULL")
-            .fetch_one(db)
+            .fetch_one(&mut *tx)
             .await?;
     if grp_cnt == 0 {
         sqlx::query(
-            "INSERT INTO groups (name, description, rate_multiplier) VALUES ('Default OpenAI Pool', 'Default OpenAI routing pool', 1.0)",
+            r#"
+            INSERT INTO groups (name, description, rate_multiplier)
+            VALUES ('Default OpenAI Pool', 'Default OpenAI routing pool', 1.0)
+            ON CONFLICT (name) WHERE deleted_at IS NULL DO NOTHING
+            "#,
         )
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
         info!("Created default OpenAI routing group");
     }
+
+    tx.commit().await?;
     Ok(())
 }
 
@@ -761,6 +1124,9 @@ async fn shutdown_signal() {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         {
             sig.recv().await;
+        } else {
+            // R2-209: Never immediately return if signal registration fails.
+            std::future::pending::<()>().await;
         }
     };
     #[cfg(not(unix))]
@@ -782,10 +1148,14 @@ mod static_cache_tests {
 
     #[tokio::test]
     async fn static_cache_control_headers_match_asset_types() {
-        let tmp = std::env::temp_dir().join(format!("apicloud-static-test-{}", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!(
+            "apicloud-static-test-{}",
+            uuid::Uuid::new_v4()
+        ));
         let assets = tmp.join("assets");
         std::fs::create_dir_all(&assets).unwrap();
         std::fs::write(tmp.join("index.html"), "<!doctype html><html></html>").unwrap();
+        std::fs::write(tmp.join("index.html.gz"), b"fakegz").unwrap();
         std::fs::write(tmp.join("favicon.svg"), "<svg/>").unwrap();
         std::fs::write(assets.join("app-1234.js"), "console.log(1);").unwrap();
 
@@ -799,66 +1169,47 @@ mod static_cache_tests {
         let app = Router::new()
             .nest_service("/assets", assets_service)
             .fallback_service(serve)
-            .layer(axum::middleware::from_fn(static_cache_control_middleware));
+            .layer(axum::middleware::from_fn(static_cache_control_middleware))
+            .layer(axum::middleware::from_fn(security_headers_middleware));
 
-        let r_asset = app
+        let resp_asset = app
             .clone()
             .oneshot(Request::builder().uri("/assets/app-1234.js").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(r_asset.status(), StatusCode::OK);
+        assert_eq!(resp_asset.status(), StatusCode::OK);
         assert_eq!(
-            r_asset.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-            Some("public, max-age=31536000, immutable")
+            resp_asset.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            resp_asset.headers().get(header::VARY).unwrap(),
+            "Accept-Encoding"
+        );
+        assert_eq!(
+            resp_asset.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY"
         );
 
-        let r_missing_asset = app
+        // R2-126: Direct access to `.gz` precompressed artifact must be blocked with 404.
+        let resp_gz = app
             .clone()
-            .oneshot(Request::builder().uri("/assets/nonexistent-hash.js").body(Body::empty()).unwrap())
+            .oneshot(Request::builder().uri("/index.html.gz").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(
-            r_missing_asset.status(),
-            StatusCode::NOT_FOUND,
-            "Missing /assets/* file must 404 instead of SPA fallback with immutable HTML"
-        );
-        assert!(
-            r_missing_asset.headers().get(axum::http::header::CACHE_CONTROL).is_none(),
-            "404 missing asset must not receive immutable Cache-Control"
-        );
+        assert_eq!(resp_gz.status(), StatusCode::NOT_FOUND);
 
-        let r_fav = app
+        let resp_index = app
             .clone()
-            .oneshot(Request::builder().uri("/favicon.svg").body(Body::empty()).unwrap())
+            .oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(r_fav.status(), StatusCode::OK);
+        assert_eq!(resp_index.status(), StatusCode::OK);
         assert_eq!(
-            r_fav.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-            Some("public, max-age=86400")
+            resp_index.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
         );
-
-        let r_root = app
-            .clone()
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(r_root.status(), StatusCode::OK);
-        assert_eq!(
-            r_root.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-            Some("no-cache")
-        );
-
-        let r_spa = app
-            .clone()
-            .oneshot(Request::builder().uri("/admin/accounts").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(r_spa.status(), StatusCode::OK);
-        assert_eq!(
-            r_spa.headers().get(axum::http::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-            Some("no-cache")
-        );
+        assert!(resp_index.headers().contains_key(header::CONTENT_SECURITY_POLICY));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

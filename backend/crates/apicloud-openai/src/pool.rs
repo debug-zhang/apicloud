@@ -1,12 +1,24 @@
 use apicloud_core::config::TransportCooldownSettings;
 use apicloud_core::domain::ProxySnapshot;
-use apicloud_core::error::{AppError, AppResult};
+use apicloud_core::error::{AppError, AppResult, ErrorPhase};
+use apicloud_core::validation::{allow_private_upstream_for_tests, is_forbidden_outbound_ip};
+use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use futures_util::StreamExt;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
-use wreq::{Client, IntoEmulation, Proxy, http2::Http2Options};
+use wreq::{
+    Client, IntoEmulation, Proxy,
+    dns::{Addrs, Name, Resolve, Resolving},
+    http2::Http2Options,
+    redirect,
+};
 use wreq_util::Emulation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,7 +33,24 @@ pub enum UpstreamProtocolMode {
 pub struct PoolKey {
     pub account_id: i64,
     pub proxy_id: Option<i64>,
+    pub proxy_fingerprint: u64,
     pub mode: UpstreamProtocolMode,
+}
+
+/// Stable fingerprint of proxy connection fields so proxy host/port/password edits
+/// immediately isolate new clients across all nodes without stale credential reuse (R2-023).
+pub fn proxy_config_fingerprint(proxy: Option<&ProxySnapshot>) -> u64 {
+    let Some(p) = proxy else {
+        return 0;
+    };
+    let mut hasher = DefaultHasher::new();
+    p.id.hash(&mut hasher);
+    p.protocol.hash(&mut hasher);
+    p.host.hash(&mut hasher);
+    p.port.hash(&mut hasher);
+    p.username.hash(&mut hasher);
+    p.password_plain.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub struct PooledClient {
@@ -53,12 +82,60 @@ struct H2FallbackState {
     fallback_until: Option<Instant>,
 }
 
+/// Runtime DNS resolver that rejects any loopback/private/link-local/metadata/reserved IP
+/// on every outbound dial, eliminating DNS rebinding TOCTOU for both proxies and custom `base_url` (R2-007).
+#[derive(Debug, Default)]
+pub struct SsrfSafeDnsResolver;
+
+impl Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let allow_private = allow_private_upstream_for_tests();
+            let resolved = match tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            {
+                Ok(Ok(addrs)) => addrs,
+                Ok(Err(e)) => {
+                    let err: Box<dyn std::error::Error + Send + Sync> = Box::new(e);
+                    return Err(err);
+                }
+                Err(_) => {
+                    let err: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS resolution timed out"),
+                    );
+                    return Err(err);
+                }
+            };
+
+            let mut safe_addrs: Vec<SocketAddr> = Vec::new();
+            for addr in resolved {
+                if !allow_private && is_forbidden_outbound_ip(addr.ip()) {
+                    let err: Box<dyn std::error::Error + Send + Sync> =
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "Blocked outbound connection to non-public IP address",
+                        ));
+                    return Err(err);
+                }
+                safe_addrs.push(addr);
+            }
+            if safe_addrs.is_empty() {
+                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "DNS resolution returned no addresses"),
+                );
+                return Err(err);
+            }
+            let iter: Addrs = Box::new(safe_addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Strictly account+proxy+mode isolated HTTP/2 + WebSocket connection pool.
-/// - OAuth / Codex traffic to BOTH `chatgpt.com` (HTTP + WSS) and `auth.openai.com`
-///   shares the same BoringSSL Firefox-impersonated `wreq::Client` per `(account_id, proxy_id)`.
-/// - API Key traffic uses standard `wreq::Client` isolated per `(account_id, proxy_id)`.
-/// - Active HTTP/2 Keep-Alive PING (15s idle / 15s timeout) prevents silent NAT dead connections.
-/// - Per-proxy H2 -> H1 automatic fallback breaker recovers proxy H2 instability automatically.
 pub struct UpstreamClientPool {
     clients: DashMap<PoolKey, Arc<PooledClient>>,
     h2_fallbacks: DashMap<i64, H2FallbackState>,
@@ -78,7 +155,7 @@ impl UpstreamClientPool {
         }
     }
 
-    pub fn spawn_evictor(self: Arc<Self>) {
+    pub fn spawn_evictor(self: Arc<Self>) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
@@ -89,8 +166,15 @@ impl UpstreamClientPool {
                     let idle = now - v.last_used_sec.load(Ordering::Relaxed);
                     in_flight > 0 || idle < 900 // 15-minute idle TTL
                 });
+                // R2-205: Prune expired H2 fallback breaker states so DashMap never grows unbounded.
+                let now_inst = Instant::now();
+                self.h2_fallbacks.retain(|_, st| {
+                    let in_fallback = st.fallback_until.is_some_and(|u| now_inst < u);
+                    let recent_window = now_inst.duration_since(st.window_start) < Duration::from_secs(3600);
+                    in_fallback || recent_window
+                });
             }
-        });
+        })
     }
 
     /// Evict all pooled clients for an account (e.g., immediately after `proxy_id` changes).
@@ -107,27 +191,49 @@ impl UpstreamClientPool {
     /// Record an HTTP/2 stream/protocol error on a proxy; trips H2 -> H1 fallback if threshold met.
     pub fn record_proxy_h2_error(&self, proxy_id: i64, cfg: &TransportCooldownSettings) {
         let now = Instant::now();
-        let window = Duration::from_secs(cfg.h2_fallback_window_seconds);
-        let ttl = Duration::from_secs(cfg.h2_fallback_ttl_seconds);
-        let mut entry = self
-            .h2_fallbacks
-            .entry(proxy_id)
-            .or_insert_with(|| H2FallbackState {
-                window_start: now,
-                errors: 0,
-                fallback_until: None,
-            });
-        if now.duration_since(entry.window_start) > window {
-            entry.window_start = now;
-            entry.errors = 0;
+        // R2-125: Clamp durations and use checked_add so huge runtime settings can never panic Instant::add.
+        let window_secs = cfg.h2_fallback_window_seconds.clamp(10, 3_600);
+        let ttl_secs = cfg.h2_fallback_ttl_seconds.clamp(10, 86_400);
+        let threshold = cfg.h2_fallback_error_threshold.clamp(1, 100);
+        let window = Duration::from_secs(window_secs);
+        let ttl = Duration::from_secs(ttl_secs);
+
+        let mut tripped = false;
+        {
+            let mut entry = self
+                .h2_fallbacks
+                .entry(proxy_id)
+                .or_insert_with(|| H2FallbackState {
+                    window_start: now,
+                    errors: 0,
+                    fallback_until: None,
+                });
+            if now.duration_since(entry.window_start) > window {
+                entry.window_start = now;
+                entry.errors = 0;
+            }
+            entry.errors = entry.errors.saturating_add(1);
+            if entry.errors >= threshold {
+                if let Some(until) = now.checked_add(ttl) {
+                    entry.fallback_until = Some(until);
+                }
+                tripped = true;
+            }
         }
-        entry.errors += 1;
-        if entry.errors >= cfg.h2_fallback_error_threshold {
-            entry.fallback_until = Some(now + ttl);
+
+        if tripped {
+            // R2-205: Evict broken H2 clients immediately so recovery after TTL dials fresh connections.
+            self.clients.retain(|k, _| {
+                !(k.proxy_id == Some(proxy_id)
+                    && matches!(
+                        k.mode,
+                        UpstreamProtocolMode::OAuthFirefoxH2 | UpstreamProtocolMode::ApiKeyH2
+                    ))
+            });
             warn!(
                 proxy_id,
-                ttl_secs = cfg.h2_fallback_ttl_seconds,
-                "Proxy tripped HTTP/2 -> HTTP/1.1 automatic fallback"
+                ttl_secs,
+                "Proxy tripped HTTP/2 -> HTTP/1.1 automatic fallback and evicted broken H2 clients"
             );
         }
     }
@@ -137,9 +243,10 @@ impl UpstreamClientPool {
             return false;
         };
         if let Some(st) = self.h2_fallbacks.get(&pid)
-            && let Some(until) = st.fallback_until {
-                return Instant::now() < until;
-            }
+            && let Some(until) = st.fallback_until
+        {
+            return Instant::now() < until;
+        }
         false
     }
 
@@ -149,6 +256,7 @@ impl UpstreamClientPool {
         proxy: Option<&ProxySnapshot>,
     ) -> AppResult<InFlightClientGuard> {
         let proxy_id = proxy.map(|p| p.id);
+        let proxy_fingerprint = proxy_config_fingerprint(proxy);
         let mode = if self.is_proxy_in_h1_fallback(proxy_id) {
             UpstreamProtocolMode::OAuthFirefoxH1Fallback
         } else {
@@ -158,6 +266,7 @@ impl UpstreamClientPool {
             PoolKey {
                 account_id,
                 proxy_id,
+                proxy_fingerprint,
                 mode,
             },
             proxy,
@@ -170,6 +279,7 @@ impl UpstreamClientPool {
         proxy: Option<&ProxySnapshot>,
     ) -> AppResult<InFlightClientGuard> {
         let proxy_id = proxy.map(|p| p.id);
+        let proxy_fingerprint = proxy_config_fingerprint(proxy);
         let mode = if self.is_proxy_in_h1_fallback(proxy_id) {
             UpstreamProtocolMode::ApiKeyH1Fallback
         } else {
@@ -179,6 +289,7 @@ impl UpstreamClientPool {
             PoolKey {
                 account_id,
                 proxy_id,
+                proxy_fingerprint,
                 mode,
             },
             proxy,
@@ -227,7 +338,10 @@ fn build_wreq_client(
         .read_timeout(Duration::from_secs(300))
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(16)
-        .tcp_keepalive(Duration::from_secs(30));
+        .tcp_keepalive(Duration::from_secs(30))
+        // R2-007: Disable 3xx auto-redirects globally and enforce runtime SSRF-safe DNS resolution.
+        .redirect(redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver));
 
     match mode {
         UpstreamProtocolMode::OAuthFirefoxH2 => {
@@ -265,14 +379,68 @@ fn build_wreq_client(
 
     if let Some(p) = proxy {
         let url = p.to_proxy_url();
-        let wreq_proxy = Proxy::all(&url)
-            .map_err(|e| AppError::bad_request("INVALID_PROXY_URL", format!("Proxy error: {e}")))?;
+        // R2-007 / R2-187: Classify proxy URI failure as Upstream (never Client) and never leak proxy URL/credentials.
+        let wreq_proxy = Proxy::all(&url).map_err(|_| {
+            warn!(proxy_id = p.id, "Failed to construct wreq proxy from snapshot");
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "UPSTREAM_PROXY_INVALID",
+                "Configured upstream proxy is unavailable",
+                Some(10),
+            )
+        })?;
         builder = builder.proxy(wreq_proxy);
     }
 
     builder
         .build()
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to build wreq client: {e}")))
+}
+
+/// Bounded streaming response body reader preventing gzip/brotli/zstd decompression bombs
+/// and surfacing transport/truncation errors explicitly instead of silently returning empty bytes (R2-121, R2-122).
+pub async fn read_response_bytes_bounded(
+    resp: wreq::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> AppResult<Bytes> {
+    tokio::time::timeout(timeout, async move {
+        let mut stream = resp.bytes_stream();
+        let mut out = BytesMut::new();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| {
+                AppError::bad_gateway(
+                    "UPSTREAM_BODY_READ_ERROR",
+                    format!("Upstream response body stream failed: {e}"),
+                )
+            })?;
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(AppError::bad_gateway(
+                    "UPSTREAM_BODY_TOO_LARGE",
+                    format!("Upstream response exceeded maximum allowed size ({max_bytes} bytes)"),
+                ));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out.freeze())
+    })
+    .await
+    .map_err(|_| {
+        AppError::gateway_timeout(
+            "UPSTREAM_BODY_READ_TIMEOUT",
+            "Timed out reading upstream response body",
+        )
+    })?
+}
+
+/// Bounded UTF-8 text response reader (R2-121, R2-122).
+pub async fn read_response_text_bounded(
+    resp: wreq::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> AppResult<String> {
+    let bytes = read_response_bytes_bounded(resp, max_bytes, timeout).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -284,7 +452,6 @@ mod tests {
         let pool = UpstreamClientPool::new();
         let g1 = pool.acquire_oauth_client(1, None).unwrap();
         let g2 = pool.acquire_oauth_client(2, None).unwrap();
-        // Distinct accounts must never share the same PooledClient instance
         assert!(!Arc::ptr_eq(&g1.entry, &g2.entry));
         let g1_again = pool.acquire_oauth_client(1, None).unwrap();
         assert!(Arc::ptr_eq(&g1.entry, &g1_again.entry));
@@ -293,5 +460,32 @@ mod tests {
         drop(g2);
         let ak = pool.acquire_apikey_client(3, None).unwrap();
         assert_eq!(ak.entry.in_flight.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_h2_fallback_does_not_panic_on_huge_ttl_and_evicts_h2_clients() {
+        let pool = UpstreamClientPool::new();
+        let p = ProxySnapshot {
+            id: 42,
+            name: "p".into(),
+            protocol: "http".into(),
+            host: "1.2.3.4".into(),
+            port: 8080,
+            username: None,
+            password_plain: None,
+            status: "active".into(),
+            backup_proxy_id: None,
+            fallback_mode: "none".into(),
+        };
+        let _g = pool.acquire_oauth_client(1, Some(&p)).unwrap();
+        let cfg = TransportCooldownSettings {
+            h2_fallback_error_threshold: 1,
+            h2_fallback_window_seconds: u64::MAX,
+            h2_fallback_ttl_seconds: u64::MAX,
+            ..Default::default()
+        };
+        pool.record_proxy_h2_error(42, &cfg);
+        assert!(pool.is_proxy_in_h1_fallback(Some(42)));
+        assert!(pool.clients.is_empty());
     }
 }

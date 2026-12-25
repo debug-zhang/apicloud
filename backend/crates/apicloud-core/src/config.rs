@@ -5,7 +5,7 @@ use std::env;
 /// Infrastructure-only bootstrap configuration read strictly from ENV.
 /// Operational settings (registration email domains, scheduler weights, cooldowns,
 /// curated monitor models, log level) live EXCLUSIVELY in PostgreSQL `settings` table.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BootstrapConfig {
     pub server_host: String,
     pub server_port: u16,
@@ -29,19 +29,82 @@ pub struct BootstrapConfig {
     pub public_base_url: Option<String>,
 }
 
+/// Redacted Debug implementation preventing accidental secret leakage into logs (R2-202).
+impl std::fmt::Debug for BootstrapConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapConfig")
+            .field("server_host", &self.server_host)
+            .field("server_port", &self.server_port)
+            .field("static_dir", &self.static_dir)
+            .field("database_url", &"[REDACTED]")
+            .field("database_max_connections", &self.database_max_connections)
+            .field("redis_url", &"[REDACTED]")
+            .field("jwt_secret", &"[REDACTED]")
+            .field("jwt_expire_hours", &self.jwt_expire_hours)
+            .field("encryption_key", &"[REDACTED]")
+            .field("admin_email", &self.admin_email)
+            .field("admin_password", &"[REDACTED]")
+            .field("timezone", &self.timezone)
+            .field("body_memory_budget_mb", &self.body_memory_budget_mb)
+            .field("max_body_size_bytes", &self.max_body_size_bytes)
+            .field("email_verification_mode", &self.email_verification_mode)
+            .field("smtp", &self.smtp)
+            .field("api_key_prefix", &self.api_key_prefix)
+            .field("trust_proxy_headers", &self.trust_proxy_headers)
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("public_base_url", &self.public_base_url)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmailVerificationMode {
     Smtp,
     DevLog,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
     pub username: String,
     pub password: String,
     pub from: String,
+}
+
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("from", &self.from)
+            .finish()
+    }
+}
+
+fn parse_env_opt<T: std::str::FromStr>(name: &str, default: T) -> anyhow::Result<T> {
+    match env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<T>()
+            .map_err(|_| anyhow::anyhow!("Invalid {name} value: {raw:?}")),
+        _ => Ok(default),
+    }
+}
+
+fn parse_env_bool(name: &str, default: bool) -> anyhow::Result<bool> {
+    match env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Ok(true),
+            "0" | "false" | "no" => Ok(false),
+            _ => Err(anyhow::anyhow!(
+                "Invalid boolean {name} value: {raw:?} (expected true/false/1/0)"
+            )),
+        },
+        _ => Ok(default),
+    }
 }
 
 impl BootstrapConfig {
@@ -51,66 +114,90 @@ impl BootstrapConfig {
             .parse()
             .map_err(|_| anyhow::anyhow!("Invalid TZ value: {tz_str}"))?;
 
-        let verification_mode = match env::var("AUTH_EMAIL_VERIFICATION_MODE")
-            .unwrap_or_else(|_| "smtp".to_string())
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "dev_log" => EmailVerificationMode::DevLog,
+        let verification_mode = match env::var("AUTH_EMAIL_VERIFICATION_MODE") {
+            Ok(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+                "smtp" => EmailVerificationMode::Smtp,
+                "dev_log" => EmailVerificationMode::DevLog,
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "Invalid AUTH_EMAIL_VERIFICATION_MODE: {other:?} (expected 'smtp' or 'dev_log')"
+                    ));
+                }
+            },
             _ => EmailVerificationMode::Smtp,
         };
 
+        let server_port: u16 = parse_env_opt("SERVER_PORT", 8080)?;
+        if server_port == 0 {
+            return Err(anyhow::anyhow!("SERVER_PORT must be in 1..=65535"));
+        }
+        let database_max_connections: u32 = parse_env_opt("DATABASE_MAX_CONNECTIONS", 25)?;
+        if database_max_connections == 0 || database_max_connections > 500 {
+            return Err(anyhow::anyhow!(
+                "DATABASE_MAX_CONNECTIONS must be in 1..=500 (got {database_max_connections})"
+            ));
+        }
+        let jwt_expire_hours: i64 = parse_env_opt("JWT_EXPIRE_HOUR", 24)?;
+        if !(1..=8760).contains(&jwt_expire_hours) {
+            return Err(anyhow::anyhow!(
+                "JWT_EXPIRE_HOUR must be in 1..=8760 (got {jwt_expire_hours})"
+            ));
+        }
+        let body_memory_budget_mb: usize = parse_env_opt("BODY_MEMORY_BUDGET_MB", 512)?;
+        if body_memory_budget_mb == 0 {
+            return Err(anyhow::anyhow!("BODY_MEMORY_BUDGET_MB must be >= 1"));
+        }
+        let max_body_size_bytes: usize = parse_env_opt("MAX_BODY_SIZE_BYTES", 256 * 1024 * 1024)?;
+        if max_body_size_bytes < 1024 {
+            return Err(anyhow::anyhow!("MAX_BODY_SIZE_BYTES must be >= 1024"));
+        }
+        let smtp_port: u16 = parse_env_opt("SMTP_PORT", 587)?;
+        if smtp_port == 0 {
+            return Err(anyhow::anyhow!("SMTP_PORT must be in 1..=65535"));
+        }
+        let api_key_prefix = env::var("API_KEY_PREFIX").unwrap_or_else(|_| "sk-".to_string());
+        if api_key_prefix.is_empty()
+            || api_key_prefix.len() > 16
+            || !api_key_prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(anyhow::anyhow!(
+                "API_KEY_PREFIX must be 1..=16 ASCII alphanumeric/'-'/'_' characters"
+            ));
+        }
+
         Ok(Self {
             server_host: env::var("SERVER_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
-            server_port: env::var("SERVER_PORT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(8080),
+            server_port,
             static_dir: env::var("STATIC_DIR").unwrap_or_else(|_| "/app/static".to_string()),
             database_url: env::var("DATABASE_URL").unwrap_or_else(|_| {
                 "postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud".to_string()
             }),
-            database_max_connections: env::var("DATABASE_MAX_CONNECTIONS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(50),
+            database_max_connections,
             redis_url: env::var("REDIS_URL").unwrap_or_else(|_| {
                 "redis://:apicloud_dev_redis_pass@127.0.0.1:6389/0".to_string()
             }),
             jwt_secret: env::var("JWT_SECRET").unwrap_or_default(),
-            jwt_expire_hours: env::var("JWT_EXPIRE_HOUR")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(24),
+            jwt_expire_hours,
             encryption_key: env::var("ENCRYPTION_KEY").unwrap_or_default(),
             admin_email: env::var("ADMIN_EMAIL")
                 .unwrap_or_else(|_| "admin@apicloud.local".to_string()),
             admin_password: env::var("ADMIN_PASSWORD")
                 .unwrap_or_else(|_| "Admin123456!".to_string()),
             timezone,
-            body_memory_budget_mb: env::var("BODY_MEMORY_BUDGET_MB")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(512),
-            max_body_size_bytes: env::var("MAX_BODY_SIZE_BYTES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(256 * 1024 * 1024),
+            body_memory_budget_mb,
+            max_body_size_bytes,
             email_verification_mode: verification_mode,
             smtp: SmtpConfig {
                 host: env::var("SMTP_HOST").unwrap_or_default(),
-                port: env::var("SMTP_PORT")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(587),
+                port: smtp_port,
                 username: env::var("SMTP_USERNAME").unwrap_or_default(),
                 password: env::var("SMTP_PASSWORD").unwrap_or_default(),
                 from: env::var("SMTP_FROM").unwrap_or_default(),
             },
-            api_key_prefix: env::var("API_KEY_PREFIX").unwrap_or_else(|_| "sk-".to_string()),
-            trust_proxy_headers: env::var("TRUST_PROXY_HEADERS")
-                .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
-                .unwrap_or(false),
+            api_key_prefix,
+            trust_proxy_headers: parse_env_bool("TRUST_PROXY_HEADERS", false)?,
             cors_allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
                 .unwrap_or_default()
                 .split(',')
@@ -347,5 +434,83 @@ impl Default for RuntimeSettings {
             site_name: "APICloud".to_string(),
             log_level: "info".to_string(),
         }
+    }
+}
+
+impl RuntimeSettings {
+    /// Sanitize and clamp runtime settings loaded from PostgreSQL JSON (R2-125, R2-214, R2-252, R2-259).
+    /// Prevents Instant overflow panics (`h2_fallback_ttl_seconds = u64::MAX`), Redis `SET EX 0` errors
+    /// (`sticky_session_ttl_seconds = 0`), inverted cooldowns, non-finite weights, or duplicate monitor models.
+    pub fn sanitize_clamped(&mut self) {
+        let clamp_weight = |w: f64| if w.is_finite() { w.clamp(0.0, 100.0) } else { 0.0 };
+        self.scheduler.weight_priority = clamp_weight(self.scheduler.weight_priority);
+        self.scheduler.weight_load = clamp_weight(self.scheduler.weight_load);
+        self.scheduler.weight_queue = clamp_weight(self.scheduler.weight_queue);
+        self.scheduler.weight_error_rate = clamp_weight(self.scheduler.weight_error_rate);
+        self.scheduler.weight_ttft = clamp_weight(self.scheduler.weight_ttft);
+        self.scheduler.weight_reset = clamp_weight(self.scheduler.weight_reset);
+        self.scheduler.weight_quota_headroom = clamp_weight(self.scheduler.weight_quota_headroom);
+        self.scheduler.weight_upstream_cost = clamp_weight(self.scheduler.weight_upstream_cost);
+        self.scheduler.lb_top_k = self.scheduler.lb_top_k.clamp(1, 8);
+        self.scheduler.sticky_session_ttl_seconds =
+            self.scheduler.sticky_session_ttl_seconds.clamp(30, 86_400);
+        self.scheduler.sticky_session_max_waiting =
+            self.scheduler.sticky_session_max_waiting.clamp(0, 1000);
+        // Allow 0 to explicitly disable sticky waiting queue (matches validate_runtime_settings & scheduler.rs)
+        self.scheduler.sticky_session_wait_timeout_seconds =
+            self.scheduler.sticky_session_wait_timeout_seconds.clamp(0, 600);
+        self.scheduler.sticky_escape_ttft_ms = if self.scheduler.sticky_escape_ttft_ms.is_finite() {
+            self.scheduler.sticky_escape_ttft_ms.clamp(0.0, 300_000.0)
+        } else {
+            15_000.0
+        };
+        self.scheduler.sticky_escape_error_rate =
+            if self.scheduler.sticky_escape_error_rate.is_finite() {
+                self.scheduler.sticky_escape_error_rate.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+        self.scheduler.response_id_ttl_seconds =
+            self.scheduler.response_id_ttl_seconds.clamp(60, 604_800);
+
+        self.cooldowns.retry_after_max_seconds =
+            self.cooldowns.retry_after_max_seconds.clamp(1, 86_400);
+        self.cooldowns.reachability_cooldown_seconds =
+            self.cooldowns.reachability_cooldown_seconds.clamp(1, 3600);
+        self.cooldowns.proxy_auth_cooldown_seconds =
+            self.cooldowns.proxy_auth_cooldown_seconds.clamp(5, 86_400);
+        self.cooldowns.rate_limit_429_default_seconds =
+            self.cooldowns.rate_limit_429_default_seconds.clamp(1, 86_400);
+        self.cooldowns.overload_529_default_seconds =
+            self.cooldowns.overload_529_default_seconds.clamp(1, 86_400);
+        self.cooldowns.h2_fallback_error_threshold =
+            self.cooldowns.h2_fallback_error_threshold.clamp(1, 100);
+        self.cooldowns.h2_fallback_window_seconds =
+            self.cooldowns.h2_fallback_window_seconds.clamp(5, 3600);
+        self.cooldowns.h2_fallback_ttl_seconds =
+            self.cooldowns.h2_fallback_ttl_seconds.clamp(10, 86_400);
+
+        self.codex_client.first_output_timeout_seconds =
+            self.codex_client.first_output_timeout_seconds.clamp(5, 900);
+        self.codex_client.high_reasoning_first_output_timeout_seconds = self
+            .codex_client
+            .high_reasoning_first_output_timeout_seconds
+            .clamp(10, 1800);
+
+        self.models_cache.ttl_seconds = self.models_cache.ttl_seconds.clamp(10, 86_400);
+        self.models_cache.stale_while_revalidate_seconds = self
+            .models_cache
+            .stale_while_revalidate_seconds
+            .clamp(0, 604_800);
+        self.models_cache.min_codex_models = self.models_cache.min_codex_models.clamp(1, 100);
+        self.models_cache.min_visible_codex_models =
+            self.models_cache.min_visible_codex_models.clamp(1, 100);
+
+        // Deduplicate curated_monitor_models preserving order (R2-259)
+        let mut seen = std::collections::HashSet::new();
+        self.curated_monitor_models.retain(|m| {
+            let t = m.trim();
+            !t.is_empty() && seen.insert(t.to_ascii_lowercase())
+        });
     }
 }

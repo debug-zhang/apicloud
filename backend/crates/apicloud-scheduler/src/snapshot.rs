@@ -2,6 +2,7 @@ use apicloud_core::domain::{AccountSnapshot, ProxySnapshot};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Immutable lock-free scheduler pool snapshot swapped atomically via ArcSwap.
 /// Zero slice cloning on every request!
@@ -44,6 +45,8 @@ impl SchedulerPoolSnapshot {
 
 pub struct SnapshotStore {
     inner: ArcSwap<SchedulerPoolSnapshot>,
+    /// Monotonic generation fence preventing out-of-order stale reloads from clobbering newer snapshots (R2-047, R2-193).
+    generation: AtomicU64,
 }
 
 impl Default for SnapshotStore {
@@ -56,6 +59,7 @@ impl SnapshotStore {
     pub fn new() -> Self {
         Self {
             inner: ArcSwap::from_pointee(SchedulerPoolSnapshot::default()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -63,7 +67,25 @@ impl SnapshotStore {
         self.inner.load()
     }
 
+    pub fn load_full(&self) -> Arc<SchedulerPoolSnapshot> {
+        self.inner.load_full()
+    }
+
     pub fn swap(&self, next: SchedulerPoolSnapshot) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.inner.store(Arc::new(next));
+    }
+
+    pub fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn swap_if_latest(&self, target_gen: u64, next: SchedulerPoolSnapshot) -> bool {
+        if self.generation.load(Ordering::Acquire) == target_gen {
+            self.inner.store(Arc::new(next));
+            true
+        } else {
+            false
+        }
     }
 }

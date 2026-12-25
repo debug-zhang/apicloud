@@ -61,20 +61,35 @@ const OFFICIAL_OPENAI_SDK_UA_PREFIXES: &[&str] = &[
     "go-openai/",
 ];
 
-const BLOCKED_CLIENT_MARKERS: &[&str] = &[
+const OFFICIAL_CODEX_APP_SERVER_PREFIXES: &[&str] = &[
+    "codex_app_server/",
+    "codex-app-server/",
+];
+
+const OFFICIAL_CODEX_APP_SERVER_ORIGINATORS: &[&str] = &[
+    "codex_app_server",
+    "codex-app-server",
+];
+
+/// Strictly blocked non-OpenAI / CLI script markers (never allowed even if wrapped with Codex prefixes).
+const HARD_BLOCKED_CLIENT_MARKERS: &[&str] = &[
     "claude-code",
     "claude-cli",
     "claude_code",
     "anthropic",
+    "postmanruntime/",
+    "insomnia/",
+    "curl/",
+    "wget/",
+];
+
+/// Browser engine markers that block generic browsers, evaluated AFTER official Codex desktop/Electron prefixes (R2-233).
+const BROWSER_CLIENT_MARKERS: &[&str] = &[
     "mozilla/",
     "chrome/",
     "safari/",
     "firefox/",
     "edg/",
-    "postmanruntime/",
-    "insomnia/",
-    "curl/",
-    "wget/",
 ];
 
 fn normalize_header(raw: Option<&str>) -> String {
@@ -124,20 +139,39 @@ fn looks_like_structured_client_ua(ua_lower: &str) -> bool {
         && ver.bytes().next().is_some_and(|b| b.is_ascii_digit())
 }
 
-/// Strict official Codex client detection (prefix-only + trailing `(name; ver)` recovery +
-/// originator paired with a structured Codex-compatible UA).
-/// Rejects empty User-Agent spoofing and browser/script User-Agents.
-pub fn is_codex_official_client(user_agent: Option<&str>, originator: Option<&str>) -> bool {
+/// Strict official Codex client detection (R2-233):
+/// - Hard-blocks Claude/Anthropic/curl/wget/Postman markers unconditionally.
+/// - Evaluates official Codex prefixes (including Electron-based `codex_vscode/` & `codex_chatgpt_desktop/`)
+///   BEFORE browser engine markers (`chrome/`/`safari/`/`edg/`) to avoid false positives on official extensions.
+/// - Requires either a `codex*` prefix OR a valid official `originator` header for trailing `(name; ver)` recovery
+///   to prevent arbitrary `mybot/1 (codex-tui; 0)` spoofing.
+/// - Honors `allow_app_server_clients` for `codex_app_server` clients.
+pub fn is_codex_official_client_with_policy(
+    user_agent: Option<&str>,
+    originator: Option<&str>,
+    allow_app_server_clients: bool,
+) -> bool {
     let ua = normalize_header(user_agent);
-    if ua.is_empty() || BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
+    if ua.is_empty() || HARD_BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
         return false;
+    }
+    if OFFICIAL_CODEX_APP_SERVER_PREFIXES
+        .iter()
+        .any(|p| ua.starts_with(p))
+        || OFFICIAL_CODEX_APP_SERVER_ORIGINATORS.contains(&normalize_header(originator).as_str())
+    {
+        return allow_app_server_clients && looks_like_structured_client_ua(&ua);
     }
     if OFFICIAL_CODEX_UA_PREFIXES.iter().any(|p| ua.starts_with(p)) {
         return true;
     }
+    if BROWSER_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
+        return false;
+    }
     if let Some(trailer) = extract_codex_ua_trailer_name(&ua)
         && OFFICIAL_CODEX_ORIGINATORS.contains(&trailer)
         && looks_like_structured_client_ua(&ua)
+        && (ua.starts_with("codex") || is_codex_official_originator(originator))
     {
         return true;
     }
@@ -145,6 +179,10 @@ pub fn is_codex_official_client(user_agent: Option<&str>, originator: Option<&st
     is_codex_official_originator(originator)
         && looks_like_structured_client_ua(&ua)
         && ua.starts_with("codex")
+}
+
+pub fn is_codex_official_client(user_agent: Option<&str>, originator: Option<&str>) -> bool {
+    is_codex_official_client_with_policy(user_agent, originator, false)
 }
 
 const VALID_STAINLESS_LANGS: &[&str] = &[
@@ -171,7 +209,10 @@ pub fn is_valid_stainless_lang(val: Option<&str>) -> bool {
 /// Detect official OpenAI SDKs (Python/Node/Go/Java/Rust/.NET/Ruby/PHP).
 pub fn is_openai_sdk_client(user_agent: Option<&str>, has_valid_stainless_lang: bool) -> bool {
     let ua = normalize_header(user_agent);
-    if ua.is_empty() || BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
+    if ua.is_empty()
+        || HARD_BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m))
+        || BROWSER_CLIENT_MARKERS.iter().any(|m| ua.contains(m))
+    {
         return false;
     }
     if OFFICIAL_OPENAI_SDK_UA_PREFIXES
@@ -193,7 +234,16 @@ pub fn classify_inbound_client(
     originator: Option<&str>,
     has_stainless_lang: bool,
 ) -> InboundClientKind {
-    if is_codex_official_client(user_agent, originator) {
+    classify_inbound_client_with_policy(user_agent, originator, has_stainless_lang, false)
+}
+
+pub fn classify_inbound_client_with_policy(
+    user_agent: Option<&str>,
+    originator: Option<&str>,
+    has_stainless_lang: bool,
+    allow_app_server_clients: bool,
+) -> InboundClientKind {
+    if is_codex_official_client_with_policy(user_agent, originator, allow_app_server_clients) {
         InboundClientKind::CodexOfficial
     } else if is_openai_sdk_client(user_agent, has_stainless_lang) {
         InboundClientKind::OpenAiSdk
@@ -209,7 +259,12 @@ pub fn enforce_gateway_client_allowlist(
     has_stainless_lang: bool,
     policy: &CodexClientPolicy,
 ) -> Result<InboundClientKind, AppError> {
-    let kind = classify_inbound_client(user_agent, originator, has_stainless_lang);
+    let kind = classify_inbound_client_with_policy(
+        user_agent,
+        originator,
+        has_stainless_lang,
+        policy.allow_app_server_clients,
+    );
     if policy.enforce_allowed_clients && kind == InboundClientKind::Other {
         return Err(AppError::forbidden(
             "CLIENT_NOT_ALLOWED",
@@ -272,6 +327,7 @@ mod tests {
             parent_account_id: None,
             quota_dimension: "shared".into(),
             group_ids: vec![1],
+            credential_error: None,
         }
     }
 
@@ -285,12 +341,45 @@ mod tests {
             ),
             InboundClientKind::CodexOfficial
         );
-        // Originator override recovered from trailing `(codex-tui; ver)`
+        // R2-233: Official Electron-based codex_vscode extension containing Chrome/Electron tokens is allowed
+        assert_eq!(
+            classify_inbound_client(
+                Some("codex_vscode/0.1.0 (Macintosh; Chrome/130.0 Electron/33.0)"),
+                Some("codex_vscode"),
+                false
+            ),
+            InboundClientKind::CodexOfficial
+        );
+        // Originator override recovered from trailing `(codex-tui; ver)` when paired with official originator
         assert_eq!(
             classify_inbound_client(
                 Some("custom_orig/0.177.3 (macOS; arm64) (codex-tui; 0.177.3)"),
-                None,
+                Some("codex-tui"),
                 false
+            ),
+            InboundClientKind::CodexOfficial
+        );
+        // R2-233: Arbitrary bot spoofing `(codex-tui; 0)` without official originator/prefix is rejected
+        assert_eq!(
+            classify_inbound_client(Some("mybot/1 (codex-tui; 0)"), None, false),
+            InboundClientKind::Other
+        );
+        // R2-233: allow_app_server_clients switch wired
+        assert_eq!(
+            classify_inbound_client_with_policy(
+                Some("codex_app_server/1.0.0"),
+                None,
+                false,
+                false
+            ),
+            InboundClientKind::Other
+        );
+        assert_eq!(
+            classify_inbound_client_with_policy(
+                Some("codex_app_server/1.0.0"),
+                None,
+                false,
+                true
             ),
             InboundClientKind::CodexOfficial
         );

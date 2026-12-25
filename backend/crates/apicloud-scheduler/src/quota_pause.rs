@@ -14,6 +14,7 @@ fn parse_f64(val: Option<&serde_json::Value>) -> Option<f64> {
             .or_else(|| v.as_i64().map(|n| n as f64))
             .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
     })
+    .filter(|n| n.is_finite())
 }
 
 /// First-class 8-tier runtime account evaluator.
@@ -51,20 +52,24 @@ pub fn evaluate_account_runtime(
         _ => None,
     };
 
-    // Hard DB statuses checked before quota pause when account is already errored/disabled/expired
-    if acc.status == "error" {
+    // Hard DB statuses or credential decryption failures checked before quota pause (R2-150)
+    if acc.status == "error" || acc.credential_error.is_some() {
         return AccountRuntimeEvaluation {
             status: AccountRuntimeStatus::Error,
             schedulable_now: false,
-            reason: acc.error_message.clone(),
+            reason: acc
+                .credential_error
+                .clone()
+                .or_else(|| acc.error_message.clone()),
             effective_5h_percent: eff_5h,
             effective_7d_percent: eff_7d,
         };
     }
 
-    let is_expired = acc.expires_at.map(|e| e <= now).unwrap_or(false)
-        || acc.status == "expired"
-        || acc.status == "disabled";
+    // R2-214: Honor `auto_pause_on_expired` consistently with DB auto-pause semantics
+    let is_expired = acc.status == "expired"
+        || acc.status == "disabled"
+        || (acc.auto_pause_on_expired && acc.expires_at.map(|e| e <= now).unwrap_or(false));
     if is_expired {
         return AccountRuntimeEvaluation {
             status: AccountRuntimeStatus::InactiveOrExpired,
@@ -207,6 +212,7 @@ mod tests {
             parent_account_id: None,
             quota_dimension: "global".into(),
             group_ids: vec![1],
+            credential_error: None,
         }
     }
 

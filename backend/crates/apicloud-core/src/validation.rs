@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use regex::Regex;
 use rust_decimal::prelude::ToPrimitive;
@@ -135,15 +135,53 @@ pub fn decimal_usd_to_micros(amount: Decimal) -> AppResult<i64> {
     })
 }
 
-/// Clamp pagination parameters safely to prevent `(page - 1) * limit` integer overflow (F-037).
+/// Clamp pagination parameters safely to prevent `(page - 1) * limit` integer overflow and deep-OFFSET DoS (F-037, R2-260).
 pub fn safe_pagination(page: i64, page_size: i64, max_page_size: i64) -> (i64, i64, i64) {
-    let safe_page = page.clamp(1, 100_000);
+    let safe_page = page.clamp(1, 1_000);
     let safe_limit = page_size.clamp(1, max_page_size.max(1));
     let safe_offset = safe_page.saturating_sub(1).saturating_mul(safe_limit);
     (safe_page, safe_limit, safe_offset)
 }
 
-/// Validate and normalize an IP address or CIDR entry for API key IP ACLs (SEC-09).
+/// Reject strings containing NUL (`\0`) bytes to prevent PostgreSQL 22021 text/JSONB poison errors (R2-037/R2-140/R2-248).
+pub fn reject_nul_bytes(field: &str, value: &str) -> AppResult<()> {
+    if value.contains('\0') {
+        return Err(AppError::bad_request(
+            "INVALID_INPUT",
+            format!("{field} must not contain NUL bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// Strip NUL (`\0`) bytes from internal/telemetry strings before PostgreSQL insertion (R2-037).
+pub fn strip_nul_bytes(value: &str) -> String {
+    if value.contains('\0') {
+        value.replace('\0', "")
+    } else {
+        value.to_string()
+    }
+}
+
+/// Validate client-supplied `previous_response_id` before using it in Redis keys (R2-245).
+/// Accepts only non-empty visible ASCII up to 128 bytes without control/whitespace characters.
+pub fn validate_response_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b' ' | b'\r' | b'\n' | b'\t'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Validate and normalize an IP address or CIDR entry for API key IP ACLs (SEC-09, R2-150, R2-242).
+/// Normalizes IPv4-mapped IPv6 (`::ffff:a.b.c.d` and `/96..=128`) and single-host CIDRs (`/32`, `/128`)
+/// to canonical forms so equivalent allow/deny rules are reliably detected as conflicts.
 pub fn normalize_and_validate_ip_acl_entry(raw: &str) -> AppResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -159,22 +197,62 @@ pub fn normalize_and_validate_ip_acl_entry(raw: &str) -> AppResult<String> {
         let prefix: u8 = prefix_part.parse().map_err(|_| {
             AppError::bad_request("INVALID_IP_ACL", format!("Invalid CIDR prefix: {raw}"))
         })?;
-        let max_prefix = match ip {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        if prefix > max_prefix {
-            return Err(AppError::bad_request(
-                "INVALID_IP_ACL",
-                format!("CIDR prefix out of range: {raw}"),
-            ));
+        match ip {
+            IpAddr::V4(v4) => {
+                if prefix > 32 {
+                    return Err(AppError::bad_request(
+                        "INVALID_IP_ACL",
+                        format!("CIDR prefix out of range: {raw}"),
+                    ));
+                }
+                if prefix == 32 {
+                    Ok(v4.to_string())
+                } else {
+                    let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+                    let net = std::net::Ipv4Addr::from(u32::from(v4) & mask);
+                    Ok(format!("{net}/{prefix}"))
+                }
+            }
+            IpAddr::V6(v6) => {
+                if prefix > 128 {
+                    return Err(AppError::bad_request(
+                        "INVALID_IP_ACL",
+                        format!("CIDR prefix out of range: {raw}"),
+                    ));
+                }
+                if let Some(v4) = v6.to_ipv4_mapped()
+                    && prefix >= 96
+                {
+                    let v4_prefix = prefix - 96;
+                    if v4_prefix == 32 {
+                        return Ok(v4.to_string());
+                    }
+                    let mask = if v4_prefix == 0 {
+                        0u32
+                    } else {
+                        !0u32 << (32 - v4_prefix)
+                    };
+                    let net = std::net::Ipv4Addr::from(u32::from(v4) & mask);
+                    return Ok(format!("{net}/{v4_prefix}"));
+                }
+                if prefix == 128 {
+                    Ok(canonical_ip(IpAddr::V6(v6)).to_string())
+                } else {
+                    let mask = if prefix == 0 {
+                        0u128
+                    } else {
+                        !0u128 << (128 - prefix)
+                    };
+                    let net = std::net::Ipv6Addr::from(u128::from(v6) & mask);
+                    Ok(format!("{net}/{prefix}"))
+                }
+            }
         }
-        Ok(format!("{ip}/{prefix}"))
     } else {
         let ip: IpAddr = trimmed.parse().map_err(|_| {
             AppError::bad_request("INVALID_IP_ACL", format!("Invalid IP address: {raw}"))
         })?;
-        Ok(ip.to_string())
+        Ok(canonical_ip(ip).to_string())
     }
 }
 
@@ -185,7 +263,8 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Match a client IP string against an IP or CIDR rule with canonical IPv4/IPv6 comparison (SEC-09, CR-B-09, CR-B2-01).
+/// Match a client IP string against an IP or CIDR rule with strict address-family isolation (R2-242).
+/// IPv4 clients NEVER match non-IPv4-mapped or `<96`-prefix IPv6 CIDRs (e.g. `::1/64`, `::/64`, `::ffff:0.0.0.0/95`).
 pub fn ip_matches_acl_entry(client_ip: &str, entry: &str) -> bool {
     let Ok(raw_client) = client_ip.trim().parse::<IpAddr>() else {
         return client_ip.trim() == entry.trim();
@@ -209,8 +288,7 @@ pub fn ip_matches_acl_entry(client_ip: &str, entry: &str) -> bool {
                 (u32::from(c) & mask) == (u32::from(n) & mask)
             }
             IpAddr::V6(n) if prefix <= 128 => {
-                // Only convert IPv4-mapped IPv6 CIDRs with prefix >= 96 into IPv4 CIDRs (prefix - 96).
-                // Shorter IPv6 prefixes (e.g. ::ffff:10.0.0.0/24) stay strictly 128-bit IPv6 masks.
+                // Only IPv4-mapped IPv6 CIDRs with prefix >= 96 match IPv4 clients (prefix - 96).
                 if let Some(n4) = n.to_ipv4_mapped()
                     && prefix >= 96
                 {
@@ -225,9 +303,9 @@ pub fn ip_matches_acl_entry(client_ip: &str, entry: &str) -> bool {
                     };
                     (u32::from(c4) & mask) == (u32::from(n4) & mask)
                 } else {
-                    let c6 = match raw_client {
-                        IpAddr::V6(v6) => v6,
-                        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+                    // Pure IPv6 CIDR (or <96 prefix): strictly match native IPv6 clients only (R2-242).
+                    let IpAddr::V6(c6) = client_canon else {
+                        return false;
                     };
                     let mask = if prefix == 0 {
                         0u128
@@ -259,16 +337,25 @@ pub fn optional_limit_to_redis_micros(limit: Option<Decimal>) -> AppResult<i64> 
     }
 }
 
+/// Find the earliest valid local Unix timestamp for the start of `date` in `tz`.
+/// Handles spring-forward midnight DST gaps (e.g. `America/Havana`, `America/Santiago` where
+/// `00:00:00` does not exist) by advancing to the first valid local minute instead of falling back to UTC (R2-073, R2-262).
+fn local_day_start_epoch(date: NaiveDate, tz: Tz) -> Option<i64> {
+    for mins in 0..=240u32 {
+        if let Some(t) = NaiveTime::from_hms_opt(mins / 60, mins % 60, 0)
+            && let Some(dt) = tz.from_local_datetime(&date.and_time(t)).earliest()
+        {
+            return Some(dt.timestamp());
+        }
+    }
+    None
+}
+
 /// Compute business-timezone midnight (00:00:00) Unix timestamp for the day containing `now`.
 /// Used for calendar-day `1d` quota window (00:00:00 - 23:59:59).
 pub fn business_day_midnight_epoch(now: DateTime<Utc>, tz: Tz) -> i64 {
     let local = now.with_timezone(&tz);
-    let naive_midnight = local
-        .date_naive()
-        .and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("00:00:00"));
-    tz.from_local_datetime(&naive_midnight)
-        .earliest()
-        .map(|dt| dt.timestamp())
+    local_day_start_epoch(local.date_naive(), tz)
         .unwrap_or_else(|| now.timestamp() - (now.timestamp().rem_euclid(86_400)))
 }
 
@@ -278,10 +365,7 @@ pub fn business_week_monday_midnight_epoch(now: DateTime<Utc>, tz: Tz) -> i64 {
     let local = now.with_timezone(&tz);
     let days_since_monday = i64::from(local.weekday().num_days_from_monday());
     let monday_date = local.date_naive() - chrono::Duration::days(days_since_monday);
-    let naive_monday = monday_date.and_time(NaiveTime::from_hms_opt(0, 0, 0).expect("00:00:00"));
-    tz.from_local_datetime(&naive_monday)
-        .earliest()
-        .map(|dt| dt.timestamp())
+    local_day_start_epoch(monday_date, tz)
         .unwrap_or_else(|| business_day_midnight_epoch(now, tz) - days_since_monday * 86_400)
 }
 
@@ -310,6 +394,230 @@ pub fn effective_rolling_5h_usage(
         Some(ws) if (now.timestamp() - ws.timestamp()) < 18_000 => usage,
         _ => Decimal::ZERO,
     }
+}
+
+/// Returns true if an IPv4 or IPv6 address belongs to any loopback, private, CGNAT,
+/// link-local, metadata, multicast, or IANA special/reserved non-global range (F-010, R2-007).
+pub fn is_forbidden_outbound_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_this_net = oct[0] == 0; // 0.0.0.0/8 (RFC 1122)
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64; // 100.64.0.0/10 (RFC 6598)
+            let is_ietf_proto = oct[0] == 192 && oct[1] == 0 && oct[2] == 0; // 192.0.0.0/24
+            let is_doc1 = oct[0] == 192 && oct[1] == 0 && oct[2] == 2; // 192.0.2.0/24
+            let is_bench = oct[0] == 198 && (oct[1] & 0xfe) == 18; // 198.18.0.0/15
+            let is_doc2 = oct[0] == 198 && oct[1] == 51 && oct[2] == 100; // 198.51.100.0/24
+            let is_doc3 = oct[0] == 203 && oct[1] == 0 && oct[2] == 113; // 203.0.113.0/24
+            let is_reserved_e = oct[0] >= 240; // 240.0.0.0/4 (reserved + broadcast)
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_this_net
+                || is_cgnat
+                || is_ietf_proto
+                || is_doc1
+                || is_bench
+                || is_doc2
+                || is_doc3
+                || is_reserved_e
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_outbound_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+            if seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                let embedded = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return is_forbidden_outbound_ip(IpAddr::V4(embedded));
+            }
+            // Local-use NAT64 translation 64:ff9b:1::/48 (RFC 8215) (R2-007)
+            let is_nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
+            // Discard-only prefix 100::/64 (RFC 6666) (R2-007)
+            let is_discard_only =
+                seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
+            // Deprecated IPv4-compatible ::/96
+            let is_v4_compat = seg[0..6].iter().all(|&s| s == 0);
+            // 6to4 2002::/16
+            let is_6to4 = seg[0] == 0x2002;
+            // Documentation 2001:db8::/32
+            let is_doc_v6 = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            // Teredo 2001::/32
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            // Benchmarking 2001:2::/48 (RFC 5180) (R2-007)
+            let is_bench_v6 = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
+            // ORCHID / ORCHIDv2 2001:10::/28 and 2001:20::/28 (RFC 4843 / 7343) (R2-007)
+            let is_orchid = seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020);
+            // IETF Protocol Assignments 2001::/23 (covers 2001:0::/23, incl. 2001:1::/32) (R2-007)
+            let is_ietf_v6 = seg[0] == 0x2001 && (seg[1] & 0xfe00) == 0x0000;
+            // Deprecated site-local fec0::/10 (RFC 3879) (R2-007)
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
+            // SRv6 SID prefix 5f00::/16 (RFC 9602) (R2-007)
+            let is_srv6 = seg[0] == 0x5f00;
+
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || is_nat64_local
+                || is_discard_only
+                || is_v4_compat
+                || is_6to4
+                || is_doc_v6
+                || is_teredo
+                || is_bench_v6
+                || is_orchid
+                || is_ietf_v6
+                || is_site_local
+                || is_srv6
+        }
+    }
+}
+
+/// Returns true if private/loopback upstream base URLs are explicitly allowed (for local test mocks only).
+pub fn allow_private_upstream_for_tests() -> bool {
+    std::env::var("APICLOUD_ALLOW_PRIVATE_UPSTREAM")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Validate a proxy or upstream host against SSRF (blocks loopback/private/metadata/single-label hosts
+/// and resolves DNS to verify all returned IPs are globally routable) (F-010, R2-007).
+pub async fn validate_outbound_host_ssrf(host: &str, port: u16) -> AppResult<IpAddr> {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h == "metadata.google.internal"
+    {
+        return Err(AppError::bad_request(
+            "FORBIDDEN_OUTBOUND_HOST",
+            "Host cannot point to loopback or internal metadata addresses",
+        ));
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        if is_forbidden_outbound_ip(ip) {
+            return Err(AppError::bad_request(
+                "FORBIDDEN_OUTBOUND_HOST",
+                "Host cannot point to private, loopback, CGNAT, reserved, or link-local IP ranges",
+            ));
+        }
+        return Ok(ip);
+    }
+    if !h.contains('.') {
+        return Err(AppError::bad_request(
+            "FORBIDDEN_OUTBOUND_HOST",
+            "Host must be a public IP address or fully-qualified domain name",
+        ));
+    }
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((h.as_str(), port)),
+    )
+    .await
+    .map_err(|_| {
+        AppError::bad_request("OUTBOUND_HOST_DNS_TIMEOUT", "Host DNS resolution timed out")
+    })?
+    .map_err(|_| {
+        AppError::bad_request(
+            "OUTBOUND_HOST_UNRESOLVABLE",
+            "Host domain could not be resolved",
+        )
+    })?;
+    let mut first_public: Option<IpAddr> = None;
+    for addr in resolved {
+        let ip = addr.ip();
+        if is_forbidden_outbound_ip(ip) {
+            return Err(AppError::bad_request(
+                "FORBIDDEN_OUTBOUND_HOST",
+                "Host domain resolves to a private, loopback, reserved, or link-local IP address",
+            ));
+        }
+        if first_public.is_none() {
+            first_public = Some(ip);
+        }
+    }
+    first_public.ok_or_else(|| {
+        AppError::bad_request(
+            "OUTBOUND_HOST_UNRESOLVABLE",
+            "Host domain returned no IP addresses",
+        )
+    })
+}
+
+/// Validate an API-key account's optional `credentials.base_url` against SSRF & scheme abuse (R2-007).
+/// Enforces `https://`, forbids userinfo/fragment/query injection, and blocks private/loopback/metadata targets
+/// unless `APICLOUD_ALLOW_PRIVATE_UPSTREAM=1` is explicitly set in local test environments.
+pub async fn validate_upstream_base_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    reject_nul_bytes("base_url", trimmed)?;
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(AppError::bad_request(
+            "INVALID_BASE_URL",
+            "base_url must not contain control characters",
+        ));
+    }
+    if trimmed.len() > 512 {
+        return Err(AppError::bad_request(
+            "INVALID_BASE_URL",
+            "base_url must be at most 512 characters",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::bad_request("INVALID_BASE_URL", "Invalid base_url format"))?;
+    let allow_private = allow_private_upstream_for_tests();
+    if parsed.scheme() != "https" && !(allow_private && parsed.scheme() == "http") {
+        return Err(AppError::bad_request(
+            "INVALID_BASE_URL",
+            "base_url must use https://",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::bad_request(
+            "INVALID_BASE_URL",
+            "base_url must not contain embedded credentials",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AppError::bad_request(
+            "INVALID_BASE_URL",
+            "base_url must not contain query parameters or fragments",
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AppError::bad_request("INVALID_BASE_URL", "base_url is missing host"))?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if !allow_private {
+        validate_outbound_host_ssrf(host, port).await?;
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 #[cfg(test)]
@@ -410,8 +718,40 @@ mod tests {
         assert!(ip_matches_acl_entry("10.0.0.1", "::ffff:10.0.0.1/128"));
         assert!(ip_matches_acl_entry("::ffff:10.0.0.1", "::ffff:10.0.0.1/128"));
         assert!(!ip_matches_acl_entry("10.0.0.2", "::ffff:10.0.0.1/128"));
-        // ::ffff:10.0.0.0/24 masks the top 24 IPv6 zero bits, NOT IPv4 10.0.0.0/24
-        assert!(ip_matches_acl_entry("192.168.1.1", "::ffff:10.0.0.0/24"));
+        // R2-242: Native IPv4 clients must NEVER match pure or <96-prefix IPv6 CIDRs
+        assert!(!ip_matches_acl_entry("192.168.1.1", "::ffff:10.0.0.0/24"));
+        assert!(!ip_matches_acl_entry("127.0.0.1", "::1/64"));
+        assert!(!ip_matches_acl_entry("127.0.0.1", "::/64"));
+        assert!(!ip_matches_acl_entry("127.0.0.1", "::/80"));
+        assert!(!ip_matches_acl_entry("127.0.0.1", "::ffff:0.0.0.0/95"));
+        assert!(ip_matches_acl_entry("2001:db8::1", "2001:db8::/32"));
         assert!(!ip_matches_acl_entry("2001:db8::1", "::ffff:10.0.0.0/24"));
+
+        // R2-150 / R2-242: Equivalent ACL entries normalize identically
+        assert_eq!(
+            normalize_and_validate_ip_acl_entry("::ffff:127.0.0.1").unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            normalize_and_validate_ip_acl_entry("127.0.0.1/32").unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            normalize_and_validate_ip_acl_entry("::ffff:10.0.0.5/104").unwrap(),
+            "10.0.0.0/8"
+        );
+
+        // R2-073 / R2-262: DST midnight gap (America/Havana 2026-03-08 00:00 -> 01:00)
+        let havana: Tz = "America/Havana".parse().unwrap();
+        let havana_noon = DateTime::parse_from_rfc3339("2026-03-08T16:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let havana_start = business_day_midnight_epoch(havana_noon, havana);
+        let expected_havana = havana
+            .with_ymd_and_hms(2026, 3, 8, 1, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+            .timestamp();
+        assert_eq!(havana_start, expected_havana);
     }
 }

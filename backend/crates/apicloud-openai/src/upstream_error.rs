@@ -1,5 +1,8 @@
+use chrono::{DateTime, NaiveDateTime, Utc};
 use http::{HeaderMap, header};
 use serde_json::Value;
+
+const MAX_RETRY_AFTER_SECS: u64 = 86_400; // 24h cap (R2-250)
 
 /// Precise classification of non-2xx OpenAI / ChatGPT upstream responses so the gateway
 /// applies the exact right account recovery action without false-positive bans.
@@ -11,11 +14,13 @@ pub enum UpstreamErrorAction {
     IpNotAuthorized { cooldown_secs: u64, snippet: String },
     /// Cloudflare / HTML 403 challenge (often triggered by edge WAF or auxiliary path) -> brief cooldown, never permanent ban.
     CloudflareHtml403 { cooldown_secs: u64 },
+    /// Non-HTML JSON 403 (org/subscription/model permission issue) -> cooldown + failover (R2-250).
+    ForbiddenAccount { cooldown_secs: u64, snippet: String },
     /// OAuth bearer token invalid or expired -> attempt distributed-lock refresh once, then retry same account.
     OAuthTokenInvalid { missing_scope: bool, snippet: String },
     /// Rate limit or quota exhausted (429 or `usage_limit_reached`) -> extend cooldown (never shorten) + failover.
     UsageLimitOrQuota { retry_after_secs: Option<u64> },
-    /// Transient overload or 5xx (`500/502/503/529`, `server_is_overloaded`, `at capacity`) -> exponential overload backoff + Sticky Escape + failover.
+    /// Transient overload or 5xx (`500/502/503/504/520..=530`, `server_is_overloaded`, `at capacity`) -> exponential overload backoff + Sticky Escape + failover.
     ServerOverloaded { retry_after_secs: Option<u64> },
     /// Cross-account encrypted reasoning payload mismatch -> strip `encrypted_content` and retry once.
     InvalidEncryptedContent,
@@ -23,18 +28,96 @@ pub enum UpstreamErrorAction {
     ClientOrPolicyError,
 }
 
+fn clamp_positive_retry_after(raw: f64) -> Option<u64> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let ceil = raw.ceil();
+    if ceil >= MAX_RETRY_AFTER_SECS as f64 {
+        Some(MAX_RETRY_AFTER_SECS)
+    } else {
+        Some((ceil as u64).max(1))
+    }
+}
+
+fn parse_retry_after_header_value(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        return clamp_positive_retry_after(secs);
+    }
+    // RFC 9110 / RFC 7231 IMF-fixdate (e.g. "Wed, 21 Oct 2015 07:28:00 GMT") (R2-039, R2-250)
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        let delta = dt.with_timezone(&Utc).timestamp() - Utc::now().timestamp();
+        return if delta > 0 {
+            Some((delta as u64).min(MAX_RETRY_AFTER_SECS))
+        } else {
+            None
+        };
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%a, %d %b %Y %H:%M:%S GMT") {
+        let delta = ndt.and_utc().timestamp() - Utc::now().timestamp();
+        return if delta > 0 {
+            Some((delta as u64).min(MAX_RETRY_AFTER_SECS))
+        } else {
+            None
+        };
+    }
+    None
+}
+
+fn parse_json_seconds_value(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return if n == 0 {
+            None
+        } else {
+            Some(n.min(MAX_RETRY_AFTER_SECS))
+        };
+    }
+    if let Some(f) = v.as_f64() {
+        return clamp_positive_retry_after(f);
+    }
+    if let Some(s) = v.as_str() {
+        return parse_retry_after_header_value(s);
+    }
+    None
+}
+
+fn parse_json_ms_value(v: &Value) -> Option<u64> {
+    if let Some(ms) = v.as_u64() {
+        return if ms == 0 {
+            None
+        } else {
+            Some(ms.div_ceil(1000).clamp(1, MAX_RETRY_AFTER_SECS))
+        };
+    }
+    if let Some(f) = v.as_f64() {
+        return clamp_positive_retry_after(f / 1000.0);
+    }
+    if let Some(s) = v.as_str()
+        && let Ok(f) = s.trim().parse::<f64>()
+    {
+        return clamp_positive_retry_after(f / 1000.0);
+    }
+    None
+}
+
 /// Extract `Retry-After` / `retry_after` / `error.headers.retry-after` / `resets_at` delta seconds.
+/// Never returns `Some(0)` (so callers never overwrite default cooldowns with 0s) and caps at 24h (R2-039, R2-250).
 pub fn extract_retry_after_seconds(headers: Option<&HeaderMap>, body_text: &str) -> Option<u64> {
     if let Some(h) = headers {
         if let Some(v) = h.get(header::RETRY_AFTER).and_then(|x| x.to_str().ok())
-            && let Ok(secs) = v.trim().parse::<u64>()
+            && let Some(secs) = parse_retry_after_header_value(v)
         {
             return Some(secs);
         }
         if let Some(v) = h.get("retry-after-ms").and_then(|x| x.to_str().ok())
-            && let Ok(ms) = v.trim().parse::<u64>()
+            && let Ok(ms) = v.trim().parse::<f64>()
+            && let Some(secs) = clamp_positive_retry_after(ms / 1000.0)
         {
-            return Some(ms.div_ceil(1000).max(1));
+            return Some(secs);
         }
     }
 
@@ -48,11 +131,10 @@ pub fn extract_retry_after_from_json(val: &Value) -> Option<u64> {
         .or_else(|| val.get("error"))
         .unwrap_or(val);
 
-    // 1. Direct numeric `retry_after` or `resets_in_seconds`
+    // 1. Direct numeric or string `retry_after` or `resets_in_seconds`
     for key in ["retry_after", "resets_in_seconds"] {
-        if let Some(n) = err
-            .get(key)
-            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.ceil().max(0.0) as u64)))
+        if let Some(v) = err.get(key)
+            && let Some(n) = parse_json_seconds_value(v)
         {
             return Some(n);
         }
@@ -60,25 +142,19 @@ pub fn extract_retry_after_from_json(val: &Value) -> Option<u64> {
 
     // 2. Nested `error.headers.retry-after` / `error.headers.retry-after-ms`
     if let Some(hdrs) = err.get("headers").and_then(|v| v.as_object()) {
-        if let Some(ra) = hdrs
-            .get("retry-after")
-            .and_then(|v| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()).or_else(|| v.as_u64()))
-        {
+        if let Some(ra) = hdrs.get("retry-after").and_then(parse_json_seconds_value) {
             return Some(ra);
         }
-        if let Some(ms) = hdrs
-            .get("retry-after-ms")
-            .and_then(|v| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()).or_else(|| v.as_u64()))
-        {
-            return Some(ms.div_ceil(1000).max(1));
+        if let Some(ms) = hdrs.get("retry-after-ms").and_then(parse_json_ms_value) {
+            return Some(ms);
         }
     }
 
     // 3. Unix timestamp `resets_at`
     if let Some(ts) = err.get("resets_at").and_then(|v| v.as_i64()) {
-        let now = chrono::Utc::now().timestamp();
+        let now = Utc::now().timestamp();
         if ts > now {
-            return Some((ts - now) as u64);
+            return Some(((ts - now) as u64).min(MAX_RETRY_AFTER_SECS));
         }
     }
 
@@ -94,8 +170,23 @@ pub fn classify_upstream_error(
     let snippet: String = body_text.chars().take(200).collect();
     let retry_after = extract_retry_after_seconds(Some(headers), body_text);
 
-    // F-048: parse structured JSON `error.code` / `error.type` / `error.message` first
-    // so arbitrary substrings echoed in client 400 validation errors never misclassify healthy accounts.
+    // 0. R2-250: Evaluate Cloudflare / WAF HTML 403 BEFORE text-matching rules 2/3 so HTML pages
+    // mentioning account/IP words NEVER trigger false-positive permanent deactivation!
+    if status == 403 {
+        let is_html = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+            || lower.contains("<!doctype html")
+            || lower.contains("<html")
+            || lower.contains("just a moment")
+            || lower.contains("cf-ray");
+        if is_html {
+            return UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 };
+        }
+    }
+
+    // Parse structured JSON `error.code` / `error.type` / `error.message` first.
     let parsed = serde_json::from_str::<Value>(body_text).ok();
     let err_obj = parsed
         .as_ref()
@@ -116,10 +207,13 @@ pub fn classify_upstream_error(
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| lower.clone());
 
-    // 1. Cross-account encrypted reasoning mismatch
+    // 1. Cross-account encrypted reasoning mismatch (R2-039: require structured code on 400).
     if status == 400
         && (err_code == "invalid_encrypted_content"
-            || err_msg.contains("invalid_encrypted_content"))
+            || err_type == "invalid_encrypted_content"
+            || (err_obj.is_some()
+                && err_msg.contains("encrypted content")
+                && err_msg.contains("could not be verified")))
     {
         return UpstreamErrorAction::InvalidEncryptedContent;
     }
@@ -150,22 +244,7 @@ pub fn classify_upstream_error(
         };
     }
 
-    // 4. Cloudflare / WAF HTML 403 -> brief cooldown only, NEVER permanent ban
-    if status == 403 {
-        let is_html = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
-            || lower.contains("<!doctype html")
-            || lower.contains("<html")
-            || lower.contains("just a moment")
-            || lower.contains("cloudflare");
-        if is_html {
-            return UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 };
-        }
-    }
-
-    // 5. OAuth 401 token / scope errors
+    // 4. OAuth 401 token / scope errors
     if status == 401 {
         let missing_scope =
             err_msg.contains("missing scope") || err_msg.contains("insufficient permissions");
@@ -175,7 +254,7 @@ pub fn classify_upstream_error(
         };
     }
 
-    // 6. Rate limits & quota exhaustion (429 or explicit structured quota/rate-limit error code)
+    // 5. Rate limits & quota exhaustion (R2-250: never let 400 trigger quota cooldown).
     let structured_quota_code = matches!(
         err_code.as_str(),
         "usage_limit_reached" | "insufficient_quota" | "rate_limit_exceeded"
@@ -184,7 +263,7 @@ pub fn classify_upstream_error(
         "usage_limit_reached" | "insufficient_quota" | "rate_limit_error"
     );
     if status == 429
-        || structured_quota_code
+        || (matches!(status, 403 | 500..=599) && structured_quota_code)
         || (status >= 500
             && (err_msg.contains("usage_limit_reached")
                 || err_msg.contains("insufficient_quota")
@@ -195,21 +274,20 @@ pub fn classify_upstream_error(
         };
     }
 
-    // 7. Server overload / transient 5xx (or explicit structured overload error code)
+    // 6. R2-250: Remaining non-HTML JSON 403 (e.g. org/subscription/plan restriction) -> cooldown & failover.
+    if status == 403 {
+        return UpstreamErrorAction::ForbiddenAccount {
+            cooldown_secs: 300,
+            snippet,
+        };
+    }
+
+    // 7. Server overload / transient 5xx (R2-039: include Cloudflare 520..=530; never match 400 err_msg substrings).
     let structured_overload_code = matches!(
         err_code.as_str(),
         "server_is_overloaded" | "model_at_capacity" | "slow_down" | "engine_overloaded_error"
-    ) || matches!(
-        err_type.as_str(),
-        "server_error" | "overloaded_error"
-    );
-    if matches!(status, 500 | 502 | 503 | 504 | 529)
-        || structured_overload_code
-        || (status == 400
-            && (err_msg.contains("server_is_overloaded")
-                || err_msg.contains("model_at_capacity")
-                || err_msg.contains("model is currently at capacity")))
-    {
+    ) || matches!(err_type.as_str(), "server_error" | "overloaded_error");
+    if matches!(status, 500 | 502 | 503 | 504 | 520..=530) || structured_overload_code {
         return UpstreamErrorAction::ServerOverloaded {
             retry_after_secs: retry_after,
         };
@@ -232,26 +310,50 @@ mod tests {
             &empty,
             r#"{"error":{"code":"account_deactivated","message":"Your account has been deactivated because recent activity violated our Terms"}}"#,
         );
-        assert!(matches!(deactivated, UpstreamErrorAction::AccountDeactivated { .. }));
+        assert!(matches!(
+            deactivated,
+            UpstreamErrorAction::AccountDeactivated { .. }
+        ));
 
         let ip_err = classify_upstream_error(
             401,
             &empty,
             r#"{"error":{"message":"Your IP is not authorized to make this request"}}"#,
         );
-        assert!(matches!(ip_err, UpstreamErrorAction::IpNotAuthorized { .. }));
+        assert!(matches!(
+            ip_err,
+            UpstreamErrorAction::IpNotAuthorized { .. }
+        ));
 
+        // R2-250: HTML 403 mentioning account_deactivated must still be classified as CloudflareHtml403!
         let mut html_hdrs = HeaderMap::new();
-        html_hdrs.insert(header::CONTENT_TYPE, "text/html; charset=UTF-8".parse().unwrap());
-        let cf = classify_upstream_error(403, &html_hdrs, "<!DOCTYPE html><html>Just a moment...</html>");
+        html_hdrs.insert(
+            header::CONTENT_TYPE,
+            "text/html; charset=UTF-8".parse().unwrap(),
+        );
+        let cf = classify_upstream_error(
+            403,
+            &html_hdrs,
+            "<!DOCTYPE html><html>Just a moment... account_deactivated</html>",
+        );
         assert!(matches!(cf, UpstreamErrorAction::CloudflareHtml403 { .. }));
 
-        let policy = classify_upstream_error(
+        // R2-039: 400 echoing overload substring in err_msg must NOT penalize healthy accounts
+        let echoed_400 = classify_upstream_error(
             400,
             &empty,
-            r#"{"error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"Unknown param server_is_overloaded"}}"#,
         );
-        assert_eq!(policy, UpstreamErrorAction::ClientOrPolicyError);
+        assert_eq!(echoed_400, UpstreamErrorAction::ClientOrPolicyError);
+
+        // R2-039: Cloudflare 524 must trigger ServerOverloaded failover
+        let cf524 = classify_upstream_error(524, &empty, "A timeout occurred");
+        assert!(matches!(cf524, UpstreamErrorAction::ServerOverloaded { .. }));
+
+        // R2-250: Retry-After: 0 must NOT yield Some(0)
+        let mut zero_hdrs = HeaderMap::new();
+        zero_hdrs.insert(header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(extract_retry_after_seconds(Some(&zero_hdrs), ""), None);
     }
 
     #[test]

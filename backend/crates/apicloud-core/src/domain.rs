@@ -142,17 +142,18 @@ impl ModelAllowlist {
     }
 }
 
+/// Character-level wildcard match (`*` = any chars, `?` = any single UTF-8 char) (R2-262).
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == t[ti] || p[pi] == b'?') {
+        if pi < p.len() && (p[pi] == t[ti] || p[pi] == '?') {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
+        } else if pi < p.len() && p[pi] == '*' {
             star_p = Some(pi);
             star_t = ti;
             pi += 1;
@@ -164,7 +165,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
+    while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()
@@ -217,7 +218,7 @@ pub struct GroupSnapshot {
     pub policy_rev: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProxySnapshot {
     pub id: i64,
     pub name: String,
@@ -229,6 +230,24 @@ pub struct ProxySnapshot {
     pub status: String,
     pub fallback_mode: String,
     pub backup_proxy_id: Option<i64>,
+}
+
+/// Redacted Debug implementation to prevent leaking proxy credentials into logs (R2-202).
+impl std::fmt::Debug for ProxySnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxySnapshot")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("host", &"[REDACTED]")
+            .field("port", &self.port)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("password_plain", &self.password_plain.as_ref().map(|_| "[REDACTED]"))
+            .field("status", &self.status)
+            .field("fallback_mode", &self.fallback_mode)
+            .field("backup_proxy_id", &self.backup_proxy_id)
+            .finish()
+    }
 }
 
 fn encode_userinfo(s: &str) -> String {
@@ -251,25 +270,32 @@ impl ProxySnapshot {
             "socks5h" => "socks5h",
             _ => "http",
         };
-        match (&self.username, &self.password_plain) {
-            (Some(u), Some(p)) if !u.is_empty() => {
-                format!(
-                    "{scheme}://{}:{}@{}:{}",
-                    encode_userinfo(u),
-                    encode_userinfo(p),
-                    self.host,
-                    self.port
-                )
-            }
-            (Some(u), None) if !u.is_empty() => {
-                format!("{scheme}://{}@{}:{}", encode_userinfo(u), self.host, self.port)
-            }
-            _ => format!("{scheme}://{}:{}", self.host, self.port),
+        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let user = self.username.as_deref().unwrap_or("");
+        let pass = self.password_plain.as_deref().unwrap_or("");
+        if !user.is_empty() && !pass.is_empty() {
+            format!(
+                "{scheme}://{}:{}@{host_fmt}:{}",
+                encode_userinfo(user),
+                encode_userinfo(pass),
+                self.port
+            )
+        } else if !user.is_empty() {
+            format!("{scheme}://{}@{host_fmt}:{}", encode_userinfo(user), self.port)
+        } else if !pass.is_empty() {
+            // R2-187: Support password-only proxy authentication instead of silently dropping password
+            format!("{scheme}://:{}@{host_fmt}:{}", encode_userinfo(pass), self.port)
+        } else {
+            format!("{scheme}://{host_fmt}:{}", self.port)
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AccountSnapshot {
     pub id: i64,
     pub name: String,
@@ -293,6 +319,27 @@ pub struct AccountSnapshot {
     pub parent_account_id: Option<i64>,
     pub quota_dimension: String,
     pub group_ids: Vec<i64>,
+    /// Explicit reason when credentials fail decryption/parsing (R2-150).
+    #[serde(default)]
+    pub credential_error: Option<String>,
+}
+
+/// Redacted Debug implementation to prevent leaking OAuth tokens / API keys into logs (R2-202).
+impl std::fmt::Debug for AccountSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSnapshot")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("auth_type", &self.auth_type)
+            .field("status", &self.status)
+            .field("proxy_id", &self.proxy_id)
+            .field("priority", &self.priority)
+            .field("concurrency", &self.concurrency)
+            .field("schedulable", &self.schedulable)
+            .field("credentials", &"[REDACTED]")
+            .field("credential_error", &self.credential_error)
+            .finish()
+    }
 }
 
 impl AccountSnapshot {
@@ -382,6 +429,8 @@ pub struct ApiKeyAuthSnapshot {
     pub user_quota_limit_total: Option<Decimal>,
     pub team_id: Option<i64>,
     #[serde(default = "default_true_flag")]
+    pub team_active: bool,
+    #[serde(default = "default_true_flag")]
     pub group_permitted_for_team: bool,
     pub group: GroupSnapshot,
 }
@@ -427,6 +476,9 @@ pub struct UsageSettlementEvent {
     pub first_token_ms: Option<i32>,
     pub user_agent: Option<String>,
     pub ip_address: Option<String>,
+    /// Admission timestamp for accurate ABA reset fence (R2-017).
+    #[serde(default)]
+    pub admitted_at: Option<DateTime<Utc>>,
     pub settled_at: DateTime<Utc>,
     pub today_midnight_epoch: i64,
     pub week_monday_midnight_epoch: i64,

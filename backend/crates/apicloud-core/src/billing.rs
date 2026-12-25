@@ -42,6 +42,19 @@ fn round8(d: Decimal) -> Decimal {
     d.round_dp_with_strategy(8, RoundingStrategy::MidpointAwayFromZero)
 }
 
+/// Safe checked multiplication saturating at `MAX_SAFE_COST` to prevent 96-bit Decimal panic or PG NUMERIC overflow (R2-069).
+fn safe_mul(a: Decimal, b: Decimal, cap: Decimal) -> Decimal {
+    a.checked_mul(b)
+        .map(|v| v.min(cap).max(Decimal::ZERO))
+        .unwrap_or(cap)
+}
+
+fn safe_add(a: Decimal, b: Decimal, cap: Decimal) -> Decimal {
+    a.checked_add(b)
+        .map(|v| v.min(cap).max(Decimal::ZERO))
+        .unwrap_or(cap)
+}
+
 /// Evaluate peak-rate multiplier for the given timestamp in business timezone.
 pub fn evaluate_peak_multiplier(group: &GroupSnapshot, at: DateTime<Utc>, tz: Tz) -> Decimal {
     if !group.peak_rate_enabled {
@@ -56,8 +69,12 @@ pub fn evaluate_peak_multiplier(group: &GroupSnapshot, at: DateTime<Utc>, tz: Tz
     ) else {
         return Decimal::ONE;
     };
+    // R2-262: Equal start and end represents an empty/invalid window; treat as inactive (1.0x).
+    if start == end {
+        return Decimal::ONE;
+    }
     let now_local = at.with_timezone(&tz).time();
-    let in_peak = if start <= end {
+    let in_peak = if start < end {
         now_local >= start && now_local < end
     } else {
         now_local >= start || now_local < end
@@ -115,38 +132,61 @@ pub fn calculate_token_cost(
         _ => Decimal::ONE,
     };
 
-    let input_cost = round8(
-        Decimal::from(usage.input_tokens.max(0))
-            * card.input_cost_per_token
-            * lc_in_mult
-            * tier_mult,
-    );
-    let output_cost = round8(
-        Decimal::from(usage.output_tokens.max(0))
-            * card.output_cost_per_token
-            * lc_out_mult
-            * tier_mult,
-    );
-    let cache_read_cost = round8(
-        Decimal::from(usage.cache_read_tokens.max(0))
-            * card.cache_read_cost_per_token
-            * lc_in_mult
-            * tier_mult,
-    );
-    let cache_creation_cost = round8(
-        Decimal::from(usage.cache_creation_tokens.max(0))
-            * card.cache_creation_cost_per_token
-            * lc_in_mult
-            * tier_mult,
-    );
+    // Cap USD costs at MAX_QUOTA_LIMIT_USD (10^7) and effective_multiplier at NUMERIC(10,4) safe max (999_999.9999) (R2-069).
+    let max_usd = Decimal::from(crate::validation::MAX_QUOTA_LIMIT_USD);
+    let max_rate_mult = Decimal::new(9_999_999_999, 4); // 999999.9999 fits NUMERIC(10,4)
 
-    let total_cost = round8(input_cost + output_cost + cache_read_cost + cache_creation_cost);
-    let peak_multiplier_applied = evaluate_peak_multiplier(group, pricing_at, tz).max(Decimal::ZERO);
-    let safe_group_mult = group.rate_multiplier.max(Decimal::ZERO);
-    let safe_account_mult = account_rate_multiplier.max(Decimal::ZERO);
-    let effective_multiplier = round8(safe_group_mult * peak_multiplier_applied);
-    let actual_cost = round8(total_cost * effective_multiplier);
-    let account_cost = round8(total_cost * safe_account_mult);
+    let input_cost = round8(safe_mul(
+        safe_mul(
+            safe_mul(Decimal::from(usage.input_tokens.max(0)), card.input_cost_per_token.max(Decimal::ZERO), max_usd),
+            lc_in_mult.max(Decimal::ZERO),
+            max_usd,
+        ),
+        tier_mult.max(Decimal::ZERO),
+        max_usd,
+    ));
+    let output_cost = round8(safe_mul(
+        safe_mul(
+            safe_mul(Decimal::from(usage.output_tokens.max(0)), card.output_cost_per_token.max(Decimal::ZERO), max_usd),
+            lc_out_mult.max(Decimal::ZERO),
+            max_usd,
+        ),
+        tier_mult.max(Decimal::ZERO),
+        max_usd,
+    ));
+    let cache_read_cost = round8(safe_mul(
+        safe_mul(
+            safe_mul(Decimal::from(usage.cache_read_tokens.max(0)), card.cache_read_cost_per_token.max(Decimal::ZERO), max_usd),
+            lc_in_mult.max(Decimal::ZERO),
+            max_usd,
+        ),
+        tier_mult.max(Decimal::ZERO),
+        max_usd,
+    ));
+    let cache_creation_cost = round8(safe_mul(
+        safe_mul(
+            safe_mul(Decimal::from(usage.cache_creation_tokens.max(0)), card.cache_creation_cost_per_token.max(Decimal::ZERO), max_usd),
+            lc_in_mult.max(Decimal::ZERO),
+            max_usd,
+        ),
+        tier_mult.max(Decimal::ZERO),
+        max_usd,
+    ));
+
+    let total_cost = round8(safe_add(
+        safe_add(input_cost, output_cost, max_usd),
+        safe_add(cache_read_cost, cache_creation_cost, max_usd),
+        max_usd,
+    ));
+    let peak_multiplier_applied = evaluate_peak_multiplier(group, pricing_at, tz)
+        .max(Decimal::ZERO)
+        .min(max_rate_mult);
+    let safe_group_mult = group.rate_multiplier.max(Decimal::ZERO).min(max_rate_mult);
+    let safe_account_mult = account_rate_multiplier.max(Decimal::ZERO).min(max_rate_mult);
+    let effective_multiplier = safe_mul(safe_group_mult, peak_multiplier_applied, max_rate_mult)
+        .round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero);
+    let actual_cost = round8(safe_mul(total_cost, effective_multiplier, max_usd));
+    let account_cost = round8(safe_mul(total_cost, safe_account_mult, max_usd));
 
     CostBreakdown {
         input_cost,

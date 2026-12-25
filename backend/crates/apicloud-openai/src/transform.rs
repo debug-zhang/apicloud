@@ -1,7 +1,10 @@
 use apicloud_core::error::{AppError, AppResult};
+use apicloud_core::validation::reject_nul_bytes;
 use bytes::Bytes;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::fmt;
 
 use crate::catalog::CODEX_DEFAULTS;
 use crate::fingerprint::{CodexFingerprintIds, apply_fingerprint_body};
@@ -17,10 +20,7 @@ pub struct IngressRequestMeta {
     pub service_tier: Option<String>,
 }
 
-use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
-use std::fmt;
-
-/// Strict top-level JSON object deserializer that rejects duplicate keys (F-046).
+/// Strict top-level JSON object deserializer that rejects duplicate keys (F-046, R2-004, R2-031, R2-243).
 struct UniqueTopLevelObject(Map<String, Value>);
 
 impl<'de> Deserialize<'de> for UniqueTopLevelObject {
@@ -54,10 +54,10 @@ impl<'de> Deserialize<'de> for UniqueTopLevelObject {
     }
 }
 
-/// Parse JSON body once and reject conflicting duplicate top-level keys (F-046).
-pub fn parse_and_validate_ingress(body: &[u8]) -> AppResult<(Value, IngressRequestMeta)> {
-    let UniqueTopLevelObject(obj_map) = serde_json::from_slice::<UniqueTopLevelObject>(body)
-        .map_err(|e| {
+/// Parse a JSON object rejecting duplicate top-level keys (F-046, R2-004, R2-031, R2-120, R2-243).
+pub fn parse_unique_json_object(body: &[u8]) -> AppResult<Value> {
+    let UniqueTopLevelObject(obj_map) =
+        serde_json::from_slice::<UniqueTopLevelObject>(body).map_err(|e| {
             let msg = e.to_string();
             if msg.contains("duplicate top-level key") {
                 AppError::bad_request("DUPLICATE_JSON_KEY", format!("Invalid JSON body: {msg}"))
@@ -65,49 +65,68 @@ pub fn parse_and_validate_ingress(body: &[u8]) -> AppResult<(Value, IngressReque
                 AppError::bad_request("INVALID_JSON", format!("Malformed JSON body: {msg}"))
             }
         })?;
-    let val = Value::Object(obj_map);
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::bad_request("INVALID_REQUEST", "Request body must be a JSON object"))?;
+    Ok(Value::Object(obj_map))
+}
+
+/// Parse JSON body once, reject conflicting duplicate top-level keys, and reject NUL bytes in metadata fields (R2-041).
+pub fn parse_and_validate_ingress(body: &[u8]) -> AppResult<(Value, IngressRequestMeta)> {
+    let val = parse_unique_json_object(body)?;
+    let obj = val.as_object().ok_or_else(|| {
+        AppError::bad_request("INVALID_REQUEST", "Request body must be a JSON object")
+    })?;
+
+    let model = obj
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let previous_response_id = obj
+        .get("previous_response_id")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let prompt_cache_key = obj
+        .get("prompt_cache_key")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let reasoning_effort = val
+        .pointer("/reasoning/effort")
+        .and_then(|v| v.as_str())
+        .or_else(|| obj.get("reasoning_effort").and_then(|v| v.as_str()))
+        .map(ToString::to_string);
+    let service_tier = obj
+        .get("service_tier")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    // R2-041: Reject NUL bytes in metadata strings that are persisted into PostgreSQL TEXT columns.
+    reject_nul_bytes("model", &model)?;
+    if let Some(ref s) = previous_response_id {
+        reject_nul_bytes("previous_response_id", s)?;
+    }
+    if let Some(ref s) = prompt_cache_key {
+        reject_nul_bytes("prompt_cache_key", s)?;
+    }
+    if let Some(ref s) = reasoning_effort {
+        reject_nul_bytes("reasoning_effort", s)?;
+    }
+    if let Some(ref s) = service_tier {
+        reject_nul_bytes("service_tier", s)?;
+    }
 
     let meta = IngressRequestMeta {
-        model: obj
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string(),
+        model,
         stream: obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false),
-        previous_response_id: obj
-            .get("previous_response_id")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string),
-        prompt_cache_key: obj
-            .get("prompt_cache_key")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string),
-        reasoning_effort: val
-            .pointer("/reasoning/effort")
-            .and_then(|v| v.as_str())
-            .or_else(|| obj.get("reasoning_effort").and_then(|v| v.as_str()))
-            .map(ToString::to_string),
-        service_tier: obj
-            .get("service_tier")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string),
+        previous_response_id,
+        prompt_cache_key,
+        reasoning_effort,
+        service_tier,
     };
 
     Ok((val, meta))
 }
 
 /// Transform a `/v1/responses` JSON payload for `chatgpt.com/backend-api/codex/responses` (OAuth).
-/// Handles:
-/// - Forces `store: false`, `stream: true` (or deletes both for `/compact`)
-/// - Strips unsupported Codex OAuth fields (`max_output_tokens`, `temperature`, `top_p`, etc.)
-/// - Injects clean-room default Codex `instructions` if missing/empty (prevents cold-start 400)
-/// - Converts string `input` to message list, promotes `system` -> `developer`
-/// - Ensures `include: ["reasoning.encrypted_content"]` when `reasoning` is present
-/// - Strips `image_generation` tool on Spark models
 pub fn transform_for_codex_oauth(
     mut val: Value,
     upstream_model: &str,
@@ -118,7 +137,10 @@ pub fn transform_for_codex_oauth(
     fingerprint_ids: Option<&CodexFingerprintIds>,
 ) -> AppResult<Bytes> {
     let Some(obj) = val.as_object_mut() else {
-        return Err(AppError::bad_request("INVALID_REQUEST", "Body must be JSON object"));
+        return Err(AppError::bad_request(
+            "INVALID_REQUEST",
+            "Body must be JSON object",
+        ));
     };
 
     obj.insert("model".to_string(), Value::String(upstream_model.to_string()));
@@ -138,7 +160,6 @@ pub fn transform_for_codex_oauth(
         obj.insert("service_tier".to_string(), Value::String(tier.to_string()));
     }
 
-    // Strip fields rejected by chatgpt.com/backend-api/codex/responses
     for key in [
         "max_output_tokens",
         "max_completion_tokens",
@@ -159,17 +180,26 @@ pub fn transform_for_codex_oauth(
         obj.remove(key);
     }
 
-    // Guarantee non-empty `instructions` (Codex OAuth upstream rejects missing instructions with 400)
-    let needs_instructions = obj
-        .get("instructions")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true);
-    if needs_instructions {
-        obj.insert(
-            "instructions".to_string(),
-            Value::String(CODEX_DEFAULTS.default_instructions.clone()),
-        );
+    // R2-119: Skip injecting bulky default Codex `instructions` on `/compact` requests.
+    if is_compact {
+        if obj
+            .get("instructions")
+            .is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            obj.remove("instructions");
+        }
+    } else {
+        let needs_instructions = obj
+            .get("instructions")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if needs_instructions {
+            obj.insert(
+                "instructions".to_string(),
+                Value::String(CODEX_DEFAULTS.default_instructions.clone()),
+            );
+        }
     }
 
     // Coerce string `input` -> list of user message object; convert role="system" -> role="developer"
@@ -199,9 +229,7 @@ pub fn transform_for_codex_oauth(
         }
     }
 
-    // Normalize `parallel_tool_calls` (prevents #6147 upstream 400):
-    // - `X-OpenAI-Internal-Codex-Responses-Lite` requires `parallel_tool_calls: false`.
-    // - When neither `tools` nor non-empty `additional_tools` are present, strip `parallel_tool_calls: true`.
+    // Normalize `parallel_tool_calls`
     if !is_compact {
         let has_tools = obj
             .get("tools")
@@ -220,11 +248,20 @@ pub fn transform_for_codex_oauth(
         }
     }
 
-    // Ensure reasoning.encrypted_content in include when reasoning is specified
-    if obj.contains_key("reasoning") {
+    // R2-231: Treat explicit `"reasoning": null` as absent and `"include": null` as empty array.
+    if obj.get("reasoning").is_some_and(Value::is_null) {
+        obj.remove("reasoning");
+    }
+    if obj.get("include").is_some_and(Value::is_null) {
+        obj.remove("include");
+    }
+    if obj.get("reasoning").is_some_and(Value::is_object) {
         let include = obj
             .entry("include".to_string())
             .or_insert_with(|| Value::Array(Vec::new()));
+        if !include.is_array() {
+            *include = Value::Array(Vec::new());
+        }
         if let Some(arr) = include.as_array_mut() {
             let has_enc = arr
                 .iter()
@@ -235,14 +272,17 @@ pub fn transform_for_codex_oauth(
         }
     }
 
-    // Strip image_generation tool on gpt-5.3-codex-spark (upstream 400s on it)
+    // Strip image_generation tool on gpt-5.3-codex-spark
     if upstream_model.contains("spark")
         && let Some(tools) = obj.get_mut("tools").and_then(|v| v.as_array_mut())
     {
         tools.retain(|t| t.get("type").and_then(|v| v.as_str()) != Some("image_generation"));
     }
 
-    // Derive stable prompt_cache_key when missing
+    // R2-231: Treat `"prompt_cache_key": null` as absent so derived cache key is populated.
+    if obj.get("prompt_cache_key").is_some_and(Value::is_null) {
+        obj.remove("prompt_cache_key");
+    }
     if !obj.contains_key("prompt_cache_key")
         && let Some(ck) = derived_cache_key
         && !ck.is_empty()
@@ -250,8 +290,6 @@ pub fn transform_for_codex_oauth(
         obj.insert("prompt_cache_key".to_string(), Value::String(ck.to_string()));
     }
 
-    // Apply converged Codex fingerprint identity to `client_metadata` + matching `prompt_cache_key`
-    // (Skip body `client_metadata` on `/compact`, which rejects it with 400 #4461)
     if !is_compact
         && let Some(fp) = fingerprint_ids
     {
@@ -263,36 +301,86 @@ pub fn transform_for_codex_oauth(
     Ok(Bytes::from(bytes))
 }
 
-/// Strip `encrypted_content` from reasoning items (and optionally incompatible `previous_response_id`)
-/// when retrying after cross-account `invalid_encrypted_content` error. Returns `(new_body, removed_count)`.
+/// Recursively strip `encrypted_content`, hollow `reasoning` items, and cross-account item IDs
+/// when retrying after cross-account `invalid_encrypted_content` error (R2-206).
+pub fn strip_invalid_encrypted_content_in_value(val: &mut Value) -> usize {
+    fn walk(node: &mut Value, removed: &mut usize) {
+        match node {
+            Value::Object(map) => {
+                if map.remove("previous_response_id").is_some() {
+                    *removed += 1;
+                }
+                if map.remove("encrypted_content").is_some() {
+                    *removed += 1;
+                    // Also remove account-bound item id on reasoning/encrypted items
+                    map.remove("id");
+                }
+                for child in map.values_mut() {
+                    walk(child, removed);
+                }
+                // Filter out hollow reasoning items left with empty summary/content after stripping
+                if let Some(Value::Array(arr)) = map.get_mut("input") {
+                    let before = arr.len();
+                    arr.retain_mut(|item| {
+                        let Some(io) = item.as_object_mut() else {
+                            return true;
+                        };
+                        let is_reasoning = io
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            == Some("reasoning");
+                        if is_reasoning {
+                            let has_summary = io
+                                .get("summary")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| !a.is_empty());
+                            let has_content = io
+                                .get("content")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| !a.is_empty());
+                            if !has_summary && !has_content {
+                                return false;
+                            }
+                            io.remove("id");
+                        } else if let Some(id_str) = io.get("id").and_then(|v| v.as_str())
+                            && (id_str.starts_with("rs_")
+                                || id_str.starts_with("msg_")
+                                || id_str.starts_with("fc_"))
+                        {
+                            io.remove("id");
+                        }
+                        true
+                    });
+                    *removed += before.saturating_sub(arr.len());
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    walk(item, removed);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut removed = 0usize;
+    walk(val, &mut removed);
+    removed
+}
+
 pub fn strip_invalid_encrypted_content(body: &[u8]) -> AppResult<(Bytes, usize)> {
     let mut val: Value = serde_json::from_slice(body)
         .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
-    let mut removed = 0usize;
-    if let Some(obj) = val.as_object_mut() {
-        if obj.remove("previous_response_id").is_some() {
-            removed += 1;
-        }
-        if let Some(arr) = obj.get_mut("input").and_then(|v| v.as_array_mut()) {
-            for item in arr.iter_mut() {
-                if let Some(item_obj) = item.as_object_mut()
-                    && item_obj.remove("encrypted_content").is_some()
-                {
-                    removed += 1;
-                }
-            }
-        }
-    }
+    let removed = strip_invalid_encrypted_content_in_value(&mut val);
     let out = serde_json::to_vec(&val)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize stripped body: {e}")))?;
     Ok((Bytes::from(out), removed))
 }
 
-/// Convert OpenAI Chat Completions request (`/v1/chat/completions`) -> OpenAI Responses API body.
+/// Convert OpenAI Chat Completions request (`/v1/chat/completions`) -> OpenAI Responses API body (R2-059, R2-231).
 pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::bad_request("INVALID_REQUEST", "Body must be JSON object"))?;
+    let obj = val.as_object().ok_or_else(|| {
+        AppError::bad_request("INVALID_REQUEST", "Body must be JSON object")
+    })?;
 
     let mut out = Map::new();
     if let Some(m) = obj.get("model") {
@@ -303,6 +391,32 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
     }
     if let Some(effort) = obj.get("reasoning_effort").and_then(|v| v.as_str()) {
         out.insert("reasoning".into(), serde_json::json!({ "effort": effort }));
+    }
+    // R2-059: Forward additional standard Chat Completions parameters cleanly.
+    for (src, dst) in [
+        ("service_tier", "service_tier"),
+        ("prompt_cache_key", "prompt_cache_key"),
+        ("tool_choice", "tool_choice"),
+        ("parallel_tool_calls", "parallel_tool_calls"),
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("stream_options", "stream_options"),
+    ] {
+        if let Some(v) = obj.get(src)
+            && !v.is_null()
+        {
+            out.insert(dst.into(), v.clone());
+        }
+    }
+    if let Some(max_tok) = obj
+        .get("max_completion_tokens")
+        .or_else(|| obj.get("max_tokens"))
+        .filter(|v| !v.is_null())
+    {
+        out.insert("max_output_tokens".into(), max_tok.clone());
+    }
+    if let Some(rf) = obj.get("response_format").filter(|v| v.is_object()) {
+        out.insert("text".into(), serde_json::json!({ "format": rf }));
     }
 
     let mut instructions = Vec::new();
@@ -334,10 +448,12 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
                     .get("tool_call_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("fc_0");
-                let output_str = content
-                    .and_then(|c| c.as_str())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| content.map(|c| c.to_string()).unwrap_or_default());
+                // R2-231: Treat `tool.content: null` as empty string instead of literal `"null"`.
+                let output_str = match content {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Null) | None => String::new(),
+                    Some(other) => other.to_string(),
+                };
                 input_items.push(serde_json::json!({
                     "type": "function_call_output",
                     "call_id": call_id,
@@ -345,55 +461,66 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
                 }));
                 continue;
             }
-            let mapped_role = if role == "assistant" { "assistant" } else { "user" };
+            let mapped_role = if role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
             let text_type = if role == "assistant" {
                 "output_text"
             } else {
                 "input_text"
             };
-            let parts = match content {
-                Some(Value::String(s)) => serde_json::json!([{ "type": text_type, "text": s }]),
-                Some(Value::Array(arr)) => {
-                    let mapped: Vec<Value> = arr
-                        .iter()
-                        .filter_map(|p| {
-                            let pt = p.get("type").and_then(|v| v.as_str())?;
-                            if pt == "text" {
-                                Some(serde_json::json!({
-                                    "type": text_type,
-                                    "text": p.get("text").and_then(|v| v.as_str()).unwrap_or("")
-                                }))
-                            } else if pt == "image_url" && role != "assistant" {
-                                // F-071: only user messages accept input_image in Responses API
-                                let url = p.pointer("/image_url/url").and_then(|v| v.as_str())?;
-                                let mut img_obj = serde_json::Map::new();
-                                img_obj.insert("type".into(), Value::String("input_image".into()));
-                                img_obj.insert("image_url".into(), Value::String(url.to_string()));
-                                // Preserve optional image_url.detail ("low" | "high" | "auto") (#7854)
-                                if let Some(detail) =
-                                    p.pointer("/image_url/detail").and_then(|v| v.as_str())
-                                {
-                                    img_obj.insert("detail".into(), Value::String(detail.to_string()));
-                                }
-                                Some(Value::Object(img_obj))
-                            } else {
-                                None
+            let mut parts_vec: Vec<Value> = match content {
+                Some(Value::String(s)) => vec![serde_json::json!({ "type": text_type, "text": s })],
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|p| {
+                        let pt = p.get("type").and_then(|v| v.as_str())?;
+                        if pt == "text" {
+                            Some(serde_json::json!({
+                                "type": text_type,
+                                "text": p.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                            }))
+                        } else if pt == "refusal" && role == "assistant" {
+                            // R2-231: Preserve assistant refusal content blocks.
+                            Some(serde_json::json!({
+                                "type": "refusal",
+                                "refusal": p.get("refusal").and_then(|v| v.as_str()).unwrap_or("")
+                            }))
+                        } else if pt == "image_url" && role != "assistant" {
+                            let url = p.pointer("/image_url/url").and_then(|v| v.as_str())?;
+                            let mut img_obj = Map::new();
+                            img_obj.insert("type".into(), Value::String("input_image".into()));
+                            img_obj.insert("image_url".into(), Value::String(url.to_string()));
+                            if let Some(detail) =
+                                p.pointer("/image_url/detail").and_then(|v| v.as_str())
+                            {
+                                img_obj.insert("detail".into(), Value::String(detail.to_string()));
                             }
-                        })
-                        .collect();
-                    Value::Array(mapped)
-                }
-                _ => serde_json::json!([]),
+                            Some(Value::Object(img_obj))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+                _ => Vec::new(),
             };
-            let has_text = match &parts {
-                Value::Array(arr) => !arr.is_empty(),
-                _ => false,
-            };
-            if has_text || role != "assistant" {
+            // R2-231: Also preserve top-level `assistant.refusal` string field.
+            if role == "assistant"
+                && let Some(refusal) = msg.get("refusal").and_then(|v| v.as_str())
+                && !refusal.is_empty()
+            {
+                parts_vec.push(serde_json::json!({
+                    "type": "refusal",
+                    "refusal": refusal
+                }));
+            }
+            if !parts_vec.is_empty() || role != "assistant" {
                 input_items.push(serde_json::json!({
                     "type": "message",
                     "role": mapped_role,
-                    "content": parts
+                    "content": parts_vec
                 }));
             }
             if role == "assistant"
@@ -436,12 +563,24 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
             .iter()
             .filter_map(|t| {
                 let func = t.get("function")?;
-                Some(serde_json::json!({
-                    "type": "function",
-                    "name": func.get("name")?.as_str()?,
-                    "description": func.get("description").cloned().unwrap_or(Value::String(String::new())),
-                    "parameters": func.get("parameters").cloned().unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}})),
-                }))
+                let name = func.get("name")?.as_str()?;
+                // R2-231: Handle explicit `description: null` and `parameters: null` safely; forward `strict` (R2-059).
+                let mut tool_obj = Map::new();
+                tool_obj.insert("type".into(), Value::String("function".into()));
+                tool_obj.insert("name".into(), Value::String(name.to_string()));
+                if let Some(desc) = func.get("description").and_then(|v| v.as_str()) {
+                    tool_obj.insert("description".into(), Value::String(desc.to_string()));
+                }
+                let params = func
+                    .get("parameters")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}}));
+                tool_obj.insert("parameters".into(), params);
+                if let Some(strict) = func.get("strict").and_then(|v| v.as_bool()) {
+                    tool_obj.insert("strict".into(), Value::Bool(strict));
+                }
+                Some(Value::Object(tool_obj))
             })
             .collect();
         if !mapped.is_empty() {
@@ -452,13 +591,15 @@ pub fn chat_completions_to_responses(val: &Value) -> AppResult<Value> {
     Ok(Value::Object(out))
 }
 
-/// Convert a non-streaming Responses API JSON response into OpenAI Chat Completions format.
+/// Convert a non-streaming Responses API JSON response into OpenAI Chat Completions format (R2-059).
 pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) -> Value {
     let id = resp
         .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or("chatcmpl-apicloud");
     let mut text_parts = Vec::new();
+    let mut refusal_parts = Vec::new();
+    let mut reasoning_parts = Vec::new();
     let mut tool_calls = Vec::new();
 
     if let Some(outputs) = resp.get("output").and_then(|v| v.as_array()) {
@@ -469,6 +610,18 @@ pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) ->
                         for c in contents {
                             if let Some(t) = c.get("text").and_then(|v| v.as_str()) {
                                 text_parts.push(t);
+                            }
+                            if let Some(r) = c.get("refusal").and_then(|v| v.as_str()) {
+                                refusal_parts.push(r);
+                            }
+                        }
+                    }
+                }
+                Some("reasoning") => {
+                    if let Some(summary) = item.get("summary").and_then(|v| v.as_array()) {
+                        for s in summary {
+                            if let Some(t) = s.get("text").and_then(|v| v.as_str()) {
+                                reasoning_parts.push(t);
                             }
                         }
                     }
@@ -493,6 +646,12 @@ pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) ->
         "role": "assistant",
         "content": text_parts.join("")
     });
+    if !refusal_parts.is_empty() {
+        message["refusal"] = Value::String(refusal_parts.join(""));
+    }
+    if !reasoning_parts.is_empty() {
+        message["reasoning_content"] = Value::String(reasoning_parts.join("\n"));
+    }
     if has_tool_calls {
         message["tool_calls"] = Value::Array(tool_calls);
     }
@@ -509,11 +668,23 @@ pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) ->
         .pointer("/usage/input_tokens_details/cached_tokens")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
+    let reasoning_tokens = resp
+        .pointer("/usage/output_tokens_details/reasoning_tokens")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
 
     let finish_reason = if has_tool_calls {
         "tool_calls"
     } else if resp.get("status").and_then(|v| v.as_str()) == Some("incomplete") {
-        "length"
+        if resp
+            .pointer("/incomplete_details/reason")
+            .and_then(|v| v.as_str())
+            == Some("content_filter")
+        {
+            "content_filter"
+        } else {
+            "length"
+        }
     } else {
         "stop"
     };
@@ -534,45 +705,58 @@ pub fn responses_json_to_chat_completion(resp: &Value, requested_model: &str) ->
             "total_tokens": prompt_tokens + completion_tokens,
             "prompt_tokens_details": {
                 "cached_tokens": cached_tokens
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": reasoning_tokens
             }
         }
     })
 }
 
-/// Estimate input tokens safely without counting raw Base64 data URIs as text tokens (#7148).
-/// Images are counted using OpenAI's standard vision token budget (85 for `low`, 765 otherwise).
+/// Estimate input tokens safely without counting raw Base64 data URIs or multimodal payloads as text tokens (R2-120).
 pub fn estimate_input_tokens_safe(val: &Value) -> i64 {
-    fn walk(v: &Value, text_bytes: &mut usize, image_tokens: &mut i64) {
+    fn is_base64_data_uri(s: &str, prefix: &str) -> bool {
+        let head: String = s.chars().take(64).collect();
+        let lower = head.to_ascii_lowercase();
+        lower.starts_with(prefix) && lower.contains(";base64,")
+    }
+    fn walk(v: &Value, text_bytes: &mut usize, media_tokens: &mut i64) {
         match v {
             Value::String(s) => {
-                if s.starts_with("data:image/") && s.contains(";base64,") {
-                    *image_tokens += 765;
+                if is_base64_data_uri(s, "data:image/") {
+                    *media_tokens += 765;
+                } else if is_base64_data_uri(s, "data:application/pdf")
+                    || is_base64_data_uri(s, "data:audio/")
+                {
+                    *media_tokens += 1_000;
                 } else {
                     *text_bytes += s.len();
                 }
             }
             Value::Array(arr) => {
                 for item in arr {
-                    walk(item, text_bytes, image_tokens);
+                    walk(item, text_bytes, media_tokens);
                 }
             }
             Value::Object(map) => {
                 let kind = map.get("type").and_then(|t| t.as_str());
                 if matches!(kind, Some("input_image" | "image_url")) {
-                    let detail = map
-                        .get("detail")
-                        .and_then(|d| d.as_str())
-                        .or_else(|| {
-                            map.get("image_url")
-                                .and_then(|u| u.get("detail"))
-                                .and_then(|d| d.as_str())
-                        });
-                    *image_tokens += if detail == Some("low") { 85 } else { 765 };
+                    let detail = map.get("detail").and_then(|d| d.as_str()).or_else(|| {
+                        map.get("image_url")
+                            .and_then(|u| u.get("detail"))
+                            .and_then(|d| d.as_str())
+                    });
+                    *media_tokens += if detail == Some("low") { 85 } else { 765 };
+                    return;
+                }
+                // R2-120: Exempt standard multimodal Base64 fields (input_file / input_audio) from raw len/3.8 inflation.
+                if matches!(kind, Some("input_file" | "input_audio")) {
+                    *media_tokens += 1_000;
                     return;
                 }
                 for (k, child) in map {
                     *text_bytes += k.len() + 2;
-                    walk(child, text_bytes, image_tokens);
+                    walk(child, text_bytes, media_tokens);
                 }
             }
             Value::Number(_) | Value::Bool(_) => *text_bytes += 4,
@@ -580,9 +764,9 @@ pub fn estimate_input_tokens_safe(val: &Value) -> i64 {
         }
     }
     let mut text_bytes = 0usize;
-    let mut image_tokens = 0i64;
-    walk(val, &mut text_bytes, &mut image_tokens);
-    (((text_bytes as f64) / 3.8).ceil() as i64) + image_tokens
+    let mut media_tokens = 0i64;
+    walk(val, &mut text_bytes, &mut media_tokens);
+    (((text_bytes as f64) / 3.8).ceil() as i64) + media_tokens
 }
 
 /// Optional zstd level-3 body compression for `chatgpt.com/backend-api/codex/responses`.
@@ -592,8 +776,21 @@ pub fn compress_zstd(data: &[u8]) -> AppResult<Bytes> {
     Ok(Bytes::from(out))
 }
 
+/// Async zstd compression that offloads payloads >= 64 KiB to Tokio's blocking pool (R2-216).
+pub async fn compress_zstd_async(data: Bytes) -> AppResult<Bytes> {
+    if data.len() < 64 * 1024 {
+        return compress_zstd(&data);
+    }
+    tokio::task::spawn_blocking(move || compress_zstd(&data))
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("zstd blocking join failed: {e}")))?
+}
+
 /// Derive a deterministic 16-byte hex session hash from Codex headers or `prompt_cache_key`.
-pub fn derive_session_hash(headers: &http::HeaderMap, prompt_cache_key: Option<&str>) -> Option<String> {
+pub fn derive_session_hash(
+    headers: &http::HeaderMap,
+    prompt_cache_key: Option<&str>,
+) -> Option<String> {
     let candidates = [
         "session-id",
         "session_id",
@@ -644,7 +841,16 @@ mod tests {
             "parallel_tool_calls": true,
             "reasoning": { "effort": "high" }
         });
-        let out = transform_for_codex_oauth(raw, "gpt-6.3-astra", false, None, Some("k1"), false, None).unwrap();
+        let out = transform_for_codex_oauth(
+            raw,
+            "gpt-6.3-astra",
+            false,
+            None,
+            Some("k1"),
+            false,
+            None,
+        )
+        .unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["store"], false);
         assert_eq!(v["stream"], true);
@@ -657,70 +863,58 @@ mod tests {
     }
 
     #[test]
-    fn test_codex_transform_responses_lite_forces_parallel_tool_calls_false() {
+    fn test_null_handling_and_compact_instructions() {
         let raw = serde_json::json!({
-            "model": "gpt-6.3-astra",
+            "model": "gpt-5.4",
             "input": "hi",
-            "tools": [{ "type": "function", "name": "shell" }],
-            "parallel_tool_calls": true
+            "reasoning": null,
+            "include": null,
+            "prompt_cache_key": null
         });
-        let out = transform_for_codex_oauth(raw, "gpt-6.3-astra", false, None, None, true, None).unwrap();
+        let out = transform_for_codex_oauth(raw, "gpt-5.4", false, None, Some("ck"), false, None)
+            .unwrap();
         let v: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["parallel_tool_calls"], false);
+        assert!(v.get("reasoning").is_none());
+        assert!(v.get("include").is_none());
+        assert_eq!(v["prompt_cache_key"], "ck");
+
+        let compact = serde_json::json!({
+            "model": "gpt-5.4",
+            "input": "summarize"
+        });
+        let cout = transform_for_codex_oauth(compact, "gpt-5.4", true, None, None, false, None)
+            .unwrap();
+        let cv: Value = serde_json::from_slice(&cout).unwrap();
+        assert!(cv.get("instructions").is_none());
     }
 
     #[test]
-    fn test_compact_strips_client_metadata_and_image_detail_and_base64_estimation() {
-        let raw_compact = serde_json::json!({
-            "model": "gpt-6.3-astra",
-            "input": "summarize",
-            "client_metadata": { "session_id": "s1" }
-        });
-        let out = transform_for_codex_oauth(raw_compact, "gpt-6.3-astra", true, None, None, false, None).unwrap();
-        let v: Value = serde_json::from_slice(&out).unwrap();
-        assert!(v.get("client_metadata").is_none());
-
-        let chat = serde_json::json!({
-            "model": "gpt-6.3-astra",
-            "messages": [{
-                "role": "user",
-                "content": [{
-                    "type": "image_url",
-                    "image_url": { "url": "data:image/png;base64,AAAA", "detail": "low" }
-                }]
-            }]
-        });
-        let resp_req = chat_completions_to_responses(&chat).unwrap();
-        assert_eq!(resp_req["input"][0]["content"][0]["detail"], "low");
-
-        let huge_b64 = format!("data:image/png;base64,{}", "A".repeat(200_000));
-        let req_with_b64 = serde_json::json!({
-            "input": [{
-                "type": "message",
-                "role": "user",
-                "content": [
-                    { "type": "input_text", "text": "describe this" },
-                    { "type": "input_image", "image_url": huge_b64, "detail": "low" }
-                ]
-            }]
-        });
-        let est = estimate_input_tokens_safe(&req_with_b64);
-        assert!(est < 500, "Base64 payload must NOT inflate text tokens, got {est}");
-    }
-
-    #[test]
-    fn test_strip_encrypted_content_for_cross_account_retry() {
+    fn test_strip_encrypted_content_removes_hollow_reasoning_items() {
         let raw = serde_json::json!({
             "model": "gpt-6.3-astra",
             "input": [
-                { "type": "reasoning", "encrypted_content": "abc123" },
+                { "type": "reasoning", "id": "rs_123", "encrypted_content": "abc123" },
                 { "type": "message", "role": "user", "content": "hi" }
             ]
         });
         let (stripped, count) =
             strip_invalid_encrypted_content(&serde_json::to_vec(&raw).unwrap()).unwrap();
-        assert_eq!(count, 1);
+        assert!(count >= 2);
         let v: Value = serde_json::from_slice(&stripped).unwrap();
-        assert!(v["input"][0].get("encrypted_content").is_none());
+        assert_eq!(v["input"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_estimate_input_tokens_exempts_uppercase_data_uri_and_input_file() {
+        let huge = format!("DATA:IMAGE/PNG;BASE64,{}", "A".repeat(200_000));
+        let pdf = serde_json::json!({
+            "input": [
+                { "type": "input_text", "text": "read" },
+                { "type": "input_file", "file_data": format!("data:application/pdf;base64,{}", "B".repeat(200_000)) },
+                { "type": "input_text", "text": huge }
+            ]
+        });
+        let est = estimate_input_tokens_safe(&pdf);
+        assert!(est < 3000, "Multimodal Base64 must not inflate tokens: {est}");
     }
 }

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 const ALPHA: f64 = 0.2;
 const RPM_WINDOW: Duration = Duration::from_secs(60);
+const OVERLOAD_RELAX_WINDOW: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct AccountEwma {
@@ -44,6 +45,15 @@ pub struct AccountHealthTelemetry {
 }
 
 impl AccountHealthTelemetry {
+    /// Returns `None` when no real samples have been observed yet (R2-150).
+    pub fn ttft_ms_opt(&self) -> Option<f64> {
+        if self.samples > 0 {
+            Some(self.ttft_ms)
+        } else {
+            None
+        }
+    }
+
     /// Compute adaptive soft concurrency ceiling for fragile accounts experiencing elevated 503/error rates.
     /// Healthy accounts always get their full configured `base_concurrency`.
     pub fn effective_concurrency(&self, base_concurrency: i32, adaptive_enabled: bool) -> i32 {
@@ -60,12 +70,11 @@ impl AccountHealthTelemetry {
         base
     }
 
-    /// Compute exponential overload cooldown backoff (capped at `max_secs`).
+    /// Compute exponential overload cooldown backoff strictly capped at `max_secs` (R2-214).
     pub fn overload_backoff_seconds(&self, base_secs: u64, max_secs: u64) -> u64 {
+        let cap = max_secs.max(1);
         let shift = self.overload_streak.saturating_sub(1).min(4);
-        base_secs
-            .saturating_mul(1u64 << shift)
-            .min(max_secs.max(base_secs))
+        base_secs.saturating_mul(1u64 << shift).min(cap)
     }
 }
 
@@ -92,13 +101,33 @@ impl EwmaTracker {
     }
 
     pub fn record_success(&self, account_id: i64, ttft_ms: f64) {
+        let safe_ttft = if ttft_ms.is_finite() && ttft_ms >= 0.0 {
+            ttft_ms
+        } else {
+            2500.0
+        };
         let now = Instant::now();
         let mut entry = self.map.entry(account_id).or_default();
         if entry.samples == 0 {
-            entry.ttft_ms = ttft_ms;
+            entry.ttft_ms = safe_ttft;
             entry.error_rate = 0.0;
         } else {
-            entry.ttft_ms = ALPHA * ttft_ms + (1.0 - ALPHA) * entry.ttft_ms;
+            entry.ttft_ms = ALPHA * safe_ttft + (1.0 - ALPHA) * entry.ttft_ms;
+            entry.error_rate *= 1.0 - ALPHA;
+        }
+        entry.samples += 1;
+        entry.overload_streak = 0;
+        prune_rpm_window(&mut entry.recent_request_timestamps, now);
+        entry.recent_request_timestamps.push_back(now);
+    }
+
+    /// Record a non-streaming success without polluting TTFT with full response duration (R2-239).
+    pub fn record_success_no_ttft(&self, account_id: i64) {
+        let now = Instant::now();
+        let mut entry = self.map.entry(account_id).or_default();
+        if entry.samples == 0 {
+            entry.error_rate = 0.0;
+        } else {
             entry.error_rate *= 1.0 - ALPHA;
         }
         entry.samples += 1;
@@ -120,7 +149,7 @@ impl EwmaTracker {
         entry.recent_request_timestamps.push_back(now);
     }
 
-    /// Record a 503 / `server_is_overloaded` event; increments `overload_streak` and returns the new streak.
+    /// Record a 503 / `server_is_overloaded` event; resets stale (>600s) streaks before incrementing (R2-068).
     pub fn record_overload(&self, account_id: i64) -> u32 {
         let now = Instant::now();
         let mut entry = self.map.entry(account_id).or_default();
@@ -130,6 +159,11 @@ impl EwmaTracker {
             entry.error_rate = ALPHA * 1.0 + (1.0 - ALPHA) * entry.error_rate;
         }
         entry.samples += 1;
+        if let Some(last) = entry.last_overload_at
+            && now.duration_since(last) > OVERLOAD_RELAX_WINDOW
+        {
+            entry.overload_streak = 0;
+        }
         entry.overload_streak = entry.overload_streak.saturating_add(1);
         entry.overload_count = entry.overload_count.saturating_add(1);
         entry.last_overload_at = Some(now);
@@ -142,22 +176,26 @@ impl EwmaTracker {
         self.map.remove(&account_id);
     }
 
+    /// Read-only shared lock lookup eliminating 3xN write-lock contention during scheduling (R2-068).
     pub fn get(&self, account_id: i64) -> AccountHealthTelemetry {
         let now = Instant::now();
-        if let Some(mut r) = self.map.get_mut(&account_id) {
-            prune_rpm_window(&mut r.recent_request_timestamps, now);
-            // Automatically relax overload_streak if no overload happened in the last 10 minutes
+        if let Some(r) = self.map.get(&account_id) {
             let active_streak = match r.last_overload_at {
-                Some(ts) if now.duration_since(ts) > Duration::from_secs(600) => 0,
+                Some(ts) if now.duration_since(ts) > OVERLOAD_RELAX_WINDOW => 0,
                 _ => r.overload_streak,
             };
+            let rpm_1m = r
+                .recent_request_timestamps
+                .iter()
+                .filter(|&&ts| now.duration_since(ts) <= RPM_WINDOW)
+                .count();
             AccountHealthTelemetry {
                 ttft_ms: r.ttft_ms,
                 error_rate: r.error_rate,
                 samples: r.samples,
                 overload_streak: active_streak,
                 overload_count: r.overload_count,
-                rpm_1m: r.recent_request_timestamps.len(),
+                rpm_1m,
             }
         } else {
             AccountHealthTelemetry {
@@ -180,9 +218,12 @@ mod tests {
     fn test_overload_streak_adaptive_concurrency_and_backoff() {
         let tracker = EwmaTracker::new();
         assert_eq!(tracker.get(1).effective_concurrency(6, true), 6);
+        assert_eq!(tracker.get(1).ttft_ms_opt(), None);
 
         assert_eq!(tracker.record_overload(1), 1);
         assert_eq!(tracker.get(1).overload_backoff_seconds(20, 300), 20);
+        // R2-214: cap strictly honored even if base_secs > max_secs
+        assert_eq!(tracker.get(1).overload_backoff_seconds(400, 300), 300);
         assert_eq!(tracker.record_overload(1), 2);
         assert_eq!(tracker.get(1).overload_backoff_seconds(20, 300), 40);
         assert_eq!(tracker.get(1).effective_concurrency(6, true), 3);
@@ -191,8 +232,8 @@ mod tests {
         assert_eq!(tracker.get(1).effective_concurrency(6, true), 1);
         assert_eq!(tracker.get(1).rpm_1m, 3);
 
-        // Clean recovery resets overload_streak immediately
         tracker.record_success(1, 800.0);
         assert_eq!(tracker.get(1).overload_streak, 0);
+        assert!(tracker.get(1).ttft_ms_opt().is_some());
     }
 }

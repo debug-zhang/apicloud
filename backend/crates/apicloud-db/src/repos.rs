@@ -27,6 +27,7 @@ pub struct QuotaDbState {
     pub win_5h: i64,
     pub win_1d: i64,
     pub win_7d: i64,
+    pub reset_at: i64,
 }
 
 pub async fn load_runtime_settings(pool: &PgPool) -> AppResult<RuntimeSettings> {
@@ -36,16 +37,19 @@ pub async fn load_runtime_settings(pool: &PgPool) -> AppResult<RuntimeSettings> 
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-    match row {
+    let mut parsed = match row {
         Some((val,)) => match serde_json::from_value(val) {
-            Ok(parsed) => Ok(parsed),
+            Ok(p) => p,
             Err(e) => {
                 error!(error = %e, "Failed to deserialize runtime_settings from DB; falling back to safe defaults");
-                Ok(RuntimeSettings::default())
+                RuntimeSettings::default()
             }
         },
-        None => Ok(RuntimeSettings::default()),
-    }
+        None => RuntimeSettings::default(),
+    };
+    // R2-252 / R2-125: Always clamp settings loaded from DB JSON
+    parsed.sanitize_clamped();
+    Ok(parsed)
 }
 
 pub async fn save_runtime_settings(
@@ -181,14 +185,27 @@ pub async fn load_api_key_auth_by_hash(
             u.concurrency_limit AS user_concurrency_limit, u.rpm_limit AS user_rpm_limit,
             u.quota_limit_5h AS user_quota_limit_5h, u.quota_limit_1d AS user_quota_limit_1d,
             u.quota_limit_7d AS user_quota_limit_7d, u.quota_limit_total AS user_quota_limit_total,
-            tm.team_id AS team_id,
+            CASE
+                WHEN t.id IS NOT NULL AND (
+                    EXISTS (SELECT 1 FROM team_groups tg WHERE tg.team_id = t.id AND tg.group_id = k.group_id)
+                    OR t.default_group_id = k.group_id
+                ) THEN t.id
+                WHEN u.role = 'admin' THEN NULL
+                ELSE t.id
+            END AS team_id,
+            (
+                u.role = 'admin'
+                OR tm.team_id IS NULL
+                OR (t.id IS NOT NULL AND t.status = 'active')
+            ) AS team_active,
             (
                 u.role = 'admin'
                 OR (
-                    tm.team_id IS NOT NULL
+                    t.id IS NOT NULL
+                    AND t.status = 'active'
                     AND (
-                        EXISTS (SELECT 1 FROM team_groups tg WHERE tg.team_id = tm.team_id AND tg.group_id = k.group_id)
-                        OR EXISTS (SELECT 1 FROM teams t2 WHERE t2.id = tm.team_id AND t2.deleted_at IS NULL AND t2.default_group_id = k.group_id)
+                        EXISTS (SELECT 1 FROM team_groups tg WHERE tg.team_id = t.id AND tg.group_id = k.group_id)
+                        OR t.default_group_id = k.group_id
                     )
                 )
             ) AS group_permitted_for_team,
@@ -206,6 +223,7 @@ pub async fn load_api_key_auth_by_hash(
         JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
         JOIN groups g ON g.id = k.group_id AND g.deleted_at IS NULL
         LEFT JOIN team_members tm ON tm.user_id = u.id AND tm.join_status = 'active'
+        LEFT JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL
         WHERE k.key_hash = $1 AND k.deleted_at IS NULL
         "#,
     )
@@ -313,24 +331,35 @@ pub async fn load_api_key_auth_by_hash(
         user_quota_limit_7d: r.get("user_quota_limit_7d"),
         user_quota_limit_total: r.get("user_quota_limit_total"),
         team_id: r.get("team_id"),
+        team_active: r.get("team_active"),
         group_permitted_for_team: r.get("group_permitted_for_team"),
         group,
     }))
 }
 
 pub async fn load_user_quota_state(pool: &PgPool, user_id: i64) -> AppResult<QuotaDbState> {
-    let r = sqlx::query(
+    let Some(r) = sqlx::query(
         r#"
         SELECT quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total,
                usage_5h, usage_1d, usage_7d, usage_total,
-               window_5h_start, window_1d_start, window_7d_start
+               window_5h_start, window_1d_start, window_7d_start,
+               CASE
+                   WHEN quota_reset_at IS NULL
+                     OR quota_reset_at = '-infinity'::timestamptz
+                     OR quota_reset_at = 'infinity'::timestamptz
+                   THEN 0::bigint
+                   ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM quota_reset_at))::bigint)
+               END AS reset_at_epoch
         FROM users WHERE id = $1 AND deleted_at IS NULL
         "#,
     )
     .bind(user_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .map_err(|e| AppError::Database(e.to_string()))?
+    else {
+        return Err(AppError::unauthorized("USER_NOT_FOUND", "User account no longer exists"));
+    };
 
     let w5: Option<DateTime<Utc>> = r.get("window_5h_start");
     let w1: Option<DateTime<Utc>> = r.get("window_1d_start");
@@ -347,24 +376,35 @@ pub async fn load_user_quota_state(pool: &PgPool, user_id: i64) -> AppResult<Quo
         win_5h: w5.map(|t| t.timestamp()).unwrap_or(0),
         win_1d: w1.map(|t| t.timestamp()).unwrap_or(0),
         win_7d: w7.map(|t| t.timestamp()).unwrap_or(0),
+        reset_at: r.get::<i64, _>("reset_at_epoch"),
     })
 }
 
 pub async fn load_api_key_quota_state(pool: &PgPool, api_key_id: i64) -> AppResult<QuotaDbState> {
-    let r = sqlx::query(
+    let Some(r) = sqlx::query(
         r#"
         SELECT k.rate_limit_5h, k.rate_limit_1d, k.rate_limit_7d, k.quota_limit,
                k.usage_5h, k.usage_1d, k.usage_7d, k.quota_used,
-               k.window_5h_start, k.window_1d_start, k.window_7d_start
+               k.window_5h_start, k.window_1d_start, k.window_7d_start,
+               CASE
+                   WHEN k.quota_reset_at IS NULL
+                     OR k.quota_reset_at = '-infinity'::timestamptz
+                     OR k.quota_reset_at = 'infinity'::timestamptz
+                   THEN 0::bigint
+                   ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM k.quota_reset_at))::bigint)
+               END AS reset_at_epoch
         FROM api_keys k
         JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
         WHERE k.id = $1 AND k.deleted_at IS NULL
         "#,
     )
     .bind(api_key_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    .map_err(|e| AppError::Database(e.to_string()))?
+    else {
+        return Err(AppError::unauthorized("INVALID_API_KEY", "API key no longer exists"));
+    };
 
     let w5: Option<DateTime<Utc>> = r.get("window_5h_start");
     let w1: Option<DateTime<Utc>> = r.get("window_1d_start");
@@ -381,6 +421,7 @@ pub async fn load_api_key_quota_state(pool: &PgPool, api_key_id: i64) -> AppResu
         win_5h: w5.map(|t| t.timestamp()).unwrap_or(0),
         win_1d: w1.map(|t| t.timestamp()).unwrap_or(0),
         win_7d: w7.map(|t| t.timestamp()).unwrap_or(0),
+        reset_at: r.get::<i64, _>("reset_at_epoch"),
     })
 }
 
@@ -403,11 +444,14 @@ pub async fn load_scheduler_pool_data(
     for r in proxy_rows {
         let proxy_id: i64 = r.get("id");
         let enc_pw: Option<String> = r.get("password_encrypted");
+        let mut status: String = r.get("status");
         let password_plain = match enc_pw {
             Some(s) => match decrypt_secret(aes_key, &s) {
                 Ok(plain) => Some(plain),
                 Err(e) => {
-                    error!(proxy_id, error = %e, "Failed to decrypt proxy password");
+                    // R2-143: Fail-closed if proxy password fails decryption instead of dialing unauthenticated
+                    error!(proxy_id, error = %e, "Failed to decrypt proxy password; marking proxy disabled in snapshot");
+                    status = "error".to_string();
                     None
                 }
             },
@@ -421,7 +465,7 @@ pub async fn load_scheduler_pool_data(
             port: r.get("port"),
             username: r.get("username"),
             password_plain,
-            status: r.get("status"),
+            status,
             fallback_mode: r.get("fallback_mode"),
             backup_proxy_id: r.get("backup_proxy_id"),
         };
@@ -432,6 +476,7 @@ pub async fn load_scheduler_pool_data(
         r#"
         SELECT ag.account_id, ag.group_id
         FROM account_groups ag
+        JOIN accounts a ON a.id = ag.account_id AND a.deleted_at IS NULL
         JOIN groups g ON g.id = ag.group_id AND g.deleted_at IS NULL
         "#,
     )
@@ -461,17 +506,23 @@ pub async fn load_scheduler_pool_data(
     for r in acc_rows {
         let id: i64 = r.get("id");
         let enc_creds: String = r.get("credentials_encrypted");
-        let (credentials, decrypted_ok) = match decrypt_secret(aes_key, &enc_creds) {
+        let (credentials, credential_error) = match decrypt_secret(aes_key, &enc_creds) {
             Ok(creds_str) => match serde_json::from_str(&creds_str) {
-                Ok(v) => (v, true),
+                Ok(v) => (v, None),
                 Err(e) => {
-                    error!(account_id = id, error = %e, "Failed to parse decrypted account credentials JSON; marking unschedulable in snapshot");
-                    (serde_json::json!({}), false)
+                    error!(account_id = id, error = %e, "Failed to parse decrypted account credentials JSON; marking errored in snapshot");
+                    (
+                        serde_json::json!({}),
+                        Some("Account credentials JSON is corrupted".to_string()),
+                    )
                 }
             },
             Err(e) => {
-                error!(account_id = id, error = %e, "Failed to decrypt account credentials; marking unschedulable in snapshot");
-                (serde_json::json!({}), false)
+                error!(account_id = id, error = %e, "Failed to decrypt account credentials; marking errored in snapshot");
+                (
+                    serde_json::json!({}),
+                    Some("Account credentials decryption failed".to_string()),
+                )
             }
         };
         let auth_type_str: String = r.get("auth_type");
@@ -489,7 +540,7 @@ pub async fn load_scheduler_pool_data(
             concurrency: r.get("concurrency"),
             load_factor: r.get("load_factor"),
             rate_multiplier: r.get("rate_multiplier"),
-            schedulable: r.get::<bool, _>("schedulable") && decrypted_ok,
+            schedulable: r.get::<bool, _>("schedulable") && credential_error.is_none(),
             expires_at: r.get("expires_at"),
             auto_pause_on_expired: r.get("auto_pause_on_expired"),
             rate_limit_reset_at: r.get("rate_limit_reset_at"),
@@ -499,6 +550,7 @@ pub async fn load_scheduler_pool_data(
             parent_account_id: r.get("parent_account_id"),
             quota_dimension: r.get("quota_dimension"),
             group_ids: groups_by_acc.remove(&id).unwrap_or_default(),
+            credential_error,
         });
     }
 
@@ -630,4 +682,149 @@ pub async fn update_account_codex_extra(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(())
+}
+
+/// Periodically prune expired OTP rows (>24h) and aged billing dedup rows (>7d) in bounded batches (R2-052).
+pub async fn cleanup_stale_tables(pool: &PgPool) -> AppResult<(u64, u64)> {
+    let otp_res = sqlx::query(
+        r#"
+        DELETE FROM email_verifications
+        WHERE id IN (
+            SELECT id FROM email_verifications
+            WHERE expires_at < now() - interval '24 hours'
+            LIMIT 5000
+        )
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let dedup_res = sqlx::query(
+        r#"
+        DELETE FROM usage_billing_dedup
+        WHERE ctid IN (
+            SELECT ctid FROM usage_billing_dedup
+            WHERE settled_at < now() - interval '7 days'
+            LIMIT 5000
+        )
+        "#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    Ok((otp_res.rows_affected(), dedup_res.rows_affected()))
+}
+
+/// Rebuild `usage_rollups_hourly` from authoritative `usage_logs` and `ops_error_logs` over `[since, until)` (R2-261).
+pub async fn rebuild_hourly_rollups(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+) -> AppResult<u64> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query(
+        "DELETE FROM usage_rollups_hourly WHERE hour_bucket >= $1 AND hour_bucket < $2",
+    )
+    .bind(since)
+    .bind(until)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let inserted = sqlx::query(
+        r#"
+        WITH usage_agg AS (
+            SELECT date_trunc('hour', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS hour_bucket,
+                   COALESCE(team_id, 0) AS team_id,
+                   group_id,
+                   model,
+                   COUNT(*)::bigint AS request_count,
+                   0::bigint AS error_count,
+                   COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                   COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+                   COALESCE(SUM(total_cost), 0) AS total_cost,
+                   COALESCE(SUM(actual_cost), 0) AS actual_cost,
+                   COALESCE(SUM(CASE WHEN first_token_ms IS NOT NULL THEN first_token_ms::bigint ELSE 0 END), 0)::bigint AS ttft_sum_ms,
+                   COUNT(first_token_ms)::bigint AS ttft_count,
+                   COALESCE(SUM(duration_ms::bigint), 0)::bigint AS duration_sum_ms
+            FROM usage_logs
+            WHERE created_at >= $1 AND created_at < $2
+            GROUP BY 1, 2, 3, 4
+        ),
+        err_agg AS (
+            SELECT date_trunc('hour', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS hour_bucket,
+                   COALESCE(team_id, 0) AS team_id,
+                   group_id,
+                   model,
+                   COUNT(*)::bigint AS error_count
+            FROM ops_error_logs
+            WHERE created_at >= $1 AND created_at < $2
+              AND group_id IS NOT NULL AND model IS NOT NULL
+            GROUP BY 1, 2, 3, 4
+        ),
+        merged AS (
+            SELECT COALESCE(u.hour_bucket, e.hour_bucket) AS hour_bucket,
+                   COALESCE(u.team_id, e.team_id) AS team_id,
+                   COALESCE(u.group_id, e.group_id) AS group_id,
+                   COALESCE(u.model, e.model) AS model,
+                   COALESCE(u.request_count, 0) + COALESCE(e.error_count, 0) AS request_count,
+                   COALESCE(e.error_count, 0) AS error_count,
+                   COALESCE(u.input_tokens, 0) AS input_tokens,
+                   COALESCE(u.output_tokens, 0) AS output_tokens,
+                   COALESCE(u.cache_read_tokens, 0) AS cache_read_tokens,
+                   COALESCE(u.cache_creation_tokens, 0) AS cache_creation_tokens,
+                   COALESCE(u.total_cost, 0) AS total_cost,
+                   COALESCE(u.actual_cost, 0) AS actual_cost,
+                   COALESCE(u.ttft_sum_ms, 0) AS ttft_sum_ms,
+                   COALESCE(u.ttft_count, 0) AS ttft_count,
+                   COALESCE(u.duration_sum_ms, 0) AS duration_sum_ms
+            FROM usage_agg u
+            FULL OUTER JOIN err_agg e
+              ON u.hour_bucket = e.hour_bucket
+             AND u.team_id = e.team_id
+             AND u.group_id = e.group_id
+             AND u.model = e.model
+        )
+        INSERT INTO usage_rollups_hourly (
+            hour_bucket, team_id, group_id, model,
+            request_count, error_count,
+            input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+            total_cost, actual_cost, ttft_sum_ms, ttft_count, duration_sum_ms
+        )
+        SELECT hour_bucket, team_id, group_id, model,
+               request_count, error_count,
+               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+               total_cost, actual_cost, ttft_sum_ms, ttft_count, duration_sum_ms
+        FROM merged
+        ON CONFLICT (hour_bucket, team_id, group_id, model) DO UPDATE SET
+            request_count = EXCLUDED.request_count,
+            error_count = EXCLUDED.error_count,
+            input_tokens = EXCLUDED.input_tokens,
+            output_tokens = EXCLUDED.output_tokens,
+            cache_read_tokens = EXCLUDED.cache_read_tokens,
+            cache_creation_tokens = EXCLUDED.cache_creation_tokens,
+            total_cost = EXCLUDED.total_cost,
+            actual_cost = EXCLUDED.actual_cost,
+            ttft_sum_ms = EXCLUDED.ttft_sum_ms,
+            ttft_count = EXCLUDED.ttft_count,
+            duration_sum_ms = EXCLUDED.duration_sum_ms
+        "#,
+    )
+    .bind(since)
+    .bind(until)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(inserted.rows_affected())
 }

@@ -215,6 +215,30 @@ impl AppError {
         }
     }
 
+    pub fn bad_gateway(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Api {
+            status: 502,
+            code: code.into(),
+            error_type: "api_error".into(),
+            message: message.into(),
+            phase: ErrorPhase::Upstream,
+            category: ErrorCategory::Upstream5xx,
+            retry_after: None,
+        }
+    }
+
+    pub fn gateway_timeout(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Api {
+            status: 504,
+            code: code.into(),
+            error_type: "api_error".into(),
+            message: message.into(),
+            phase: ErrorPhase::Upstream,
+            category: ErrorCategory::Timeout,
+            retry_after: Some(5),
+        }
+    }
+
     pub fn status_code(&self) -> u16 {
         match self {
             Self::Api { status, .. } => *status,
@@ -239,14 +263,29 @@ impl AppError {
                         "Upstream capacity is temporarily busy, please retry shortly".to_string()
                     }
                     ErrorCategory::Timeout => "Upstream request timed out".to_string(),
-                    ErrorCategory::ContentPolicy => {
-                        "Request rejected by content safety policy".to_string()
-                    }
-                    ErrorCategory::ContextLimit => {
-                        "Request exceeds model context limit".to_string()
-                    }
-                    ErrorCategory::ModelUnsupported => {
-                        "Requested model is not supported".to_string()
+                    // R2-220: Preserve already-sanitized 4xx client/context/policy/model/not-found errors
+                    // so Codex CLI can react to `context_length_exceeded` and trigger `/v1/responses/compact`.
+                    ErrorCategory::InvalidRequest
+                    | ErrorCategory::ContextLimit
+                    | ErrorCategory::ContentPolicy
+                    | ErrorCategory::ModelUnsupported
+                    | ErrorCategory::NotFound => {
+                        if !message.trim().is_empty() {
+                            message.clone()
+                        } else {
+                            match category {
+                                ErrorCategory::ContentPolicy => {
+                                    "Request rejected by content safety policy".to_string()
+                                }
+                                ErrorCategory::ContextLimit => {
+                                    "Request exceeds model context limit".to_string()
+                                }
+                                ErrorCategory::ModelUnsupported => {
+                                    "Requested model is not supported".to_string()
+                                }
+                                _ => "Upstream rejected the request".to_string(),
+                            }
+                        }
                     }
                     _ => "Upstream service error".to_string(),
                 },
