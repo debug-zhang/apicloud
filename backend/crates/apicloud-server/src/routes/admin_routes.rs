@@ -194,7 +194,7 @@ pub struct CreateTeamReq {
     #[serde(default = "default_join_policy")]
     pub join_policy: String,
     pub join_code: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub inherit_default_quota_on_open_join: bool,
     pub default_quota_5h: Option<Decimal>,
     pub default_quota_1d: Option<Decimal>,
@@ -210,6 +210,9 @@ pub struct CreateTeamReq {
 
 fn default_join_policy() -> String {
     "approval".to_string()
+}
+fn default_true() -> bool {
+    true
 }
 fn default_conc() -> i32 {
     5

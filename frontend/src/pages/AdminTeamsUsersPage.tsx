@@ -55,6 +55,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
         body: JSON.stringify({
           name: teamName.trim(),
           join_policy: joinPolicy,
+          inherit_default_quota_on_open_join: true,
           default_quota_7d: default7d.trim() || '0',
           default_concurrency: 5,
           default_group_id: gid ?? null,
