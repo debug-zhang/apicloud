@@ -1,9 +1,10 @@
 import { useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react';
+import { Check, Plus, RotateCcw, Shield, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { QuotaBar } from '../components/QuotaBar';
+import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
 import type { GroupItem, TeamItem } from '../types';
 import { formatQuotaUsd, parseLimit, toNum } from '../utils/format';
@@ -21,6 +22,13 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const [q1, setQ1] = useState('');
   const [q7, setQ7] = useState('');
   const [conc, setConc] = useState('5');
+  const [editTeam, setEditTeam] = useState<TeamItem | null>(null);
+  const [tQ1, setTQ1] = useState('');
+  const [tQ7, setTQ7] = useState('');
+  const [tConc, setTConc] = useState('5');
+  const [tJoinPolicy, setTJoinPolicy] = useState('approval');
+  const [tSyncMembers, setTSyncMembers] = useState(true);
+  const [tSaving, setTSaving] = useState(false);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -67,6 +75,46 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
       toast.success('团队创建成功');
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '创建团队失败');
+    }
+  };
+
+  const openTeamQuotaModal = (t: TeamItem) => {
+    setEditTeam(t);
+    setTQ1(t.default_quota_1d != null && t.default_quota_1d !== '' ? String(Number(t.default_quota_1d)) : '');
+    setTQ7(t.default_quota_7d != null && t.default_quota_7d !== '' ? String(Number(t.default_quota_7d)) : '');
+    setTConc(String(t.default_concurrency ?? 5));
+    setTJoinPolicy(t.join_policy);
+    setTSyncMembers(true);
+  };
+
+  const saveTeamQuota = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editTeam) return;
+    setTSaving(true);
+    try {
+      const res = await apiFetch<{ synced_member_count?: number }>(`/api/v1/admin/teams/${editTeam.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          join_policy: tJoinPolicy,
+          default_quota_1d: tQ1.trim() === '' ? null : tQ1.trim(),
+          default_quota_7d: tQ7.trim() === '' ? null : tQ7.trim(),
+          default_concurrency: Number(tConc) || 5,
+          sync_existing_members: tSyncMembers,
+        }),
+      });
+      qc.invalidateQueries({ queryKey: ['admin-teams'] });
+      qc.invalidateQueries({ queryKey: ['admin-users'] });
+      const synced = res.synced_member_count ?? 0;
+      toast.success(
+        tSyncMembers
+          ? `已更新团队「${editTeam.name}」默认额度，并同步至 ${synced} 名现有成员`
+          : `已更新团队「${editTeam.name}」默认额度（仅影响新入队成员）`,
+      );
+      setEditTeam(null);
+    } catch (ex) {
+      toast.error(ex, '更新团队额度失败');
+    } finally {
+      setTSaving(false);
     }
   };
 
@@ -225,7 +273,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
               <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                 <th className="py-2.5 px-4 font-medium">团队</th>
                 <th className="py-2.5 px-4 font-medium">入队策略</th>
-                <th className="py-2.5 px-4 font-medium">默认 7d 额度</th>
+                <th className="py-2.5 px-4 font-medium">默认 1d / 7d 额度</th>
                 <th className="py-2.5 px-4 font-medium">成员 / TL / 待审批</th>
                 <th className="py-2.5 px-4 font-medium text-right">操作</th>
               </tr>
@@ -245,23 +293,132 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                             : '已关闭'}
                     </span>
                   </td>
-                  <td className="py-3 px-4 font-mono-num">{formatQuotaUsd(t.default_quota_7d)}</td>
+                  <td className="py-3 px-4 font-mono-num text-[12px]">
+                    1d: {formatQuotaUsd(t.default_quota_1d)} · 7d: {formatQuotaUsd(t.default_quota_7d)}
+                  </td>
                   <td className="py-3 px-4 font-mono-num text-[12px]">
                     {t.member_count ?? 0} 人 · {t.tl_count ?? 0} TL ·{' '}
                     <span className={(t.pending_count ?? 0) > 0 ? 'text-[var(--sem-amber)] font-semibold' : ''}>
                       {t.pending_count ?? 0} 待批
                     </span>
                   </td>
-                  <td className="py-3 px-4 text-right">
-                    <button type="button" onClick={() => deleteTeam(t.id, t.name)} className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer">
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                  <td className="py-3 px-4 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openTeamQuotaModal(t)}
+                        className="g-btn-outline px-2.5 py-1 text-[12px] cursor-pointer"
+                      >
+                        调额
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="删除团队"
+                        onClick={() => deleteTeam(t.id, t.name)}
+                        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
+
+        {editTeam && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="调整团队额度"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            onClick={() => !tSaving && setEditTeam(null)}
+          >
+            <form
+              onSubmit={saveTeamQuota}
+              className="g-card w-full max-w-md p-6 flex flex-col gap-4"
+              style={{ boxShadow: 'var(--shadow-popover)' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-[16px] font-semibold">调整团队额度 — {editTeam.name}</h2>
+                <button
+                  type="button"
+                  aria-label="关闭"
+                  disabled={tSaving}
+                  onClick={() => setEditTeam(null)}
+                  className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  默认 1d 日限额 (USD)
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={tQ1}
+                    onChange={(e) => setTQ1(e.target.value)}
+                    placeholder="留空不限，0=封禁"
+                    className="g-input text-[13px] font-mono-num"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  默认 7d 周限额 (USD)
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={tQ7}
+                    onChange={(e) => setTQ7(e.target.value)}
+                    placeholder="留空不限，0=封禁"
+                    className="g-input text-[13px] font-mono-num"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  默认并发上限
+                  <input
+                    type="number"
+                    min="1"
+                    max="1000"
+                    value={tConc}
+                    onChange={(e) => setTConc(e.target.value)}
+                    className="g-input text-[13px] font-mono-num"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  入队策略
+                  <select value={tJoinPolicy} onChange={(e) => setTJoinPolicy(e.target.value)} className="g-input text-[13px]">
+                    <option value="approval">需管理员审批</option>
+                    <option value="open">开放加入</option>
+                    <option value="closed">关闭自助加入</option>
+                  </select>
+                </label>
+              </div>
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
+                <div>
+                  <div className="text-[13px] font-medium">同步应用到该团队现有成员</div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">
+                    开启后将实时覆盖本团队全部现有成员的 1d / 7d 限额与并发上限；关闭则仅对后续新入队成员生效。
+                  </div>
+                </div>
+                <Switch checked={tSyncMembers} onChange={setTSyncMembers} ariaLabel="同步应用到现有成员" />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button type="button" disabled={tSaving} onClick={() => setEditTeam(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
+                  取消
+                </button>
+                <button type="submit" disabled={tSaving} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+                  {tSaving ? '保存中…' : '保存并生效'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
         {confirmDialogEl}
       </div>
     );

@@ -322,6 +322,173 @@ pub async fn create_team(
     Ok(Json(json!({ "id": team_id })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateTeamReq {
+    pub join_policy: Option<String>,
+    pub default_group_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub default_quota_1d: Option<Option<Decimal>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub default_quota_7d: Option<Option<Decimal>>,
+    pub default_concurrency: Option<i32>,
+    #[serde(default)]
+    pub sync_existing_members: bool,
+}
+
+pub async fn update_team(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(team_id): Path<i64>,
+    Json(req): Json<UpdateTeamReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let cur = sqlx::query(
+        r#"
+        SELECT join_policy, default_group_id, default_quota_1d, default_quota_7d, default_concurrency
+        FROM teams
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(team_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("TEAM_NOT_FOUND", "Team not found"))?;
+
+    let join_policy = match req.join_policy.as_deref() {
+        Some(p @ ("open" | "approval" | "join_code" | "closed")) => p.to_string(),
+        Some(_) => {
+            return Err(AppError::bad_request(
+                "INVALID_JOIN_POLICY",
+                "join_policy must be open, approval, join_code, or closed",
+            )
+            .into());
+        }
+        None => cur.get("join_policy"),
+    };
+    let default_group_id: Option<i64> = req.default_group_id.or_else(|| cur.get("default_group_id"));
+    let q1 = match req.default_quota_1d {
+        Some(v) => validate_quota_limit(v)?,
+        None => cur.get("default_quota_1d"),
+    };
+    let q7 = match req.default_quota_7d {
+        Some(v) => validate_quota_limit(v)?,
+        None => cur.get("default_quota_7d"),
+    };
+    let conc = req
+        .default_concurrency
+        .map(|v| v.clamp(1, 1000))
+        .unwrap_or_else(|| cur.get("default_concurrency"));
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    sqlx::query(
+        r#"
+        UPDATE teams SET
+            join_policy = $2,
+            default_group_id = $3,
+            default_quota_1d = $4,
+            default_quota_7d = $5,
+            default_concurrency = $6,
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(team_id)
+    .bind(&join_policy)
+    .bind(default_group_id)
+    .bind(q1)
+    .bind(q7)
+    .bind(conc)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let mut synced_members: Vec<(i64, Option<Decimal>, Option<Decimal>)> = Vec::new();
+    if req.sync_existing_members {
+        let rows = sqlx::query(
+            r#"
+            UPDATE users u SET
+                quota_limit_1d = $2,
+                quota_limit_7d = $3,
+                concurrency_limit = $4,
+                updated_at = now()
+            FROM team_members tm
+            WHERE tm.user_id = u.id
+              AND tm.team_id = $1
+              AND u.deleted_at IS NULL
+            RETURNING u.id, u.quota_limit_5h, u.quota_limit_total
+            "#,
+        )
+        .bind(team_id)
+        .bind(q1)
+        .bind(q7)
+        .bind(conc)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        for r in rows {
+            synced_members.push((
+                r.get::<i64, _>("id"),
+                r.get::<Option<Decimal>, _>("quota_limit_5h"),
+                r.get::<Option<Decimal>, _>("quota_limit_total"),
+            ));
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if !synced_members.is_empty() {
+        let q1_m = optional_limit_to_redis_micros(q1)?;
+        let q7_m = optional_limit_to_redis_micros(q7)?;
+        for (uid, q5, qt) in &synced_members {
+            let _ = update_quota_limits_in_place(
+                &state.redis,
+                &user_quota_key(*uid),
+                optional_limit_to_redis_micros(*q5)?,
+                q1_m,
+                q7_m,
+                optional_limit_to_redis_micros(*qt)?,
+            )
+            .await;
+        }
+        state.caches.invalidate_all_auth();
+        let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+    }
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "team.update",
+        "team",
+        Some(&team_id.to_string()),
+        json!({
+            "join_policy": join_policy,
+            "default_quota_1d": q1,
+            "default_quota_7d": q7,
+            "default_concurrency": conc,
+            "sync_existing_members": req.sync_existing_members,
+            "synced_member_count": synced_members.len(),
+        }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "updated": true,
+        "synced_member_count": synced_members.len(),
+    })))
+}
+
 pub async fn delete_team(
     State(state): State<AppState>,
     user: AuthUser,

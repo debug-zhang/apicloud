@@ -377,7 +377,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/teams",
             get(admin_routes::list_teams).post(admin_routes::create_team),
         )
-        .route("/api/v1/admin/teams/{id}", delete(admin_routes::delete_team))
+        .route(
+            "/api/v1/admin/teams/{id}",
+            put(admin_routes::update_team).delete(admin_routes::delete_team),
+        )
         .route(
             "/api/v1/admin/teams/{team_id}/members/{user_id}/role",
             put(admin_routes::set_team_member_role),
