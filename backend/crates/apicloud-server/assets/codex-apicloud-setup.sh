@@ -173,11 +173,55 @@ PY
       return 0
     fi
     awk -v top_file="$out_top" -v sec_file="$out_sections" '
-      function is_table_header(line) {
-        # Match any valid TOML table header [a.b] or ["quoted/path"] or [[array.table]],
-        # including paths with `/`, `:`, spaces, etc.
-        if (line ~ /^[[:space:]]*\[\[[^][]+\]\][[:space:]]*(#.*)?$/) return 1
-        if (line ~ /^[[:space:]]*\[[^][]+\][[:space:]]*(#.*)?$/) return 1
+      function is_table_header(line,    i, n, ch, is_arr, in_dq1, in_sq1, esc, content_len, rest) {
+        # Character-level TOML table header parser: supports quoted keys containing `[` or `]`,
+        # e.g. `[projects."/Users/me/app/blog/[slug]"]` and `[[array.table]]`.
+        n = length(line)
+        i = 1
+        while (i <= n && (substr(line, i, 1) == " " || substr(line, i, 1) == "\t")) i++
+        if (i > n || substr(line, i, 1) != "[") return 0
+        is_arr = 0
+        if (i + 1 <= n && substr(line, i + 1, 1) == "[") {
+          is_arr = 1
+          i += 2
+        } else {
+          i += 1
+        }
+        in_dq1 = 0
+        in_sq1 = 0
+        esc = 0
+        content_len = 0
+        while (i <= n) {
+          ch = substr(line, i, 1)
+          if (in_dq1) {
+            content_len++
+            if (esc) { esc = 0 }
+            else if (ch == "\\") { esc = 1 }
+            else if (ch == "\"") { in_dq1 = 0 }
+            i++; continue
+          }
+          if (in_sq1) {
+            content_len++
+            if (ch == "'\''") { in_sq1 = 0 }
+            i++; continue
+          }
+          if (ch == "\"") { in_dq1 = 1; content_len++; i++; continue }
+          if (ch == "'\''") { in_sq1 = 1; content_len++; i++; continue }
+          if (ch == "#") return 0
+          if (ch == "[") return 0
+          if (ch == "]") {
+            if (content_len == 0) return 0
+            if (is_arr) {
+              if (i + 1 > n || substr(line, i + 1, 1) != "]") return 0
+              rest = substr(line, i + 2)
+            } else {
+              rest = substr(line, i + 1)
+            }
+            return (rest ~ /^[[:space:]]*(#.*)?$/) ? 1 : 0
+          }
+          if (ch != " " && ch != "\t") content_len++
+          i++
+        }
         return 0
       }
       function scan_toml_line(line, track_brackets,    i, n, ch, tri, in_sq1, in_dq1, esc) {

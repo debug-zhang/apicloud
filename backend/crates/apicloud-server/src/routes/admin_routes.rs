@@ -360,6 +360,7 @@ pub struct UpdateTeamReq {
     pub join_code: Option<String>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub default_group_id: Option<Option<i64>>,
+    pub group_ids: Option<Vec<i64>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub default_quota_1d: Option<Option<Decimal>>,
     #[serde(default, deserialize_with = "deserialize_some")]
@@ -489,10 +490,31 @@ pub async fn update_team(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let group_changed = req.default_group_id.is_some() && prev_default_group_id != default_group_id;
-    if group_changed {
+    let group_changed = (req.default_group_id.is_some() && prev_default_group_id != default_group_id)
+        || req.group_ids.is_some();
+    if let Some(ref gids) = req.group_ids {
         sqlx::query("DELETE FROM team_groups WHERE team_id = $1")
             .bind(team_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        for gid in gids {
+            sqlx::query(
+                "INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            )
+            .bind(team_id)
+            .bind(*gid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+    } else if group_changed
+        && let Some(prev_gid) = prev_default_group_id
+    {
+        // Only replace the previous default group so auxiliary team_groups bindings are preserved
+        sqlx::query("DELETE FROM team_groups WHERE team_id = $1 AND group_id = $2")
+            .bind(team_id)
+            .bind(prev_gid)
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -546,6 +568,7 @@ pub async fn update_team(
             WHERE tm.user_id = u.id
               AND tm.team_id = $1
               AND tm.join_status = 'active'
+              AND u.role != 'admin'
               AND u.deleted_at IS NULL
             RETURNING u.id, u.quota_limit_5h, u.quota_limit_total
             "#,
@@ -585,7 +608,7 @@ pub async fn update_team(
             .await;
         }
     }
-    if !synced_members.is_empty() || req.default_group_id.is_some() {
+    if !synced_members.is_empty() || req.default_group_id.is_some() || req.group_ids.is_some() {
         state.caches.invalidate_all_auth();
         let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
     }
