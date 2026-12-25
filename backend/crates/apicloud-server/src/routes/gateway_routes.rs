@@ -1413,7 +1413,7 @@ pub async fn responses_ws(
 async fn run_ws_session(
     state: AppState,
     mut client_ws: AxumWebSocket,
-    snap: Arc<ApiKeyAuthSnapshot>,
+    mut snap: Arc<ApiKeyAuthSnapshot>,
     conn_id: String,
     compat_key: String,
     sticky_hash: Option<String>,
@@ -1448,6 +1448,32 @@ async fn run_ws_session(
                         if ev_type != "response.create" {
                             continue;
                         }
+
+                        // Per-turn re-authentication (zero-DB L1 cache hit when unchanged;
+                        // immediately enforces key revocation, user ban, team switch, or pool revocation).
+                        match authenticate_gateway_key(&state, &inbound_headers, true).await {
+                            Ok((fresh_snap, _)) => {
+                                snap = fresh_snap;
+                            }
+                            Err(e) => {
+                                let _ = client_ws
+                                    .send(AxumWsMsg::Text(
+                                        json!({
+                                            "type": "error",
+                                            "error": {
+                                                "code": "AUTH_REVOKED",
+                                                "message": e.user_safe_message()
+                                            }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                                let _ = client_ws.send(AxumWsMsg::Close(None)).await;
+                                break;
+                            }
+                        }
+
                         let model = val.get("model")
                             .or_else(|| val.pointer("/response/model"))
                             .and_then(|v| v.as_str())
@@ -2433,8 +2459,14 @@ async fn proxy_apikey_json_endpoint(
     } else {
         let m = serde_json::from_slice::<Value>(&raw_body)
             .ok()
-            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(ToString::to_string))
-            .unwrap_or_else(|| "gpt-image-1".into());
+            .and_then(|v| {
+                v.get("model")
+                    .and_then(|m| m.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .ok_or_else(|| AppError::bad_request("MODEL_REQUIRED", "Missing required 'model' field"))?;
         (m, None, 1)
     };
     if !snap.group.model_allowlist.allows(&model) {
@@ -2586,7 +2618,7 @@ async fn proxy_apikey_json_endpoint(
                     cache_creation_cost: rust_decimal::Decimal::ZERO,
                     total_cost: base_image_cost,
                     actual_cost,
-                    account_cost: base_image_cost,
+                    account_cost: (base_image_cost * acc.rate_multiplier).round_dp(8),
                     rate_multiplier: eff_mult,
                     long_context_applied: false,
                     duration_ms: started.elapsed().as_millis() as i32,

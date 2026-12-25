@@ -163,8 +163,10 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     if (usageLogs?.filter_options?.endpoints) setCachedAdminEndpoints(usageLogs.filter_options.endpoints);
   }, [usageLogs?.filter_options]);
 
-  const adminModelOptions = usageLogs?.filter_options?.models ?? cachedAdminModels;
-  const adminEndpointOptions = usageLogs?.filter_options?.endpoints ?? cachedAdminEndpoints;
+  const rawAdminModelOptions = usageLogs?.filter_options?.models ?? cachedAdminModels;
+  const rawAdminEndpointOptions = usageLogs?.filter_options?.endpoints ?? cachedAdminEndpoints;
+  const adminModelOptions = fModel && !rawAdminModelOptions.includes(fModel) ? [fModel, ...rawAdminModelOptions] : rawAdminModelOptions;
+  const adminEndpointOptions = fEndpoint && !rawAdminEndpointOptions.includes(fEndpoint) ? [fEndpoint, ...rawAdminEndpointOptions] : rawAdminEndpointOptions;
   const { data: errLogs, isLoading: errLoading } = useQuery<{
     items: Array<Record<string, unknown>>;
     total?: number;

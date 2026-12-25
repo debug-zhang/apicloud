@@ -94,8 +94,10 @@ export function TeamPortalPage({
     if (usageRes?.filter_options?.endpoints) setCachedLogEndpoints(usageRes.filter_options.endpoints);
   }, [usageRes?.filter_options]);
 
-  const teamModelOptions = usageRes?.filter_options?.models ?? cachedLogModels;
-  const teamEndpointOptions = usageRes?.filter_options?.endpoints ?? cachedLogEndpoints;
+  const rawTeamModelOptions = usageRes?.filter_options?.models ?? cachedLogModels;
+  const rawTeamEndpointOptions = usageRes?.filter_options?.endpoints ?? cachedLogEndpoints;
+  const teamModelOptions = logModel && !rawTeamModelOptions.includes(logModel) ? [logModel, ...rawTeamModelOptions] : rawTeamModelOptions;
+  const teamEndpointOptions = logEndpoint && !rawTeamEndpointOptions.includes(logEndpoint) ? [logEndpoint, ...rawTeamEndpointOptions] : rawTeamEndpointOptions;
   const { data: errRes } = useQuery<{
     items: Array<Record<string, unknown>>;
     total?: number;

@@ -237,6 +237,25 @@ pub async fn create_team(
     Json(req): Json<CreateTeamReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
+    let join_policy = match req.join_policy.trim() {
+        p @ ("open" | "approval" | "join_code" | "closed") => p,
+        _ => {
+            return Err(AppError::bad_request(
+                "INVALID_JOIN_POLICY",
+                "join_policy must be open, approval, join_code, or closed",
+            )
+            .into());
+        }
+    };
+    if join_policy == "join_code"
+        && req.join_code.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+    {
+        return Err(AppError::bad_request(
+            "JOIN_CODE_REQUIRED",
+            "A non-empty join_code is required when join_policy is 'join_code'",
+        )
+        .into());
+    }
     let q5 = validate_quota_limit(req.default_quota_5h)?;
     let q1 = validate_quota_limit(req.default_quota_1d)?;
     let q7 = validate_quota_limit(req.default_quota_7d.or(Some(Decimal::ZERO)))?;
@@ -339,7 +358,8 @@ pub struct UpdateTeamReq {
     pub name: Option<String>,
     pub join_policy: Option<String>,
     pub join_code: Option<String>,
-    pub default_group_id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub default_group_id: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub default_quota_1d: Option<Option<Decimal>>,
     #[serde(default, deserialize_with = "deserialize_some")]
@@ -405,8 +425,11 @@ pub async fn update_team(
         None
     };
     let prev_default_group_id: Option<i64> = cur.get("default_group_id");
-    let default_group_id: Option<i64> = req.default_group_id.or(prev_default_group_id);
-    if let Some(gid) = req.default_group_id {
+    let default_group_id: Option<i64> = match req.default_group_id {
+        Some(v) => v,
+        None => prev_default_group_id,
+    };
+    if let Some(Some(gid)) = req.default_group_id {
         let exists: Option<(i64,)> =
             sqlx::query_as("SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL")
                 .bind(gid)
@@ -466,15 +489,15 @@ pub async fn update_team(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let group_changed = req.default_group_id.is_some() && prev_default_group_id != default_group_id;
+    if group_changed {
+        sqlx::query("DELETE FROM team_groups WHERE team_id = $1")
+            .bind(team_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    }
     if let Some(gid) = default_group_id {
-        let group_changed = req.default_group_id.is_some() && prev_default_group_id != Some(gid);
-        if group_changed {
-            sqlx::query("DELETE FROM team_groups WHERE team_id = $1")
-                .bind(team_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-        }
         sqlx::query(
             "INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         )
@@ -483,32 +506,31 @@ pub async fn update_team(
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-
-        if group_changed {
-            // Disable non-admin members' active keys that are still bound to groups no longer permitted by this team
-            sqlx::query(
-                r#"
-                UPDATE api_keys k
-                SET status = 'disabled', updated_at = now()
-                FROM team_members tm
-                JOIN users u ON u.id = tm.user_id
-                WHERE tm.team_id = $1
-                  AND k.user_id = tm.user_id
-                  AND u.role != 'admin'
-                  AND k.deleted_at IS NULL
-                  AND k.status = 'active'
-                  AND k.group_id NOT IN (
-                      SELECT group_id FROM team_groups WHERE team_id = $1
-                      UNION
-                      SELECT default_group_id FROM teams WHERE id = $1 AND default_group_id IS NOT NULL
-                  )
-                "#,
-            )
-            .bind(team_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        }
+    }
+    if group_changed {
+        // Disable non-admin members' active keys that are bound to groups no longer permitted by this team
+        sqlx::query(
+            r#"
+            UPDATE api_keys k
+            SET status = 'disabled', updated_at = now()
+            FROM team_members tm
+            JOIN users u ON u.id = tm.user_id
+            WHERE tm.team_id = $1
+              AND k.user_id = tm.user_id
+              AND u.role != 'admin'
+              AND k.deleted_at IS NULL
+              AND k.status = 'active'
+              AND k.group_id NOT IN (
+                  SELECT group_id FROM team_groups WHERE team_id = $1
+                  UNION
+                  SELECT default_group_id FROM teams WHERE id = $1 AND default_group_id IS NOT NULL
+              )
+            "#,
+        )
+        .bind(team_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     }
 
     let mut synced_members: Vec<(i64, Option<Decimal>, Option<Decimal>)> = Vec::new();
@@ -770,7 +792,7 @@ pub async fn approve_team_member(
                 concurrency_limit = $6,
                 rpm_limit = $7,
                 updated_at = now()
-            WHERE id = $1 AND status <> 'disabled'
+            WHERE id = $1 AND status <> 'disabled' AND role != 'admin'
             RETURNING quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total
             "#,
         )
@@ -1105,18 +1127,65 @@ pub async fn update_user_quota(
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
 
+    if let Some(ref st) = req.status
+        && !matches!(st.as_str(), "active" | "pending_team" | "disabled")
+    {
+        return Err(AppError::bad_request(
+            "INVALID_STATUS",
+            "status must be active, pending_team, or disabled",
+        )
+        .into());
+    }
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
     let cur = sqlx::query(
         r#"
-        SELECT quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total, rpm_limit
+        SELECT role, status, quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total, rpm_limit
         FROM users
         WHERE id = $1 AND deleted_at IS NULL
+        FOR UPDATE
         "#,
     )
     .bind(target_user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::not_found("USER_NOT_FOUND", "User not found"))?;
+
+    let target_role: String = cur.get("role");
+    let current_status: String = cur.get("status");
+    if let Some(ref next_status) = req.status
+        && target_role == "admin"
+        && next_status != "active"
+    {
+        if target_user_id == user.user_id {
+            return Err(AppError::bad_request(
+                "CANNOT_DISABLE_SELF",
+                "You cannot disable or deactivate your own administrator account",
+            )
+            .into());
+        }
+        if current_status == "active" {
+            let (active_admins,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*)::bigint FROM users WHERE role = 'admin' AND status = 'active' AND deleted_at IS NULL",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+            if active_admins <= 1 {
+                return Err(AppError::bad_request(
+                    "LAST_ADMIN_REQUIRED",
+                    "Cannot disable the last active administrator",
+                )
+                .into());
+            }
+        }
+    }
 
     let q5 = match req.quota_limit_5h {
         Some(v) => validate_quota_limit(v)?,
@@ -1163,9 +1232,13 @@ pub async fn update_user_quota(
     .bind(rpm)
     .bind(&req.status)
     .bind(&req.notes)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     // In-place Lua limit update (preserves live Redis usage hash!)
     let _ = update_quota_limits_in_place(
@@ -1337,7 +1410,7 @@ pub async fn reassign_user_team(
                     concurrency_limit = $6,
                     rpm_limit = $7,
                     updated_at = now()
-                WHERE id = $1 AND status <> 'disabled'
+                WHERE id = $1 AND status <> 'disabled' AND role != 'admin'
                 "#,
             )
             .bind(target_user_id)

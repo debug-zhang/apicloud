@@ -173,15 +173,6 @@ PY
       return 0
     fi
     awk -v top_file="$out_top" -v sec_file="$out_sections" '
-      function count_occurrences(str, pat,    tmp, n) {
-        tmp = str
-        n = 0
-        while (index(tmp, pat) > 0) {
-          n++
-          tmp = substr(tmp, index(tmp, pat) + length(pat))
-        }
-        return n
-      }
       function is_table_header(line) {
         # Match any valid TOML table header [a.b] or ["quoted/path"] or [[array.table]],
         # including paths with `/`, `:`, spaces, etc.
@@ -189,26 +180,51 @@ PY
         if (line ~ /^[[:space:]]*\[[^][]+\][[:space:]]*(#.*)?$/) return 1
         return 0
       }
-      function update_bracket_depth(line, depth,    i, ch, in_q, qch, esc) {
-        # Track unquoted [ and ] outside strings and comments so nested multiline arrays
-        # in the top-level section (e.g. `foo = [\n  ["a", "b"]\n]`) are never mistaken for table headers.
-        in_q = 0
-        qch = ""
+      function scan_toml_line(line, track_brackets,    i, n, ch, tri, in_sq1, in_dq1, esc) {
+        # Single-pass TOML lexical scanner: tracks multiline """ / '\'''\'''\'' strings,
+        # ignores # comments, single-line strings, and updates top-level bracket_depth safely.
+        n = length(line)
+        i = 1
+        in_sq1 = 0
+        in_dq1 = 0
         esc = 0
-        for (i = 1; i <= length(line); i++) {
+        while (i <= n) {
           ch = substr(line, i, 1)
-          if (esc) { esc = 0; continue }
-          if (in_q) {
-            if (ch == "\\" && qch == "\"") { esc = 1 }
-            else if (ch == qch) { in_q = 0 }
-            continue
+          tri = (i + 2 <= n) ? substr(line, i, 3) : ""
+
+          if (in_dq) {
+            if (esc) { esc = 0; i++; continue }
+            if (ch == "\\") { esc = 1; i++; continue }
+            if (tri == "\"\"\"") { in_dq = 0; i += 3; continue }
+            i++; continue
           }
+          if (in_sq) {
+            if (tri == "'\'''\'''\''") { in_sq = 0; i += 3; continue }
+            i++; continue
+          }
+          if (in_dq1) {
+            if (esc) { esc = 0; i++; continue }
+            if (ch == "\\") { esc = 1; i++; continue }
+            if (ch == "\"") { in_dq1 = 0 }
+            i++; continue
+          }
+          if (in_sq1) {
+            if (ch == "'\''") { in_sq1 = 0 }
+            i++; continue
+          }
+
           if (ch == "#") break
-          if (ch == "\"" || ch == "\x27") { in_q = 1; qch = ch; continue }
-          if (ch == "[") depth++
-          else if (ch == "]" && depth > 0) depth--
+          if (tri == "\"\"\"") { in_dq = 1; i += 3; continue }
+          if (tri == "'\'''\'''\''") { in_sq = 1; i += 3; continue }
+          if (ch == "\"") { in_dq1 = 1; i++; continue }
+          if (ch == "'\''") { in_sq1 = 1; i++; continue }
+
+          if (track_brackets) {
+            if (ch == "[") bracket_depth++
+            else if (ch == "]" && bracket_depth > 0) bracket_depth--
+          }
+          i++
         }
-        return depth
       }
       BEGIN {
         in_section = 0
@@ -225,10 +241,11 @@ PY
           in_section = 1
           if (line ~ /^[[:space:]]*\[[[:space:]]*model_providers\.OpenAI([[:space:]]*\]|\.[^][]+\])[[:space:]]*(#.*)?$/) {
             skip_openai = 1
-            next
           } else {
             skip_openai = 0
           }
+          scan_toml_line(line, 0)
+          if (skip_openai == 1) next
         }
 
         if (skip_openai == 0) {
@@ -243,19 +260,7 @@ PY
           }
         }
 
-        if (!in_multiline && in_section == 0) {
-          bracket_depth = update_bracket_depth(line, bracket_depth)
-        }
-
-        # Update multiline string state after processing this line
-        if (!in_sq) {
-          c_dq = count_occurrences(line, "\"\"\"")
-          if (c_dq % 2 == 1) in_dq = !in_dq
-        }
-        if (!in_dq) {
-          c_sq = count_occurrences(line, "'\'''\'''\''")
-          if (c_sq % 2 == 1) in_sq = !in_sq
-        }
+        scan_toml_line(line, in_section == 0)
       }
     ' "$src_file"
   }

@@ -1335,6 +1335,94 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     assert_eq!(st, StatusCode::OK, "{u_p2}");
     assert!(u_p2.get("filter_options").is_none(), "page=2 should skip DISTINCT filter_options");
 
+    // 4m. CR6/CR7 regression checks: disabled-user protection, admin quota self-lock guard,
+    //     join_code validation, exact endpoint filtering, and team default_group_id clearing.
+    let (st, _) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{carol_id}/team"),
+        Some(&admin_tok),
+        Some(json!({ "team_id": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let carol_st_after_remove: String =
+        sqlx::query_scalar("SELECT status FROM users WHERE id = $1")
+            .bind(carol_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(carol_st_after_remove, "disabled", "Removing disabled user from team must not unban");
+
+    let (st, bad_st) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{carol_id}/quota"),
+        Some(&admin_tok),
+        Some(json!({ "status": "bogus_status" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_st}");
+    assert_eq!(bad_st["error"]["code"], "INVALID_STATUS");
+
+    let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let (st, self_dis) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{admin_id}/quota"),
+        Some(&admin_tok),
+        Some(json!({ "status": "disabled" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{self_dis}");
+    assert_eq!(self_dis["error"]["code"], "CANNOT_DISABLE_SELF");
+
+    let (st, missing_code) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/admin/teams",
+        Some(&admin_tok),
+        Some(json!({ "name": "Code Team No Secret", "join_policy": "join_code" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{missing_code}");
+    assert_eq!(missing_code["error"]["code"], "JOIN_CODE_REQUIRED");
+
+    // Exact endpoint filtering must not mix `/v1/responses` with `/v1/responses/compact`
+    let (st, ep_exact) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/admin/usage?page=1&page_size=20&endpoint=%2Fv1%2Fresponses",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ep_exact}");
+    for item in ep_exact["items"].as_array().unwrap() {
+        assert_eq!(item["endpoint"].as_str().unwrap(), "/v1/responses");
+    }
+
+    // Clearing a team's default_group_id via explicit `null` persists NULL in DB
+    let (st, clear_grp) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/teams/{team_c_id}"),
+        Some(&admin_tok),
+        Some(json!({ "default_group_id": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{clear_grp}");
+    let cleared_gid: Option<i64> =
+        sqlx::query_scalar("SELECT default_group_id FROM teams WHERE id = $1")
+            .bind(team_c_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(cleared_gid.is_none(), "Explicit default_group_id: null should clear DB column");
+
     // Graceful shutdown drains batcher cleanly
     state.batcher.shutdown().await;
 }

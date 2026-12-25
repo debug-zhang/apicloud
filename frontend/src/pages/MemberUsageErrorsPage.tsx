@@ -61,8 +61,10 @@ export function MemberUsageErrorsPage() {
     if (usageData?.filter_options?.endpoints) setCachedEndpoints(usageData.filter_options.endpoints);
   }, [usageData?.filter_options]);
 
-  const modelOptions = usageData?.filter_options?.models ?? cachedModels;
-  const endpointOptions = usageData?.filter_options?.endpoints ?? cachedEndpoints;
+  const rawModelOptions = usageData?.filter_options?.models ?? cachedModels;
+  const rawEndpointOptions = usageData?.filter_options?.endpoints ?? cachedEndpoints;
+  const modelOptions = model && !rawModelOptions.includes(model) ? [model, ...rawModelOptions] : rawModelOptions;
+  const endpointOptions = endpoint && !rawEndpointOptions.includes(endpoint) ? [endpoint, ...rawEndpointOptions] : rawEndpointOptions;
 
   const { data: errData, isLoading: loadingErr } = useQuery<{
     items: Array<Record<string, unknown>>;

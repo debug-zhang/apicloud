@@ -201,11 +201,11 @@ pub async fn join_team(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    if should_inherit_quota {
+    if should_inherit_quota && user_role != "admin" {
         sqlx::query(
             r#"
             UPDATE users SET
-                status = CASE WHEN role = 'admin' THEN status ELSE $2 END,
+                status = $2,
                 quota_limit_5h = $3,
                 quota_limit_1d = $4,
                 quota_limit_7d = $5,
@@ -213,7 +213,7 @@ pub async fn join_team(
                 concurrency_limit = $7,
                 rpm_limit = $8,
                 updated_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND role != 'admin'
             "#,
         )
         .bind(user.user_id)
@@ -440,11 +440,11 @@ pub async fn switch_team(
         .map_err(|e| AppError::Database(e.to_string()))?
     };
 
-    if should_inherit_quota {
+    if should_inherit_quota && user_role != "admin" {
         sqlx::query(
             r#"
             UPDATE users SET
-                status = CASE WHEN role = 'admin' THEN status ELSE $2 END,
+                status = $2,
                 quota_limit_5h = $3,
                 quota_limit_1d = $4,
                 quota_limit_7d = $5,
@@ -452,7 +452,7 @@ pub async fn switch_team(
                 concurrency_limit = $7,
                 rpm_limit = $8,
                 updated_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND role != 'admin'
             "#,
         )
         .bind(user.user_id)

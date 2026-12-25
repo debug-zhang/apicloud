@@ -119,7 +119,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
         method: 'PUT',
         body: JSON.stringify({
           name: trimmedName,
-          default_group_id: tDefaultGroupId ? Number(tDefaultGroupId) : undefined,
+          default_group_id: tDefaultGroupId ? Number(tDefaultGroupId) : null,
           join_policy: tJoinPolicy,
           join_code: tJoinPolicy === 'join_code' && tJoinCode.trim() ? tJoinCode.trim() : undefined,
           default_quota_1d: tQ1.trim() === '' ? null : tQ1.trim(),
