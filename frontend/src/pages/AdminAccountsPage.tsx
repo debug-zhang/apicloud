@@ -802,8 +802,15 @@ export function AdminAccountsPage() {
                 </label>
               </div>
               <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
-                填 <code className="font-mono-num">0</code> 表示不触发该窗口自动暂停；留空表示继承「系统设置」中的全局默认阈值；例如设为{' '}
-                <code className="font-mono-num">95</code> 表示 7d 用量达到 95% 时自动暂停调度，配额重置后自动恢复。
+                填 <code className="font-mono-num">0</code> 表示不触发该窗口自动暂停；留空表示继承{' '}
+                <a
+                  href="/admin/settings"
+                  onClick={() => setEditAcc(null)}
+                  className="text-[var(--brand-primary)] hover:underline font-medium"
+                >
+                  系统设置
+                </a>{' '}
+                中的全局默认阈值；例如设为 <code className="font-mono-num">95</code> 表示 7d 用量达到 95% 时自动暂停调度，配额重置后自动恢复。
               </p>
             </div>
 

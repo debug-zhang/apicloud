@@ -24,6 +24,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [logLevel, setLogLevel] = useState('info');
   const [enforceAllowedClients, setEnforceAllowedClients] = useState(true);
   const [enforceCodexCliOnly, setEnforceCodexCliOnly] = useState(false);
+  const [defaultPause5h, setDefaultPause5h] = useState('0');
+  const [defaultPause7d, setDefaultPause7d] = useState('80');
   const [weightedEnabled, setWeightedEnabled] = useState(true);
   const [weightPriority, setWeightPriority] = useState('3.0');
   const [weightLoad, setWeightLoad] = useState('2.0');
@@ -56,11 +58,17 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
       enforce_allowed_clients?: boolean;
       enforce_codex_cli_only?: boolean;
     };
+    const qap = (settings.quota_auto_pause ?? {}) as {
+      default_threshold_5h?: number;
+      default_threshold_7d?: number;
+    };
     setRegEnabled(reg.enabled ?? true);
     setDomainsText((reg.allowed_email_domains ?? []).join(', '));
     setLogLevel(String(settings.log_level ?? 'info'));
     setEnforceAllowedClients(codex.enforce_allowed_clients ?? true);
     setEnforceCodexCliOnly(codex.enforce_codex_cli_only ?? false);
+    if (qap.default_threshold_5h != null) setDefaultPause5h(String(qap.default_threshold_5h));
+    if (qap.default_threshold_7d != null) setDefaultPause7d(String(qap.default_threshold_7d));
     setWeightedEnabled(sch.weighted_enabled ?? true);
     if (sch.weight_priority != null) setWeightPriority(String(sch.weight_priority));
     if (sch.weight_load != null) setWeightLoad(String(sch.weight_load));
@@ -103,6 +111,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
 
   const saveRuntimeSettings = async () => {
     if (!settings) return;
+    const p5 = Number(defaultPause5h);
+    const p7 = Number(defaultPause7d);
+    if (!Number.isFinite(p5) || p5 < 0 || p5 > 100 || !Number.isFinite(p7) || p7 < 0 || p7 > 100) {
+      toast.error(new Error('全局配额暂停阈值需在 0–100 之间（0 表示关闭该窗口自动暂停）'));
+      return;
+    }
     try {
       const next = {
         ...settings,
@@ -111,6 +125,11 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
           ...(settings.codex_client as Record<string, unknown>),
           enforce_allowed_clients: enforceAllowedClients,
           enforce_codex_cli_only: enforceCodexCliOnly,
+        },
+        quota_auto_pause: {
+          ...(settings.quota_auto_pause as Record<string, unknown>),
+          default_threshold_5h: p5,
+          default_threshold_7d: p7,
         },
         scheduler: {
           ...(settings.scheduler as Record<string, unknown>),
@@ -121,7 +140,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
       };
       await apiFetch('/api/v1/admin/settings', { method: 'PUT', body: JSON.stringify(next) });
       qc.invalidateQueries({ queryKey: ['admin-settings'] });
-      toast.success('运行时设置已保存并热生效（含日志级别重载）');
+      qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      toast.success('运行时设置已保存并热生效（含全局配额暂停阈值与日志级别重载）');
     } catch (ex) {
       toast.error(ex, '保存运行时设置失败');
     }
@@ -240,6 +260,40 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 </div>
               </div>
               <Switch checked={enforceCodexCliOnly} onChange={setEnforceCodexCliOnly} ariaLabel="严格模式：全局仅允许 Codex 官方客户端" />
+            </div>
+          </div>
+          <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
+            <div>
+              <div className="text-[13px] font-semibold">全局 OpenAI 账号配额自动暂停默认阈值（%）</div>
+              <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+                未单独设置暂停线的 OAuth 账号将继承这里的全局默认值。填 <code className="font-mono-num">0</code> 表示关闭自动暂停；配额窗口重置后自动恢复调度。
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                全局默认 5h 窗口暂停线（%，0 = 不暂停）
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={defaultPause5h}
+                  onChange={(e) => setDefaultPause5h(e.target.value)}
+                  className="g-input font-mono-num text-[13px]"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                全局默认 7d 窗口暂停线（%，默认 80）
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value={defaultPause7d}
+                  onChange={(e) => setDefaultPause7d(e.target.value)}
+                  className="g-input font-mono-num text-[13px]"
+                />
+              </label>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 pt-2">
