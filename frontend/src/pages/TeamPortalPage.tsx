@@ -149,12 +149,12 @@ export function TeamPortalPage({
                     .sort((a, b) => toNum(b.usage_7d as string) - toNum(a.usage_7d as string))
                     .slice(0, 6)
                     .map((m) => (
-                      <div key={String(m.user_id)} className="flex items-center justify-between gap-3 py-1.5 border-b border-[var(--border-hairline)] last:border-b-0">
-                        <div className="min-w-0">
+                      <div key={String(m.user_id)} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4 py-2 border-b border-[var(--border-hairline)] last:border-b-0">
+                        <div className="min-w-0 flex-1">
                           <div className="text-[13px] font-medium truncate">{String(m.username ?? '')}</div>
                           <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] truncate">{String(m.email ?? '')}</div>
                         </div>
-                        <div className="w-44 shrink-0">
+                        <div className="w-full sm:w-64 shrink-0">
                           <QuotaBar compact label="7d" used={toNum(m.usage_7d as string)} limit={parseLimit(m.quota_limit_7d as string | null)} />
                         </div>
                       </div>
