@@ -238,9 +238,27 @@ pub async fn init_app_state(
     Ok(state)
 }
 
+/// Build a clean scoped `EnvFilter` so enabling `debug` emits rich diagnostics across all
+/// `apicloud_*` crates without flooding disk logs with noisy third-party `h2`/`hyper`/`sqlx` frames.
+pub fn build_scoped_log_filter(level: &str) -> EnvFilter {
+    let trimmed = level.trim();
+    let expr = if trimmed.contains('=') {
+        trimmed.to_string()
+    } else if trimmed.eq_ignore_ascii_case("debug") {
+        "info,apicloud_server=debug,apicloud_scheduler=debug,apicloud_openai=debug,apicloud_redis=debug,apicloud_db=debug,apicloud_core=debug,sqlx::query=warn".to_string()
+    } else if trimmed.eq_ignore_ascii_case("trace") {
+        "info,apicloud_server=trace,apicloud_scheduler=trace,apicloud_openai=trace,apicloud_redis=trace,apicloud_db=debug,apicloud_core=debug,sqlx::query=warn".to_string()
+    } else if trimmed.is_empty() {
+        "info".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    EnvFilter::try_new(&expr).unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
 pub async fn run_server() -> anyhow::Result<()> {
-    let initial_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let initial_level = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
+    let initial_filter = build_scoped_log_filter(&initial_level);
     let (filter_layer, reload_handle) = tracing_subscriber::reload::Layer::new(initial_filter);
     tracing_subscriber::registry()
         .with(filter_layer)
@@ -248,8 +266,9 @@ pub async fn run_server() -> anyhow::Result<()> {
         .init();
 
     let log_reloader = Arc::new(move |level: &str| {
-        if let Ok(next) = EnvFilter::try_new(level) {
-            let _ = reload_handle.reload(next);
+        let next = build_scoped_log_filter(level);
+        if reload_handle.reload(next).is_ok() {
+            info!(log_level = %level, "Applied runtime log filter");
         }
     });
 

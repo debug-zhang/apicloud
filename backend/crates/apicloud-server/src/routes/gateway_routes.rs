@@ -244,7 +244,16 @@ async fn admit_with_rehydration(
                     "Quota cache hydration failed after retry".into(),
                 ));
             }
-            AdmitOutcome::Rejected { code, .. } => {
+            AdmitOutcome::Rejected { code, detail } => {
+                debug!(
+                    req_id = %req_id,
+                    user_id = snap.user_id,
+                    api_key_id = snap.api_key_id,
+                    group_id = snap.group.id,
+                    code = %code,
+                    detail = %detail,
+                    "Redis Lua admission rejected request"
+                );
                 if code.contains("CONCURRENCY") || code.contains("RPM") {
                     return Err(AppError::rate_limited(
                         code,
@@ -271,7 +280,19 @@ fn check_inbound_client_gate(
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
     let originator = headers.get("originator").and_then(|v| v.to_str().ok());
     let has_stainless_lang = headers.contains_key("x-stainless-lang");
-    enforce_gateway_client_allowlist(ua, originator, has_stainless_lang, policy)
+    let res = enforce_gateway_client_allowlist(ua, originator, has_stainless_lang, policy);
+    if let Err(ref e) = res {
+        debug!(
+            ua = ua.unwrap_or(""),
+            originator = originator.unwrap_or(""),
+            has_stainless_lang,
+            enforce_allowed = policy.enforce_allowed_clients,
+            enforce_codex_only = policy.enforce_codex_cli_only,
+            err = %e,
+            "Inbound client rejected by client gate"
+        );
+    }
+    res
 }
 
 fn check_codex_client_gate(
@@ -351,6 +372,25 @@ async fn handle_responses_inner(
     }
 
     let sticky_hash = derive_session_hash(&headers, meta.prompt_cache_key.as_deref());
+    debug!(
+        req_id = %req_id,
+        endpoint = inbound_endpoint,
+        client_kind = ?client_kind,
+        user_id = snap.user_id,
+        api_key_id = snap.api_key_id,
+        group_id = snap.group.id,
+        model = %meta.model,
+        stream = meta.stream,
+        is_compact,
+        body_bytes = raw_body.len(),
+        has_sticky = sticky_hash.is_some(),
+        has_prev_resp = meta.previous_response_id.is_some(),
+        reasoning_effort = ?meta.reasoning_effort,
+        service_tier = ?meta.service_tier,
+        client_ip = %client_ip,
+        ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or(""),
+        "Gateway HTTP request admitted for routing"
+    );
     let (mut guard, sticky_aid, resp_aid) = admit_with_rehydration(
         &state,
         &snap,
@@ -368,7 +408,7 @@ async fn handle_responses_inner(
     let mut compact_fallback_used = false;
     let mut stripped_encrypted_once = false;
 
-    for _attempt in 0..4 {
+    for attempt in 0..4 {
         // Release any previously acquired account concurrency slot before failover retry!
         guard.release_current_account().await;
 
@@ -482,6 +522,22 @@ async fn handle_responses_inner(
             std::time::Duration::from_secs(secs)
         };
 
+        let attempt_started = Instant::now();
+        debug!(
+            req_id = %req_id,
+            attempt = attempt + 1,
+            account_id = acc.id,
+            account_name = %acc.name,
+            proxy_id = ?acc.proxy_id,
+            via_sticky = scheduled.via_sticky,
+            is_oauth,
+            upstream_model = %upstream_model,
+            upstream_url = %upstream_url,
+            outbound_bytes = send_bytes.len(),
+            timeout_secs = first_output_timeout.as_secs(),
+            "Dispatching upstream HTTP request"
+        );
+
         let upstream_resp = match tokio::time::timeout(
             first_output_timeout,
             req_builder.body(send_bytes).send(),
@@ -497,6 +553,16 @@ async fn handle_responses_inner(
                 } else {
                     settings.cooldowns.reachability_cooldown_seconds
                 };
+                debug!(
+                    req_id = %req_id,
+                    attempt = attempt + 1,
+                    account_id = acc.id,
+                    proxy_id = ?acc.proxy_id,
+                    elapsed_ms = attempt_started.elapsed().as_millis() as i64,
+                    cooldown_secs = cd_secs,
+                    err = %err_str,
+                    "Upstream transport error; applying cooldown and failing over"
+                );
                 if let Some(pid) = acc.proxy_id
                     && (err_str.contains("h2") || err_str.contains("HTTP/2") || err_str.contains("reset"))
                 {
@@ -531,6 +597,19 @@ async fn handle_responses_inner(
         let up_status = upstream_resp.status();
         let up_headers = upstream_resp.headers().clone();
 
+        debug!(
+            req_id = %req_id,
+            attempt = attempt + 1,
+            account_id = acc.id,
+            status = up_status.as_u16(),
+            header_latency_ms = attempt_started.elapsed().as_millis() as i64,
+            content_type = up_headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or(""),
+            has_turn_state = up_headers.contains_key("x-codex-turn-state"),
+            codex_5h = up_headers.get("x-codex-primary-used-percent").and_then(|v| v.to_str().ok()).unwrap_or(""),
+            codex_7d = up_headers.get("x-codex-secondary-used-percent").and_then(|v| v.to_str().ok()).unwrap_or(""),
+            "Received upstream HTTP response headers"
+        );
+
         // Persist Codex 5h/7d rate-limit headers asynchronously when present
         if let Some(patch) = parse_codex_ratelimit_headers(&up_headers) {
             let db = state.db.clone();
@@ -559,7 +638,17 @@ async fn handle_responses_inner(
                 continue;
             }
 
-            match classify_upstream_error(code_u16, &up_headers, &err_text) {
+            let action = classify_upstream_error(code_u16, &up_headers, &err_text);
+            debug!(
+                req_id = %req_id,
+                attempt = attempt + 1,
+                account_id = acc.id,
+                status = code_u16,
+                action = ?action,
+                body_snippet = %err_text.chars().take(240).collect::<String>(),
+                "Classified non-2xx upstream HTTP error"
+            );
+            match action {
                 UpstreamErrorAction::InvalidEncryptedContent => {
                     if !stripped_encrypted_once
                         && let Ok((stripped, removed)) = strip_invalid_encrypted_content(
@@ -1245,6 +1334,13 @@ pub async fn responses_ws(
                 })
             });
         if !has_ready_account {
+            debug!(
+                user_id = snap.user_id,
+                api_key_id = snap.api_key_id,
+                group_id = snap.group.id,
+                client_kind = ?client_kind,
+                "WS handshake rejected with 426 Upgrade Required (no ready account in group)"
+            );
             return Ok(Response::builder()
                 .status(StatusCode::UPGRADE_REQUIRED)
                 .header(header::UPGRADE, "HTTP/1.1")
@@ -1286,6 +1382,16 @@ pub async fn responses_ws(
 
     let compat_key = compute_handshake_compat_key(snap.api_key_id, &headers);
     let sticky_hash = derive_session_hash(&headers, None);
+    debug!(
+        conn_id = %conn_id,
+        user_id = snap.user_id,
+        api_key_id = snap.api_key_id,
+        group_id = snap.group.id,
+        client_kind = ?client_kind,
+        has_sticky = sticky_hash.is_some(),
+        client_ip = %client_ip,
+        "Upgrading client WebSocket connection"
+    );
     let state_clone = state.clone();
     Ok(ws.on_upgrade(move |socket| async move {
         run_ws_session(
@@ -2490,6 +2596,25 @@ async fn settle_and_record_usage(
         state.cfg.timezone,
     );
     let cost_micros = decimal_usd_to_micros(breakdown.actual_cost).unwrap_or(0);
+    debug!(
+        req_id = %req_id,
+        user_id = snap.user_id,
+        api_key_id = snap.api_key_id,
+        account_id = acc.id,
+        model = %requested_model,
+        upstream_model = %upstream_model,
+        endpoint = inbound_ep,
+        stream,
+        ws_mode = ?ws_mode,
+        input_tokens = usage.input_tokens,
+        output_tokens = usage.output_tokens,
+        cache_read_tokens = usage.cache_read_tokens,
+        actual_cost = %breakdown.actual_cost,
+        cost_micros,
+        duration_ms,
+        first_token_ms = ?first_token_ms,
+        "Settled request usage and enqueued micro-batch"
+    );
     let settle_midnight = guard.params.today_midnight_tz_sec;
     let settle_week_monday = guard.params.week_monday_midnight_tz_sec;
     guard.settle_now(cost_micros).await;
@@ -2558,6 +2683,22 @@ fn record_gateway_error(
         } => (*phase, *category),
         _ => (ErrorPhase::Internal, ErrorCategory::Internal),
     };
+    debug!(
+        req_id = %req_id,
+        user_id = snap.user_id,
+        api_key_id = snap.api_key_id,
+        account_id = ?account_id,
+        proxy_id = ?proxy_id,
+        model = ?model,
+        endpoint,
+        status_code = err.status_code(),
+        upstream_status = ?upstream_status,
+        phase = phase.as_str(),
+        category = cat.as_str(),
+        duration_ms = started.elapsed().as_millis() as i64,
+        detail = %err.to_string().chars().take(240).collect::<String>(),
+        "Recorded gateway error"
+    );
     let ev = OpsErrorLogEvent {
         id: Uuid::now_v7(),
         request_id: req_id.to_string(),

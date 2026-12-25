@@ -33,6 +33,7 @@ use serde_json::json;
 use sqlx::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
+use tracing::debug;
 
 use crate::auth::{AuthUser, extract_real_ip};
 use crate::http_error::ApiResult;
@@ -2019,6 +2020,20 @@ pub async fn probe_proxy(
     .execute(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+
+    debug!(
+        proxy_id,
+        proxy_name = %proxy.name,
+        exit_ip = ?exit_ip,
+        grade = %grade,
+        score,
+        latency_ms,
+        openai_reachable,
+        is_hosting,
+        is_proxy_flag,
+        geo = %geo_summary,
+        "Completed proxy IP quality probe"
+    );
 
     Ok(Json(json!({
         "proxy_id": proxy_id,

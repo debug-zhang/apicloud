@@ -14,6 +14,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tracing::debug;
 
 use crate::ewma::EwmaTracker;
 use crate::quota_pause::evaluate_account_runtime;
@@ -124,25 +125,48 @@ impl AccountScheduler {
 
         // Filter eligible accounts in this group
         let mut eligible: Vec<Arc<AccountSnapshot>> = Vec::with_capacity(group_accounts.len());
+        let mut skipped_summary: Vec<String> = Vec::new();
         for acc in group_accounts {
             if req.excluded_accounts.contains(&acc.id) {
+                skipped_summary.push(format!("{}(excluded)", acc.id));
                 continue;
             }
             if req.require_oauth_only && !acc.auth_type.is_codex_oauth_like() {
+                skipped_summary.push(format!("{}(not_oauth)", acc.id));
                 continue;
             }
             if req.require_apikey_only && acc.auth_type.is_codex_oauth_like() {
+                skipped_summary.push(format!("{}(not_apikey)", acc.id));
                 continue;
             }
             if req.exclude_free_plan && acc.is_free_plan() {
+                skipped_summary.push(format!("{}(free_plan)", acc.id));
                 continue;
             }
             let eval = evaluate_account_runtime(acc, quota_cfg, now);
             if !eval.schedulable_now {
+                skipped_summary.push(format!(
+                    "{}({:?}:{})",
+                    acc.id,
+                    eval.status,
+                    eval.reason.as_deref().unwrap_or("-")
+                ));
                 continue;
             }
             eligible.push(acc.clone());
         }
+
+        debug!(
+            req_id = %req.req_id,
+            group_id = req.group_id,
+            model = %req.model,
+            total = group_accounts.len(),
+            eligible = eligible.len(),
+            sticky_aid = ?req.sticky_account_id,
+            resp_aid = ?req.response_account_id,
+            skipped = ?skipped_summary,
+            "Scheduler pool filtering completed"
+        );
 
         if eligible.is_empty() {
             return Err(AppError::service_unavailable(
@@ -169,15 +193,38 @@ impl AccountScheduler {
                         && (ewma.ttft_ms > sched_cfg.sticky_escape_ttft_ms
                             || ewma.error_rate > sched_cfg.sticky_escape_error_rate)));
 
-            if !escaped {
+            if escaped {
+                debug!(
+                    req_id = %req.req_id,
+                    target_id,
+                    overload_streak = ewma.overload_streak,
+                    ttft_ms = ewma.ttft_ms as i64,
+                    error_rate = ewma.error_rate,
+                    "Sticky Escape triggered; bypassing degraded pinned account"
+                );
+            } else {
                 let eff_conc = ewma
                     .effective_concurrency(target.concurrency, sched_cfg.adaptive_concurrency_enabled);
                 if let Some(acquired) = self
                     .try_sticky_with_fifo_wait(target, eff_conc, &req.req_id, sched_cfg, &snap.proxies)
                     .await?
                 {
+                    debug!(
+                        req_id = %req.req_id,
+                        account_id = target.id,
+                        account_name = %target.name,
+                        proxy_id = ?target.proxy_id,
+                        eff_conc,
+                        "Scheduler acquired sticky target account"
+                    );
                     return Ok(acquired);
                 }
+                debug!(
+                    req_id = %req.req_id,
+                    target_id,
+                    eff_conc,
+                    "Sticky target saturated or wait-queue full; overflowing to Top-K"
+                );
             }
         }
 
@@ -211,8 +258,23 @@ impl AccountScheduler {
         )
         .await?
             && let Some(acc) = eligible.iter().find(|a| a.id == winner_id) {
+                debug!(
+                    req_id = %req.req_id,
+                    account_id = acc.id,
+                    account_name = %acc.name,
+                    proxy_id = ?acc.proxy_id,
+                    candidates = ?top_k,
+                    "Scheduler acquired account via weighted Top-K"
+                );
                 return Ok(Self::wrap_scheduled(acc.clone(), &snap.proxies, false));
             }
+
+        debug!(
+            req_id = %req.req_id,
+            group_id = req.group_id,
+            candidates = ?top_k,
+            "All Top-K candidate accounts at concurrency capacity"
+        );
 
         Err(AppError::service_unavailable(
             ErrorPhase::Routing,

@@ -26,7 +26,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub type LogReloadFn = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -97,6 +97,7 @@ impl AppState {
         user_id: i64,
         api_key_id: i64,
     ) -> apicloud_core::error::AppResult<()> {
+        debug!(which, user_id, api_key_id, "Hydrating missing quota cache from PostgreSQL");
         if which == "user" || which == "both" {
             let lock = self.caches.quota_lock(QuotaEntityKey::User(user_id));
             let _write_guard = lock.write().await;
@@ -150,6 +151,7 @@ impl AppState {
         let locked = acquire_oauth_refresh_lock(&self.redis, account_id)
             .await
             .unwrap_or(false);
+        debug!(account_id, lock_acquired = locked, "Starting OAuth token refresh");
         if !locked {
             // Another worker is refreshing this account; poll briefly (up to 3.5s) until token rotates.
             let prev_tok = self
