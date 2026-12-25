@@ -430,6 +430,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/admin/accounts/{id}/quota/refresh",
             post(admin_routes::refresh_account_quota),
         )
+        .route(
+            "/api/v1/admin/accounts/{id}/reset-status",
+            post(admin_routes::reset_account_status),
+        )
         .route("/api/v1/admin/openai/oauth/url", post(admin_routes::openai_oauth_url))
         .route(
             "/api/v1/admin/openai/oauth/exchange",

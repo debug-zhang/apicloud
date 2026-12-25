@@ -1708,9 +1708,16 @@ pub async fn list_accounts(
             .and_then(|pid| snap.proxies.get(&pid))
             .map(|p| p.name.clone());
 
+        let raw_thr_5h = a.extra.get("auto_pause_5h_threshold").and_then(|v| v.as_f64());
+        let raw_thr_7d = a.extra.get("auto_pause_7d_threshold").and_then(|v| v.as_f64());
+        let eff_thr_5h = raw_thr_5h.unwrap_or(settings.quota_auto_pause.default_threshold_5h);
+        let eff_thr_7d = raw_thr_7d.unwrap_or(settings.quota_auto_pause.default_threshold_7d);
+        let oauth_email = a.credentials.get("email").and_then(|v| v.as_str());
+
         let dto = json!({
             "id": a.id,
             "name": a.name,
+            "email": oauth_email,
             "auth_type": a.auth_type.as_str(),
             "plan_type": a.plan_type(),
             "status": a.status,
@@ -1723,6 +1730,10 @@ pub async fn list_accounts(
             "usage_7d_percent": eval.effective_7d_percent,
             "codex_5h_reset_at": a.extra.get("codex_5h_reset_at"),
             "codex_7d_reset_at": a.extra.get("codex_7d_reset_at"),
+            "auto_pause_5h_threshold": raw_thr_5h,
+            "auto_pause_7d_threshold": raw_thr_7d,
+            "effective_pause_5h_threshold": eff_thr_5h,
+            "effective_pause_7d_threshold": eff_thr_7d,
             "priority": a.priority,
             "concurrency_active": conc_map.get(&a.id).copied().unwrap_or(0),
             "concurrency": a.concurrency,
@@ -1878,6 +1889,7 @@ pub struct UpdateAccountReq {
     pub name: Option<String>,
     pub priority: Option<i32>,
     pub concurrency: Option<i32>,
+    pub rate_multiplier: Option<Decimal>,
     pub schedulable: Option<bool>,
     pub status: Option<String>,
     /// Present when caller intends to change `proxy_id` (`Some(None)` clears proxy; `Some(Some(id))` sets it)
@@ -1888,6 +1900,12 @@ pub struct UpdateAccountReq {
     pub group_ids: Option<Vec<i64>>,
     /// Toggle `extra.codex_cli_only` (only takes effect for OpenAI OAuth accounts).
     pub codex_cli_only: Option<bool>,
+    /// Tri-state per-account 5h auto-pause threshold (`0` = disabled, `null` = inherit global default).
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub auto_pause_5h_threshold: Option<Option<f64>>,
+    /// Tri-state per-account 7d auto-pause threshold (`0` = disabled, `null` = inherit global default).
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub auto_pause_7d_threshold: Option<Option<f64>>,
 }
 
 pub async fn update_account(
@@ -1899,13 +1917,44 @@ pub async fn update_account(
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
 
-    let existing = sqlx::query("SELECT proxy_id FROM accounts WHERE id = $1 AND deleted_at IS NULL")
+    let existing = sqlx::query("SELECT proxy_id, extra FROM accounts WHERE id = $1 AND deleted_at IS NULL")
         .bind(account_id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found"))?;
     let current_proxy: Option<i64> = existing.get("proxy_id");
+    let mut next_extra: serde_json::Value = existing
+        .get::<Option<serde_json::Value>, _>("extra")
+        .unwrap_or_else(|| json!({}));
+    if !next_extra.is_object() {
+        next_extra = json!({});
+    }
+    if let Some(obj) = next_extra.as_object_mut() {
+        if let Some(flag) = req.codex_cli_only {
+            obj.insert("codex_cli_only".into(), json!(flag));
+        }
+        if let Some(t5) = req.auto_pause_5h_threshold {
+            match t5 {
+                Some(v) => {
+                    obj.insert("auto_pause_5h_threshold".into(), json!(v.clamp(0.0, 100.0)));
+                }
+                None => {
+                    obj.remove("auto_pause_5h_threshold");
+                }
+            }
+        }
+        if let Some(t7) = req.auto_pause_7d_threshold {
+            match t7 {
+                Some(v) => {
+                    obj.insert("auto_pause_7d_threshold".into(), json!(v.clamp(0.0, 100.0)));
+                }
+                None => {
+                    obj.remove("auto_pause_7d_threshold");
+                }
+            }
+        }
+    }
 
     let mut proxy_changed = false;
     let next_proxy = match req.proxy_id {
@@ -1935,22 +1984,24 @@ pub async fn update_account(
             name = COALESCE($2, name),
             priority = COALESCE($3, priority),
             concurrency = COALESCE($4, concurrency),
-            schedulable = COALESCE($5, schedulable),
-            status = COALESCE($6, status),
-            proxy_id = $7,
-            extra = CASE WHEN $8::boolean IS NULL THEN extra ELSE jsonb_set(COALESCE(extra, '{}'::jsonb), '{codex_cli_only}', to_jsonb($8::boolean), true) END,
+            rate_multiplier = COALESCE($5, rate_multiplier),
+            schedulable = COALESCE($6, schedulable),
+            status = COALESCE($7, status),
+            proxy_id = $8,
+            extra = $9,
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
         "#,
     )
     .bind(account_id)
-    .bind(&req.name)
-    .bind(req.priority)
-    .bind(req.concurrency)
+    .bind(req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    .bind(req.priority.map(|p| p.clamp(1, 100)))
+    .bind(req.concurrency.map(|c| c.clamp(1, 200)))
+    .bind(req.rate_multiplier)
     .bind(req.schedulable)
     .bind(&req.status)
     .bind(next_proxy)
-    .bind(req.codex_cli_only)
+    .bind(&next_extra)
     .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1996,6 +2047,57 @@ pub async fn update_account(
     .await;
 
     Ok(Json(json!({ "updated": true })))
+}
+
+/// Reset account runtime errors, rate-limit, overload & temp cooldown, restoring active schedulable state.
+pub async fn reset_account_status(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(account_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let res = sqlx::query(
+        r#"
+        UPDATE accounts SET
+            status = 'active',
+            schedulable = TRUE,
+            error_message = NULL,
+            rate_limit_reset_at = NULL,
+            overload_until = NULL,
+            temp_unschedulable_until = NULL,
+            temp_unschedulable_reason = NULL,
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(account_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found").into());
+    }
+
+    state.ewma.record_success(account_id, 100.0);
+    state.reload_scheduler_snapshot().await;
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::Scheduler).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "account.reset_status",
+        "account",
+        Some(&account_id.to_string()),
+        json!({ "account_id": account_id }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "reset": true })))
 }
 
 pub async fn delete_account(

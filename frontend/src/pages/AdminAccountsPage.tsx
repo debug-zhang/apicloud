@@ -1,6 +1,19 @@
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, ExternalLink, KeyRound, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Pencil,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldAlert,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
@@ -25,9 +38,38 @@ function extractOAuthCode(raw: string): string {
   return trimmed;
 }
 
+function formatThresholdTag(override: number | null | undefined, effective: number | undefined): string {
+  const val = override !== undefined && override !== null ? override : effective;
+  if (val === undefined || val === null || val <= 0) return '不暂停';
+  return `≥${Number(val.toFixed(1))}%`;
+}
+
+function formatMultiplier(raw: string | undefined): string {
+  if (!raw) return '1';
+  const n = Number(raw);
+  return Number.isFinite(n) ? String(n) : raw;
+}
+
+type StatusFilter = 'all' | 'active' | 'quota_paused' | 'cooling' | 'disabled';
+
+function matchesStatusFilter(acc: AccountItem, filter: StatusFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'active') return acc.runtime_status === 'active';
+  if (filter === 'quota_paused') return acc.runtime_status === 'quota_paused';
+  if (filter === 'cooling') {
+    return ['error', 'rate_limited', 'overloaded', 'temp_unschedulable'].includes(acc.runtime_status);
+  }
+  if (filter === 'disabled') {
+    return ['disabled', 'paused', 'schedulable_off'].includes(acc.runtime_status) || acc.status !== 'active' || !acc.schedulable;
+  }
+  return true;
+}
+
 export function AdminAccountsPage() {
   const qc = useQueryClient();
   const toast = useToast();
+
+  // OAuth onboarding state
   const [priority, setPriority] = useState('2');
   const [concurrency, setConcurrency] = useState('6');
   const [proxyId, setProxyId] = useState('');
@@ -37,6 +79,28 @@ export function AdminAccountsPage() {
   const [oauthName, setOauthName] = useState('');
   const [oauthBusy, setOauthBusy] = useState(false);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+
+  // Search & filter state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [groupFilter, setGroupFilter] = useState('');
+  const [refreshAllBusy, setRefreshAllBusy] = useState(false);
+
+  // Edit account modal state
+  const [editAcc, setEditAcc] = useState<AccountItem | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editStatus, setEditStatus] = useState<'active' | 'disabled'>('active');
+  const [editSchedulable, setEditSchedulable] = useState(true);
+  const [editCodexOnly, setEditCodexOnly] = useState(false);
+  const [editPriority, setEditPriority] = useState('2');
+  const [editConcurrency, setEditConcurrency] = useState('6');
+  const [editRateMultiplier, setEditRateMultiplier] = useState('1');
+  const [editGroupIds, setEditGroupIds] = useState<number[]>([]);
+  const [editPause5h, setEditPause5h] = useState('');
+  const [editPause7d, setEditPause7d] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
+
+  // Confirm dialog state
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -61,6 +125,133 @@ export function AdminAccountsPage() {
     queryKey: ['admin-proxies'],
     queryFn: async () => (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies')).proxies ?? [],
   });
+
+  const groupNameMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const g of groups) m.set(g.id, g.name);
+    return m;
+  }, [groups]);
+
+  const filteredAccounts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const gid = groupFilter ? Number(groupFilter) : null;
+    return accounts.filter((a) => {
+      if (!matchesStatusFilter(a, statusFilter)) return false;
+      if (gid && !(a.group_ids ?? []).includes(gid)) return false;
+      if (!q) return true;
+      const haystack = [
+        a.name,
+        a.email ?? '',
+        a.plan_type ?? '',
+        a.auth_type,
+        a.proxy_name ?? '',
+        a.runtime_reason ?? '',
+        a.error_message ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [accounts, searchQuery, statusFilter, groupFilter]);
+
+  const openEditModal = (a: AccountItem) => {
+    setEditAcc(a);
+    setEditName(a.name);
+    setEditStatus(a.status === 'active' ? 'active' : 'disabled');
+    setEditSchedulable(a.schedulable);
+    setEditCodexOnly(Boolean(a.codex_cli_only));
+    setEditPriority(String(a.priority));
+    setEditConcurrency(String(a.concurrency));
+    setEditRateMultiplier(formatMultiplier(a.rate_multiplier));
+    setEditGroupIds(a.group_ids ?? []);
+    setEditPause5h(a.auto_pause_5h_threshold != null ? String(a.auto_pause_5h_threshold) : '');
+    setEditPause7d(a.auto_pause_7d_threshold != null ? String(a.auto_pause_7d_threshold) : '');
+  };
+
+  const toggleEditGroup = (gid: number) => {
+    setEditGroupIds((prev) => (prev.includes(gid) ? prev.filter((id) => id !== gid) : [...prev, gid]));
+  };
+
+  const saveAccountEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editAcc) return;
+    const trimmedName = editName.trim();
+    if (!trimmedName) {
+      toast.error(new Error('账号名称不能为空'));
+      return;
+    }
+    const parsed5h = editPause5h.trim() === '' ? null : Number(editPause5h);
+    const parsed7d = editPause7d.trim() === '' ? null : Number(editPause7d);
+    if (parsed5h !== null && (!Number.isFinite(parsed5h) || parsed5h < 0 || parsed5h > 100)) {
+      toast.error(new Error('5h 配额暂停阈值需在 0–100 之间（0 = 不暂停，留空 = 继承全局默认）'));
+      return;
+    }
+    if (parsed7d !== null && (!Number.isFinite(parsed7d) || parsed7d < 0 || parsed7d > 100)) {
+      toast.error(new Error('7d 配额暂停阈值需在 0–100 之间（0 = 不暂停，留空 = 继承全局默认）'));
+      return;
+    }
+
+    setEditBusy(true);
+    try {
+      const payload: Record<string, unknown> = {
+        name: trimmedName,
+        status: editStatus,
+        schedulable: editSchedulable,
+        priority: Math.max(1, Math.min(100, Number(editPriority) || 2)),
+        concurrency: Math.max(1, Math.min(500, Number(editConcurrency) || 6)),
+        rate_multiplier: editRateMultiplier.trim() || '1',
+        group_ids: editGroupIds,
+        auto_pause_5h_threshold: parsed5h,
+        auto_pause_7d_threshold: parsed7d,
+      };
+      if (['oauth', 'codex_pat', 'setup_token'].includes(editAcc.auth_type)) {
+        payload.codex_cli_only = editCodexOnly;
+      }
+      await apiFetch(`/api/v1/admin/accounts/${editAcc.id}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      setEditAcc(null);
+      qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      qc.invalidateQueries({ queryKey: ['admin-groups'] });
+      toast.success(`已保存账号「${trimmedName}」配置`);
+    } catch (ex) {
+      toast.error(ex, '更新账号配置失败');
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
+  const refreshAllQuotas = async () => {
+    const targets = filteredAccounts.filter((a) => ['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type));
+    if (targets.length === 0) {
+      toast.toast('当前列表中没有可刷新配额的 OAuth 账号', 'info');
+      return;
+    }
+    setRefreshAllBusy(true);
+    let okCount = 0;
+    let failCount = 0;
+    try {
+      await Promise.all(
+        targets.map(async (acc) => {
+          try {
+            await apiFetch(`/api/v1/admin/accounts/${acc.id}/quota/refresh`, { method: 'POST' });
+            okCount += 1;
+          } catch {
+            failCount += 1;
+          }
+        }),
+      );
+      qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      if (failCount === 0) {
+        toast.success(`已刷新全部 ${okCount} 个账号的配额快照`);
+      } else {
+        toast.toast(`配额刷新完成：成功 ${okCount} 个，失败 ${failCount} 个`, 'info');
+      }
+    } finally {
+      setRefreshAllBusy(false);
+    }
+  };
 
   const startOAuth = async () => {
     try {
@@ -142,33 +333,110 @@ export function AdminAccountsPage() {
     });
   };
 
+  const hasActiveFilters = Boolean(searchQuery.trim() || statusFilter !== 'all' || groupFilter);
+
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">OpenAI 账号池管理</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            统一采用 OAuth PKCE 授权接入（三层健康排序：正常/配额暂停 › 异常/冷却 › 停用），支持代理防呆确认锁与定时 Token 续期
+            统一采用 OAuth PKCE 授权接入（三层健康排序：正常/配额暂停 › 异常/冷却 › 停用），支持单独配置配额暂停阈值、状态重置与代理防呆锁
           </p>
         </div>
-        <button
-          type="button"
-          onClick={startOAuth}
-          className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={refreshAllBusy || accounts.length === 0}
+            onClick={refreshAllQuotas}
+            className="g-btn-outline px-3.5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 ${refreshAllBusy ? 'animate-spin' : ''}`} />
+            {refreshAllBusy ? '刷新中…' : '刷新全部配额'}
+          </button>
+          <button
+            type="button"
+            onClick={startOAuth}
+            className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <ExternalLink className="w-4 h-4" /> OAuth PKCE 授权接入
+          </button>
+        </div>
+      </div>
+
+      {/* Search & Filter Toolbar */}
+      <div className="g-card p-3.5 flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[220px]">
+          <Search className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索账号名称、邮箱、套餐、代理或异常原因…"
+            className="g-input w-full pl-9 pr-8 py-1.5 text-[13px]"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              aria-label="清空搜索"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value as StatusFilter)}
+          aria-label="按状态筛选"
+          className="g-input py-1.5 px-3 text-[13px]"
         >
-          <ExternalLink className="w-4 h-4" /> OAuth PKCE 授权接入
-        </button>
+          <option value="all">全部状态</option>
+          <option value="active">正常可用</option>
+          <option value="quota_paused">配额暂停</option>
+          <option value="cooling">异常 / 限流 / 冷却</option>
+          <option value="disabled">已停用 / 不可调度</option>
+        </select>
+        <select
+          value={groupFilter}
+          onChange={(e) => setGroupFilter(e.target.value)}
+          aria-label="按路由分组筛选"
+          className="g-input py-1.5 px-3 text-[13px]"
+        >
+          <option value="">全部路由分组</option>
+          {groups.map((g) => (
+            <option key={g.id} value={g.id}>
+              {g.name}
+            </option>
+          ))}
+        </select>
+        {hasActiveFilters && (
+          <button
+            type="button"
+            onClick={() => {
+              setSearchQuery('');
+              setStatusFilter('all');
+              setGroupFilter('');
+            }}
+            className="text-[12px] text-[var(--brand-primary)] hover:underline cursor-pointer px-1"
+          >
+            重置筛选
+          </button>
+        )}
+        <div className="text-[12px] text-[var(--text-tertiary)] font-mono-num ml-auto">
+          {filteredAccounts.length} / {accounts.length} 个账号
+        </div>
       </div>
 
       <div className="g-card overflow-x-auto">
         <table className="w-full text-left border-collapse text-[13px]">
           <thead>
             <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-              <th className="py-2.5 px-4 font-medium">账号 / 套餐</th>
+              <th className="py-2.5 px-4 font-medium">账号 / 套餐 / 分组</th>
               <th className="py-2.5 px-4 font-medium">实时状态</th>
-              <th className="py-2.5 px-4 font-medium">5h / 7d 配额水位</th>
+              <th className="py-2.5 px-4 font-medium">5h / 7d 配额水位与暂停线</th>
               <th className="py-2.5 px-4 font-medium">优先级 / 并发</th>
-              <th className="py-2.5 px-4 font-medium">仅允许 Codex 官方客户端</th>
+              <th className="py-2.5 px-4 font-medium">仅 Codex 客户端</th>
               <th className="py-2.5 px-4 font-medium">出口代理（防呆锁）</th>
               <th className="py-2.5 px-4 font-medium text-right">操作</th>
             </tr>
@@ -193,105 +461,427 @@ export function AdminAccountsPage() {
                   />
                 </td>
               </tr>
-            ) : (
-              accounts.map((a) => (
-                <tr key={a.id} className="hover:bg-[var(--bg-surface-hover)]">
-                  <td className="py-3 px-4">
-                    <div className="font-medium">{a.name}</div>
-                    <div className="text-[11px] font-mono-num text-[var(--text-tertiary)]">
-                      {a.auth_type} {a.plan_type ? `· ${a.plan_type}` : ''}
-                    </div>
-                  </td>
-                  <td className="py-3 px-4">
-                    <AccountStatusBadge status={a.runtime_status} />
-                  </td>
-                  <td className="py-3 px-4 font-mono-num text-[12px]">
-                    5h: {a.usage_5h_percent != null ? `${a.usage_5h_percent.toFixed(0)}%` : '—'} · 7d:{' '}
-                    {a.usage_7d_percent != null ? `${a.usage_7d_percent.toFixed(0)}%` : '—'}
-                  </td>
-                  <td className="py-3 px-4 font-mono-num text-[12px]">
-                    P{a.priority} · {a.concurrency_active}/{a.concurrency}
-                  </td>
-                  <td className="py-3 px-4">
-                    {['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type) ? (
-                      <Switch
-                        checked={Boolean(a.codex_cli_only)}
-                        ariaLabel={`仅允许 Codex 官方客户端 (${a.name})`}
-                        onChange={async (next) => {
-                          try {
-                            await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
-                              method: 'PUT',
-                              body: JSON.stringify({ codex_cli_only: next }),
-                            });
-                            qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-                            toast.success(`账号「${a.name}」已${next ? '开启' : '关闭'}「仅允许 Codex 官方客户端」`);
-                          } catch (ex) {
-                            toast.error(ex, '更新客户端开关失败');
-                          }
-                        }}
-                      />
-                    ) : (
-                      <span className="text-[11px] text-[var(--text-tertiary)]">仅 OAuth 生效</span>
-                    )}
-                  </td>
-                  <td className="py-3 px-4">
-                    <select
-                      value={a.proxy_id ? String(a.proxy_id) : ''}
-                      onChange={(e) => changeProxyWithLock(a, e.target.value)}
-                      className="g-input py-1 px-2 text-[12px]"
-                    >
-                      <option value="">直连</option>
-                      {proxies.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                    </select>
-                  </td>
-                  <td className="py-3 px-4 text-right whitespace-nowrap">
-                    {['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type) && (
+            ) : filteredAccounts.length === 0 ? (
+              <tr>
+                <td colSpan={7}>
+                  <EmptyState
+                    icon={<Search className="w-5 h-5" />}
+                    title="未找到匹配的账号"
+                    description="请调整搜索关键词或状态/分组筛选条件。"
+                    action={
                       <button
                         type="button"
-                        onClick={async () => {
-                          try {
-                            await apiFetch(`/api/v1/admin/accounts/${a.id}/quota/refresh`, { method: 'POST' });
-                            qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-                            toast.success(`已刷新账号「${a.name}」配额快照`);
-                          } catch (ex) {
-                            toast.error(ex, '刷新配额失败');
-                          }
+                        onClick={() => {
+                          setSearchQuery('');
+                          setStatusFilter('all');
+                          setGroupFilter('');
                         }}
-                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer mr-1"
-                        title="刷新 /wham/usage 配额"
-                        aria-label="刷新配额"
+                        className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
                       >
-                        <RefreshCw className="w-4 h-4" />
+                        清空筛选条件
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      aria-label="删除账号"
-                      onClick={() =>
-                        setConfirmState({
-                          title: '删除 OpenAI 账号',
-                          description: `确认永久删除账号「${a.name}」？将立即停止调度并驱逐其连接池。`,
-                          confirmLabel: '确认删除',
-                          danger: true,
-                          onConfirm: async () => {
-                            await apiFetch(`/api/v1/admin/accounts/${a.id}`, { method: 'DELETE' });
-                            qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-                            qc.invalidateQueries({ queryKey: ['admin-groups'] });
-                            toast.success(`已删除账号「${a.name}」`);
-                          },
-                        })
-                      }
-                      className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </td>
-                </tr>
-              ))
+                    }
+                  />
+                </td>
+              </tr>
+            ) : (
+              filteredAccounts.map((a) => {
+                const hasCustomThreshold =
+                  a.auto_pause_5h_threshold != null || a.auto_pause_7d_threshold != null;
+                const reasonText = a.runtime_reason || a.error_message;
+                return (
+                  <tr key={a.id} className="hover:bg-[var(--bg-surface-hover)]">
+                    <td className="py-3 px-4">
+                      <div className="font-medium">{a.name}</div>
+                      <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span>
+                          {a.auth_type}
+                          {a.plan_type ? ` · ${a.plan_type}` : ''}
+                        </span>
+                        {a.email && <span className="truncate max-w-[180px]" title={a.email}>· {a.email}</span>}
+                      </div>
+                      {(a.group_ids ?? []).length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {a.group_ids.map((gid) => (
+                            <span
+                              key={gid}
+                              className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
+                            >
+                              {groupNameMap.get(gid) ?? `分组 ${gid}`}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      <AccountStatusBadge status={a.runtime_status} />
+                      {reasonText && (
+                        <div
+                          className="text-[11px] text-[var(--text-tertiary)] mt-1 max-w-[200px] truncate"
+                          title={reasonText}
+                        >
+                          {reasonText}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 font-mono-num text-[12px]">
+                      <div>
+                        5h: {a.usage_5h_percent != null ? `${a.usage_5h_percent.toFixed(0)}%` : '—'} · 7d:{' '}
+                        {a.usage_7d_percent != null ? `${a.usage_7d_percent.toFixed(0)}%` : '—'}
+                      </div>
+                      <div
+                        className={`text-[11px] mt-0.5 ${
+                          hasCustomThreshold ? 'text-[var(--brand-primary)]' : 'text-[var(--text-tertiary)]'
+                        }`}
+                        title={hasCustomThreshold ? '已配置账号级配额暂停阈值' : '继承全局默认配额暂停阈值'}
+                      >
+                        暂停线: 5h {formatThresholdTag(a.auto_pause_5h_threshold, a.effective_pause_5h_threshold)} · 7d{' '}
+                        {formatThresholdTag(a.auto_pause_7d_threshold, a.effective_pause_7d_threshold)}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 font-mono-num text-[12px]">
+                      <div>
+                        P{a.priority} · {a.concurrency_active}/{a.concurrency}
+                      </div>
+                      {formatMultiplier(a.rate_multiplier) !== '1' && (
+                        <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5">
+                          倍率 {formatMultiplier(a.rate_multiplier)}x
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      {['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type) ? (
+                        <Switch
+                          checked={Boolean(a.codex_cli_only)}
+                          ariaLabel={`仅允许 Codex 官方客户端 (${a.name})`}
+                          onChange={async (next) => {
+                            try {
+                              await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
+                                method: 'PUT',
+                                body: JSON.stringify({ codex_cli_only: next }),
+                              });
+                              qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+                              toast.success(`账号「${a.name}」已${next ? '开启' : '关闭'}「仅允许 Codex 官方客户端」`);
+                            } catch (ex) {
+                              toast.error(ex, '更新客户端开关失败');
+                            }
+                          }}
+                        />
+                      ) : (
+                        <span className="text-[11px] text-[var(--text-tertiary)]">仅 OAuth 生效</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      <select
+                        value={a.proxy_id ? String(a.proxy_id) : ''}
+                        onChange={(e) => changeProxyWithLock(a, e.target.value)}
+                        className="g-input py-1 px-2 text-[12px]"
+                      >
+                        <option value="">直连</option>
+                        {proxies.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(a)}
+                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer mr-0.5"
+                        title="编辑账号与配额暂停阈值"
+                        aria-label={`编辑账号 ${a.name}`}
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      {['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type) && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await apiFetch(`/api/v1/admin/accounts/${a.id}/quota/refresh`, { method: 'POST' });
+                              qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+                              toast.success(`已刷新账号「${a.name}」配额快照`);
+                            } catch (ex) {
+                              toast.error(ex, '刷新配额失败');
+                            }
+                          }}
+                          className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer mr-0.5"
+                          title="刷新 /wham/usage 配额"
+                          aria-label="刷新配额"
+                        >
+                          <RefreshCw className="w-4 h-4" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmState({
+                            title: '重置账号运行状态',
+                            description: `确认重置账号「${a.name}」的运行状态？将清空报错记录、限流/过载冷却与临时不可调度标记，并恢复为正常可调度状态。`,
+                            confirmLabel: '确认重置',
+                            onConfirm: async () => {
+                              await apiFetch(`/api/v1/admin/accounts/${a.id}/reset-status`, { method: 'POST' });
+                              qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+                              toast.success(`已重置账号「${a.name}」运行状态`);
+                            },
+                          })
+                        }
+                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--sem-green)] cursor-pointer mr-0.5"
+                        title="重置状态（清除异常/限流/冷却并恢复调度）"
+                        aria-label={`重置账号 ${a.name} 状态`}
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="删除账号"
+                        onClick={() =>
+                          setConfirmState({
+                            title: '删除 OpenAI 账号',
+                            description: `确认永久删除账号「${a.name}」？将立即停止调度并驱逐其连接池。`,
+                            confirmLabel: '确认删除',
+                            danger: true,
+                            onConfirm: async () => {
+                              await apiFetch(`/api/v1/admin/accounts/${a.id}`, { method: 'DELETE' });
+                              qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+                              qc.invalidateQueries({ queryKey: ['admin-groups'] });
+                              toast.success(`已删除账号「${a.name}」`);
+                            },
+                          })
+                        }
+                        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
+                        title="删除账号"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
       </div>
+
+      {/* Edit Account Modal */}
+      {editAcc && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="编辑 OpenAI 账号"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => !editBusy && setEditAcc(null)}
+        >
+          <form
+            onSubmit={saveAccountEdit}
+            className="g-card w-full max-w-xl p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto"
+            style={{ boxShadow: 'var(--shadow-popover)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[17px] font-semibold">
+                <SlidersHorizontal className="w-5 h-5 text-[var(--brand-primary)]" />
+                编辑账号配置
+              </div>
+              <button
+                type="button"
+                aria-label="关闭"
+                disabled={editBusy}
+                onClick={() => setEditAcc(null)}
+                className="p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                账号名称
+                <input
+                  required
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="g-input text-[13px]"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                账号状态
+                <select
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value as 'active' | 'disabled')}
+                  className="g-input text-[13px]"
+                >
+                  <option value="active">正常启用 (active)</option>
+                  <option value="disabled">手动停用 (disabled)</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                优先级（1 最高）
+                <input
+                  type="number"
+                  min="1"
+                  max="100"
+                  value={editPriority}
+                  onChange={(e) => setEditPriority(e.target.value)}
+                  className="g-input text-[13px] font-mono-num"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                并发上限
+                <input
+                  type="number"
+                  min="1"
+                  max="500"
+                  value={editConcurrency}
+                  onChange={(e) => setEditConcurrency(e.target.value)}
+                  className="g-input text-[13px] font-mono-num"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                计费倍率
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="100"
+                  value={editRateMultiplier}
+                  onChange={(e) => setEditRateMultiplier(e.target.value)}
+                  className="g-input text-[13px] font-mono-num"
+                />
+              </label>
+            </div>
+
+            {/* Quota auto-pause thresholds */}
+            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/50 p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[13px] font-semibold">配额自动暂停阈值（%）</div>
+                {(editPause5h !== '' || editPause7d !== '') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditPause5h('');
+                      setEditPause7d('');
+                    }}
+                    className="text-[11px] text-[var(--brand-primary)] hover:underline cursor-pointer"
+                  >
+                    恢复继承全局默认
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  5h 窗口暂停线（%）
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value={editPause5h}
+                    onChange={(e) => setEditPause5h(e.target.value)}
+                    placeholder={`留空继承全局（当前 ${formatThresholdTag(null, editAcc.effective_pause_5h_threshold)}）`}
+                    className="g-input text-[13px] font-mono-num bg-[var(--bg-surface)]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  7d 窗口暂停线（%）
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value={editPause7d}
+                    onChange={(e) => setEditPause7d(e.target.value)}
+                    placeholder={`留空继承全局（当前 ${formatThresholdTag(null, editAcc.effective_pause_7d_threshold)}）`}
+                    className="g-input text-[13px] font-mono-num bg-[var(--bg-surface)]"
+                  />
+                </label>
+              </div>
+              <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
+                填 <code className="font-mono-num">0</code> 表示不触发该窗口自动暂停；留空表示继承「系统设置」中的全局默认阈值；例如设为{' '}
+                <code className="font-mono-num">95</code> 表示 7d 用量达到 95% 时自动暂停调度，配额重置后自动恢复。
+              </p>
+            </div>
+
+            {/* Routing groups multi-select */}
+            <div className="flex flex-col gap-1.5">
+              <div className="text-[12px] text-[var(--text-secondary)]">绑定路由分组</div>
+              <div className="flex flex-wrap gap-2">
+                {groups.map((g) => {
+                  const selected = editGroupIds.includes(g.id);
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => toggleEditGroup(g.id)}
+                      className={`px-3 py-1 rounded-full text-[12px] border transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-[var(--brand-primary-subtle)] border-[var(--brand-primary)] text-[var(--brand-primary)] font-medium'
+                          : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]'
+                      }`}
+                    >
+                      {g.name}
+                    </button>
+                  );
+                })}
+                {groups.length === 0 && (
+                  <span className="text-[12px] text-[var(--text-tertiary)]">暂无路由分组</span>
+                )}
+              </div>
+            </div>
+
+            {/* Switches */}
+            <div className="flex flex-col gap-2.5 pt-1 border-t border-[var(--border-hairline)]">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-[13px] font-medium">允许参与调度</div>
+                  <div className="text-[11px] text-[var(--text-tertiary)]">关闭后该账号保留在线但不承接新请求</div>
+                </div>
+                <Switch
+                  checked={editSchedulable}
+                  ariaLabel="允许参与调度"
+                  onChange={setEditSchedulable}
+                />
+              </div>
+              {['oauth', 'codex_pat', 'setup_token'].includes(editAcc.auth_type) && (
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[13px] font-medium">仅允许 Codex 官方客户端</div>
+                    <div className="text-[11px] text-[var(--text-tertiary)]">开启后仅 Codex CLI 请求可调度到此账号</div>
+                  </div>
+                  <Switch
+                    checked={editCodexOnly}
+                    ariaLabel="仅允许 Codex 官方客户端"
+                    onChange={setEditCodexOnly}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={editBusy}
+                onClick={() => setEditAcc(null)}
+                className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={editBusy}
+                className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50"
+              >
+                {editBusy ? '保存中…' : '保存修改'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       <ConfirmDialog
         open={Boolean(confirmState)}

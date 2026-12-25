@@ -164,11 +164,16 @@ export type AccountRuntimeStatus =
 export interface AccountItem {
   id: number;
   name: string;
+  email?: string | null;
   auth_type: string;
   plan_type?: string | null;
   status: string;
   schedulable: boolean;
   codex_cli_only?: boolean;
+  auto_pause_5h_threshold?: number | null;
+  auto_pause_7d_threshold?: number | null;
+  effective_pause_5h_threshold?: number;
+  effective_pause_7d_threshold?: number;
   runtime_status: AccountRuntimeStatus;
   sort_tier: number;
   runtime_reason?: string | null;
