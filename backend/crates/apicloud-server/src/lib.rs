@@ -411,6 +411,7 @@ pub fn build_router(state: AppState) -> Router {
             post(admin_routes::approve_team_member),
         )
         .route("/api/v1/admin/users", get(admin_routes::list_users))
+        .route("/api/v1/admin/users/{id}/role", put(admin_routes::set_user_system_role))
         .route("/api/v1/admin/users/{id}/quota", put(admin_routes::update_user_quota))
         .route(
             "/api/v1/admin/users/{id}/reset-quota",

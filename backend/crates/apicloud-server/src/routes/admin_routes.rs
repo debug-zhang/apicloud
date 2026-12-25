@@ -786,6 +786,115 @@ pub async fn approve_team_member(
     Ok(Json(json!({ "approved": true })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetSystemRoleReq {
+    pub role: String,
+}
+
+/// Promote a user to super-admin or demote an admin back to regular member.
+/// Safeguards: cannot demote yourself, and cannot demote the last active super-admin.
+pub async fn set_user_system_role(
+    State(state): State<AppState>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path(target_user_id): Path<i64>,
+    Json(req): Json<SetSystemRoleReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let next_role = req.role.trim();
+    if next_role != "admin" && next_role != "member" {
+        return Err(AppError::bad_request(
+            "INVALID_ROLE",
+            "Role must be 'admin' or 'member'",
+        )
+        .into());
+    }
+    if target_user_id == user.user_id && next_role != "admin" {
+        return Err(AppError::bad_request(
+            "CANNOT_DEMOTE_SELF",
+            "You cannot revoke your own administrator role",
+        )
+        .into());
+    }
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let row = sqlx::query(
+        "SELECT email, role, status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(target_user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let Some(r) = row else {
+        return Err(AppError::not_found("USER_NOT_FOUND", "User not found").into());
+    };
+    let target_email: String = r.get("email");
+    let old_role: String = r.get("role");
+
+    if old_role == "admin" && next_role != "admin" {
+        let (active_admins,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)::bigint FROM users WHERE role = 'admin' AND status = 'active' AND deleted_at IS NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if active_admins <= 1 {
+            return Err(AppError::bad_request(
+                "LAST_ADMIN_REQUIRED",
+                "Cannot demote the last active administrator",
+            )
+            .into());
+        }
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET role = $2,
+            status = CASE WHEN $2 = 'admin' AND status = 'pending_team' THEN 'active' ELSE status END,
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(target_user_id)
+    .bind(next_role)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    state.caches.invalidate_all_auth();
+    let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
+
+    let ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "user.role_update",
+        "user",
+        Some(&target_user_id.to_string()),
+        json!({
+            "target_email": target_email,
+            "old_role": old_role,
+            "new_role": next_role,
+        }),
+        Some(&ip),
+    )
+    .await;
+
+    Ok(Json(json!({ "updated": true, "role": next_role })))
+}
+
 // =============================================================================
 // Users, Quotas (In-Place Lua + Atomic Reset Fence), Team Reassignment
 // =============================================================================

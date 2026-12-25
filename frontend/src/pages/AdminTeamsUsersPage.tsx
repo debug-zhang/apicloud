@@ -187,6 +187,26 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
     }
   };
 
+  const toggleSystemAdmin = (userId: number, email: string, currentRole: string) => {
+    const promote = currentRole !== 'admin';
+    setConfirmState({
+      title: promote ? '授予超级管理员权限' : '撤销超级管理员权限',
+      description: promote
+        ? `确认将「${email}」设为超级管理员？授予后该用户将拥有全局团队、用户额度、OpenAI 账号池、代理与系统设置的完整读写权限。`
+        : `确认取消「${email}」的超级管理员权限？撤销后该用户将立即降级为普通成员（实时生效）。`,
+      confirmLabel: promote ? '确认设为超管' : '确认撤销超管',
+      danger: !promote,
+      onConfirm: async () => {
+        await apiFetch(`/api/v1/admin/users/${userId}/role`, {
+          method: 'PUT',
+          body: JSON.stringify({ role: promote ? 'admin' : 'member' }),
+        });
+        qc.invalidateQueries({ queryKey: ['admin-users'] });
+        toast.success(promote ? `已将「${email}」设为超级管理员` : `已取消「${email}」的超级管理员权限`);
+      },
+    });
+  };
+
   const resetUserQuota = (userId: number, email: string) => {
     setConfirmState({
       title: '原子清零周期用量',
@@ -575,6 +595,19 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                       </div>
                     ) : (
                       <div className="inline-flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => toggleSystemAdmin(uid, String(u.email ?? ''), String(u.role ?? 'member'))}
+                          className={`px-2.5 py-1 rounded-full text-[12px] inline-flex items-center gap-1 cursor-pointer ${
+                            u.role === 'admin'
+                              ? 'g-btn-tonal'
+                              : 'g-btn-outline'
+                          }`}
+                          title={u.role === 'admin' ? '撤销超级管理员权限' : '授予超级管理员权限'}
+                        >
+                          <Shield className="w-3 h-3" />
+                          {u.role === 'admin' ? '取消超管' : '设为超管'}
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
