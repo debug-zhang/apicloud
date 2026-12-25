@@ -320,8 +320,8 @@ export function ProfilePage({ user }: { user: UserProfile }) {
           selectedTeam
             ? `确认退出当前团队并切换至「${selectedTeam.name}」？${
                 selectedTeam.join_policy === 'approval'
-                  ? '该团队需要管理员审批，提交后在审批通过前将暂不可创建或使用 API Key。'
-                  : '切换后将自动同步新团队默认额度与并发上限，仅属于旧团队专属路由池的 API Key 将被自动停用。'
+                  ? '该团队需要管理员审批，提交后原团队活跃 API Key 将永久停用（审批通过后需重新创建），审批前暂不可使用。'
+                  : '切换后将自动同步新团队默认额度与并发上限，仅属于旧团队专属路由池的 API Key 将永久停用（需在新团队重新创建）。'
               }`
             : ''
         }

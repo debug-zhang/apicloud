@@ -340,33 +340,39 @@ pub async fn team_usage_logs(
         })
         .collect();
 
-    let models: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 ORDER BY model ASC LIMIT 100",
-    )
-    .bind(team_id)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+    let filter_options = if page == 1 {
+        let models: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND created_at >= now() - interval '30 days' ORDER BY model ASC LIMIT 100",
+        )
+        .bind(team_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
 
-    let endpoints: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 ORDER BY inbound_endpoint ASC LIMIT 50",
-    )
-    .bind(team_id)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+        let endpoints: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 AND created_at >= now() - interval '30 days' ORDER BY inbound_endpoint ASC LIMIT 50",
+        )
+        .bind(team_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
 
-    Ok(Json(json!({
+        Some(json!({ "models": models, "endpoints": endpoints }))
+    } else {
+        None
+    };
+
+    let mut resp = json!({
         "readonly": true,
         "items": items,
         "total": total,
         "page": page,
         "page_size": limit,
-        "filter_options": {
-            "models": models,
-            "endpoints": endpoints,
-        }
-    })))
+    });
+    if let Some(opts) = filter_options {
+        resp["filter_options"] = opts;
+    }
+    Ok(Json(resp))
 }
 
 pub async fn team_error_logs(

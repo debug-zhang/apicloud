@@ -203,7 +203,7 @@ All runtime environment variables are listed in [deploy/.env.example](deploy/.en
 | `ENCRYPTION_KEY` | Yes | — | 64-char hex AES-256-GCM key for stored tokens & proxy passwords |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Yes | — | Initial super-admin bootstrap account |
 | `TRUST_PROXY_HEADERS` | No | `false` | Trust `X-Forwarded-For` / `X-Forwarded-Host` / `X-Forwarded-Proto` (enabled in `deploy/docker-compose.yml` behind Nginx/Cloudflare) |
-| `AUTH_EMAIL_VERIFICATION_MODE` | No | `dev_log` | `smtp` for real email delivery, `dev_log` for local development |
+| `AUTH_EMAIL_VERIFICATION_MODE` | No | `smtp` | `smtp` for real email delivery, `dev_log` for local development |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` | No | `587` | Optional SMTP server for registration OTP verification |
 
 > **Security Note**: Allowed organization email domains are **never** hardcoded or stored in `.env`. They are managed exclusively by Admins in **Admin → Settings & Scheduling** and persisted in PostgreSQL.

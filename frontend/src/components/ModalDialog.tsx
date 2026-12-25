@@ -1,6 +1,9 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
+// Stack of currently open ModalDialog instances so Escape only dismisses the topmost dialog.
+const modalStack: symbol[] = [];
+
 interface ModalDialogProps {
   open: boolean;
   onClose: () => void;
@@ -15,7 +18,7 @@ interface ModalDialogProps {
 
 /**
  * Unified Material 3 three-part Dialog: sticky header, scrollable body, sticky footer,
- * with Escape-key dismissal and focus restoration.
+ * with topmost-only Escape-key dismissal and stable focus restoration.
  */
 export function ModalDialog({
   open,
@@ -29,24 +32,36 @@ export function ModalDialog({
   children,
 }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const busyRef = useRef(busy);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    busyRef.current = busy;
+  });
 
   useEffect(() => {
     if (!open) return;
+    const token = Symbol('modal');
+    modalStack.push(token);
     const prevActive = document.activeElement as HTMLElement | null;
     dialogRef.current?.focus();
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      if (e.key === 'Escape' && !busyRef.current && modalStack[modalStack.length - 1] === token) {
         e.preventDefault();
-        onClose();
+        e.stopPropagation();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
+      const idx = modalStack.lastIndexOf(token);
+      if (idx !== -1) modalStack.splice(idx, 1);
       prevActive?.focus?.();
     };
-  }, [open, busy, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

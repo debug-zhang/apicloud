@@ -761,8 +761,8 @@ export function AdminAccountsPage() {
                   onChange={(e) => setEditStatus(e.target.value as 'active' | 'disabled')}
                   className="g-input text-[13px]"
                 >
-                  <option value="active">正常启用 (active)</option>
-                  <option value="disabled">手动停用 (disabled)</option>
+                  <option value="active">正常启用</option>
+                  <option value="disabled">手动停用</option>
                 </select>
               </label>
             </div>

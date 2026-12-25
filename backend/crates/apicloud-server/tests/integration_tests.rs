@@ -1169,6 +1169,148 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     );
     assert_eq!(carol_login["error"]["code"], "USER_DISABLED");
 
+    // 4j. Update display name (validation + success)
+    let (st, bad_name) = req_json(
+        &app,
+        Method::PUT,
+        "/api/v1/auth/profile",
+        Some(&bob_tok),
+        Some(json!({ "username": "   " })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_name}");
+    assert_eq!(bad_name["error"]["code"], "INVALID_USERNAME");
+
+    let (st, good_name) = req_json(
+        &app,
+        Method::PUT,
+        "/api/v1/auth/profile",
+        Some(&bob_tok),
+        Some(json!({ "username": "Bob Renamed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{good_name}");
+    assert_eq!(good_name["username"], "Bob Renamed");
+
+    // 4k. Pending user switches from approval team -> open team, admin role grant/self-demote guard/revoke, and switch_team audit
+    let (st, tc) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/admin/teams",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "Team Approval C",
+            "slug": "team-approval-c",
+            "join_policy": "approval",
+            "default_group_id": 1,
+            "default_quota_7d": "50.0"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tc}");
+    let team_c_id = tc["id"].as_i64().unwrap();
+
+    // Bob requests approval team C -> pending
+    let (st, pending_join) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/join-team",
+        Some(&bob_tok),
+        Some(json!({ "team_id": team_c_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pending_join}");
+    assert_eq!(pending_join["join_status"], "pending");
+
+    // Bob withdraws pending and switches to open team B via join-team -> active immediately
+    let (st, open_join) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/join-team",
+        Some(&bob_tok),
+        Some(json!({ "team_id": team_b_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{open_join}");
+    assert_eq!(open_join["join_status"], "active");
+
+    // Admin promotes Bob -> admin; Bob cannot demote self; Admin demotes Bob back to member
+    let (st, prom) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{bob_id}/role"),
+        Some(&admin_tok),
+        Some(json!({ "role": "admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prom}");
+
+    let (st, self_demote) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{bob_id}/role"),
+        Some(&bob_tok),
+        Some(json!({ "role": "member" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{self_demote}");
+    assert_eq!(self_demote["error"]["code"], "CANNOT_DEMOTE_SELF");
+
+    let (st, demote) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/users/{bob_id}/role"),
+        Some(&admin_tok),
+        Some(json!({ "role": "member" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{demote}");
+
+    // Bob uses switch-team to move from Team B -> Team C (approval) -> pending + audit log recorded
+    let (st, sw) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/switch-team",
+        Some(&bob_tok),
+        Some(json!({ "team_id": team_c_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sw}");
+    assert_eq!(sw["join_status"], "pending");
+
+    let (audit_cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint FROM audit_logs WHERE action = 'team.switch' AND actor_user_id = $1",
+    )
+    .bind(bob_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert!(audit_cnt >= 1, "team.switch audit log missing");
+
+    // 4l. Multi-dimensional usage filters & page=1 vs page=2 filter_options optimization
+    let (st, u_p1) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/admin/usage?page=1&page_size=20&range=7d",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{u_p1}");
+    assert!(u_p1["total"].is_i64(), "{u_p1}");
+    assert!(u_p1["filter_options"]["models"].is_array(), "{u_p1}");
+
+    let (st, u_p2) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/admin/usage?page=2&page_size=20&range=7d",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{u_p2}");
+    assert!(u_p2.get("filter_options").is_none(), "page=2 should skip DISTINCT filter_options");
+
     // Graceful shutdown drains batcher cleanly
     state.batcher.shutdown().await;
 }

@@ -294,12 +294,12 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
             加权无放回调度参数与动态日志级别
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-              优先级权重 (weight_priority)
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]" title="内部配置键：weight_priority">
+              优先级权重
               <input value={weightPriority} onChange={(e) => setWeightPriority(e.target.value)} className="g-input font-mono-num text-[13px]" />
             </label>
-            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-              负载权重 (weight_load)
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]" title="内部配置键：weight_load">
+              负载权重
               <input value={weightLoad} onChange={(e) => setWeightLoad(e.target.value)} className="g-input font-mono-num text-[13px]" />
             </label>
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">

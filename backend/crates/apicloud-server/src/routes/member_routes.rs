@@ -206,30 +206,13 @@ pub async fn join_team(
 
 /// Self-service team switch from Profile Settings:
 /// Leaves current team (revoking any previous TL role), disables API keys bound to pools not
-/// accessible in the target team, and joins the target team according to its `join_policy`.
+/// accessible in the target team, records an audit log, and joins the target team according to its `join_policy`.
 pub async fn switch_team(
     State(state): State<AppState>,
     user: AuthUser,
+    headers: axum::http::HeaderMap,
     Json(req): Json<JoinTeamReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let existing: Option<(i64, String)> =
-        sqlx::query_as("SELECT team_id, join_status FROM team_members WHERE user_id = $1")
-            .bind(user.user_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-    if let Some((cur_tid, ref cur_status)) = existing
-        && cur_tid == req.team_id
-        && cur_status == "active"
-    {
-        return Err(AppError::bad_request(
-            "SAME_TEAM",
-            "You are already an active member of this team",
-        )
-        .into());
-    }
-
     let team = sqlx::query(
         r#"
         SELECT id, name, join_policy, join_code_hash, inherit_default_quota_on_open_join,
@@ -279,6 +262,37 @@ pub async fn switch_team(
         .begin()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Serialize concurrent team switch attempts per user to prevent unique constraint races
+    let prev_user_status: String = sqlx::query_scalar(
+        "SELECT status FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(user.user_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let existing: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT team_id, join_status, team_role FROM team_members WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(user.user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let (old_team_id, old_team_role) = match existing {
+        Some((cur_tid, ref cur_status, ref cur_role)) => {
+            if cur_tid == req.team_id && cur_status == "active" {
+                return Err(AppError::bad_request(
+                    "SAME_TEAM",
+                    "You are already an active member of this team",
+                )
+                .into());
+            }
+            (Some(cur_tid), Some(cur_role.clone()))
+        }
+        None => (None, None),
+    };
 
     sqlx::query("DELETE FROM team_members WHERE user_id = $1")
         .bind(user.user_id)
@@ -377,11 +391,21 @@ pub async fn switch_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
     } else {
+        // If user was previously in pending_team (fail-closed quota_limit_7d = 0), lift the 0-cap
+        // when activating into an open team that does not explicitly inherit default quotas.
+        let lift_pending_zero = prev_user_status == "pending_team";
         sqlx::query(
-            "UPDATE users SET status = CASE WHEN role = 'admin' THEN status ELSE $2 END, updated_at = now() WHERE id = $1",
+            r#"
+            UPDATE users
+            SET status = CASE WHEN role = 'admin' THEN status ELSE $2 END,
+                quota_limit_7d = CASE WHEN $3 AND quota_limit_7d = 0 THEN NULL ELSE quota_limit_7d END,
+                updated_at = now()
+            WHERE id = $1
+            "#,
         )
         .bind(user.user_id)
         .bind(user_status)
+        .bind(lift_pending_zero)
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -391,6 +415,7 @@ pub async fn switch_team(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let disabled_key_count = disabled_key_hashes.len();
     for h in disabled_key_hashes {
         let hex_hash = hex::encode(h);
         state.caches.invalidate_auth_key_hex(&hex_hash);
@@ -399,10 +424,30 @@ pub async fn switch_team(
     state.caches.invalidate_all_auth();
     let _ = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await;
 
+    let ip = crate::auth::extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let _ = apicloud_db::repos::record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "team.switch",
+        "user",
+        Some(&user.user_id.to_string()),
+        json!({
+            "old_team_id": old_team_id,
+            "old_team_role": old_team_role,
+            "new_team_id": req.team_id,
+            "join_status": join_status,
+            "disabled_key_count": disabled_key_count,
+        }),
+        Some(&ip),
+    )
+    .await;
+
     let profile = load_user_profile_json(&state, user.user_id).await?;
     Ok(Json(json!({
         "switched": true,
         "join_status": join_status,
+        "disabled_key_count": disabled_key_count,
         "user": profile,
     })))
 }
@@ -959,32 +1004,38 @@ pub async fn list_member_usage(
         })
         .collect();
 
-    let models: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT model FROM usage_logs WHERE user_id = $1 ORDER BY model ASC LIMIT 100",
-    )
-    .bind(user.user_id)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+    let filter_options = if page == 1 {
+        let models: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT model FROM usage_logs WHERE user_id = $1 AND created_at >= now() - interval '30 days' ORDER BY model ASC LIMIT 100",
+        )
+        .bind(user.user_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
 
-    let endpoints: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE user_id = $1 ORDER BY inbound_endpoint ASC LIMIT 50",
-    )
-    .bind(user.user_id)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+        let endpoints: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE user_id = $1 AND created_at >= now() - interval '30 days' ORDER BY inbound_endpoint ASC LIMIT 50",
+        )
+        .bind(user.user_id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
 
-    Ok(Json(json!({
+        Some(json!({ "models": models, "endpoints": endpoints }))
+    } else {
+        None
+    };
+
+    let mut resp = json!({
         "items": items,
         "total": total,
         "page": page,
         "page_size": limit,
-        "filter_options": {
-            "models": models,
-            "endpoints": endpoints,
-        }
-    })))
+    });
+    if let Some(opts) = filter_options {
+        resp["filter_options"] = opts;
+    }
+    Ok(Json(resp))
 }
 
 /// Strictly sanitized member error logs (zero account/proxy/upstream leakage).

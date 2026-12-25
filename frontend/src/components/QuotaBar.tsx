@@ -44,17 +44,11 @@ export function QuotaBar({ label, used, limit, compact = false }: QuotaBarProps)
         )}
       </div>
       <span className="font-mono-num text-right text-[var(--text-secondary)] whitespace-nowrap">
-        {isBlocked ? (
-          <span className="text-[var(--text-tertiary)]">已封禁 ($0)</span>
-        ) : (
-          <>
-            {formatUsd(used)}
-            <span className="text-[var(--text-tertiary)]">
-              {' / '}
-              {isUnlimited ? '∞' : formatUsd(limit)}
-            </span>
-          </>
-        )}
+        {formatUsd(used)}
+        <span className="text-[var(--text-tertiary)]">
+          {' / '}
+          {isUnlimited ? '∞' : isBlocked ? '$0（已封禁）' : formatUsd(limit)}
+        </span>
       </span>
     </div>
   );

@@ -4,9 +4,9 @@
 # Run:  bash <(curl --noproxy '*' -fsSL __APICLOUD_ORIGIN__/codex-apicloud-setup.sh)
 #
 # After launch, pick a menu item:
-#   1..7 = switch to an APICloud model   8 = restore default config
+#   1..7 = switch to an APICloud model   8 = remove APICloud config (preserves all other sections)
 #
-# Preserves existing mcp_servers, profiles, projects, and other sections in ~/.codex/config.toml.
+# Preserves existing mcp_servers, profiles, projects, multiline strings, and other sections in ~/.codex/config.toml.
 # Compatible with macOS bash 3.2+ and Linux.
 
 set -uo pipefail
@@ -122,25 +122,117 @@ set -uo pipefail
     return 0
   }
 
+  LAST_TS_BACKUP=""
   backup_existing_config() {
     mkdir -p "$CODEX_DIR"
+    LAST_TS_BACKUP=""
     if [ -f "$CONFIG_FILE" ]; then
-      # 1. Preserve the very first config as canonical restore point
       if [ ! -f "$BACKUP_FILE" ]; then
         cp "$CONFIG_FILE" "$BACKUP_FILE"
         chmod 600 "$BACKUP_FILE" 2>/dev/null || true
-        info "已保存原始恢复点至 ${BACKUP_FILE}"
+        info "已保存首次配置备份至 ${BACKUP_FILE}"
       fi
-      # 2. Always create a timestamped snapshot before every write
-      local ts_bak="${CODEX_DIR}/config.toml.apicloud.$(date +%Y%m%d-%H%M%S).bak"
-      cp "$CONFIG_FILE" "$ts_bak"
-      chmod 600 "$ts_bak" 2>/dev/null || true
-      info "已备份当前配置至 ${ts_bak}"
+      LAST_TS_BACKUP="${CODEX_DIR}/config.toml.apicloud.$(date +%Y%m%d-%H%M%S).bak"
+      cp "$CONFIG_FILE" "$LAST_TS_BACKUP"
+      chmod 600 "$LAST_TS_BACKUP" 2>/dev/null || true
+      info "已备份当前配置至 ${LAST_TS_BACKUP}"
     fi
   }
 
+  # Validate TOML syntax using python3 tomllib when available (Python 3.11+).
+  validate_toml_syntax() {
+    local target="$1"
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$target" <<'PY' >/dev/null 2>&1
+import sys
+try:
+    import tomllib
+except ImportError:
+    sys.exit(0)
+with open(sys.argv[1], "rb") as f:
+    tomllib.load(f)
+PY
+      return $?
+    fi
+    return 0
+  }
+
+  # Multiline-string-aware TOML splitter:
+  # Splits CONFIG_FILE into:
+  #   out_top      = preserved top-level lines (excluding APICloud-managed keys & comment)
+  #   out_sections = preserved [sections] (excluding [model_providers.OpenAI])
+  # Safely tracks """ and ''' multiline strings so lines starting with `[` inside
+  # developer_instructions or similar strings are NEVER mistaken for TOML section headers.
+  strip_apicloud_toml() {
+    local src_file="$1"
+    local out_top="$2"
+    local out_sections="$3"
+    : > "$out_top"
+    : > "$out_sections"
+    if [ ! -f "$src_file" ]; then
+      return 0
+    fi
+    awk -v top_file="$out_top" -v sec_file="$out_sections" '
+      function count_occurrences(str, pat,    tmp, n) {
+        tmp = str
+        n = 0
+        while (index(tmp, pat) > 0) {
+          n++
+          tmp = substr(tmp, index(tmp, pat) + length(pat))
+        }
+        return n
+      }
+      function is_table_header(line) {
+        return (line ~ /^[[:space:]]*\[[[:space:]]*[A-Za-z0-9_."'"'"'-]+(\.[A-Za-z0-9_."'"'"'-]+)*[[:space:]]*\][[:space:]]*(#.*)?$/) || \
+               (line ~ /^[[:space:]]*\[\[[[:space:]]*[A-Za-z0-9_."'"'"'-]+(\.[A-Za-z0-9_."'"'"'-]+)*[[:space:]]*\]\][[:space:]]*(#.*)?$/)
+      }
+      BEGIN {
+        in_section = 0
+        skip_openai = 0
+        in_dq = 0
+        in_sq = 0
+      }
+      {
+        line = $0
+        in_multiline = (in_dq || in_sq)
+
+        if (!in_multiline && is_table_header(line)) {
+          in_section = 1
+          if (line ~ /^[[:space:]]*\[[[:space:]]*model_providers\.OpenAI[[:space:]]*\][[:space:]]*(#.*)?$/) {
+            skip_openai = 1
+            next
+          } else {
+            skip_openai = 0
+          }
+        }
+
+        if (skip_openai == 0) {
+          if (in_section == 0) {
+            if (!in_multiline && (line ~ /^[[:space:]]*(model_provider|model|model_reasoning_effort)[[:space:]]*=/ || line ~ /^# Managed by APICloud/)) {
+              # skip APICloud-managed top-level key
+            } else {
+              print line >> top_file
+            }
+          } else {
+            print line >> sec_file
+          }
+        }
+
+        # Update multiline string state after processing this line
+        if (!in_sq) {
+          c_dq = count_occurrences(line, "\"\"\"")
+          if (c_dq % 2 == 1) in_dq = !in_dq
+        }
+        if (!in_dq) {
+          c_sq = count_occurrences(line, "'\'''\'''\''")
+          if (c_sq % 2 == 1) in_sq = !in_sq
+        }
+      }
+    ' "$src_file"
+  }
+
   # Non-destructively merge APICloud top-level keys & [model_providers.OpenAI] section,
-  # preserving all user-defined sections ([mcp_servers.*], [profiles.*], [projects.*], etc.).
+  # preserving all user-defined sections ([mcp_servers.*], [profiles.*], [projects.*], multiline strings, etc.).
   write_apicloud_config() {
     local model="$1"
     local api_key="$2"
@@ -150,39 +242,7 @@ set -uo pipefail
     backup_existing_config
 
     local tmp_file="${CONFIG_FILE}.tmp.$$"
-    if [ -f "$CONFIG_FILE" ]; then
-      awk '
-        BEGIN { in_section = 0; skip_openai = 0 }
-        /^[[:space:]]*\[/ {
-          in_section = 1
-          if ($0 ~ /^[[:space:]]*\[model_providers\.OpenAI\][[:space:]]*(#.*)?$/) {
-            skip_openai = 1
-            next
-          } else {
-            skip_openai = 0
-          }
-        }
-        skip_openai == 1 { next }
-        in_section == 0 && $0 ~ /^[[:space:]]*(model_provider|model|model_reasoning_effort)[[:space:]]*=/ { next }
-        in_section == 0 && $0 ~ /^# Managed by APICloud/ { next }
-        { print }
-      ' "$CONFIG_FILE" > "${tmp_file}.rest"
-    else
-      : > "${tmp_file}.rest"
-    fi
-
-    # Separate preserved top-level lines (before first [section]) from preserved sections
-    awk '
-      BEGIN { seen = 0 }
-      /^[[:space:]]*\[/ { seen = 1 }
-      seen == 0 { print }
-    ' "${tmp_file}.rest" > "${tmp_file}.top"
-
-    awk '
-      BEGIN { seen = 0 }
-      /^[[:space:]]*\[/ { seen = 1 }
-      seen == 1 { print }
-    ' "${tmp_file}.rest" > "${tmp_file}.sections"
+    strip_apicloud_toml "$CONFIG_FILE" "${tmp_file}.top" "${tmp_file}.sections"
 
     {
       printf '# Managed by APICloud (%s)\n' "$APICLOUD_ORIGIN"
@@ -205,10 +265,17 @@ set -uo pipefail
       fi
     } > "$tmp_file"
 
+    if ! validate_toml_syntax "$tmp_file"; then
+      err "生成的 TOML 语法校验未通过，已自动取消写入以保护原配置。"
+      rm -f "$tmp_file" "${tmp_file}.top" "${tmp_file}.sections"
+      return 1
+    fi
+
     mv "$tmp_file" "$CONFIG_FILE"
-    rm -f "${tmp_file}.rest" "${tmp_file}.top" "${tmp_file}.sections"
+    rm -f "${tmp_file}.top" "${tmp_file}.sections"
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
     ok "已无损合并写入 ${CONFIG_FILE} (model = ${model}，其余配置段已完整保留)"
+    return 0
   }
 
   validate_connection() {
@@ -240,22 +307,48 @@ set -uo pipefail
     fi
   }
 
+  # Reverse non-destructive merge: removes only APICloud-managed top-level keys & [model_providers.OpenAI],
+  # preserving any MCP servers, profiles, or project settings added before OR after initial setup.
   restore_default_config() {
-    if [ -f "$BACKUP_FILE" ]; then
-      cp "$BACKUP_FILE" "$CONFIG_FILE"
-      chmod 600 "$CONFIG_FILE" 2>/dev/null || true
-      rm -f "$BACKUP_FILE"
-      ok "已从原始恢复点还原 ${CONFIG_FILE}。"
-    elif [ -f "$CONFIG_FILE" ]; then
-      if grep -q "Managed by APICloud\|base_url = \"${APICLOUD_BASE_URL}\"" "$CONFIG_FILE" 2>/dev/null; then
-        rm -f "$CONFIG_FILE"
-        ok "已移除 APICloud 配置，恢复 Codex 默认设置。"
-      else
-        warn "未找到 APICloud 备份且当前 ${CONFIG_FILE} 非本脚本生成，未做修改。"
-      fi
-    else
+    if [ ! -f "$CONFIG_FILE" ]; then
       info "当前无 ${CONFIG_FILE}，已是默认配置。"
+      return 0
     fi
+
+    backup_existing_config
+
+    local tmp_file="${CONFIG_FILE}.restore.$$"
+    strip_apicloud_toml "$CONFIG_FILE" "${tmp_file}.top" "${tmp_file}.sections"
+
+    {
+      if [ -s "${tmp_file}.top" ]; then
+        cat "${tmp_file}.top"
+      fi
+      if [ -s "${tmp_file}.sections" ]; then
+        if [ -s "${tmp_file}.top" ]; then
+          printf '\n'
+        fi
+        cat "${tmp_file}.sections"
+      fi
+    } > "$tmp_file"
+
+    # Trim leading/trailing blank lines to check whether any user config remains
+    if [ -z "$(tr -d '[:space:]' < "$tmp_file")" ]; then
+      rm -f "$CONFIG_FILE" "$tmp_file" "${tmp_file}.top" "${tmp_file}.sections"
+      ok "已移除 APICloud 配置，恢复 Codex 默认设置（备份保留于 ${LAST_TS_BACKUP}）。"
+      return 0
+    fi
+
+    if ! validate_toml_syntax "$tmp_file"; then
+      err "移除 APICloud 配置后 TOML 校验未通过，未修改原文件（备份位于 ${LAST_TS_BACKUP}）。"
+      rm -f "$tmp_file" "${tmp_file}.top" "${tmp_file}.sections"
+      return 1
+    fi
+
+    mv "$tmp_file" "$CONFIG_FILE"
+    rm -f "${tmp_file}.top" "${tmp_file}.sections"
+    chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+    ok "已移除 APICloud 配置并完整保留其余用户配置段（MCP / profiles / projects 等）。"
   }
 
   print_menu() {
@@ -270,7 +363,7 @@ set -uo pipefail
     printf "  %b5)%b gpt-6-luna          %b(轻量高速)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %b6)%b gpt-5.4             %b(经典稳定)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %b7)%b gpt-5.3-codex-spark %b(极速补全)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b8)%b 恢复默认配置        %b(还原备份 / 清除 APICloud 配置)%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf "  %b8)%b 恢复默认配置        %b(仅移除 APICloud 配置，保留其余配置)%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %bq)%b 退出\n" "$C_DIM" "$C_RESET"
     printf "\n"
   }
@@ -293,7 +386,7 @@ set -uo pipefail
     7) SELECTED_MODEL="gpt-5.3-codex-spark" ;;
     8)
       restore_default_config
-      exit 0
+      exit $?
       ;;
     q|Q|0)
       info "已取消。"
@@ -309,7 +402,9 @@ set -uo pipefail
     exit 1
   fi
 
-  write_apicloud_config "$SELECTED_MODEL" "$SELECTED_KEY"
+  if ! write_apicloud_config "$SELECTED_MODEL" "$SELECTED_KEY"; then
+    exit 1
+  fi
   validate_connection "$SELECTED_KEY"
   exit 0
 }

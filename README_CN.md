@@ -203,7 +203,7 @@ print(resp.output_text)
 | `ENCRYPTION_KEY` | 是 | — | 64 位十六进制 AES-256-GCM 密钥（加密存储的令牌与代理密码） |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | 是 | — | 首次启动自动初始化的超级管理员账号 |
 | `TRUST_PROXY_HEADERS` | 否 | `false` | 是否信任反向代理 `X-Forwarded-*` 请求头（`deploy/docker-compose.yml` 中默认开启） |
-| `AUTH_EMAIL_VERIFICATION_MODE` | 否 | `dev_log` | 邮箱验证模式：`smtp` 真实发信，`dev_log` 本地开发日志输出 |
+| `AUTH_EMAIL_VERIFICATION_MODE` | 否 | `smtp` | 邮箱验证模式：`smtp` 真实发信，`dev_log` 本地开发日志输出 |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` | 否 | `587` | 可选 SMTP 配置（用于注册验证码发信） |
 
 > **安全说明**：允许注册的组织邮箱域名**绝不**硬编码或存放在 `.env` 中，统一由超级管理员在后台 **系统设置与调度** 中配置并持久化写入 PostgreSQL。
