@@ -317,3 +317,7 @@ mod tests {
         assert!(!etag_matches_if_none_match("\"xyz\"", "\"abc123\""));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/catalog_tests.rs"]
+mod exhaustive_tests;
