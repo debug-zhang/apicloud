@@ -592,6 +592,46 @@ async fn test_compress_zstd_sync_and_async_offload_roundtrip() {
     assert_eq!(d_large, &large[..]);
 }
 
+#[tokio::test]
+async fn test_compress_zstd_boundaries_high_entropy_magic_and_corrupt_decode() {
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+    // Empty payload roundtrip + valid zstd frame magic
+    let empty_compressed = compress_zstd_async(Bytes::new()).await.unwrap();
+    assert!(empty_compressed.starts_with(&ZSTD_MAGIC));
+    assert_eq!(zstd::stream::decode_all(&empty_compressed[..]).unwrap(), b"");
+
+    // Exact 64 KiB offload threshold boundaries (inline vs spawn_blocking)
+    for size in [65_535usize, 65_536, 65_537] {
+        let payload = Bytes::from(
+            (0..size)
+                .map(|i| ((i * 31 + 17) & 0xff) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let compressed = compress_zstd_async(payload.clone()).await.unwrap();
+        assert!(
+            compressed.starts_with(&ZSTD_MAGIC),
+            "missing zstd magic at size={size}"
+        );
+        let decoded = zstd::stream::decode_all(&compressed[..]).unwrap();
+        assert_eq!(decoded, &payload[..], "roundtrip mismatch at size={size}");
+    }
+
+    // High-entropy incompressible payload above 64 KiB threshold
+    let mut rng = DetRng::new(0x257D_0014_C0DE_BEEF);
+    let high_entropy = Bytes::from(rng.random_bytes(70 * 1024));
+    let compressed_hi = compress_zstd_async(high_entropy.clone()).await.unwrap();
+    assert!(compressed_hi.starts_with(&ZSTD_MAGIC));
+    assert_eq!(
+        zstd::stream::decode_all(&compressed_hi[..]).unwrap(),
+        &high_entropy[..]
+    );
+
+    // Corrupt / truncated frames fail cleanly without panic
+    assert!(zstd::stream::decode_all(&b"not-a-zstd-frame"[..]).is_err());
+    assert!(zstd::stream::decode_all(&compressed_hi[..8]).is_err());
+}
+
 #[test]
 fn test_derive_session_hash_precedence_and_determinism() {
     let empty = HeaderMap::new();

@@ -317,4 +317,57 @@ mod tests {
         }
         assert!(unique.len() > 900);
     }
+
+    #[test]
+    fn test_hmac_sha256_reference_vectors_and_rng_uniqueness() {
+        // Fixed HMAC-SHA256 reference vectors lock byte-for-byte compatibility across hmac/sha2 upgrades.
+        let key_0b = [0x0bu8; 32];
+        assert_eq!(
+            hex::encode(hmac_sha256(&key_0b, "Hi There")),
+            "198a607eb44bfbc69903a0f1cf2bbdc5ba0aa3f3d9ae3c1c7a3b1696a0b68cf7"
+        );
+        assert!(verify_hmac_sha256(
+            &key_0b,
+            "Hi There",
+            &hex::decode("198a607eb44bfbc69903a0f1cf2bbdc5ba0aa3f3d9ae3c1c7a3b1696a0b68cf7")
+                .unwrap()
+        ));
+
+        let key_seq: [u8; 32] = std::array::from_fn(|i| i as u8);
+        assert_eq!(
+            hex::encode(hmac_sha256(&key_seq, "")),
+            "d38b42096d80f45f826b44a9d5607de72496a415d3f4a1a8c88e3bb9da8dc1cb"
+        );
+
+        // APICloud domain-separated subkey + OTP MAC fixed vector (protects persisted OTP/join_code hashes).
+        let master = derive_aes_key("apicloud-compat-master");
+        let subkey = derive_hmac_subkey(&master, "otp");
+        assert_eq!(
+            hex::encode(subkey),
+            "af86fd1f191d5a9768ef57d8f5aea3d641eff08d90169e3515d17cf2be5d7517"
+        );
+        let mac = hmac_sha256(&subkey, "alice@corp.test:register:123456");
+        assert_eq!(
+            hex::encode(&mac),
+            "6ccd3b83469a252a7edd66f4db14e7a4fe876e9fbd562332140281eae2c42f62"
+        );
+        assert!(verify_hmac_sha256(
+            &subkey,
+            "alice@corp.test:register:123456",
+            &mac
+        ));
+
+        // API key generation produces distinct high-entropy keys (rand regression guard).
+        let mut keys = std::collections::HashSet::with_capacity(128);
+        let zero_body = "0".repeat(64);
+        for _ in 0..128 {
+            let (full, hash, prefix, last4) = generate_api_key("sk-");
+            assert_eq!(full.len(), 67);
+            assert_ne!(&full[3..], zero_body);
+            assert_eq!(hash_api_key(&full), hash);
+            assert_eq!(prefix.len(), 9);
+            assert_eq!(last4.len(), 4);
+            assert!(keys.insert(full), "generated API keys must be unique");
+        }
+    }
 }
