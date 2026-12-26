@@ -611,3 +611,480 @@ pub async fn consume_oauth_pkce_state(
         .map_err(|e| AppError::Redis(format!("{:?}", e.kind())))?;
     Ok(parse_oauth_pkce_payload(raw))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        MockRespServer, cleanup_keys, connect_test_redis, global_redis_lock, unique_id,
+    };
+    use futures_util::StreamExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn test_parse_response_owner_and_oauth_pkce_payload_edge_cases() {
+        assert_eq!(parse_response_owner("10:20:30"), Some((10, 20, 30)));
+        assert_eq!(parse_response_owner("10:20"), None);
+        assert_eq!(parse_response_owner("abc:20:30"), None);
+        assert_eq!(parse_response_owner("10:abc:30"), None);
+        assert_eq!(parse_response_owner("10:20:abc"), None);
+        assert_eq!(parse_response_owner(""), None);
+
+        assert_eq!(parse_oauth_pkce_payload(None), None);
+        assert_eq!(parse_oauth_pkce_payload(Some("not-json".into())), None);
+        assert_eq!(
+            parse_oauth_pkce_payload(Some(r#"{"code_verifier":"v","redirect_uri":"r"}"#.into())),
+            None
+        );
+        assert_eq!(
+            parse_oauth_pkce_payload(Some(r#"{"actor_user_id":1,"redirect_uri":"r"}"#.into())),
+            None
+        );
+        assert_eq!(
+            parse_oauth_pkce_payload(Some(r#"{"actor_user_id":1,"code_verifier":"v"}"#.into())),
+            None
+        );
+        assert_eq!(
+            parse_oauth_pkce_payload(Some(
+                r#"{"actor_user_id":7,"code_verifier":"v1","redirect_uri":"https://cb"}"#.into()
+            )),
+            Some((7, "v1".into(), "https://cb".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ip_rate_limit_and_rpm_rollback() {
+        let pool = connect_test_redis().await;
+        let id = unique_id();
+        let prefix = format!("test_rl_{id}");
+        let ip = "198.51.100.7";
+        let rl_key = format!("ratelimit:{prefix}:{ip}");
+
+        assert!(check_ip_rate_limit(&pool, &prefix, ip, 2, 60).await.unwrap());
+        assert!(check_ip_rate_limit(&pool, &prefix, ip, 2, 60).await.unwrap());
+        assert!(!check_ip_rate_limit(&pool, &prefix, ip, 2, 60).await.unwrap());
+
+        // Simulate orphaned key without TTL (crash recovery branch TTL < 0)
+        let mut conn = pool.manager();
+        let _: () = redis::cmd("PERSIST")
+            .arg(&rl_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let _ = check_ip_rate_limit(&pool, &prefix, ip, 10, 45).await.unwrap();
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(&rl_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(ttl > 0 && ttl <= 45);
+
+        // RPM rollback: decrements positive counters, never goes below zero
+        let uid = unique_id();
+        let gid = unique_id();
+        let bucket = 29_000_000i64;
+        let u_rpm_k = format!("rpm:user:{uid}:{bucket}");
+        let g_rpm_k = format!("rpm:group:{gid}:{bucket}");
+        let _: () = conn.set(&u_rpm_k, 2i64).await.unwrap();
+        let _: () = conn.set(&g_rpm_k, 1i64).await.unwrap();
+
+        rollback_rpm_counters(&pool, uid, gid, bucket, true, true).await;
+        assert_eq!(conn.get::<_, i64>(&u_rpm_k).await.unwrap(), 1);
+        assert_eq!(conn.get::<_, i64>(&g_rpm_k).await.unwrap(), 0);
+
+        // Calling again when group is already 0 must keep group at 0; also cover user-only rollback
+        rollback_rpm_counters(&pool, uid, gid, bucket, false, true).await;
+        assert_eq!(conn.get::<_, i64>(&u_rpm_k).await.unwrap(), 1);
+        assert_eq!(conn.get::<_, i64>(&g_rpm_k).await.unwrap(), 0);
+        rollback_rpm_counters(&pool, uid, gid, bucket, true, false).await;
+        assert_eq!(conn.get::<_, i64>(&u_rpm_k).await.unwrap(), 0);
+
+        cleanup_keys(&pool, &[rl_key, u_rpm_k, g_rpm_k]).await;
+    }
+
+    #[tokio::test]
+    async fn test_response_owner_and_ws_ingress_dual_lease_no_arg_inversion() {
+        let pool = connect_test_redis().await;
+        let gid = unique_id();
+        let uid = unique_id();
+        let kid1 = unique_id();
+        let kid2 = unique_id();
+        let resp_id = format!("resp_test_{gid}");
+
+        set_response_owner(&pool, gid, &resp_id, 55, uid, kid1, 30)
+            .await
+            .unwrap();
+        let mut conn = pool.manager();
+        let raw: String = conn
+            .get(response_owner_key(gid, &resp_id))
+            .await
+            .unwrap();
+        assert_eq!(parse_response_owner(&raw), Some((55, uid, kid1)));
+
+        // WS ingress lease: verify (user_id, api_key_id) are NEVER inverted
+        let now = 1_800_000_000i64;
+        assert!(
+            acquire_ws_ingress_lease(&pool, uid, kid1, "conn-1", 2, 2, now, 60)
+                .await
+                .unwrap()
+        );
+        let key1_k = format!("concurrency:ws_ingress:key:{kid1}");
+        let key2_k = format!("concurrency:ws_ingress:key:{kid2}");
+        let user_k = format!("concurrency:ws_ingress:user:{uid}");
+        let wrong_key_k = format!("concurrency:ws_ingress:key:{uid}");
+        let wrong_user_k = format!("concurrency:ws_ingress:user:{kid1}");
+
+        let score_k: Option<f64> = conn.zscore(&key1_k, "conn-1").await.unwrap();
+        let score_u: Option<f64> = conn.zscore(&user_k, "conn-1").await.unwrap();
+        assert_eq!(score_k, Some((now + 60) as f64));
+        assert_eq!(score_u, Some((now + 60) as f64));
+        assert_eq!(conn.zscore::<_, _, Option<f64>>(&wrong_key_k, "conn-1").await.unwrap(), None);
+        assert_eq!(conn.zscore::<_, _, Option<f64>>(&wrong_user_k, "conn-1").await.unwrap(), None);
+
+        // R2-005: Second key of same user shares user cap (max_user=2)
+        assert!(
+            acquire_ws_ingress_lease(&pool, uid, kid2, "conn-2", 2, 2, now, 60)
+                .await
+                .unwrap()
+        );
+        // Third connection rejected by user cap even though kid2 has key headroom
+        assert!(
+            !acquire_ws_ingress_lease(&pool, uid, kid2, "conn-3", 2, 2, now, 60)
+                .await
+                .unwrap()
+        );
+        // Key cap rejection (max_key=1 while user has headroom)
+        assert!(
+            !acquire_ws_ingress_lease(&pool, uid, kid1, "conn-4", 1, 10, now, 60)
+                .await
+                .unwrap()
+        );
+
+        // Refresh active lease -> true & extends expiry
+        assert!(
+            refresh_ws_ingress_lease(&pool, uid, kid1, "conn-1", now + 30, 60)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            conn.zscore::<_, _, Option<f64>>(&key1_k, "conn-1").await.unwrap(),
+            Some((now + 90) as f64)
+        );
+
+        // R2-030: Refresh evicted lease (removed from key or user side) -> false
+        assert!(
+            !refresh_ws_ingress_lease(&pool, uid, kid1, "conn-ghost", now + 30, 60)
+                .await
+                .unwrap()
+        );
+        let _: i64 = conn.zrem(&key2_k, "conn-2").await.unwrap();
+        assert!(
+            !refresh_ws_ingress_lease(&pool, uid, kid2, "conn-2", now + 30, 60)
+                .await
+                .unwrap()
+        );
+
+        // Release clears both layers
+        release_ws_ingress_lease(&pool, uid, kid1, "conn-1")
+            .await
+            .unwrap();
+        release_ws_ingress_lease(&pool, uid, kid2, "conn-2")
+            .await
+            .unwrap();
+        assert_eq!(conn.zcard::<_, i64>(&key1_k).await.unwrap(), 0);
+        assert_eq!(conn.zcard::<_, i64>(&user_k).await.unwrap(), 0);
+
+        // Expired entries are purged on next acquire (also tests max_user_conns == 0 unlimited)
+        assert!(
+            acquire_ws_ingress_lease(&pool, uid, kid1, "conn-old", 1, 0, now, 10)
+                .await
+                .unwrap()
+        );
+        assert!(
+            acquire_ws_ingress_lease(&pool, uid, kid1, "conn-new", 1, 0, now + 11, 60)
+                .await
+                .unwrap()
+        );
+        release_ws_ingress_lease(&pool, uid, kid1, "conn-new")
+            .await
+            .unwrap();
+
+        cleanup_keys(
+            &pool,
+            &[response_owner_key(gid, &resp_id), key1_k, key2_k, user_k],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_refresh_request_slots_sticky_cas_account_release_and_cleanup() {
+        let pool = connect_test_redis().await;
+        let uid = unique_id();
+        let kid = unique_id();
+        let aid = unique_id();
+        let gid = unique_id();
+        let req_id = format!("req_{uid}");
+        let mut conn = pool.manager();
+
+        let u_conc = user_concurrency_key(uid);
+        let a_conc = account_concurrency_key(aid);
+        let u_inf_z = format!("inflight:user:{uid}");
+        let u_inf_h = format!("inflight:user:amt:{uid}");
+        let k_inf_z = format!("inflight:key:{kid}");
+        let k_inf_h = format!("inflight:key:amt:{kid}");
+        let wait_ord = account_wait_order_key(aid);
+        let wait_lease = account_wait_lease_key(aid);
+        let wait_seq = format!("wait_seq:account:{aid}");
+        let last_used = format!("sched:acc:last_used:{aid}");
+
+        // Seed slots & inflight
+        let _: i64 = conn.zadd(&u_conc, &req_id, 1000).await.unwrap();
+        let _: i64 = conn.zadd(&a_conc, &req_id, 1000).await.unwrap();
+        let _: i64 = conn.zadd(&u_inf_z, &req_id, 1000).await.unwrap();
+        let _: i64 = conn.hset(&u_inf_h, &req_id, "500").await.unwrap();
+        let _: i64 = conn.zadd(&k_inf_z, &req_id, 1000).await.unwrap();
+        let _: i64 = conn.hset(&k_inf_h, &req_id, "500").await.unwrap();
+
+        // R2-028: Refresh request slots extends all 4 ZSETs when present
+        refresh_request_slots(&pool, uid, kid, Some(aid), &req_id, 2000, 300)
+            .await
+            .unwrap();
+        assert_eq!(conn.zscore::<_, _, Option<f64>>(&u_conc, &req_id).await.unwrap(), Some(2300.0));
+        assert_eq!(conn.zscore::<_, _, Option<f64>>(&a_conc, &req_id).await.unwrap(), Some(2300.0));
+        assert_eq!(conn.zscore::<_, _, Option<f64>>(&u_inf_z, &req_id).await.unwrap(), Some(2300.0));
+        assert_eq!(conn.zscore::<_, _, Option<f64>>(&k_inf_z, &req_id).await.unwrap(), Some(2300.0));
+
+        // Calling with None account_id & non-existent req_id does not fabricate entries
+        refresh_request_slots(&pool, uid, kid, None, "nonexistent", 2500, 30)
+            .await
+            .unwrap();
+        assert_eq!(conn.zscore::<_, _, Option<f64>>(&u_conc, "nonexistent").await.unwrap(), None);
+
+        // Sticky session clear: empty hash no-op, CAS mismatch preserves, CAS match deletes, None deletes
+        clear_sticky_session(&pool, gid, "", Some(aid)).await.unwrap();
+        let sk = sticky_session_key(gid, "sess_hash");
+        let _: () = conn.set_ex(&sk, aid.to_string(), 120).await.unwrap();
+        clear_sticky_session(&pool, gid, "sess_hash", Some(aid + 1))
+            .await
+            .unwrap();
+        assert_eq!(conn.get::<_, Option<String>>(&sk).await.unwrap(), Some(aid.to_string()));
+        clear_sticky_session(&pool, gid, "sess_hash", Some(aid))
+            .await
+            .unwrap();
+        assert_eq!(conn.get::<_, Option<String>>(&sk).await.unwrap(), None);
+
+        let _: () = conn.set_ex(&sk, aid.to_string(), 120).await.unwrap();
+        clear_sticky_session(&pool, gid, "sess_hash", None).await.unwrap();
+        assert_eq!(conn.get::<_, Option<String>>(&sk).await.unwrap(), None);
+
+        // release_account_concurrency_slot publishes wakeup when wait_order non-empty and never removes others
+        let _: i64 = conn.zadd(&a_conc, "other_req", 3000).await.unwrap();
+        let _: i64 = conn.zadd(&wait_ord, "waiter_1", 1).await.unwrap();
+        let mut pubsub = pool.client().get_async_pubsub().await.unwrap();
+        let ch = format!("apicloud:slot_released:{aid}");
+        pubsub.subscribe(&ch).await.unwrap();
+        let mut stream = pubsub.into_on_message();
+
+        // Wrong req_id does not remove other_req
+        release_account_concurrency_slot(&pool, aid, "wrong_req")
+            .await
+            .unwrap();
+        assert_eq!(conn.zcard::<_, i64>(&a_conc).await.unwrap(), 2);
+
+        // Real req_id removes itself and notifies waiter
+        release_account_concurrency_slot(&pool, aid, &req_id)
+            .await
+            .unwrap();
+        assert_eq!(conn.zcard::<_, i64>(&a_conc).await.unwrap(), 1);
+        assert!(conn.zscore::<_, _, Option<f64>>(&a_conc, "other_req").await.unwrap().is_some());
+        let msg = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("wakeup published")
+            .unwrap();
+        assert_eq!(msg.get_channel_name(), ch);
+
+        // R2-258: cleanup_account_redis_keys deletes all 5 keys
+        let _: i64 = conn.zadd(&wait_lease, "waiter_1", 9999).await.unwrap();
+        let _: () = conn.set(&wait_seq, 5).await.unwrap();
+        let _: () = conn.set(&last_used, 12345).await.unwrap();
+        cleanup_account_redis_keys(&pool, aid).await.unwrap();
+        for k in [&a_conc, &wait_ord, &wait_lease, &wait_seq, &last_used] {
+            let exists: i64 = conn.exists(k).await.unwrap();
+            assert_eq!(exists, 0, "expected {k} to be deleted");
+        }
+
+        // Delete user/key quota cache helpers
+        let uk = user_quota_key(uid);
+        let kk = api_key_quota_key(kid);
+        let _: () = conn.hset(&uk, "limit_1d", "100").await.unwrap();
+        let _: () = conn.hset(&kk, "limit_1d", "100").await.unwrap();
+        delete_user_quota_cache(&pool, uid).await.unwrap();
+        delete_api_key_quota_cache(&pool, kid).await.unwrap();
+        assert_eq!(conn.exists::<_, i64>(&uk).await.unwrap(), 0);
+        assert_eq!(conn.exists::<_, i64>(&kk).await.unwrap(), 0);
+
+        cleanup_keys(&pool, &[u_conc, u_inf_z, u_inf_h, k_inf_z, k_inf_h, sk]).await;
+    }
+
+    #[tokio::test]
+    async fn test_oauth_lock_cas_batch_counts_manifest_scan_and_pkce_atomic_getdel() {
+        let _guard = global_redis_lock().lock().await;
+        let pool = connect_test_redis().await;
+        let mut conn = pool.manager();
+
+        // 1. OAuth refresh lock CAS ownership
+        let aid = unique_id();
+        assert!(acquire_oauth_refresh_lock(&pool, aid, "owner-A").await.unwrap());
+        assert!(!acquire_oauth_refresh_lock(&pool, aid, "owner-B").await.unwrap());
+        // Wrong owner cannot release lock
+        release_oauth_refresh_lock(&pool, aid, "owner-B").await.unwrap();
+        assert!(!acquire_oauth_refresh_lock(&pool, aid, "owner-B").await.unwrap());
+        // Right owner releases lock
+        release_oauth_refresh_lock(&pool, aid, "owner-A").await.unwrap();
+        assert!(acquire_oauth_refresh_lock(&pool, aid, "owner-B").await.unwrap());
+        release_oauth_refresh_lock(&pool, aid, "owner-B").await.unwrap();
+
+        // 2. Batch concurrency + wait queue depths
+        assert!(
+            get_account_concurrency_and_wait_batch(&pool, &[], 1000)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        let a1 = unique_id();
+        let a2 = unique_id();
+        let _: i64 = conn.zadd(account_concurrency_key(a1), "expired", 1000).await.unwrap();
+        let _: i64 = conn.zadd(account_concurrency_key(a1), "active1", 1001).await.unwrap();
+        let _: i64 = conn.zadd(account_concurrency_key(a1), "active2", 2000).await.unwrap();
+        let _: i64 = conn.zadd(account_wait_order_key(a1), "w1", 1).await.unwrap();
+        let _: i64 = conn.zadd(account_wait_order_key(a1), "w2", 2).await.unwrap();
+        let _: i64 = conn.zadd(account_concurrency_key(a2), "active3", 1500).await.unwrap();
+
+        let (conc_map, wait_map) =
+            get_account_concurrency_and_wait_batch(&pool, &[a1, a2], 1000)
+                .await
+                .unwrap();
+        assert_eq!(conc_map.get(&a1), Some(&2));
+        assert_eq!(conc_map.get(&a2), Some(&1));
+        assert_eq!(wait_map.get(&a1), Some(&2));
+        assert_eq!(wait_map.get(&a2), Some(&0));
+
+        let conc_only = get_account_concurrency_batch(&pool, &[a1, a2], 1000)
+            .await
+            .unwrap();
+        assert_eq!(conc_only, conc_map);
+
+        cleanup_account_redis_keys(&pool, a1).await.unwrap();
+        cleanup_account_redis_keys(&pool, a2).await.unwrap();
+
+        // 3. Models manifest L2 cache + multi-page SCAN invalidation (> 120 keys)
+        let sentinel_other = format!("other:sentinel:{}", unique_id());
+        let _: () = conn.set_ex(&sentinel_other, "keep", 120).await.unwrap();
+        let sample_key = format!("models:codex:test:{}:0", unique_id());
+        set_models_manifest_cache(&pool, &sample_key, r#"{"models":[]}"#, 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_models_manifest_cache(&pool, &sample_key).await.unwrap(),
+            Some(r#"{"models":[]}"#.into())
+        );
+        for i in 1..=125 {
+            let k = format!("models:codex:batch:{aid}:{i}");
+            set_models_manifest_cache(&pool, &k, "v", 60).await.unwrap();
+        }
+        invalidate_models_manifest_l2(&pool).await.unwrap();
+        assert_eq!(
+            get_models_manifest_cache(&pool, &sample_key).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            conn.get::<_, Option<String>>(&sentinel_other).await.unwrap(),
+            Some("keep".into())
+        );
+        cleanup_keys(&pool, &[sentinel_other]).await;
+
+        // 4. OAuth PKCE: store -> peek (non-destructive) -> concurrent GETDEL single-shot consume (R2-014, R2-027)
+        let state_tok = format!("pkce_state_{}", unique_id());
+        store_oauth_pkce_state(&pool, &state_tok, 42, "verifier-xyz", "https://cb.local", 120)
+            .await
+            .unwrap();
+        let p1 = peek_oauth_pkce_state(&pool, &state_tok).await.unwrap();
+        let p2 = peek_oauth_pkce_state(&pool, &state_tok).await.unwrap();
+        assert_eq!(
+            p1,
+            Some((42, "verifier-xyz".into(), "https://cb.local".into()))
+        );
+        assert_eq!(p2, p1);
+
+        // 20 concurrent consumers race on GETDEL: strictly 1 wins, 19 get None
+        let pool_arc = Arc::new(pool.clone());
+        let mut futs = Vec::new();
+        for _ in 0..20 {
+            let pa = pool_arc.clone();
+            let st = state_tok.clone();
+            futs.push(tokio::spawn(async move {
+                consume_oauth_pkce_state(&pa, &st).await.unwrap()
+            }));
+        }
+        let mut winners = 0usize;
+        for f in futs {
+            if let Some((actor, ver, redir)) = f.await.unwrap() {
+                assert_eq!(actor, 42);
+                assert_eq!(ver, "verifier-xyz");
+                assert_eq!(redir, "https://cb.local");
+                winners += 1;
+            }
+        }
+        assert_eq!(winners, 1, "GETDEL must allow strictly one single-shot consume");
+        assert_eq!(peek_oauth_pkce_state(&pool, &state_tok).await.unwrap(), None);
+        assert_eq!(consume_oauth_pkce_state(&pool, &state_tok).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_state_redis_error_paths_via_mock_server() {
+        let mock = MockRespServer::start(|cmd, _| match cmd {
+            "CLIENT" | "SELECT" | "AUTH" => Some(b"+OK\r\n".to_vec()),
+            "HELLO" => Some(b"-ERR unknown command\r\n".to_vec()),
+            _ => Some(b"-ERR injected_state_fault\r\n".to_vec()),
+        })
+        .await;
+        let pool = RedisPool::connect(&mock.url).await.unwrap();
+
+        assert!(check_ip_rate_limit(&pool, "p", "1.2.3.4", 5, 60).await.is_err());
+        rollback_rpm_counters(&pool, 1, 1, 100, true, true).await;
+        assert!(set_response_owner(&pool, 1, "resp_1", 1, 1, 1, 60).await.is_err());
+        assert!(acquire_ws_ingress_lease(&pool, 1, 1, "c1", 1, 1, 100, 60).await.is_err());
+        assert!(refresh_ws_ingress_lease(&pool, 1, 1, "c1", 100, 60).await.is_err());
+        assert!(release_ws_ingress_lease(&pool, 1, 1, "c1").await.is_err());
+        assert!(refresh_request_slots(&pool, 1, 1, Some(1), "r1", 100, 60).await.is_err());
+        assert!(clear_sticky_session(&pool, 1, "h1", Some(1)).await.is_err());
+        assert!(clear_sticky_session(&pool, 1, "h1", None).await.is_err());
+        assert!(release_account_concurrency_slot(&pool, 1, "r1").await.is_err());
+        assert!(cleanup_account_redis_keys(&pool, 1).await.is_err());
+        assert!(delete_user_quota_cache(&pool, 1).await.is_err());
+        assert!(delete_api_key_quota_cache(&pool, 1).await.is_err());
+        assert!(acquire_oauth_refresh_lock(&pool, 1, "tok").await.is_err());
+        assert!(release_oauth_refresh_lock(&pool, 1, "tok").await.is_err());
+        assert!(get_account_concurrency_and_wait_batch(&pool, &[1], 100).await.is_err());
+        assert!(get_models_manifest_cache(&pool, "k").await.is_err());
+        assert!(set_models_manifest_cache(&pool, "k", "v", 60).await.is_err());
+        assert!(invalidate_models_manifest_l2(&pool).await.is_err());
+        assert!(store_oauth_pkce_state(&pool, "s", 1, "v", "r", 60).await.is_err());
+        assert!(peek_oauth_pkce_state(&pool, "s").await.is_err());
+        assert!(consume_oauth_pkce_state(&pool, "s").await.is_err());
+
+        // Cover DEL failure inside invalidate_models_manifest_l2 after SCAN succeeds with keys
+        let mock_scan_del_err = MockRespServer::start(|cmd, _| match cmd {
+            "CLIENT" | "SELECT" | "AUTH" => Some(b"+OK\r\n".to_vec()),
+            "HELLO" => Some(b"-ERR unknown command\r\n".to_vec()),
+            "SCAN" => Some(b"*2\r\n$1\r\n0\r\n*1\r\n$15\r\nmodels:codex:k1\r\n".to_vec()),
+            "DEL" => Some(b"-ERR del_failed\r\n".to_vec()),
+            _ => Some(b"+OK\r\n".to_vec()),
+        })
+        .await;
+        let pool_del_err = RedisPool::connect(&mock_scan_del_err.url).await.unwrap();
+        assert!(invalidate_models_manifest_l2(&pool_del_err).await.is_err());
+    }
+}

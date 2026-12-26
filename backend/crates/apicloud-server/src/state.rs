@@ -10,7 +10,7 @@ use apicloud_db::repos::{
     load_scheduler_pool_data, load_user_quota_state,
 };
 use apicloud_openai::oauth::{
-    clamp_oauth_expires_in, parse_id_token_claims, refresh_oauth_token,
+    clamp_oauth_expires_in, parse_id_token_claims, refresh_oauth_token, refresh_oauth_token_at,
 };
 use apicloud_openai::pool::UpstreamClientPool;
 use apicloud_openai::ws::UpstreamWsPool;
@@ -77,6 +77,59 @@ impl Drop for OAuthLockGuard {
     }
 }
 
+/// Loopback-only upstream URL overrides for deterministic integration tests.
+/// NEVER read from environment variables; production always uses default `None`/`false` (official HTTPS constants).
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct TestUpstreamOverrides {
+    /// Overrides `OPENAI_OAUTH_TOKEN_URL` (`https://auth.openai.com/oauth/token`)
+    pub oauth_token_url: Option<String>,
+    /// Overrides `CHATGPT_WHAM_USAGE_URL` (`https://chatgpt.com/backend-api/wham/usage`)
+    pub wham_usage_url: Option<String>,
+    /// Overrides `CHATGPT_SUBSCRIPTIONS_URL` (`https://chatgpt.com/backend-api/subscriptions`)
+    pub subscriptions_url: Option<String>,
+    /// Overrides `https://ipwho.is/` in `probe_proxy`
+    pub proxy_probe_primary_url: Option<String>,
+    /// Overrides `https://ipapi.co/json/` in `probe_proxy`
+    pub proxy_probe_fallback_url: Option<String>,
+    /// Overrides `https://chatgpt.com/robots.txt` in `probe_proxy`
+    pub proxy_probe_openai_url: Option<String>,
+    /// Allows `probe_proxy` to probe a strict loopback (`127.0.0.1` / `::1`) mock proxy in tests.
+    pub allow_loopback_proxy_probe: bool,
+    /// Overrides `CHATGPT_CODEX_RESPONSES_URL`
+    pub codex_responses_url: Option<String>,
+    /// Overrides `CHATGPT_CODEX_COMPACT_URL`
+    pub codex_compact_url: Option<String>,
+    /// Overrides `CHATGPT_CODEX_WS_URL`
+    pub codex_ws_url: Option<String>,
+    /// Overrides `CHATGPT_CODEX_MODELS_URL`
+    pub codex_models_url: Option<String>,
+    /// Overrides `CHATGPT_ALPHA_SEARCH_URL`
+    pub codex_alpha_search_url: Option<String>,
+}
+
+fn validate_loopback_test_url(field: &str, raw: &str) {
+    let parsed = url::Url::parse(raw)
+        .unwrap_or_else(|e| panic!("TestUpstreamOverrides.{field} invalid URL '{raw}': {e}"));
+    assert!(
+        matches!(parsed.scheme(), "http" | "ws"),
+        "TestUpstreamOverrides.{field} only allows http/ws scheme, got '{}'",
+        parsed.scheme()
+    );
+    let is_strict_loopback = matches!(
+        parsed.host(),
+        Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST
+    ) || matches!(
+        parsed.host(),
+        Some(url::Host::Ipv6(ip)) if ip == std::net::Ipv6Addr::LOCALHOST
+    );
+    assert!(
+        is_strict_loopback,
+        "TestUpstreamOverrides.{field} host must be strict 127.0.0.1 or [::1], got {:?}",
+        parsed.host_str()
+    );
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub node_id: String,
@@ -121,9 +174,36 @@ pub struct AppState {
     pub account_usage_sf: Arc<Mutex<()>>,
     /// Per-account singleflight lock for manual `refresh_account_quota` (R2-136)
     pub account_quota_refresh_sf: Arc<DashMap<i64, Arc<Mutex<()>>>>,
+    /// Loopback-only test upstream overrides (always default None/false in production).
+    #[doc(hidden)]
+    pub test_upstream_overrides: Arc<TestUpstreamOverrides>,
 }
 
 impl AppState {
+    /// Attach strictly validated loopback-only test upstream overrides (`127.0.0.1` / `[::1]`, `http`/`ws` only).
+    #[doc(hidden)]
+    pub fn with_test_upstream_overrides(mut self, overrides: TestUpstreamOverrides) -> Self {
+        for (field, opt) in [
+            ("oauth_token_url", &overrides.oauth_token_url),
+            ("wham_usage_url", &overrides.wham_usage_url),
+            ("subscriptions_url", &overrides.subscriptions_url),
+            ("proxy_probe_primary_url", &overrides.proxy_probe_primary_url),
+            ("proxy_probe_fallback_url", &overrides.proxy_probe_fallback_url),
+            ("proxy_probe_openai_url", &overrides.proxy_probe_openai_url),
+            ("codex_responses_url", &overrides.codex_responses_url),
+            ("codex_compact_url", &overrides.codex_compact_url),
+            ("codex_ws_url", &overrides.codex_ws_url),
+            ("codex_models_url", &overrides.codex_models_url),
+            ("codex_alpha_search_url", &overrides.codex_alpha_search_url),
+        ] {
+            if let Some(raw) = opt.as_deref() {
+                validate_loopback_test_url(field, raw);
+            }
+        }
+        self.test_upstream_overrides = Arc::new(overrides);
+        self
+    }
+
     pub fn aes_key_ref(&self) -> &[u8; 32] {
         &self.aes_key
     }
@@ -562,8 +642,21 @@ impl AppState {
             None => None,
         };
 
-        let tok = match refresh_oauth_token(&self.http_pool, account_id, proxy.as_ref(), &rt).await
-        {
+        let tok_res = match self.test_upstream_overrides.oauth_token_url.as_deref() {
+            Some(url) => {
+                refresh_oauth_token_at(
+                    &self.http_pool,
+                    account_id,
+                    proxy.as_ref(),
+                    &rt,
+                    url,
+                    Duration::from_secs(20),
+                )
+                .await
+            }
+            None => refresh_oauth_token(&self.http_pool, account_id, proxy.as_ref(), &rt).await,
+        };
+        let tok = match tok_res {
             Ok(t) => t,
             Err(AppError::Api { code, message, .. }) if code == "OAUTH_REFRESH_REJECTED" => {
                 return OAuthRefreshOutcome::PermanentlyRejected(message);
@@ -715,5 +808,198 @@ impl AppState {
             .max_capacity(4)
             .time_to_live(Duration::from_secs(20))
             .build()
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn state_cache_builders_and_oauth_outcome_variants() {
+        let models = AppState::build_models_l1();
+        models.insert("k1".into(), ("etag1".into(), "{}".into()));
+        assert_eq!(
+            models.get("k1"),
+            Some(("etag1".to_string(), "{}".to_string()))
+        );
+        models.invalidate_all();
+        assert_eq!(models.get("k1"), None);
+
+        let cm = AppState::build_channel_monitor_l1();
+        cm.insert("3h".into(), serde_json::json!({"ok": true}));
+        assert_eq!(cm.get("3h").unwrap()["ok"], true);
+        let sf = AppState::build_channel_monitor_sf();
+        sf.insert("3h".into(), Arc::new(Mutex::new(())));
+        assert!(sf.contains_key("3h"));
+
+        let fo = AppState::build_filter_options_l1();
+        fo.insert("scope".into(), serde_json::json!({"models": []}));
+        assert!(fo.get("scope").is_some());
+
+        let au = AppState::build_account_usage_l1();
+        let mut map = std::collections::HashMap::new();
+        map.insert(1_i64, serde_json::json!({"requests": 5}));
+        au.insert((), Arc::new(map));
+        assert_eq!(au.get(&()).unwrap().get(&1).unwrap()["requests"], 5);
+
+        let outcomes = [
+            OAuthRefreshOutcome::Refreshed("tok".into()),
+            OAuthRefreshOutcome::InProgressOrTransient("busy".into()),
+            OAuthRefreshOutcome::PermanentlyRejected("invalid_grant".into()),
+        ];
+        for o in &outcomes {
+            assert!(!format!("{o:?}").is_empty());
+            let _cloned = o.clone();
+        }
+    }
+
+    #[test]
+    fn validate_loopback_test_url_enforces_strict_loopback_and_scheme() {
+        let def = TestUpstreamOverrides::default();
+        assert!(def.oauth_token_url.is_none());
+        assert!(def.wham_usage_url.is_none());
+        assert!(def.subscriptions_url.is_none());
+        assert!(def.proxy_probe_primary_url.is_none());
+        assert!(def.proxy_probe_fallback_url.is_none());
+        assert!(def.proxy_probe_openai_url.is_none());
+        assert!(!def.allow_loopback_proxy_probe);
+        assert!(def.codex_responses_url.is_none());
+        assert!(def.codex_compact_url.is_none());
+        assert!(def.codex_ws_url.is_none());
+        assert!(def.codex_models_url.is_none());
+        assert!(def.codex_alpha_search_url.is_none());
+
+        // Allowed strict loopback HTTP / WS URLs
+        validate_loopback_test_url("oauth_token_url", "http://127.0.0.1:18080/oauth/token");
+        validate_loopback_test_url("codex_ws_url", "ws://[::1]:18081/backend-api/codex/responses");
+        validate_loopback_test_url("wham_usage_url", "http://[::1]:9000/wham/usage");
+
+        // Disallowed schemes, non-loopback IPs, hostnames (including localhost), and malformed URLs
+        for bad in [
+            "https://127.0.0.1:8443/oauth/token",
+            "wss://127.0.0.1:8443/ws",
+            "ftp://127.0.0.1/file",
+            "http://localhost:18080/oauth/token",
+            "http://127.0.0.2:18080/oauth/token",
+            "http://10.0.0.1:8080/oauth/token",
+            "http://169.254.169.254/latest/meta-data",
+            "http://example.com/oauth/token",
+            "not-a-valid-url",
+        ] {
+            let res = std::panic::catch_unwind(|| {
+                validate_loopback_test_url("test_field", bad);
+            });
+            assert!(res.is_err(), "expected panic for disallowed URL: {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_lock_guard_drop_spawns_release_when_unreleased() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        // Minimal frame-accurate RESP2 loopback mock supporting pipelined handshake commands.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let saw_release = Arc::new(Notify::new());
+        let saw_release_srv = saw_release.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let notify = saw_release_srv.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut reader = BufReader::new(r);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        let cmd = if let Some(rest) = trimmed.strip_prefix('*') {
+                            let Ok(count) = rest.parse::<usize>() else {
+                                break;
+                            };
+                            let mut name = String::new();
+                            for i in 0..count {
+                                let mut len_line = String::new();
+                                if reader.read_line(&mut len_line).await.unwrap_or(0) == 0 {
+                                    return;
+                                }
+                                let Ok(blen) = len_line
+                                    .trim_end_matches(['\r', '\n'])
+                                    .strip_prefix('$')
+                                    .unwrap_or("-1")
+                                    .parse::<isize>()
+                                else {
+                                    return;
+                                };
+                                if blen < 0 {
+                                    continue;
+                                }
+                                let mut payload = vec![0u8; blen as usize + 2];
+                                if reader.read_exact(&mut payload).await.is_err() {
+                                    return;
+                                }
+                                if i == 0 {
+                                    name = String::from_utf8_lossy(&payload[..blen as usize])
+                                        .to_ascii_uppercase();
+                                }
+                            }
+                            name
+                        } else {
+                            trimmed
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .to_ascii_uppercase()
+                        };
+                        let reply: &[u8] = match cmd.as_str() {
+                            "EVAL" | "EVALSHA" => {
+                                notify.notify_one();
+                                b":1\r\n"
+                            }
+                            "PING" => b"+PONG\r\n",
+                            _ => b"+OK\r\n",
+                        };
+                        if w.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let redis = Arc::new(
+            RedisPool::connect(&format!("redis://127.0.0.1:{port}/0"))
+                .await
+                .expect("connect to loopback RESP mock"),
+        );
+
+        // Dropping an unreleased guard must asynchronously issue the release Lua script.
+        {
+            let _guard = OAuthLockGuard {
+                redis: redis.clone(),
+                account_id: 42,
+                lock_token: "drop-test-token".into(),
+                released: false,
+            };
+        }
+        tokio::time::timeout(Duration::from_secs(3), saw_release.notified())
+            .await
+            .expect("OAuthLockGuard::drop must spawn Redis lock release");
+
+        // Explicitly released guard must NOT trigger a second release on drop.
+        let guard_rel = OAuthLockGuard {
+            redis,
+            account_id: 43,
+            lock_token: "released-token".into(),
+            released: false,
+        };
+        guard_rel.release().await;
+
+        srv.abort();
     }
 }

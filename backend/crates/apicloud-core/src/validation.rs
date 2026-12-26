@@ -127,9 +127,16 @@ pub fn validate_quota_limit(limit: Option<Decimal>) -> AppResult<Option<Decimal>
 /// Convert a USD Decimal (quantized to 8 decimal places, matching billing.rs rounding strategy)
 /// into exact 10^-8 integer micro-units (`i64`).
 pub fn decimal_usd_to_micros(amount: Decimal) -> AppResult<i64> {
-    let scaled = (amount.round_dp_with_strategy(8, RoundingStrategy::MidpointAwayFromZero)
-        * Decimal::from(MICRO_SCALE))
-    .trunc();
+    let rounded = amount.round_dp_with_strategy(8, RoundingStrategy::MidpointAwayFromZero);
+    let scaled = rounded
+        .checked_mul(Decimal::from(MICRO_SCALE))
+        .ok_or_else(|| {
+            AppError::bad_request(
+                "AMOUNT_OVERFLOW",
+                "Quota amount exceeds 64-bit micro-unit range",
+            )
+        })?
+        .trunc();
     scaled.to_i64().ok_or_else(|| {
         AppError::bad_request("AMOUNT_OVERFLOW", "Quota amount exceeds 64-bit micro-unit range")
     })
@@ -547,9 +554,13 @@ pub async fn validate_outbound_host_ssrf(host: &str, port: u16) -> AppResult<IpA
             "Host domain could not be resolved",
         )
     })?;
+    validate_resolved_ips(resolved.map(|addr| addr.ip()))
+}
+
+/// Verify every resolved IP from DNS is globally routable (fail-closed if any IP is private/reserved or list is empty).
+pub(crate) fn validate_resolved_ips(ips: impl IntoIterator<Item = IpAddr>) -> AppResult<IpAddr> {
     let mut first_public: Option<IpAddr> = None;
-    for addr in resolved {
-        let ip = addr.ip();
+    for ip in ips {
         if is_forbidden_outbound_ip(ip) {
             return Err(AppError::bad_request(
                 "FORBIDDEN_OUTBOUND_HOST",
@@ -572,6 +583,14 @@ pub async fn validate_outbound_host_ssrf(host: &str, port: u16) -> AppResult<IpA
 /// Enforces `https://`, forbids userinfo/fragment/query injection, and blocks private/loopback/metadata targets
 /// unless `APICLOUD_ALLOW_PRIVATE_UPSTREAM=1` is explicitly set in local test environments.
 pub async fn validate_upstream_base_url(raw: &str) -> AppResult<String> {
+    validate_upstream_base_url_with_policy(raw, allow_private_upstream_for_tests()).await
+}
+
+/// Testability helper: identical to `validate_upstream_base_url` with injectable private-upstream flag.
+pub(crate) async fn validate_upstream_base_url_with_policy(
+    raw: &str,
+    allow_private: bool,
+) -> AppResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -591,7 +610,6 @@ pub async fn validate_upstream_base_url(raw: &str) -> AppResult<String> {
     }
     let parsed = url::Url::parse(trimmed)
         .map_err(|_| AppError::bad_request("INVALID_BASE_URL", "Invalid base_url format"))?;
-    let allow_private = allow_private_upstream_for_tests();
     if parsed.scheme() != "https" && !(allow_private && parsed.scheme() == "http") {
         return Err(AppError::bad_request(
             "INVALID_BASE_URL",
@@ -753,5 +771,435 @@ mod tests {
             .with_timezone(&Utc)
             .timestamp();
         assert_eq!(havana_start, expected_havana);
+    }
+
+    #[test]
+    fn test_email_domain_quota_pagination_nul_and_response_id_boundaries() {
+        // Email length & format boundaries
+        assert!(normalize_and_validate_email("").is_err());
+        assert!(normalize_and_validate_email("   ").is_err());
+        assert!(normalize_and_validate_email(&format!("{}@example.com", "a".repeat(250))).is_err());
+        assert_eq!(normalize_and_validate_email("a@b.co").unwrap(), "a@b.co");
+        assert!(normalize_and_validate_email("a@localhost").is_err());
+        assert!(normalize_and_validate_email(".a@example.com").is_err());
+        assert!(normalize_and_validate_email("a.@example.com").is_err());
+        assert!(normalize_and_validate_email("a\0b@example.com").is_err());
+
+        // Domain validation boundaries
+        assert_eq!(normalize_and_validate_domain(" @Example.COM ").unwrap(), "example.com");
+        assert_eq!(normalize_and_validate_domain("sub.example.co.uk").unwrap(), "sub.example.co.uk");
+        assert!(normalize_and_validate_domain("").is_err());
+        assert!(normalize_and_validate_domain("@@@").is_err());
+        assert!(normalize_and_validate_domain("localhost").is_err());
+        assert!(normalize_and_validate_domain("中文.com").is_err());
+        assert!(normalize_and_validate_domain(&format!("{}.com", "a".repeat(250))).is_err());
+        assert!(normalize_and_validate_domain("-bad.com").is_err());
+
+        // validate_registration_email with `@` prefix in allowlist
+        assert_eq!(
+            validate_registration_email("Bob@Corp.IO", &[" @CORP.IO ".into()]).unwrap(),
+            "bob@corp.io"
+        );
+        assert!(validate_registration_email("not-an-email", &["corp.io".into()]).is_err());
+
+        // F-075: Quota rounding uses MidpointAwayFromZero consistently with billing.rs
+        let rounded = validate_quota_limit(Some(Decimal::new(5, 9))).unwrap().unwrap();
+        assert_eq!(rounded, Decimal::new(1, 8));
+        assert_eq!(decimal_usd_to_micros(Decimal::new(5, 9)).unwrap(), 1);
+        assert_eq!(decimal_usd_to_micros(Decimal::new(25, 9)).unwrap(), 3);
+        assert_eq!(
+            optional_limit_to_redis_micros(Some(Decimal::from(MAX_QUOTA_LIMIT_USD))).unwrap(),
+            MAX_QUOTA_LIMIT_USD * MICRO_SCALE
+        );
+        // Overflow beyond i64 micro-units & extreme Decimal::MAX/MIN checked_mul safety regression (#237)
+        let max_exact_i64_usd = Decimal::from_str("92233720368.54775807").unwrap();
+        assert_eq!(decimal_usd_to_micros(max_exact_i64_usd).unwrap(), i64::MAX);
+        let over_max_i64_usd = Decimal::from_str("92233720368.54775808").unwrap();
+        assert!(matches!(
+            decimal_usd_to_micros(over_max_i64_usd),
+            Err(AppError::Api { ref code, .. }) if code == "AMOUNT_OVERFLOW"
+        ));
+        let min_exact_i64_usd = Decimal::from_str("-92233720368.54775808").unwrap();
+        assert_eq!(decimal_usd_to_micros(min_exact_i64_usd).unwrap(), i64::MIN);
+        let under_min_i64_usd = Decimal::from_str("-92233720368.54775809").unwrap();
+        assert!(matches!(
+            decimal_usd_to_micros(under_min_i64_usd),
+            Err(AppError::Api { ref code, .. }) if code == "AMOUNT_OVERFLOW"
+        ));
+        for extreme in [Decimal::MAX, Decimal::MIN, Decimal::from(100_000_000_000_000i64)] {
+            assert!(matches!(
+                decimal_usd_to_micros(extreme),
+                Err(AppError::Api { ref code, .. }) if code == "AMOUNT_OVERFLOW"
+            ));
+            assert!(optional_limit_to_redis_micros(Some(extreme)).is_err());
+        }
+
+        // F-037 / R2-260: safe_pagination prevents overflow and deep offset
+        assert_eq!(safe_pagination(i64::MIN, i64::MIN, 0), (1, 1, 0));
+        assert_eq!(safe_pagination(0, 0, 100), (1, 1, 0));
+        assert_eq!(safe_pagination(1, 20, 100), (1, 20, 0));
+        assert_eq!(safe_pagination(3, 25, 100), (3, 25, 50));
+        assert_eq!(safe_pagination(i64::MAX, i64::MAX, 100), (1_000, 100, 99_900));
+
+        // R2-037: NUL byte rejection and stripping
+        assert!(reject_nul_bytes("name", "clean-中文-🚀").is_ok());
+        assert!(reject_nul_bytes("name", "bad\0value").is_err());
+        assert_eq!(strip_nul_bytes("no-nul"), "no-nul");
+        assert_eq!(strip_nul_bytes("\0a\0中文\0b\0"), "a中文b");
+
+        // R2-245: validate_response_id
+        assert_eq!(validate_response_id("  resp_01ABC-xyz.9  "), Some("resp_01ABC-xyz.9"));
+        let max_ok = "a".repeat(128);
+        assert_eq!(validate_response_id(&max_ok), Some(max_ok.as_str()));
+        let too_long = "a".repeat(129);
+        assert_eq!(validate_response_id(&too_long), None);
+        for bad in ["", "   ", "resp id", "resp\nid", "resp\rid", "resp\tid", "resp\0id", "resp\x7fid", "resp_中文"] {
+            assert_eq!(validate_response_id(bad), None, "bad={bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_ip_acl_normalization_and_strict_family_isolation_r2_242() {
+        // Normalization valid cases
+        assert_eq!(normalize_and_validate_ip_acl_entry(" 10.1.2.3/8 ").unwrap(), "10.0.0.0/8");
+        assert_eq!(normalize_and_validate_ip_acl_entry("10.1.2.3/0").unwrap(), "0.0.0.0/0");
+        assert_eq!(normalize_and_validate_ip_acl_entry("10.1.2.3/32").unwrap(), "10.1.2.3");
+        assert_eq!(normalize_and_validate_ip_acl_entry("::ffff:10.1.2.3/128").unwrap(), "10.1.2.3");
+        assert_eq!(normalize_and_validate_ip_acl_entry("::ffff:10.1.2.3/96").unwrap(), "0.0.0.0/0");
+        assert_eq!(normalize_and_validate_ip_acl_entry("::ffff:10.1.2.3/104").unwrap(), "10.0.0.0/8");
+        assert_eq!(normalize_and_validate_ip_acl_entry("2001:db8::abcd/128").unwrap(), "2001:db8::abcd");
+        assert_eq!(normalize_and_validate_ip_acl_entry("2001:db8::abcd/32").unwrap(), "2001:db8::/32");
+        assert_eq!(normalize_and_validate_ip_acl_entry("2001:db8::abcd/0").unwrap(), "::/0");
+        assert_eq!(normalize_and_validate_ip_acl_entry("::1").unwrap(), "::1");
+
+        // Normalization errors
+        for bad in [
+            "",
+            "   ",
+            &"1".repeat(65),
+            "not-an-ip",
+            "not-an-ip/24",
+            "10.0.0.1/abc",
+            "10.0.0.1/33",
+            "2001:db8::1/129",
+        ] {
+            assert!(normalize_and_validate_ip_acl_entry(bad).is_err(), "expected Err for {bad:?}");
+        }
+
+        // Matching full matrix
+        assert!(ip_matches_acl_entry("192.168.1.5", "0.0.0.0/0"));
+        assert!(ip_matches_acl_entry("192.168.1.5", "::ffff:0.0.0.0/96"));
+        assert!(ip_matches_acl_entry("2001:db8::5", "::/0"));
+        assert!(!ip_matches_acl_entry("2001:db8::5", "0.0.0.0/0"));
+        assert!(!ip_matches_acl_entry("2001:db8::5", "::ffff:10.0.0.0/104"));
+        assert!(!ip_matches_acl_entry("10.0.0.1", "10.0.0.0/33"));
+        assert!(!ip_matches_acl_entry("2001:db8::1", "2001:db8::/129"));
+        assert!(!ip_matches_acl_entry("10.0.0.1", "bad/24"));
+        assert!(!ip_matches_acl_entry("10.0.0.1", "not-an-ip"));
+        // Unparseable client_ip falls back to exact trimmed string match
+        assert!(ip_matches_acl_entry(" custom-peer ", "custom-peer"));
+        assert!(!ip_matches_acl_entry("custom-peer", "other-peer"));
+    }
+
+    #[test]
+    fn test_is_forbidden_outbound_ip_full_iana_matrix_f010_r2_007() {
+        let forbidden_ips = [
+            // IPv4 reserved/private/loopback/metadata/benchmark/doc/multicast/Class E
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "127.255.255.254",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            // IPv6 loopback/unspecified/multicast/ULA/link-local/mapped/NAT64/discard/6to4/doc/teredo/bench/ORCHID/IETF/site-local/SRv6
+            "::",
+            "::1",
+            "ff02::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:198.18.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "100::1",
+            "::10.0.0.1",
+            "2002:c0a8::1",
+            "2001:db8::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:1::1",
+            "fec0::1",
+            "5f00::1",
+        ];
+        for raw in forbidden_ips {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_forbidden_outbound_ip(ip), "expected forbidden IP: {raw}");
+        }
+
+        let public_ips = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "198.17.255.255",
+            "198.20.0.0",
+            "223.255.255.255",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+        ];
+        for raw in public_ips {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_forbidden_outbound_ip(ip), "expected public IP: {raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ssrf_host_and_upstream_base_url_validation() {
+        // Forbidden hostnames & single-label & private IPs
+        for host in [
+            "",
+            "localhost",
+            "sub.localhost",
+            "printer.local",
+            "db.internal",
+            "metadata.google.internal",
+            "redis",
+            "127.0.0.1",
+            "0.1.2.3",
+            "198.18.0.1",
+            "169.254.169.254",
+            "[::1]",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                validate_outbound_host_ssrf(host, 443).await.is_err(),
+                "expected SSRF rejection for host={host}"
+            );
+        }
+
+        // Public IP literals succeed without DNS lookup
+        assert_eq!(
+            validate_outbound_host_ssrf("1.1.1.1", 443).await.unwrap(),
+            "1.1.1.1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            validate_outbound_host_ssrf("[2606:4700:4700::1111]", 443).await.unwrap(),
+            "2606:4700:4700::1111".parse::<IpAddr>().unwrap()
+        );
+
+        // Unresolvable RFC 2606 .invalid domain fails cleanly
+        assert!(validate_outbound_host_ssrf("nonexistent.apicloud.invalid", 443).await.is_err());
+
+        // validate_upstream_base_url_with_policy (strict mode: allow_private = false)
+        assert_eq!(validate_upstream_base_url_with_policy("", false).await.unwrap(), "");
+        assert_eq!(validate_upstream_base_url_with_policy("   ", false).await.unwrap(), "");
+        assert_eq!(
+            validate_upstream_base_url_with_policy("https://1.1.1.1/v1///", false)
+                .await
+                .unwrap(),
+            "https://1.1.1.1/v1"
+        );
+
+        // Reject NUL, control chars, >512 len, bad URL, http scheme, credentials, query, fragment, private IP
+        let over_512 = format!("https://1.1.1.1/{}", "a".repeat(512));
+        for bad in [
+            "https://1.1.1.1/\0v1",
+            "https://1.1.1.1/\nv1",
+            "https://1.1.1.1/\x7fv1",
+            over_512.as_str(),
+            "not a url",
+            "http://1.1.1.1/v1",
+            "ftp://1.1.1.1/v1",
+            "https://user:pass@1.1.1.1/v1",
+            "https://user@1.1.1.1/v1",
+            "https://1.1.1.1/v1?x=1",
+            "https://1.1.1.1/v1#frag",
+            "https://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/v1",
+            "https://localhost/v1",
+        ] {
+            assert!(
+                validate_upstream_base_url_with_policy(bad, false).await.is_err(),
+                "expected Err in strict mode for {bad:?}"
+            );
+        }
+
+        // allow_private = true permits http://127.0.0.1 for local mock tests, still rejects ftp & credentials
+        assert_eq!(
+            validate_upstream_base_url_with_policy("http://127.0.0.1:18089/", true)
+                .await
+                .unwrap(),
+            "http://127.0.0.1:18089"
+        );
+        assert!(validate_upstream_base_url_with_policy("ftp://127.0.0.1/v1", true).await.is_err());
+        assert!(validate_upstream_base_url_with_policy("http://u:p@127.0.0.1/", true).await.is_err());
+
+        // Exercise top-level wrapper
+        assert_eq!(validate_upstream_base_url("").await.unwrap(), "");
+        let _ = allow_private_upstream_for_tests();
+
+        // Multi-record DNS resolution validation: empty, all-public, and mixed [public, private] fail-closed
+        let pub1: IpAddr = "1.1.1.1".parse().unwrap();
+        let pub2: IpAddr = "8.8.8.8".parse().unwrap();
+        let priv1: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(validate_resolved_ips(Vec::<IpAddr>::new()).is_err());
+        assert_eq!(validate_resolved_ips([pub1, pub2]).unwrap(), pub1);
+        assert!(validate_resolved_ips([pub1, priv1]).is_err());
+    }
+
+    #[test]
+    fn test_validation_and_parsers_deterministic_fuzz_12000_inputs_zero_panic() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+        }
+
+        const ALPHABET: &[char] = &[
+            'a', 'Z', '0', '9', '.', '-', '_', '+', '@', '/', ':', '[', ']', '%', '#', '?', '*',
+            ' ', '\t', '\r', '\n', '\0', '\x07', '\x7f', '(', ')', ';', '中', '文', '🚀', '\u{200b}',
+            '\u{feff}',
+        ];
+        const SEEDS: &[&str] = &[
+            "Alice.Zhang_01@Example.COM",
+            "user@example.com",
+            "example.com",
+            "@Sub.Example.ORG",
+            "resp_01ABC-xyz.9",
+            "127.0.0.1",
+            "10.1.2.3/8",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1/104",
+            "2001:db8::1/64",
+            "::1/64",
+            "curl/8.7.1",
+            "codex_cli_rs/0.177.3",
+            "openai-python/1.66.0",
+        ];
+        let mut rng = SplitMix64(0xF022_C0DE_2026_1226);
+        let allowed = vec!["example.com".to_string()];
+
+        for i in 0..12_000usize {
+            let s = if let Some(&seed) = SEEDS.get(i) {
+                seed.to_string()
+            } else if i % 5 == 0 {
+                // Corpus-seeded mutation: mutate a valid seed by inserting/replacing/truncating chars
+                let seed = SEEDS[(rng.next_u64() as usize) % SEEDS.len()];
+                let mut chars: Vec<char> = seed.chars().collect();
+                let ops = (rng.next_u64() % 3) + 1;
+                for _ in 0..ops {
+                    let ch = ALPHABET[(rng.next_u64() as usize) % ALPHABET.len()];
+                    match rng.next_u64() % 3 {
+                        0 if !chars.is_empty() => {
+                            let pos = (rng.next_u64() as usize) % chars.len();
+                            chars[pos] = ch;
+                        }
+                        1 => {
+                            let pos = (rng.next_u64() as usize) % (chars.len() + 1);
+                            chars.insert(pos, ch);
+                        }
+                        _ if !chars.is_empty() => {
+                            let pos = (rng.next_u64() as usize) % chars.len();
+                            chars.remove(pos);
+                        }
+                        _ => chars.push(ch),
+                    }
+                }
+                chars.into_iter().collect()
+            } else {
+                let len = (rng.next_u64() as usize) % 96;
+                let mut buf = String::with_capacity(len * 2);
+                for _ in 0..len {
+                    let idx = (rng.next_u64() as usize) % ALPHABET.len();
+                    buf.push(ALPHABET[idx]);
+                }
+                buf
+            };
+
+            if let Ok(email) = normalize_and_validate_email(&s) {
+                assert!(email.is_ascii());
+                assert!(email.len() <= 254);
+                assert_eq!(email, email.to_ascii_lowercase());
+                assert!(!email.contains('\0') && !email.contains('+') && !email.contains(".."));
+                let (local, domain) = email.split_once('@').expect("valid email contains @");
+                assert!(!local.is_empty() && domain.contains('.'));
+            }
+            if let Ok(domain) = normalize_and_validate_domain(&s) {
+                assert!(domain.is_ascii());
+                assert!(domain.len() <= 253);
+                assert_eq!(domain, domain.to_ascii_lowercase());
+                assert!(!domain.starts_with('@') && !domain.contains('\0') && domain.contains('.'));
+            }
+            if let Ok(reg_email) = validate_registration_email(&s, &allowed) {
+                assert!(reg_email.ends_with("@example.com"));
+                assert_eq!(reg_email, normalize_and_validate_email(&s).unwrap());
+            }
+            assert_eq!(reject_nul_bytes("fuzz", &s).is_ok(), !s.contains('\0'));
+            let stripped = strip_nul_bytes(&s);
+            assert!(!stripped.contains('\0'));
+            assert_eq!(stripped.len(), s.len() - s.matches('\0').count());
+            if let Some(rid) = validate_response_id(&s) {
+                assert!(!rid.is_empty() && rid.len() <= 128);
+                assert!(rid.bytes().all(|b| b.is_ascii_graphic()));
+            }
+            if let Ok(norm_acl) = normalize_and_validate_ip_acl_entry(&s) {
+                // Normalization must be strictly idempotent and never retain IPv4-mapped IPv6 form
+                assert_eq!(normalize_and_validate_ip_acl_entry(&norm_acl).unwrap(), norm_acl);
+                assert!(!norm_acl.to_ascii_lowercase().starts_with("::ffff:"));
+                if !norm_acl.contains('/') {
+                    assert!(norm_acl.parse::<IpAddr>().is_ok());
+                    assert!(ip_matches_acl_entry(&norm_acl, &norm_acl));
+                }
+            }
+            // Invariant: IPv4 client never matches pure IPv6 or malformed fuzz rules unexpectedly
+            let _ = ip_matches_acl_entry(&s, "10.0.0.0/8");
+            if ip_matches_acl_entry("127.0.0.1", &s) {
+                // Only valid IPv4/IPv4-mapped rules may match 127.0.0.1
+                assert!(normalize_and_validate_ip_acl_entry(&s).is_ok());
+            }
+            assert_eq!(crate::domain::wildcard_match(&s, &s), !s.contains('*') || crate::domain::wildcard_match(&s, &s));
+            let _ = crate::domain::wildcard_match(&s, "gpt-6.3-astra-中文");
+            let kind = crate::client_gate::classify_inbound_client(
+                Some(&s),
+                if i % 2 == 0 { Some(&s) } else { None },
+                i % 3 == 0,
+            );
+            let s_lower = s.to_ascii_lowercase();
+            if s_lower.trim().is_empty()
+                || s_lower.contains("curl/")
+                || s_lower.contains("claude-code")
+                || s_lower.contains("anthropic")
+            {
+                assert_eq!(kind, crate::client_gate::InboundClientKind::Other);
+            }
+        }
     }
 }

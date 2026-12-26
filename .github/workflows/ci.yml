@@ -119,6 +119,23 @@ jobs:
           /bin/bash -n crates/apicloud-server/assets/codex-apicloud-setup.sh
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace -- --nocapture
+      - name: Smoke-test deploy/Dockerfile.prebuilt runtime image
+        run: |
+          set -euo pipefail
+          trap 'rm -rf prebuilt' EXIT
+          cargo build --manifest-path backend/Cargo.toml --locked --bin apicloud
+          rm -rf prebuilt
+          mkdir -p prebuilt/static
+          cp backend/target/debug/apicloud prebuilt/apicloud
+          printf '<!doctype html><html><body>ok</body></html>\n' > prebuilt/static/index.html
+          DOCKER_BUILDKIT=1 docker build -f deploy/Dockerfile.prebuilt -t apicloud-prebuilt:ci .
+          ver="$(docker run --rm apicloud-prebuilt:ci --version)"
+          [[ "${ver}" == apicloud\ * ]]
+          docker run --rm --entrypoint sh apicloud-prebuilt:ci -ec '
+            test "$(id -u)" = "1000"
+            test -s /etc/ssl/certs/ca-certificates.crt
+            TZ=Asia/Shanghai date +%Z | grep -Eq "^(CST|\+08)$"
+          '
 
   frontend:
     needs: changes
@@ -143,6 +160,15 @@ jobs:
           pnpm run typecheck
           pnpm run test
           pnpm run build
+      - name: Smoke-test deploy/Dockerfile frontend-builder stage
+        run: |
+          set -euo pipefail
+          DOCKER_BUILDKIT=1 docker build --target frontend-builder -f deploy/Dockerfile -t apicloud-frontend-builder:ci .
+          docker run --rm --entrypoint sh apicloud-frontend-builder:ci -ec '
+            test -s /src/frontend/dist/index.html
+            test -s /src/frontend/dist/index.html.gz
+            test -s /src/frontend/dist/index.html.br
+          '
 
   ci-gate:
     name: CI Gate

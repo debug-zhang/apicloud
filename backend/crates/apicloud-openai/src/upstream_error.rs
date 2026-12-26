@@ -369,3 +369,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/upstream_error_tests.rs"]
+mod exhaustive_tests;

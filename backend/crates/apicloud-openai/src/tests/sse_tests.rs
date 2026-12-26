@@ -1,0 +1,674 @@
+use super::*;
+use crate::test_support::DetRng;
+use http::{HeaderMap, HeaderValue};
+use serde_json::json;
+
+/// Reference composite Responses API SSE stream containing:
+/// - UTF-8 BOM
+/// - Mixed CRLF / LF / standalone CR line endings
+/// - Comments and `event:`/`id:` fields
+/// - Multi-line `data:` event
+/// - Multi-byte UTF-8 (Chinese + 4-byte emoji) & escaped quotes/braces
+/// - Multiple delta event types
+/// - `response.completed` with usage + cached tokens + service_tier + model
+/// - `[DONE]` terminator
+fn build_composite_responses_sse() -> Vec<u8> {
+    let mut s = Vec::new();
+    s.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    s.extend_from_slice(b": keep-alive comment\r\n");
+    s.extend_from_slice(b"event: response.created\r\n");
+    // Multi-line data: split across 2 lines with CRLF + LF
+    s.extend_from_slice(
+        b"data: {\"type\":\"response.created\",\r\ndata: \"response\":{\"id\":\"resp_mix_1\",\"model\":\"gpt-5.4\",\"service_tier\":\"priority\",\"instructions\":\"ignore \\\"delta\\\": and output_text.delta\"}}\n\n",
+    );
+    // Standalone CR line ending
+    s.extend_from_slice(
+        b"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_mix_1\"}}\r\r",
+    );
+    // Multi-byte UTF-8 delta with escaped quotes and braces
+    s.extend_from_slice(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你好世界🚀 {\\\"k\\\":1}\"}\r\n\r\n"
+            .as_bytes(),
+    );
+    s.extend_from_slice(
+        "data:{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"思考过程🧠\"}\n\n"
+            .as_bytes(),
+    );
+    s.extend_from_slice(
+        b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"city\\\":\\\"\\u676d\\u5dde\\\"}\"}\n\n",
+    );
+    s.extend_from_slice(
+        b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mix_1\",\"model\":\"gpt-5.4\",\"service_tier\":\"priority\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":340,\"input_tokens_details\":{\"cached_tokens\":400},\"cache_creation_input_tokens\":50}}}\r\n\r\n",
+    );
+    s.extend_from_slice(b"data: [DONE]\n\n");
+    s
+}
+
+#[test]
+fn test_sse_inspector_arbitrary_chunk_boundary_fuzz_invariance() {
+    let payload = build_composite_responses_sse();
+
+    // Baseline: single contiguous feed
+    let mut base = SseFrameInspector::default();
+    base.feed(&payload);
+    base.finish();
+    assert_eq!(base.telemetry.response_id.as_deref(), Some("resp_mix_1"));
+    assert_eq!(base.telemetry.upstream_model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(base.telemetry.upstream_service_tier.as_deref(), Some("priority"));
+    assert!(base.telemetry.completed);
+    assert!(base.saw_semantic_output);
+    assert_eq!(base.telemetry.usage.input_tokens, 800);
+    assert_eq!(base.telemetry.usage.cache_read_tokens, 400);
+    assert_eq!(base.telemetry.usage.cache_creation_tokens, 50);
+    assert_eq!(base.telemetry.usage.output_tokens, 340);
+
+    // Fixed stride chunking INCLUDING the leading 3-byte UTF-8 BOM + empty leading chunk regression!
+    // Verifies 1-byte / 2-byte splits across \xEF\xBB\xBF never drop the first SSE event.
+    for stride in [1usize, 2, 3, 4, 5, 7, 13, 31] {
+        let mut insp = SseFrameInspector::new();
+        insp.feed(b""); // leading empty chunk must not disable BOM stripping
+        for ch in payload.chunks(stride) {
+            insp.feed(ch);
+        }
+        insp.finish();
+        assert_eq!(insp.telemetry.response_id, base.telemetry.response_id, "stride={stride}");
+        assert_eq!(insp.telemetry.upstream_model, base.telemetry.upstream_model, "stride={stride}");
+        assert_eq!(
+            insp.telemetry.upstream_service_tier, base.telemetry.upstream_service_tier,
+            "stride={stride}"
+        );
+        assert_eq!(insp.telemetry.completed, base.telemetry.completed, "stride={stride}");
+        assert_eq!(insp.telemetry.usage.input_tokens, base.telemetry.usage.input_tokens, "stride={stride}");
+        assert_eq!(insp.telemetry.usage.output_tokens, base.telemetry.usage.output_tokens, "stride={stride}");
+        assert_eq!(
+            insp.telemetry.usage.cache_read_tokens, base.telemetry.usage.cache_read_tokens,
+            "stride={stride}"
+        );
+        assert_eq!(
+            insp.telemetry.streamed_output_bytes, base.telemetry.streamed_output_bytes,
+            "stride={stride}"
+        );
+    }
+
+    // 200 deterministic random chunk split fuzz runs across BOM, multi-byte UTF-8, and CRLF boundaries
+    let mut rng = DetRng::new(0x55E0_F022_1234_5678);
+    for run in 0..200 {
+        let mut insp = SseFrameInspector::new();
+        if run % 2 == 0 {
+            insp.feed(b"");
+        }
+        for ch in rng.split_chunks(&payload, 29) {
+            insp.feed(ch);
+        }
+        insp.finish();
+        assert_eq!(insp.telemetry.response_id, base.telemetry.response_id, "run={run}");
+        assert_eq!(insp.telemetry.usage.input_tokens, base.telemetry.usage.input_tokens, "run={run}");
+        assert_eq!(insp.telemetry.usage.output_tokens, base.telemetry.usage.output_tokens, "run={run}");
+        assert_eq!(
+            insp.telemetry.usage.cache_read_tokens, base.telemetry.usage.cache_read_tokens,
+            "run={run}"
+        );
+        assert!(insp.telemetry.completed, "run={run}");
+    }
+
+    // Single-line BOM split across 1-byte chunks with EOF (no trailing newline)
+    let single_bom = b"\xEF\xBB\xBFdata: {\"type\":\"response.created\",\"response\":{\"id\":\"bom_1b\"}}";
+    let mut bom1 = SseFrameInspector::new();
+    bom1.feed(b"");
+    for ch in single_bom.chunks(1) {
+        bom1.feed(ch);
+    }
+    bom1.finish();
+    assert_eq!(bom1.telemetry.response_id.as_deref(), Some("bom_1b"));
+}
+
+#[test]
+fn test_sse_inspector_all_event_types_chat_chunks_and_error_classifications() {
+    // 1. All 8 Responses delta types + content_part.added + delta carrying embedded usage
+    for ev_type in [
+        "response.output_text.delta",
+        "response.function_call_arguments.delta",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_text.delta",
+        "response.refusal.delta",
+        "response.audio.delta",
+        "response.audio_transcript.delta",
+        "response.code_interpreter_call_code.delta",
+    ] {
+        let mut insp = SseFrameInspector::new();
+        let line = format!("data: {{\"type\":\"{ev_type}\",\"delta\":\"abc123\"}}\n\n");
+        insp.feed(line.as_bytes());
+        assert!(insp.saw_semantic_output, "ev_type={ev_type}");
+        assert!(insp.telemetry.streamed_output_bytes >= 6);
+    }
+
+    // content_part.added without usage/error fast-return vs with usage fallthrough
+    let mut cp = SseFrameInspector::new();
+    cp.feed(b"data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\"}}\n\n");
+    assert!(cp.saw_semantic_output);
+    cp.feed(b"data: {\"type\":\"response.content_part.added\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}\n\n");
+    assert_eq!(cp.telemetry.usage.input_tokens, 50);
+
+    // Unknown event type skipped on fast-path unless containing usage/error
+    let mut unk = SseFrameInspector::new();
+    unk.feed(b"data: {\"type\":\"response.custom_ping\",\"seq\":1}\n\n");
+    assert!(!unk.saw_semantic_output);
+    unk.feed(b"data: {\"type\":\"response.custom_usage\",\"model\":\"gpt-4.1\",\"service_tier\":\"default\",\"usage\":{\"input_tokens\":77,\"output_tokens\":11}}\n\n");
+    assert_eq!(unk.telemetry.upstream_model.as_deref(), Some("gpt-4.1"));
+    assert_eq!(unk.telemetry.upstream_service_tier.as_deref(), Some("default"));
+    assert_eq!(unk.telemetry.usage.input_tokens, 77);
+
+    // 2. Non-Responses Chat Completions SSE chunks (no top-level "type")
+    let mut chat = SseFrameInspector::new();
+    chat.feed(
+        b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"Hello world!\"}}]}\n\n",
+    );
+    assert!(chat.saw_semantic_output);
+    assert_eq!(chat.telemetry.streamed_output_bytes, 12);
+    chat.feed(
+        b"data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"service_tier\":\"default\",\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":50}}}\n\n",
+    );
+    chat.feed(b"data: [DONE]\n\n");
+    chat.finish();
+    assert_eq!(chat.telemetry.upstream_model.as_deref(), Some("gpt-4o"));
+    assert_eq!(chat.telemetry.upstream_service_tier.as_deref(), Some("default"));
+    assert_eq!(chat.telemetry.usage.input_tokens, 150);
+    assert_eq!(chat.telemetry.usage.cache_read_tokens, 50);
+    assert_eq!(chat.telemetry.usage.output_tokens, 30);
+
+    // 3. Terminal event variants: response.done / response.incomplete (with reason) / response.cancelled / response.canceled
+    for (ev, expect_inc, reason) in [
+        ("response.done", false, None),
+        ("response.incomplete", true, Some("max_output_tokens")),
+        ("response.cancelled", false, None),
+        ("response.canceled", false, None),
+    ] {
+        let mut insp = SseFrameInspector::new();
+        let line = format!(
+            "data: {{\"type\":\"{ev}\",\"response\":{{\"id\":\"r_{ev}\",\"model\":\"gpt-5.4\",\"service_tier\":\"flex\",\"incomplete_details\":{{\"reason\":\"max_output_tokens\"}},\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}}}\n\n"
+        );
+        insp.feed(line.as_bytes());
+        assert!(insp.telemetry.completed);
+        assert_eq!(insp.telemetry.incomplete, expect_inc);
+        assert_eq!(insp.telemetry.incomplete_reason.as_deref(), reason);
+        assert!(insp.telemetry.completed_payload.is_some());
+    }
+
+    // 4. Error event classifications: rate limit, overload, invalid_encrypted_content, fallback message
+    for (body, exp_rl, exp_ol, exp_enc, exp_ra) in [
+        (
+            r#"{"type":"error","error":{"code":"usage_limit_reached","message":"quota full","retry_after":65}}"#,
+            true,
+            false,
+            false,
+            Some(65),
+        ),
+        (
+            r#"{"type":"response.failed","response":{"error":{"code":"insufficient_quota","message":"no quota"}}}"#,
+            true,
+            false,
+            false,
+            None,
+        ),
+        (
+            r#"{"type":"error","error":{"code":"rate_limit_exceeded","message":"too fast","retry_after":12}}"#,
+            true,
+            false,
+            false,
+            Some(12),
+        ),
+        (
+            r#"{"type":"error","error":{"message":"Upstream reports usage_limit_reached now"}}"#,
+            true,
+            false,
+            false,
+            None,
+        ),
+        (
+            r#"{"type":"error","error":{"code":"slow_down","message":"busy","retry_after":20}}"#,
+            false,
+            true,
+            false,
+            Some(20),
+        ),
+        (
+            r#"{"type":"error","error":{"message":"Model is currently at capacity"}}"#,
+            false,
+            true,
+            false,
+            None,
+        ),
+        (
+            r#"{"type":"response.failed","response":{"error":{"code":"invalid_encrypted_content","message":"cannot decrypt"}}}"#,
+            false,
+            false,
+            true,
+            None,
+        ),
+        (
+            r#"{"type":"error","message":"invalid_encrypted_content in payload"}"#,
+            false,
+            false,
+            true,
+            None,
+        ),
+        (
+            r#"{"type":"error"}"#,
+            false,
+            false,
+            false,
+            None,
+        ),
+    ] {
+        let mut insp = SseFrameInspector::new();
+        insp.feed(format!("data: {body}\n\n").as_bytes());
+        assert!(insp.telemetry.failed, "body={body}");
+        assert_eq!(insp.telemetry.in_stream_rate_limit, exp_rl, "body={body}");
+        assert_eq!(insp.telemetry.in_stream_overload, exp_ol, "body={body}");
+        assert_eq!(insp.telemetry.invalid_encrypted_content, exp_enc, "body={body}");
+        assert_eq!(insp.telemetry.retry_after_seconds, exp_ra, "body={body}");
+        assert!(insp.telemetry.error_message.is_some());
+    }
+}
+
+#[test]
+fn test_sse_inspector_oversized_line_salvages_usage_and_recovers() {
+    // R2-036: Single line > 8 MiB (MAX_SSE_LINE_BYTES) with trailing usage containing escaped braces inside usage JSON
+    let huge_prefix = "A".repeat(MAX_SSE_LINE_BYTES + 128 * 1024);
+    let tail = r#"","usage":{"note":"escaped \"}\" brace","input_tokens":50000,"output_tokens":1200,"input_tokens_details":{"cached_tokens":10000}}}}"#;
+    let mut line = Vec::with_capacity(huge_prefix.len() + 512);
+    line.extend_from_slice(b"data: {\"type\":\"response.completed\",\"response\":{\"output\":\"");
+    line.extend_from_slice(huge_prefix.as_bytes());
+    line.extend_from_slice(tail.as_bytes());
+    line.push(b'\n');
+
+    // Path A: Oversized line terminated by newline (with subsequent normal event verifying clean recovery)
+    let mut insp_nl = SseFrameInspector::new();
+    // Feed in mixed large (>64 KiB) and small chunks to exercise both push_oversized_tail branches
+    let split1 = MAX_SSE_LINE_BYTES + 1024;
+    insp_nl.feed(&line[..split1]);
+    insp_nl.feed(&line[split1..split1 + 70 * 1024]); // seg.len() >= TAIL_CAP
+    insp_nl.feed(&line[split1 + 70 * 1024..]); // small tail triggering drain
+    insp_nl.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"after_huge\"}}\n\n");
+    insp_nl.finish();
+    assert!(insp_nl.telemetry.completed);
+    assert!(insp_nl.saw_semantic_output);
+    assert_eq!(insp_nl.telemetry.usage.input_tokens, 40_000);
+    assert_eq!(insp_nl.telemetry.usage.cache_read_tokens, 10_000);
+    assert_eq!(insp_nl.telemetry.usage.output_tokens, 1_200);
+    assert_eq!(insp_nl.telemetry.response_id.as_deref(), Some("after_huge"));
+
+    // Path B: Oversized line hitting EOF without trailing newline -> finish() salvages usage
+    let mut insp_eof = SseFrameInspector::new();
+    insp_eof.feed(&line[..line.len() - 1]); // strip trailing '\n'
+    insp_eof.finish();
+    assert!(insp_eof.telemetry.completed);
+    assert_eq!(insp_eof.telemetry.usage.input_tokens, 40_000);
+    assert_eq!(insp_eof.telemetry.usage.output_tokens, 1_200);
+}
+
+#[test]
+fn test_sse_inspector_aborted_fallback_estimation_and_f070_regression() {
+    // 1. Aborted mid-stream -> finish() estimates output_tokens & apply_fallback_input_tokens fills input
+    let mut aborted = SseFrameInspector::new();
+    aborted.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"1234567890\"}\n\n");
+    aborted.finish();
+    assert!(!aborted.telemetry.completed);
+    assert_eq!(aborted.telemetry.usage.output_tokens, 3); // ceil(10 / 4.0) = 3
+    aborted.apply_fallback_input_tokens(450);
+    assert_eq!(aborted.telemetry.usage.input_tokens, 450);
+    // Calling again does not overwrite existing input_tokens
+    aborted.apply_fallback_input_tokens(999);
+    assert_eq!(aborted.telemetry.usage.input_tokens, 450);
+
+    // 2. F-070 regression: completed == true with genuine output_tokens == 0 MUST NOT be overwritten
+    let mut completed_zero = SseFrameInspector::new();
+    completed_zero.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello world\"}\n\n");
+    completed_zero.feed(b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":0}}}\n\n");
+    completed_zero.finish();
+    assert!(completed_zero.telemetry.completed);
+    assert_eq!(completed_zero.telemetry.usage.output_tokens, 0);
+    completed_zero.apply_fallback_input_tokens(999);
+    assert_eq!(completed_zero.telemetry.usage.input_tokens, 100);
+}
+
+#[test]
+fn test_extract_usage_embeddings_total_tokens_and_clamping() {
+    // None & non-object are safe no-ops
+    let mut u = TokenUsage::default();
+    extract_usage_from_value(None, &mut u);
+    extract_usage_from_value(Some(&json!("not-object")), &mut u);
+    assert_eq!(u.input_tokens, 0);
+
+    // R2-149: Embeddings usage with only total_tokens falls back to input_tokens
+    let mut emb = TokenUsage::default();
+    extract_usage_from_value(Some(&json!({"total_tokens": 512})), &mut emb);
+    assert_eq!(emb.input_tokens, 512);
+    assert_eq!(emb.output_tokens, 0);
+
+    // R2-227 + signed saturating_sub regression:
+    // Negative fields clamped to 0 and cached_tokens > input_tokens MUST clamp non_cached_input to 0 (never negative)
+    let mut clamped = TokenUsage::default();
+    extract_usage_from_value(
+        Some(&json!({
+            "input_tokens": 50,
+            "output_tokens": -20,
+            "input_tokens_details": { "cached_tokens": 200 },
+            "cache_creation_input_tokens": -5
+        })),
+        &mut clamped,
+    );
+    assert_eq!(clamped.input_tokens, 0);
+    assert_eq!(clamped.output_tokens, 0);
+    assert_eq!(clamped.cache_read_tokens, 200);
+    assert_eq!(clamped.cache_creation_tokens, 0);
+    assert_eq!(clamped.total_tokens(), 200);
+}
+
+#[test]
+fn test_first_output_stage_cap_and_commit() {
+    let mut stage = FirstOutputStage::default();
+    assert!(!stage.committed);
+    assert_eq!(stage.buffered_bytes(), 0);
+
+    assert!(stage.push(Bytes::from(vec![b'a'; 1024])));
+    assert_eq!(stage.buffered_bytes(), 1024);
+
+    // Pushing up to exact cap returns true; crossing cap returns false (R2-040)
+    assert!(stage.push(Bytes::from(vec![b'b'; MAX_FIRST_OUTPUT_STAGE_BYTES - 1024])));
+    assert!(!stage.push(Bytes::from_static(b"overflow")));
+    assert_eq!(stage.buffered_bytes(), MAX_FIRST_OUTPUT_STAGE_BYTES + 8);
+
+    let chunks = stage.take_all();
+    assert_eq!(chunks.len(), 3);
+    assert!(stage.committed);
+    assert_eq!(stage.buffered_bytes(), 0);
+}
+
+#[test]
+fn test_parse_codex_ratelimit_headers_all_branches_and_edge_values() {
+    let empty = HeaderMap::new();
+    assert!(parse_codex_ratelimit_headers(&empty).is_none());
+
+    // Primary + secondary with explicit window minutes, reset_after, clamping, and swapped windows
+    let mut h = HeaderMap::new();
+    h.insert("x-codex-primary-used-percent", HeaderValue::from_static("150.5")); // clamped to 100.0
+    h.insert("x-codex-primary-reset-after-seconds", HeaderValue::from_static("999999999999")); // clamped
+    h.insert("x-codex-primary-window-minutes", HeaderValue::from_static("10080")); // 7d window on primary
+    h.insert("x-codex-secondary-used-percent", HeaderValue::from_static("-12.0")); // clamped to 0.0
+    h.insert("x-codex-secondary-reset-after-seconds", HeaderValue::from_static("-50")); // clamped to 0
+    h.insert("x-codex-secondary-window-minutes", HeaderValue::from_static("300")); // 5h window on secondary
+
+    let patch = parse_codex_ratelimit_headers(&h).unwrap();
+    assert_eq!(patch["codex_7d_used_percent"], 100.0);
+    assert_eq!(patch["codex_7d_window_minutes"], 10080);
+    assert!(patch["codex_7d_reset_at"].is_string());
+    assert_eq!(patch["codex_5h_used_percent"], 0.0);
+    assert!(patch["codex_5h_reset_at"].is_string());
+
+    // Non-finite floats (NaN / inf) are ignored cleanly
+    let mut nan_hdr = HeaderMap::new();
+    nan_hdr.insert("x-codex-primary-used-percent", HeaderValue::from_static("NaN"));
+    nan_hdr.insert("x-codex-secondary-used-percent", HeaderValue::from_static("inf"));
+    assert!(parse_codex_ratelimit_headers(&nan_hdr).is_none());
+}
+
+#[test]
+fn test_low_level_scanner_helpers_edge_cases() {
+    assert!(!contains_subslice(b"abc", b""));
+    assert!(!contains_subslice(b"ab", b"abc"));
+    assert!(contains_subslice(b"hello", b"ell"));
+    assert_eq!(rfind_subslice(b"abc", b""), None);
+    assert_eq!(rfind_subslice(b"ab", b"abc"), None);
+    assert_eq!(rfind_subslice(b"a_x_b_x_c", b"_x_"), Some(5));
+
+    assert!(looks_like_complete_json_object(br#"{"a":"\"}\""}"#));
+    assert!(!looks_like_complete_json_object(b"}{"));
+    assert!(!looks_like_complete_json_object(br#"{"a":"unterminated"#));
+    assert!(!looks_like_complete_json_object(br#"{"a":{"b":1}"#));
+
+    // Nested "type" at depth 2 must NOT match top-level extractor (R2-037)
+    let nested = br#"{"outer":{"type":"fake"},"type":"real"}"#;
+    assert_eq!(extract_json_string_field_fast(nested, b"\"type\""), Some("real"));
+    let escaped = br#"{"msg":"a\\\"b","type" : "ok\"val"}"#;
+    assert_eq!(extract_json_string_field_fast(escaped, b"\"type\""), Some("ok\\\"val"));
+    assert_eq!(extract_json_string_field_fast(br#"{"type":123}"#, b"\"type\""), None);
+    assert_eq!(extract_json_string_field_fast(br#"{"type":"unterminated"#, b"\"type\""), None);
+
+    // Leading spaces after data: exercise trim_ascii_start advance loop; non-string delta exercises fallback byte len
+    let mut insp_ws = SseFrameInspector::new();
+    insp_ws.feed(b"data:     {\"type\":\"response.output_text.delta\",\"delta\":null,\"padding\":\"1234567890123456789012345678901234567890\"}\n\n");
+    assert!(insp_ws.saw_semantic_output);
+    assert!(insp_ws.telemetry.streamed_output_bytes > 0);
+
+    assert_eq!(
+        extract_json_string_field_len_fast(br#"{"delta" : "a\"bc"}"#, b"\"delta\""),
+        Some(5)
+    );
+    assert_eq!(extract_json_string_field_len_fast(br#"{"delta":123}"#, b"\"delta\""), None);
+    assert_eq!(extract_json_string_field_len_fast(br#"{"delta" "x"}"#, b"\"delta\""), None);
+    assert_eq!(
+        extract_json_string_field_len_fast(br#"{"delta":"unclosed"#, b"\"delta\""),
+        None
+    );
+}
+
+#[test]
+fn test_responses_to_chat_sse_translator_full_matrix_and_chunk_fuzz() {
+    // 1. Direct deltas without preceding response.created auto-emit role chunk for every delta kind
+    for (event_line, expected_key) in [
+        (r#"{"type":"response.output_text.delta","delta":"hello"}"#, "\"content\":\"hello\""),
+        (r#"{"type":"response.refusal.delta","delta":"nope"}"#, "\"refusal\":\"nope\""),
+        (r#"{"type":"response.reasoning_summary_text.delta","delta":"hmm"}"#, "\"reasoning_content\":\"hmm\""),
+        (r#"{"type":"response.reasoning_text.delta","delta":"deep"}"#, "\"reasoning_content\":\"deep\""),
+    ] {
+        let mut tr = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+        let mut out = tr.feed(format!("data: {event_line}\n\n").as_bytes());
+        out.extend(tr.finish());
+        let s: String = out.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+        assert!(s.contains("\"role\":\"assistant\""), "missing role for {event_line}");
+        assert!(s.contains(expected_key), "missing {expected_key} in {s}");
+        assert!(s.contains("\"finish_reason\":\"stop\""));
+        assert!(s.contains("data: [DONE]\n\n"));
+    }
+
+    // 2. Tool calls with inline arguments (R2-059), multiple tools, non-function item ignored, finish() -> tool_calls
+    let mut tr_tool = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+    let mut out_t = Vec::new();
+    out_t.extend(tr_tool.feed(b"\xEF\xBB\xBFdata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}\r\n\r\n"));
+    out_t.extend(tr_tool.feed(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_a\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"fn1\",\"arguments\":\"{\\\"a\\\":1}\"}}\r"));
+    out_t.extend(tr_tool.feed(b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"extra\"}\n\n"));
+    out_t.extend(tr_tool.finish());
+    let st: String = out_t.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+    assert!(st.contains("\"arguments\":\"{\\\"a\\\":1}\""));
+    assert!(st.contains("\"arguments\":\"extra\""));
+    assert!(st.contains("\"finish_reason\":\"tool_calls\""));
+    assert!(st.contains("data: [DONE]\n\n"));
+
+    // 3. response.incomplete (content_filter vs length) + duplicate terminal frames deduplicated (R2-059)
+    let mut tr_inc = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+    let mut out_i = Vec::new();
+    out_i.extend(tr_inc.feed(b"data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":1},\"output_tokens_details\":{\"reasoning_tokens\":1}}}}\n\n"));
+    out_i.extend(tr_inc.feed(b"data: {\"type\":\"response.completed\",\"response\":{}}\n\n"));
+    out_i.extend(tr_inc.finish());
+    let si: String = out_i.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+    assert!(si.contains("\"finish_reason\":\"content_filter\""));
+    assert_eq!(si.matches("data: [DONE]\n\n").count(), 1);
+    assert_eq!(si.matches("\"finish_reason\":").count(), 1);
+
+    let mut tr_len = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+    let out_l = tr_len.feed(b"data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n");
+    let sl: String = out_l.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+    assert!(sl.contains("\"finish_reason\":\"length\""));
+
+    // 4. response.failed / error events (with & without error body)
+    for err_evt in [
+        b"data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit\",\"message\":\"slow\"}}\n\n" as &[u8],
+        b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n",
+        b"data: {\"type\":\"response.failed\"}\n\n",
+    ] {
+        let mut tr_e = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+        let mut out_e = tr_e.feed(err_evt);
+        out_e.extend(tr_e.finish());
+        let se: String = out_e.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+        assert!(se.contains("\"error\":"));
+        assert_eq!(se.matches("data: [DONE]\n\n").count(), 1);
+    }
+
+    // 5. R2-059: finish_aborted() NEVER fabricates finish_reason="stop", emits UPSTREAM_STREAM_INTERRUPTED
+    let mut tr_ab = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+    let mut out_ab = tr_ab.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n");
+    out_ab.extend(tr_ab.finish_aborted());
+    let sab: String = out_ab.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+    assert!(!sab.contains("\"finish_reason\":\"stop\""));
+    assert!(sab.contains("UPSTREAM_STREAM_INTERRUPTED"));
+    assert!(sab.contains("data: [DONE]\n\n"));
+
+    // 6. Oversized line (> 8 MiB) in translator safely discarded without panic, followed by valid event
+    let mut tr_big = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+    let mut big_line = vec![b'X'; MAX_SSE_LINE_BYTES + 1024];
+    big_line.push(b'\n');
+    assert!(tr_big.feed(&big_line).is_empty());
+    let after = tr_big.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n");
+    let sa: String = after.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+    assert!(sa.contains("\"content\":\"ok\""));
+
+    // 7. Arbitrary 1/2/3-byte and random chunk split Fuzz invariance (INCLUDING BOM splits) for ResponsesToChatSseTranslator
+    let stream_data = build_composite_responses_sse();
+    let extract_payloads = |chunks: Vec<Bytes>| -> Vec<String> {
+        chunks
+            .into_iter()
+            .map(|b| {
+                let s = String::from_utf8_lossy(&b).into_owned();
+                if let Some(rest) = s.strip_prefix("data: ")
+                    && let Ok(mut v) = serde_json::from_str::<Value>(rest.trim())
+                {
+                    v["created"] = json!(0);
+                    return v.to_string();
+                }
+                s
+            })
+            .collect()
+    };
+
+    let mut base_tr = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+    let mut base_out = base_tr.feed(&stream_data);
+    base_out.extend(base_tr.finish());
+    let base_norm = extract_payloads(base_out);
+
+    for stride in [1usize, 2, 3, 7] {
+        let mut tr = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+        let mut out = tr.feed(b"");
+        for ch in stream_data.chunks(stride) {
+            out.extend(tr.feed(ch));
+        }
+        out.extend(tr.finish());
+        assert_eq!(extract_payloads(out), base_norm, "translator stride={stride}");
+    }
+
+    let mut rng = DetRng::new(0x72A1_51A7_0001);
+    for run in 0..100 {
+        let mut tr = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+        let mut out = Vec::new();
+        for ch in rng.split_chunks(&stream_data, 23) {
+            out.extend(tr.feed(ch));
+        }
+        out.extend(tr.finish());
+        assert_eq!(extract_payloads(out), base_norm, "translator fuzz run={run}");
+    }
+
+    // 8. Exercise already-sent-role branches, duplicate errors, EOF without trailing newline, and multi-line EOF
+    let mut tr_seq = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+    let mut out_seq = Vec::new();
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_seq\"}}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_seq\"}}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"response.output_text.delta\"}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"response.refusal.delta\",\"delta\":\"r1\"}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"response.refusal.delta\"}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"t1\"}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"response.reasoning_text.delta\"}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"f\"}}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"response.function_call_arguments.delta\"}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"error\",\"error\":{\"message\":\"e1\"}}\n\n"));
+    out_seq.extend(tr_seq.feed(b"data: {\"type\":\"error\",\"error\":{\"message\":\"e2\"}}\n\n"));
+    out_seq.extend(tr_seq.finish_aborted());
+    let s_seq: String = out_seq.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+    assert_eq!(s_seq.matches("\"role\":\"assistant\"").count(), 1);
+    assert_eq!(s_seq.matches("data: [DONE]\n\n").count(), 1);
+
+    // No-trailing-newline single line flush in finish()
+    let mut tr_eof1 = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+    assert!(tr_eof1.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"no_nl\"}").is_empty());
+    let eof1_out = tr_eof1.finish();
+    let s_eof1: String = eof1_out.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+    assert!(s_eof1.contains("\"content\":\"no_nl\""));
+
+    // Buffered event_data flush via dispatch_event() inside finish()
+    let mut tr_eof3 = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+    // Trailing whitespace breaks fast-dispatch ends_with(b"}") so event_data stays buffered until finish()
+    assert!(tr_eof3.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ws_eof\"}   \n").is_empty());
+    let eof3_out = tr_eof3.finish();
+    let s_eof3: String = eof3_out.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+    assert!(s_eof3.contains("\"content\":\"ws_eof\""));
+}
+
+#[test]
+fn test_deterministic_fuzz_malformed_sse_bytes_never_panic() {
+    let mut rng = DetRng::new(0x00BA_D55E_F022);
+    let fragments: [&[u8]; 10] = [
+        b"data: {",
+        b"\"type\":\"response.output_text.delta\"",
+        b"\"delta\":\"\xF0\x9F\x9A\x80\"",
+        b"\r\n",
+        b"\r",
+        b"\n\n",
+        b"data: [DONE]",
+        b"data: not-json-at-all",
+        b"\xFF\xFE\x00\x80",
+        b"event: error\ndata: {\"type\":\"error\",",
+    ];
+    for _ in 0..150 {
+        let mut raw = Vec::new();
+        let count = rng.range(1, 20);
+        for _ in 0..count {
+            if rng.next_bool() {
+                raw.extend_from_slice(fragments[rng.next_usize(fragments.len())]);
+            } else {
+                let n = rng.range(1, 32);
+                raw.extend_from_slice(&rng.random_bytes(n));
+            }
+        }
+        let mut insp = SseFrameInspector::new();
+        let mut tr = ResponsesToChatSseTranslator::new("gpt-5.4".into());
+        let mut translated_chunks = Vec::new();
+        for ch in rng.split_chunks(&raw, 7) {
+            insp.feed(ch);
+            translated_chunks.extend(tr.feed(ch));
+        }
+        insp.finish();
+        translated_chunks.extend(tr.finish());
+
+        // Strong protocol & accounting invariants across all malformed fuzz inputs
+        assert!(insp.telemetry.usage.input_tokens >= 0);
+        assert!(insp.telemetry.usage.output_tokens >= 0);
+        assert!(insp.telemetry.usage.cache_read_tokens >= 0);
+        assert!(insp.telemetry.usage.cache_creation_tokens >= 0);
+        assert!(insp.telemetry.usage.total_tokens() >= 0);
+
+        assert!(!translated_chunks.is_empty());
+        assert_eq!(translated_chunks.last().unwrap().as_ref(), b"data: [DONE]\n\n");
+        for chunk in &translated_chunks {
+            let s = std::str::from_utf8(chunk)
+                .expect("translator output chunk must always be valid UTF-8");
+            assert!(s.starts_with("data: "), "missing SSE data prefix: {s:?}");
+            assert!(s.ends_with("\n\n"), "missing SSE double-newline suffix: {s:?}");
+            let inner = &s["data: ".len()..s.len() - 2];
+            if inner != "[DONE]" {
+                assert!(
+                    serde_json::from_str::<Value>(inner).is_ok(),
+                    "translator emitted invalid JSON frame: {inner}"
+                );
+            }
+        }
+    }
+}
