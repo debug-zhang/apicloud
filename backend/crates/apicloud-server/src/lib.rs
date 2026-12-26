@@ -55,7 +55,7 @@ use crate::auth::hash_password;
 use crate::routes::{
     admin_routes, auth_routes, gateway_routes, member_routes, public_routes, team_routes,
 };
-use crate::state::{AppState, OAuthRefreshOutcome};
+use crate::state::{AppState, OAuthRefreshOutcome, TestUpstreamOverrides};
 
 /// Built-in container healthcheck (`apicloud healthcheck`) with bounded 2.5s total deadline,
 /// looped status-line reads (handles TCP short reads), and strict host/port resolution (R2-208).
@@ -265,6 +265,7 @@ pub async fn init_app_state(
         account_usage_l1: AppState::build_account_usage_l1(),
         account_usage_sf: Arc::new(Mutex::new(())),
         account_quota_refresh_sf: Arc::new(DashMap::new()),
+        test_upstream_overrides: Arc::new(TestUpstreamOverrides::default()),
     };
 
     if spawn_background_tasks {
