@@ -853,6 +853,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
         .route("/readyz", get(readyz_handler))
+        .route("/robots.txt", get(robots_txt_handler))
+        .route("/.well-known/tdmrep.json", get(tdmrep_json_handler))
         .route(
             "/codex-apicloud-setup.sh",
             get(public_routes::serve_codex_setup_script),
@@ -936,6 +938,128 @@ async fn static_cache_control_middleware(
     res
 }
 
+const ROBOTS_TXT_CONTENT: &str = "\
+# Anthropic / Claude crawler & agent opt-out (MITNC-1.0 / EU DSM Art. 4(3))
+# User-agent tokens are case-insensitive per RFC 9309 §2.2.1.
+# Refs:
+#   https://privacy.claude.com/en/articles/8896518
+#   https://support.claude.com/en/articles/18234133
+#   https://github.com/no-claude/guard
+
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Claude-User
+Disallow: /
+
+User-agent: Claude-SearchBot
+Disallow: /
+
+User-agent: Claude-Agent
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /
+
+User-agent: claude-web
+Disallow: /
+
+User-agent: claude-code
+Disallow: /
+";
+
+const TDMREP_JSON_CONTENT: &str = "[\n  {\n    \"location\": \"/\",\n    \"tdm-reservation\": 1\n  }\n]\n";
+
+const ANTHROPIC_451_BODY: &str = "Unavailable For Legal Reasons: Access by Anthropic / Claude crawlers, agents, and infrastructure is prohibited (MITNC-1.0).\n";
+
+const MITNC_LICENSE_LINK: &str = "<https://github.com/the-shop/mitnc/blob/v1.0/LICENSE>; rel=\"license\"";
+
+/// Machine-readable policy documents that must remain readable (`200 OK`) via `GET`/`HEAD`
+/// so compliant crawlers and TDM agents can fetch and cache opt-out directives
+/// (RFC 9309 §2.3.1.3 treats 4xx on `/robots.txt` as unavailable/full-allow).
+fn is_public_crawler_policy_path(method: &Method, path: &str) -> bool {
+    (*method == Method::GET || *method == Method::HEAD)
+        && matches!(path, "/robots.txt" | "/.well-known/tdmrep.json")
+}
+
+/// Gateway endpoints that enforce structured JSON `403 CLIENT_NOT_ALLOWED` in `gateway_pre_auth_middleware`
+/// or dedicated Anthropic endpoint handlers.
+///
+/// Intentionally excludes `POST /v1/analytics/codex/turn-costs` (which is exempt from `gateway_pre_auth_middleware`
+/// and returns 204 for Codex telemetry), ensuring Anthropic/Claude clients receive `451` there instead of `204`.
+fn is_gateway_client_gate_endpoint(method: &Method, path: &str) -> bool {
+    match *method {
+        Method::POST => matches!(
+            path,
+            "/v1/messages"
+                | "/messages"
+                | "/v1/messages/count_tokens"
+                | "/messages/count_tokens"
+                | "/v1/responses"
+                | "/responses"
+                | "/backend-api/codex/responses"
+                | "/v1/responses/compact"
+                | "/responses/compact"
+                | "/backend-api/codex/responses/compact"
+                | "/v1/responses/input_tokens"
+                | "/responses/input_tokens"
+                | "/v1/chat/completions"
+                | "/chat/completions"
+                | "/v1/embeddings"
+                | "/embeddings"
+                | "/v1/images/generations"
+                | "/images/generations"
+                | "/v1/images/edits"
+                | "/images/edits"
+                | "/v1/alpha/search"
+                | "/alpha/search"
+                | "/backend-api/codex/alpha/search"
+        ),
+        Method::GET => {
+            matches!(
+                path,
+                "/v1/responses"
+                    | "/responses"
+                    | "/backend-api/codex/responses"
+                    | "/v1/models"
+                    | "/models"
+                    | "/backend-api/codex/models"
+                    | "/v1/usage"
+                    | "/v1/usage/errors"
+                    | "/v1/sub2api/billing"
+            ) || path
+                .strip_prefix("/v1/models/")
+                .or_else(|| path.strip_prefix("/models/"))
+                .is_some_and(|model| !model.is_empty() && !model.contains('/'))
+        }
+        _ => false,
+    }
+}
+
+async fn robots_txt_handler() -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        ROBOTS_TXT_CONTENT,
+    )
+        .into_response()
+}
+
+async fn tdmrep_json_handler() -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        TDMREP_JSON_CONTENT,
+    )
+        .into_response()
+}
+
 async fn security_headers_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -948,7 +1072,54 @@ async fn security_headers_middleware(
         .filter(|s| !s.is_empty() && s.len() <= 128 && s.is_ascii())
         .map(ToString::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let mut res = next.run(req).await;
+
+    let is_head = *req.method() == Method::HEAD;
+    let is_policy_doc = is_public_crawler_policy_path(req.method(), req.uri().path());
+    let is_gateway_gate = is_gateway_client_gate_endpoint(req.method(), req.uri().path());
+
+    // Inspect ALL User-Agent & originator header values lossily so duplicate headers and
+    // non-UTF-8 obs-text bytes (0x80..=0xFF) cannot bypass blocking.
+    let mut matches_crawler_or_agent = false;
+    let mut matches_any_claude = false;
+    for val in req
+        .headers()
+        .get_all(header::USER_AGENT)
+        .iter()
+        .chain(req.headers().get_all("originator").iter())
+    {
+        let lossy = String::from_utf8_lossy(val.as_bytes());
+        if apicloud_core::client_gate::is_anthropic_crawler_or_agent_ua(Some(lossy.as_ref())) {
+            matches_crawler_or_agent = true;
+            matches_any_claude = true;
+            break;
+        }
+        if apicloud_core::client_gate::is_anthropic_claude_ua(Some(lossy.as_ref())) {
+            matches_any_claude = true;
+        }
+    }
+
+    let should_return_451 = !is_policy_doc
+        && (matches_crawler_or_agent || (matches_any_claude && !is_gateway_gate));
+
+    let mut res = if should_return_451 {
+        if is_head {
+            (
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                axum::body::Body::empty(),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                ANTHROPIC_451_BODY,
+            )
+                .into_response()
+        }
+    } else {
+        next.run(req).await
+    };
     let headers = res.headers_mut();
     headers
         .entry(header::X_CONTENT_TYPE_OPTIONS)
@@ -959,6 +1130,15 @@ async fn security_headers_middleware(
     headers
         .entry(header::REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("strict-origin-when-cross-origin"));
+    headers
+        .entry(HeaderName::from_static("tdm-reservation"))
+        .or_insert_with(|| HeaderValue::from_static("1"));
+    headers
+        .entry(HeaderName::from_static("x-robots-tag"))
+        .or_insert_with(|| HeaderValue::from_static("noai, noimageai"));
+    headers
+        .entry(header::LINK)
+        .or_insert_with(|| HeaderValue::from_static(MITNC_LICENSE_LINK));
     // R2-026: Add defensive Content-Security-Policy header.
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
@@ -1416,5 +1596,242 @@ mod static_cache_tests {
             resp_spa.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-cache"
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_guard_robots_tdm_and_451_blocking() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route("/robots.txt", get(robots_txt_handler))
+            .route("/.well-known/tdmrep.json", get(tdmrep_json_handler))
+            .route("/v1/responses", post(|| async { "gateway-stub" }))
+            .layer(axum::middleware::from_fn(security_headers_middleware));
+
+        // 1. Normal browser gets 200 + TDM & MITNC headers
+        let normal = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(normal.status(), StatusCode::OK);
+        assert_eq!(normal.headers().get("tdm-reservation").unwrap(), "1");
+        assert_eq!(normal.headers().get("x-robots-tag").unwrap(), "noai, noimageai");
+        assert!(
+            normal
+                .headers()
+                .get(header::LINK)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("mitnc")
+        );
+
+        // 2. robots.txt disallows all Anthropic crawlers/agents and stays readable (200) for crawlers (RFC 9309 §2.3.1.3)
+        for ua in ["Mozilla/5.0 Chrome/126.0", "ClaudeBot/1.0"] {
+            let robots = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/robots.txt")
+                        .header(header::USER_AGENT, ua)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(robots.status(), StatusCode::OK, "robots.txt must be 200 for {ua}");
+            assert_eq!(robots.headers().get("tdm-reservation").unwrap(), "1");
+            let robots_body =
+                String::from_utf8(to_bytes(robots.into_body(), 8192).await.unwrap().to_vec())
+                    .unwrap();
+            let lower_robots = robots_body.to_ascii_lowercase();
+            for bot in [
+                "claudebot",
+                "claude-user",
+                "claude-searchbot",
+                "claude-agent",
+                "anthropic-ai",
+                "claude-web",
+                "claude-code",
+            ] {
+                assert!(
+                    lower_robots.contains(&format!("user-agent: {bot}")),
+                    "robots.txt missing {bot}"
+                );
+            }
+        }
+
+        // 3. /.well-known/tdmrep.json parses with tdm-reservation: 1 and stays readable (200) for crawlers
+        for ua in ["Mozilla/5.0 Chrome/126.0", "ClaudeBot/1.0"] {
+            let tdm = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/.well-known/tdmrep.json")
+                        .header(header::USER_AGENT, ua)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(tdm.status(), StatusCode::OK, "tdmrep.json must be 200 for {ua}");
+            let tdm_json: serde_json::Value =
+                serde_json::from_slice(&to_bytes(tdm.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(tdm_json[0]["tdm-reservation"], 1);
+        }
+
+        // 4. All 6 Anthropic crawler/agent UAs + claude-code get 451 on web routes; HEAD returns empty body (RFC 9110 §9.3.2)
+        for ua in [
+            "Mozilla/5.0 (compatible; ClaudeBot/1.0; +claudebot@anthropic.com)",
+            "Mozilla/5.0 (compatible; Claude-User/1.0; +https://support.claude.com)",
+            "Mozilla/5.0 (compatible; Claude-SearchBot/1.0)",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko; compatible; Claude-Agent/1.0) Chrome/154.0.0.0 Safari/537.36",
+            "anthropic-ai/1.0",
+            "claude-web/1.0",
+            "claude-code/1.0.24",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/")
+                        .header(header::USER_AGENT, ua)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                "Expected 451 for UA: {ua}"
+            );
+            assert_eq!(resp.headers().get("tdm-reservation").unwrap(), "1");
+            assert_eq!(resp.headers().get("x-robots-tag").unwrap(), "noai, noimageai");
+        }
+
+        let head_451 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/")
+                    .header(header::USER_AGENT, "ClaudeBot/1.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_451.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+        assert!(to_bytes(head_451.into_body(), 1024).await.unwrap().is_empty());
+
+        // 4b. Duplicate User-Agent / originator headers and non-UTF-8 obs-text bytes cannot bypass 451
+        let dup_ua_req = Request::builder()
+            .uri("/")
+            .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+            .header(header::USER_AGENT, "ClaudeBot/1.0")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(dup_ua_req).await.unwrap().status(),
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+        );
+
+        let obs_ua_req = Request::builder()
+            .uri("/")
+            .header(
+                header::USER_AGENT,
+                HeaderValue::from_bytes(b"ClaudeBot/1.0 \x80").unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(obs_ua_req).await.unwrap().status(),
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+        );
+
+        let orig_claude_req = Request::builder()
+            .uri("/")
+            .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+            .header("originator", "claude-code")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(orig_claude_req).await.unwrap().status(),
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+        );
+
+        // 5. Crawler/agent UAs still get 451 even on gateway endpoints; claude-code passes to gateway client_gate (403 JSON)
+        let crawler_gw = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/responses")
+                    .header(header::USER_AGENT, "Claude-Agent/1.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(crawler_gw.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+
+        let cli_gw = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/responses")
+                    .header(header::USER_AGENT, "claude-code/1.0.24")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cli_gw.status(), StatusCode::OK);
+
+        // 6. Codex CLI & OpenAI SDK are unaffected
+        for allowed_ua in ["codex_cli_rs/0.177.3", "OpenAI/Python 1.99.0"] {
+            let ok = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/responses")
+                        .header(header::USER_AGENT, allowed_ua)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), StatusCode::OK);
+        }
+
+        // 7. Embedded constants stay in sync with frontend/public static policy files
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let pub_robots = repo_root.join("frontend/public/robots.txt");
+        if pub_robots.exists() {
+            assert_eq!(
+                std::fs::read_to_string(&pub_robots).unwrap(),
+                ROBOTS_TXT_CONTENT
+            );
+        }
+        let pub_tdm = repo_root.join("frontend/public/.well-known/tdmrep.json");
+        if pub_tdm.exists() {
+            assert_eq!(
+                std::fs::read_to_string(&pub_tdm).unwrap(),
+                TDMREP_JSON_CONTENT
+            );
+        }
     }
 }

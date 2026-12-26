@@ -71,17 +71,52 @@ const OFFICIAL_CODEX_APP_SERVER_ORIGINATORS: &[&str] = &[
     "codex-app-server",
 ];
 
-/// Strictly blocked non-OpenAI / CLI script markers (never allowed even if wrapped with Codex prefixes).
-const HARD_BLOCKED_CLIENT_MARKERS: &[&str] = &[
+/// Anthropic crawler & hosted browser agent User-Agent tokens (MITNC-1.0 / robots.txt / SAIL).
+pub const ANTHROPIC_CRAWLER_AGENT_UA_MARKERS: &[&str] = &[
+    "claudebot",
+    "claude-user",
+    "claude-searchbot",
+    "claude-agent",
+    "anthropic-ai",
+    "claude-web",
+];
+
+/// Anthropic / Claude CLI & SDK User-Agent tokens.
+pub const ANTHROPIC_CLI_UA_MARKERS: &[&str] = &[
     "claude-code",
     "claude-cli",
     "claude_code",
     "anthropic",
+];
+
+/// Strictly blocked generic CLI/HTTP tool markers (Anthropic/Claude tokens are checked via `is_anthropic_claude_ua`).
+const HARD_BLOCKED_CLIENT_MARKERS: &[&str] = &[
     "postmanruntime/",
     "insomnia/",
     "curl/",
     "wget/",
 ];
+
+/// Returns true when the header matches an Anthropic crawler or hosted browser agent token.
+pub fn is_anthropic_crawler_or_agent_ua(user_agent: Option<&str>) -> bool {
+    let ua = normalize_header(user_agent);
+    !ua.is_empty()
+        && ANTHROPIC_CRAWLER_AGENT_UA_MARKERS
+            .iter()
+            .any(|marker| ua.contains(marker))
+}
+
+/// Returns true when the header matches any Anthropic / Claude crawler, agent, CLI, or SDK token.
+pub fn is_anthropic_claude_ua(user_agent: Option<&str>) -> bool {
+    let ua = normalize_header(user_agent);
+    !ua.is_empty()
+        && (ANTHROPIC_CRAWLER_AGENT_UA_MARKERS
+            .iter()
+            .any(|marker| ua.contains(marker))
+            || ANTHROPIC_CLI_UA_MARKERS
+                .iter()
+                .any(|marker| ua.contains(marker)))
+}
 
 /// Browser engine markers that block generic browsers, evaluated AFTER official Codex desktop/Electron prefixes (R2-233).
 const BROWSER_CLIENT_MARKERS: &[&str] = &[
@@ -151,6 +186,9 @@ pub fn is_codex_official_client_with_policy(
     originator: Option<&str>,
     allow_app_server_clients: bool,
 ) -> bool {
+    if is_anthropic_claude_ua(user_agent) || is_anthropic_claude_ua(originator) {
+        return false;
+    }
     let ua = normalize_header(user_agent);
     if ua.is_empty() || HARD_BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
         return false;
@@ -208,6 +246,9 @@ pub fn is_valid_stainless_lang(val: Option<&str>) -> bool {
 
 /// Detect official OpenAI SDKs (Python/Node/Go/Java/Rust/.NET/Ruby/PHP).
 pub fn is_openai_sdk_client(user_agent: Option<&str>, has_valid_stainless_lang: bool) -> bool {
+    if is_anthropic_claude_ua(user_agent) {
+        return false;
+    }
     let ua = normalize_header(user_agent);
     if ua.is_empty()
         || HARD_BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m))
@@ -243,6 +284,9 @@ pub fn classify_inbound_client_with_policy(
     has_stainless_lang: bool,
     allow_app_server_clients: bool,
 ) -> InboundClientKind {
+    if is_anthropic_claude_ua(user_agent) || is_anthropic_claude_ua(originator) {
+        return InboundClientKind::Other;
+    }
     if is_codex_official_client_with_policy(user_agent, originator, allow_app_server_clients) {
         InboundClientKind::CodexOfficial
     } else if is_openai_sdk_client(user_agent, has_stainless_lang) {
@@ -253,12 +297,19 @@ pub fn classify_inbound_client_with_policy(
 }
 
 /// Gate 1 (Gateway-level): Enforce that only Codex CLI and OpenAI SDK clients may access the API.
+/// Anthropic / Claude clients are unconditionally rejected regardless of `enforce_allowed_clients`.
 pub fn enforce_gateway_client_allowlist(
     user_agent: Option<&str>,
     originator: Option<&str>,
     has_stainless_lang: bool,
     policy: &CodexClientPolicy,
 ) -> Result<InboundClientKind, AppError> {
+    if is_anthropic_claude_ua(user_agent) || is_anthropic_claude_ua(originator) {
+        return Err(AppError::forbidden(
+            "CLIENT_NOT_ALLOWED",
+            "Anthropic / Claude clients are prohibited under MITNC-1.0",
+        ));
+    }
     let kind = classify_inbound_client_with_policy(
         user_agent,
         originator,
@@ -589,12 +640,54 @@ mod tests {
         assert_eq!(err.status_code(), 403);
         assert!(matches!(err, AppError::Api { ref code, .. } if code == "CLIENT_NOT_ALLOWED"));
 
-        // Gate 1 disabled -> returns Ok(Other)
+        // Gate 1 disabled -> returns Ok(Other) for generic tools, still hard-blocks Claude/Anthropic
         policy.enforce_allowed_clients = false;
         assert_eq!(
             enforce_gateway_client_allowlist(Some("curl/8.0"), None, false, &policy).unwrap(),
             InboundClientKind::Other
         );
+        for blocked_ua in [
+            "ClaudeBot/1.0",
+            "Mozilla/5.0 (compatible; Claude-User/1.0)",
+            "Claude-SearchBot/1.0",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko; compatible; Claude-Agent/1.0) Chrome/154.0.0.0 Safari/537.36",
+            "anthropic-ai/1.0",
+            "claude-web/1.0",
+            "claude-code/1.0.24",
+            "Anthropic/JS 0.39.0",
+        ] {
+            assert!(is_anthropic_claude_ua(Some(blocked_ua)));
+            let blocked = enforce_gateway_client_allowlist(Some(blocked_ua), None, false, &policy)
+                .unwrap_err();
+            assert_eq!(blocked.status_code(), 403);
+            assert!(matches!(blocked, AppError::Api { ref code, .. } if code == "CLIENT_NOT_ALLOWED"));
+        }
+        assert!(is_anthropic_crawler_or_agent_ua(Some("ClaudeBot/1.0")));
+        assert!(is_anthropic_crawler_or_agent_ua(Some("Claude-Agent/1.0")));
+        assert!(!is_anthropic_crawler_or_agent_ua(Some("claude-code/1.0")));
+        assert!(!is_anthropic_claude_ua(Some("codex_cli_rs/0.1.0")));
+        assert!(!is_anthropic_claude_ua(Some("Mozilla/5.0 Chrome/126.0")));
+        // Originator carrying Anthropic/Claude tokens must fail both low-level classifiers and allowlist gate
+        assert!(!is_codex_official_client(
+            Some("codex_cli_rs/0.177.3"),
+            Some("claude-code")
+        ));
+        assert_eq!(
+            classify_inbound_client(Some("codex_cli_rs/0.177.3"), Some("claude-code"), false),
+            InboundClientKind::Other
+        );
+        assert_eq!(
+            classify_inbound_client(Some("OpenAI/Python 1.99.0"), Some("anthropic-ai"), true),
+            InboundClientKind::Other
+        );
+        let orig_err = enforce_gateway_client_allowlist(
+            Some("codex_cli_rs/0.177.3"),
+            Some("claude-code"),
+            false,
+            &policy,
+        )
+        .unwrap_err();
+        assert_eq!(orig_err.status_code(), 403);
 
         // Gate 1 app_server switch
         policy.enforce_allowed_clients = true;

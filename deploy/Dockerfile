@@ -52,7 +52,7 @@ COPY --from=frontend-builder --chown=root:root /src/frontend/dist /app/static
 COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
 RUN chmod 0555 /app/apicloud && chmod 0444 /app/LICENSE /app/THIRD_PARTY_NOTICES.md && chmod -R a+rX,go-w,u-w /app/static
 
-LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.1"
+LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.0"
 
 USER 1000:1000
 ENV SERVER_HOST=0.0.0.0 \

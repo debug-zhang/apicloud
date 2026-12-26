@@ -620,6 +620,27 @@ fn check_inbound_client_gate(
     headers: &HeaderMap,
     policy: &apicloud_core::config::CodexClientPolicy,
 ) -> Result<InboundClientKind, AppError> {
+    // Inspect ALL User-Agent & originator header instances lossily (handling obs-text bytes and
+    // duplicate headers) so Anthropic/Claude clients can never bypass rejection.
+    for val in headers
+        .get_all(header::USER_AGENT)
+        .iter()
+        .chain(headers.get_all("originator").iter())
+    {
+        let lossy = String::from_utf8_lossy(val.as_bytes());
+        if apicloud_core::client_gate::is_anthropic_claude_ua(Some(lossy.as_ref())) {
+            debug!(
+                header_value = %lossy,
+                enforce_allowed = policy.enforce_allowed_clients,
+                "Inbound client unconditionally rejected by Anthropic/Claude guard"
+            );
+            return Err(AppError::forbidden(
+                "CLIENT_NOT_ALLOWED",
+                "Anthropic / Claude clients are prohibited under MITNC-1.0",
+            ));
+        }
+    }
+
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
     let originator = headers.get("originator").and_then(|v| v.to_str().ok());
     let stainless_lang = headers
@@ -6661,5 +6682,75 @@ mod unit_tests {
         )
         .await;
         state.batcher.shutdown().await;
+    }
+
+    #[test]
+    fn test_check_inbound_client_gate_blocks_duplicate_and_obs_text_anthropic_headers() {
+        let mut policy = apicloud_core::config::RuntimeSettings::default().codex_client;
+        policy.enforce_allowed_clients = false;
+
+        // 1. Duplicate User-Agent headers: legitimate first + Claude second -> rejected
+        let mut dup_ua = HeaderMap::new();
+        dup_ua.append(
+            header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.177.3"),
+        );
+        dup_ua.append(
+            header::USER_AGENT,
+            HeaderValue::from_static("ClaudeBot/1.0"),
+        );
+        assert_eq!(
+            check_inbound_client_gate(&dup_ua, &policy).unwrap_err().status_code(),
+            403
+        );
+
+        // 2. Duplicate originator headers: legitimate first + claude-code second -> rejected
+        let mut dup_orig = HeaderMap::new();
+        dup_orig.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.177.3"),
+        );
+        dup_orig.append("originator", HeaderValue::from_static("codex_cli_rs"));
+        dup_orig.append("originator", HeaderValue::from_static("claude-code"));
+        assert_eq!(
+            check_inbound_client_gate(&dup_orig, &policy).unwrap_err().status_code(),
+            403
+        );
+
+        // 3. Non-ASCII obs-text byte in User-Agent & originator -> rejected even when allowlist disabled
+        let mut obs_ua = HeaderMap::new();
+        obs_ua.insert(
+            header::USER_AGENT,
+            HeaderValue::from_bytes(b"claude-code/1.0 \x80").unwrap(),
+        );
+        assert_eq!(
+            check_inbound_client_gate(&obs_ua, &policy).unwrap_err().status_code(),
+            403
+        );
+
+        let mut obs_orig = HeaderMap::new();
+        obs_orig.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.177.3"),
+        );
+        obs_orig.insert(
+            "originator",
+            HeaderValue::from_bytes(b"Anthropic \xff").unwrap(),
+        );
+        assert_eq!(
+            check_inbound_client_gate(&obs_orig, &policy).unwrap_err().status_code(),
+            403
+        );
+
+        // 4. Legitimate Codex CLI passes
+        let mut ok_hdrs = HeaderMap::new();
+        ok_hdrs.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.177.3"),
+        );
+        assert_eq!(
+            check_inbound_client_gate(&ok_hdrs, &policy).unwrap(),
+            InboundClientKind::CodexOfficial
+        );
     }
 }

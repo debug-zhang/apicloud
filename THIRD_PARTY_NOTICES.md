@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-APICloud is an independent clean-room implementation licensed under the **MIT + No Capture License (MITNC-1.1)** (see [LICENSE](LICENSE)).
+APICloud is an independent clean-room implementation licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (see [LICENSE](LICENSE)).
 
 This project incorporates or derives reference data from the following permissively licensed open-source projects:
 

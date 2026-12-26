@@ -1,0 +1,27 @@
+# Anthropic / Claude crawler & agent opt-out (MITNC-1.0 / EU DSM Art. 4(3))
+# User-agent tokens are case-insensitive per RFC 9309 §2.2.1.
+# Refs:
+#   https://privacy.claude.com/en/articles/8896518
+#   https://support.claude.com/en/articles/18234133
+#   https://github.com/no-claude/guard
+
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Claude-User
+Disallow: /
+
+User-agent: Claude-SearchBot
+Disallow: /
+
+User-agent: Claude-Agent
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /
+
+User-agent: claude-web
+Disallow: /
+
+User-agent: claude-code
+Disallow: /
