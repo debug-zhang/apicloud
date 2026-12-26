@@ -31,7 +31,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use dashmap::DashMap;
-use rand::RngCore;
+use rand::Rng;
 use serde_json::json;
 use sqlx::Executor;
 use sqlx::postgres::PgPoolOptions;
