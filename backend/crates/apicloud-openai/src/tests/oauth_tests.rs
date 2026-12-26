@@ -87,6 +87,31 @@ fn test_generate_pkce_auth_url_verifier_challenge_and_redirect_variants() {
 }
 
 #[test]
+fn test_pkce_entropy_uniqueness_and_rfc7636_length() {
+    let mut states = std::collections::HashSet::with_capacity(64);
+    let mut verifiers = std::collections::HashSet::with_capacity(64);
+    for _ in 0..64 {
+        let p = generate_pkce_auth_url(None);
+        assert!(
+            (43..=128).contains(&p.code_verifier.len()),
+            "PKCE code_verifier length out of RFC 7636 range: {}",
+            p.code_verifier.len()
+        );
+        assert!(
+            p.code_verifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        );
+        assert!(!p.state.is_empty());
+        assert!(states.insert(p.state), "OAuth state must be unique");
+        assert!(
+            verifiers.insert(p.code_verifier),
+            "PKCE verifier must be unique"
+        );
+    }
+}
+
+#[test]
 fn test_parse_id_token_claims_all_validation_and_malformed_paths() {
     // 1. Valid JWT with trailing slash on iss, string aud, padding '=' (R2-124), and full auth claims
     let valid_jwt = make_jwt(

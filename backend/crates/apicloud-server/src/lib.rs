@@ -1147,12 +1147,30 @@ mod static_cache_tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn has_vary_accept_encoding(headers: &axum::http::HeaderMap) -> bool {
+        headers
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .any(|v| v.trim().eq_ignore_ascii_case("accept-encoding"))
+    }
+
     #[tokio::test]
     async fn static_cache_control_headers_match_asset_types() {
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp_guard = TempDirGuard(std::env::temp_dir().join(format!(
             "apicloud-static-test-{}",
             uuid::Uuid::new_v4()
-        ));
+        )));
+        let tmp = &tmp_guard.0;
         let assets = tmp.join("assets");
         std::fs::create_dir_all(&assets).unwrap();
         std::fs::write(tmp.join("index.html"), "<!doctype html><html></html>").unwrap();
@@ -1163,7 +1181,7 @@ mod static_cache_tests {
         let assets_service = ServeDir::new(&assets)
             .precompressed_br()
             .precompressed_gzip();
-        let serve = ServeDir::new(&tmp)
+        let serve = ServeDir::new(tmp)
             .precompressed_br()
             .precompressed_gzip()
             .fallback(ServeFile::new(tmp.join("index.html")));
@@ -1183,10 +1201,7 @@ mod static_cache_tests {
             resp_asset.headers().get(header::CACHE_CONTROL).unwrap(),
             "public, max-age=31536000, immutable"
         );
-        assert_eq!(
-            resp_asset.headers().get(header::VARY).unwrap(),
-            "Accept-Encoding"
-        );
+        assert!(has_vary_accept_encoding(resp_asset.headers()));
         assert_eq!(
             resp_asset.headers().get(header::X_FRAME_OPTIONS).unwrap(),
             "DENY"
@@ -1211,7 +1226,195 @@ mod static_cache_tests {
             "no-cache"
         );
         assert!(resp_index.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    }
 
-        let _ = std::fs::remove_dir_all(&tmp);
+    #[tokio::test]
+    async fn tower_http_precompressed_cors_and_compression_regression() {
+        use axum::body::to_bytes;
+
+        let tmp_guard = TempDirGuard(std::env::temp_dir().join(format!(
+            "apicloud-tower-http-test-{}",
+            uuid::Uuid::new_v4()
+        )));
+        let tmp = &tmp_guard.0;
+        let assets = tmp.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html><html>spa</html>").unwrap();
+        std::fs::write(assets.join("bundle.js"), "console.log('plain');").unwrap();
+        std::fs::write(assets.join("bundle.js.gz"), b"precompressed-gz-bytes").unwrap();
+        std::fs::write(assets.join("bundle.js.br"), b"precompressed-br-bytes").unwrap();
+
+        let assets_service = ServeDir::new(&assets)
+            .precompressed_br()
+            .precompressed_gzip();
+        let serve = ServeDir::new(tmp)
+            .precompressed_br()
+            .precompressed_gzip()
+            .fallback(
+                ServeFile::new(tmp.join("index.html"))
+                    .precompressed_br()
+                    .precompressed_gzip(),
+            );
+        let static_router = Router::new()
+            .nest_service("/assets", assets_service)
+            .fallback_service(serve)
+            .layer(axum::middleware::from_fn(static_cache_control_middleware));
+
+        let api_router = Router::new()
+            .route(
+                "/api/v1/echo",
+                get(|| async { "apicloud-compressible-json-payload-".repeat(64) }),
+            )
+            .layer(CompressionLayer::new());
+
+        let cors_layer = CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _parts| {
+                origin
+                    .to_str()
+                    .ok()
+                    .map(|o| o.eq_ignore_ascii_case("http://localhost:5173"))
+                    .unwrap_or(false)
+            }))
+            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+
+        let app = Router::new()
+            .merge(api_router)
+            .fallback_service(static_router)
+            .layer(axum::middleware::from_fn(security_headers_middleware))
+            .layer(cors_layer);
+
+        // 1. Precompressed .br negotiation on ServeDir
+        let resp_br = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/bundle.js")
+                    .header(header::ACCEPT_ENCODING, "br, gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_br.status(), StatusCode::OK);
+        assert_eq!(resp_br.headers().get(header::CONTENT_ENCODING).unwrap(), "br");
+        assert!(has_vary_accept_encoding(resp_br.headers()));
+        let body_br = to_bytes(resp_br.into_body(), 1024).await.unwrap();
+        assert_eq!(&body_br[..], b"precompressed-br-bytes");
+
+        // 2. Precompressed .gz negotiation on ServeDir
+        let resp_gz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/bundle.js")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_gz.status(), StatusCode::OK);
+        assert_eq!(resp_gz.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+        let body_gz = to_bytes(resp_gz.into_body(), 1024).await.unwrap();
+        assert_eq!(&body_gz[..], b"precompressed-gz-bytes");
+
+        // 3. Direct access to .br artifact blocked with 404 (R2-126)
+        let resp_direct_br = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/bundle.js.br")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_direct_br.status(), StatusCode::NOT_FOUND);
+
+        // 4. CompressionLayer compresses API response on Accept-Encoding: gzip
+        let resp_api = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/echo")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_api.status(), StatusCode::OK);
+        assert_eq!(
+            resp_api.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        let compressed_body = to_bytes(resp_api.into_body(), 64 * 1024).await.unwrap();
+        // Gzip magic bytes 0x1f 0x8b
+        assert!(compressed_body.starts_with(&[0x1f, 0x8b]));
+        assert!(compressed_body.len() < 512);
+
+        // 5. CorsLayer allows whitelisted origin & OPTIONS preflight, rejects unknown origin
+        let resp_preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/echo")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_preflight.status(), StatusCode::OK);
+        assert_eq!(
+            resp_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "http://localhost:5173"
+        );
+        assert!(
+            resp_preflight
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_METHODS)
+        );
+
+        let resp_evil = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/echo")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp_evil
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+
+        // 6. SPA fallback continues serving index.html with no-cache for deep routes
+        let resp_spa = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/accounts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spa.status(), StatusCode::OK);
+        assert_eq!(
+            resp_spa.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
     }
 }
