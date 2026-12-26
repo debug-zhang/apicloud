@@ -188,26 +188,28 @@ pub async fn load_api_key_auth_by_hash(
             CASE
                 WHEN t.id IS NOT NULL AND (
                     EXISTS (SELECT 1 FROM team_groups tg WHERE tg.team_id = t.id AND tg.group_id = k.group_id)
-                    OR t.default_group_id = k.group_id
+                    OR (t.default_group_id IS NOT NULL AND t.default_group_id = k.group_id)
                 ) THEN t.id
                 WHEN u.role = 'admin' THEN NULL
                 ELSE t.id
             END AS team_id,
-            (
+            COALESCE(
                 u.role = 'admin'
                 OR tm.team_id IS NULL
-                OR (t.id IS NOT NULL AND t.status = 'active')
+                OR (t.id IS NOT NULL AND t.status = 'active'),
+                FALSE
             ) AS team_active,
-            (
+            COALESCE(
                 u.role = 'admin'
                 OR (
                     t.id IS NOT NULL
                     AND t.status = 'active'
                     AND (
                         EXISTS (SELECT 1 FROM team_groups tg WHERE tg.team_id = t.id AND tg.group_id = k.group_id)
-                        OR t.default_group_id = k.group_id
+                        OR (t.default_group_id IS NOT NULL AND t.default_group_id = k.group_id)
                     )
-                )
+                ),
+                FALSE
             ) AS group_permitted_for_team,
             g.id AS group_id, g.name AS group_name, g.status AS group_status,
             g.rate_multiplier, g.peak_rate_enabled, g.peak_start, g.peak_end, g.peak_rate_multiplier,
@@ -827,4 +829,713 @@ pub async fn rebuild_hourly_rollups(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(inserted.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        closed_db_pool, db_serial_lock, seed_basic_entities, test_db_pool, unique_tag,
+    };
+    use apicloud_core::crypto::{derive_aes_key, encrypt_secret, generate_api_key};
+    use chrono::Duration as ChronoDuration;
+    use std::str::FromStr;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn test_runtime_settings_secrets_audit_and_pricing_overrides() {
+        let _guard = db_serial_lock().lock().await;
+        let pool = test_db_pool().await;
+        let tag = unique_tag("repo_cfg");
+
+        // 1. RuntimeSettings: missing row -> defaults; save extreme values -> clamped on load; corrupted JSON -> defaults
+        let prev_setting: Option<(serde_json::Value,)> =
+            sqlx::query_as("SELECT value FROM settings WHERE key = 'runtime_settings'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+
+        sqlx::query("DELETE FROM settings WHERE key = 'runtime_settings'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let def = load_runtime_settings(&pool).await.unwrap();
+        assert_eq!(def.site_name, "APICloud");
+
+        let mut extreme = RuntimeSettings::default();
+        extreme.scheduler.lb_top_k = 999;
+        extreme.scheduler.sticky_session_ttl_seconds = 0;
+        extreme.curated_monitor_models = vec!["gpt-5.4".into(), "GPT-5.4".into(), "  ".into()];
+        save_runtime_settings(&pool, &extreme, None).await.unwrap();
+        let loaded = load_runtime_settings(&pool).await.unwrap();
+        assert_eq!(loaded.scheduler.lb_top_k, 8);
+        assert_eq!(loaded.scheduler.sticky_session_ttl_seconds, 30);
+        assert_eq!(loaded.curated_monitor_models, vec!["gpt-5.4".to_string()]);
+
+        // Corrupted JSON type falls back safely to defaults
+        sqlx::query("UPDATE settings SET value = '\"corrupted_string\"'::jsonb WHERE key = 'runtime_settings'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let recovered = load_runtime_settings(&pool).await.unwrap();
+        assert_eq!(recovered.site_name, "APICloud");
+
+        // Restore original settings row if present
+        if let Some((orig,)) = prev_setting {
+            sqlx::query("UPDATE settings SET value = $1 WHERE key = 'runtime_settings'")
+                .bind(orig)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // 2. load_or_create_secret: first insert wins, subsequent calls & concurrent races return same value
+        let sec_key = format!("test_secret_{tag}");
+        let v1 = load_or_create_secret(&pool, &sec_key, "gen-value-1")
+            .await
+            .unwrap();
+        assert_eq!(v1, "gen-value-1");
+        let v2 = load_or_create_secret(&pool, &sec_key, "gen-value-2")
+            .await
+            .unwrap();
+        assert_eq!(v2, "gen-value-1");
+        sqlx::query("DELETE FROM security_secrets WHERE key = $1")
+            .bind(&sec_key)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 3. record_audit_log
+        record_audit_log(
+            &pool,
+            None,
+            "sys@test.example.com",
+            &format!("action_{tag}"),
+            "system",
+            Some("42"),
+            serde_json::json!({"ok": true}),
+            Some("198.51.100.9"),
+        )
+        .await
+        .unwrap();
+        let audit_cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE action = $1")
+                .bind(format!("action_{tag}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(audit_cnt, 1);
+
+        // 4. load_model_pricing_overrides
+        let model_name = format!("model-override-{tag}");
+        sqlx::query(
+            r#"
+            INSERT INTO model_pricing (
+                model, input_cost_per_token, output_cost_per_token,
+                cache_read_cost_per_token, cache_creation_cost_per_token,
+                long_context_threshold
+            ) VALUES ($1, 0.0000025, 0.0000100, 0.0000005, 0.0000030, 128000)
+            "#,
+        )
+        .bind(&model_name)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let cards = load_model_pricing_overrides(&pool).await.unwrap();
+        let found = cards.iter().find(|c| c.model == model_name).unwrap();
+        assert_eq!(found.long_context_threshold, Some(128_000));
+        sqlx::query("DELETE FROM model_pricing WHERE model = $1")
+            .bind(&model_name)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_load_api_key_auth_cross_pool_isolation_admin_and_corrupted_json_fail_closed() {
+        let pool = test_db_pool().await;
+        let tag = unique_tag("auth_iso");
+        let seed = seed_basic_entities(&pool, &tag).await;
+
+        // 1. Unknown hash -> Ok(None)
+        assert!(load_api_key_auth_by_hash(&pool, &[0u8; 32]).await.unwrap().is_none());
+
+        // 2. Normal active member in active team with permitted group
+        let snap = load_api_key_auth_by_hash(&pool, &seed.key_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.api_key_id, seed.api_key_id);
+        assert_eq!(snap.user_id, seed.user_id);
+        assert_eq!(snap.team_id, Some(seed.team_id));
+        assert!(snap.team_active);
+        assert!(snap.group_permitted_for_team);
+        assert_eq!(snap.user_role, SystemRole::Member);
+
+        // 3. Cross-pool privilege escalation check: key pointing to unbound group -> group_permitted_for_team == false
+        let other_group: i64 =
+            sqlx::query_scalar("INSERT INTO groups (name) VALUES ($1) RETURNING id")
+                .bind(format!("other_grp_{tag}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let (_f2, hash2, pref2, last2) = generate_api_key("sk-");
+        let _k2: i64 = sqlx::query_scalar(
+            "INSERT INTO api_keys (user_id, group_id, name, key_hash, key_prefix, key_last4) VALUES ($1, $2, 'cross', $3, $4, $5) RETURNING id",
+        )
+        .bind(seed.user_id)
+        .bind(other_group)
+        .bind(hash2.as_slice())
+        .bind(&pref2)
+        .bind(&last2)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let cross_snap = load_api_key_auth_by_hash(&pool, &hash2).await.unwrap().unwrap();
+        assert!(!cross_snap.group_permitted_for_team, "unbound group must be denied for member");
+        assert!(cross_snap.team_active);
+
+        // 3b. SQL three-valued NULL panic regression (#238/#240): active team with default_group_id = NULL
+        //     and no matching team_groups row MUST return Ok(Some(...)) with group_permitted_for_team == false (never NULL panic!)
+        sqlx::query("UPDATE teams SET default_group_id = NULL WHERE id = $1")
+            .bind(seed.team_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let null_default_snap = load_api_key_auth_by_hash(&pool, &hash2).await.unwrap().unwrap();
+        assert!(null_default_snap.team_active);
+        assert!(
+            !null_default_snap.group_permitted_for_team,
+            "default_group_id = NULL with no team_groups match must evaluate to false, never SQL NULL panic"
+        );
+        sqlx::query("UPDATE teams SET default_group_id = $2 WHERE id = $1")
+            .bind(seed.team_id)
+            .bind(seed.group_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 4. R2-142: Disabled team denies member key
+        sqlx::query("UPDATE teams SET status = 'disabled' WHERE id = $1")
+            .bind(seed.team_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let disabled_team_snap = load_api_key_auth_by_hash(&pool, &seed.key_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!disabled_team_snap.team_active);
+        assert!(!disabled_team_snap.group_permitted_for_team);
+        sqlx::query("UPDATE teams SET status = 'active' WHERE id = $1")
+            .bind(seed.team_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 5. Admin bypasses team binding (team_id = None when group unbound, permitted = true)
+        let admin_email = format!("adm.{}@test.example.com", tag.to_ascii_lowercase().replace('_', "."));
+        let admin_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, username, password_hash, role, status) VALUES ($1, 'adm', 'h', 'admin', 'active') RETURNING id",
+        )
+        .bind(&admin_email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let (_fa, hasha, prefa, lasta) = generate_api_key("sk-");
+        sqlx::query(
+            "INSERT INTO api_keys (user_id, group_id, name, key_hash, key_prefix, key_last4) VALUES ($1, $2, 'adm_k', $3, $4, $5)",
+        )
+        .bind(admin_id)
+        .bind(other_group)
+        .bind(hasha.as_slice())
+        .bind(&prefa)
+        .bind(&lasta)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let adm_snap = load_api_key_auth_by_hash(&pool, &hasha).await.unwrap().unwrap();
+        assert_eq!(adm_snap.user_role, SystemRole::Admin);
+        assert_eq!(adm_snap.team_id, None);
+        assert!(adm_snap.team_active);
+        assert!(adm_snap.group_permitted_for_team);
+
+        // 6. F-019 / DB-04: Corrupted ip_whitelist & ip_blacklist JSON MUST fail closed!
+        sqlx::query("UPDATE api_keys SET ip_whitelist = '{}'::jsonb WHERE id = $1")
+            .bind(seed.api_key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err_wl = load_api_key_auth_by_hash(&pool, &seed.key_hash)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_wl, AppError::Api { code, .. } if code == "CORRUPTED_IP_ACL"));
+
+        sqlx::query("UPDATE api_keys SET ip_whitelist = '[]'::jsonb, ip_blacklist = '{}'::jsonb WHERE id = $1")
+            .bind(seed.api_key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err_bl = load_api_key_auth_by_hash(&pool, &seed.key_hash)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_bl, AppError::Api { code, .. } if code == "CORRUPTED_IP_ACL"));
+        sqlx::query("UPDATE api_keys SET ip_blacklist = '[]'::jsonb WHERE id = $1")
+            .bind(seed.api_key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 7. CR-B-05: Corrupted group model_allowlist fails closed (enabled=true, models=[]);
+        //    corrupted codex_models_manifest_config safely falls back to default
+        sqlx::query(
+            "UPDATE groups SET model_allowlist = '\"broken\"'::jsonb, codex_models_manifest_config = '\"broken\"'::jsonb WHERE id = $1",
+        )
+        .bind(seed.group_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let corrupt_grp_snap = load_api_key_auth_by_hash(&pool, &seed.key_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(corrupt_grp_snap.group.model_allowlist.enabled);
+        assert!(corrupt_grp_snap.group.model_allowlist.models.is_empty());
+        assert!(!corrupt_grp_snap.group.model_allowlist.allows("gpt-5.4"));
+        assert!(!corrupt_grp_snap.group.codex_models_manifest_config.enabled);
+
+        // 8. Soft-deleted key returns Ok(None)
+        sqlx::query("UPDATE api_keys SET deleted_at = now() WHERE id = $1")
+            .bind(seed.api_key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(load_api_key_auth_by_hash(&pool, &seed.key_hash).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_quota_states_scheduler_pool_fail_closed_and_account_mutations() {
+        let _guard = db_serial_lock().lock().await;
+        let pool = test_db_pool().await;
+        let tag = unique_tag("sched_mut");
+        let seed = seed_basic_entities(&pool, &tag).await;
+
+        // 1. load_user_quota_state & load_api_key_quota_state (normal, -infinity reset_at -> 0, finite reset_at -> epoch, missing -> 401)
+        let uq0 = load_user_quota_state(&pool, seed.user_id).await.unwrap();
+        assert_eq!(uq0.reset_at, 0);
+        assert_eq!(uq0.limit_5h, -1);
+        assert_eq!(uq0.limit_7d, 10_000_000_000); // $100
+
+        let reset_ts = Utc::now();
+        sqlx::query(
+            "UPDATE users SET quota_reset_at = $2, usage_1d = 1.25, window_1d_start = $2 WHERE id = $1",
+        )
+        .bind(seed.user_id)
+        .bind(reset_ts)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let uq1 = load_user_quota_state(&pool, seed.user_id).await.unwrap();
+        assert_eq!(uq1.reset_at, reset_ts.timestamp());
+        assert_eq!(uq1.usage_1d, 125_000_000);
+        assert_eq!(uq1.win_1d, reset_ts.timestamp());
+
+        let kq0 = load_api_key_quota_state(&pool, seed.api_key_id).await.unwrap();
+        assert_eq!(kq0.reset_at, 0);
+        assert_eq!(kq0.limit_total, -1);
+
+        assert!(load_user_quota_state(&pool, -999_999).await.is_err());
+        assert!(load_api_key_quota_state(&pool, -999_999).await.is_err());
+
+        // 2. load_scheduler_pool_data: normal + no-password proxy + R2-143 bad proxy pw + R2-150 bad account creds/JSON
+        let _no_pw_proxy: i64 = sqlx::query_scalar(
+            "INSERT INTO proxies (name, protocol, host, port, status) VALUES ($1, 'http', '203.0.113.11', 8081, 'active') RETURNING id",
+        )
+        .bind(format!("nopw_{tag}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let bad_pw_proxy: i64 = sqlx::query_scalar(
+            "INSERT INTO proxies (name, protocol, host, port, password_encrypted, status) VALUES ($1, 'http', '203.0.113.12', 8082, 'v1:corrupted!!!', 'active') RETURNING id",
+        )
+        .bind(format!("badpw_{tag}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let bad_enc_acc: i64 = sqlx::query_scalar(
+            "INSERT INTO accounts (name, auth_type, status, credentials_encrypted) VALUES ($1, 'apikey', 'active', 'v1:badcipher') RETURNING id",
+        )
+        .bind(format!("badenc_{tag}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let non_json_cipher = encrypt_secret(&seed.aes_key, "not-valid-json").unwrap();
+        let bad_json_acc: i64 = sqlx::query_scalar(
+            "INSERT INTO accounts (name, auth_type, status, credentials_encrypted) VALUES ($1, 'apikey', 'active', $2) RETURNING id",
+        )
+        .bind(format!("badjson_{tag}"))
+        .bind(&non_json_cipher)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let (accounts, proxies) = load_scheduler_pool_data(&pool, &seed.aes_key).await.unwrap();
+        let p_ok = proxies.get(&seed.proxy_id).unwrap();
+        assert_eq!(p_ok.password_plain.as_deref(), Some("proxy-pass-123"));
+        assert_eq!(p_ok.status, "active");
+
+        let p_bad = proxies.get(&bad_pw_proxy).unwrap();
+        assert_eq!(p_bad.status, "error", "R2-143: failed proxy decrypt must fail closed");
+        assert!(p_bad.password_plain.is_none());
+
+        let a_ok = accounts.iter().find(|a| a.id == seed.account_id).unwrap();
+        assert!(a_ok.schedulable);
+        assert!(a_ok.credential_error.is_none());
+        assert!(a_ok.group_ids.contains(&seed.group_id));
+
+        let a_bad_enc = accounts.iter().find(|a| a.id == bad_enc_acc).unwrap();
+        assert!(!a_bad_enc.schedulable);
+        assert!(a_bad_enc.credential_error.is_some());
+
+        let a_bad_json = accounts.iter().find(|a| a.id == bad_json_acc).unwrap();
+        assert!(!a_bad_json.schedulable);
+        assert!(a_bad_json.credential_error.is_some());
+
+        // 3. Account state mutators: GREATEST monotonicity + auto_pause_expired_accounts + extra JSONB merge
+        let t_later = Utc::now() + ChronoDuration::seconds(600);
+        let t_earlier = Utc::now() + ChronoDuration::seconds(60);
+
+        set_account_temp_unschedulable(&pool, seed.account_id, t_later, "reason_1")
+            .await
+            .unwrap();
+        set_account_temp_unschedulable(&pool, seed.account_id, t_earlier, "reason_2")
+            .await
+            .unwrap();
+        let temp_until: DateTime<Utc> =
+            sqlx::query_scalar("SELECT temp_unschedulable_until FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(temp_until >= t_later - ChronoDuration::seconds(1));
+
+        set_account_rate_limited(&pool, seed.account_id, t_later).await.unwrap();
+        set_account_rate_limited(&pool, seed.account_id, t_earlier).await.unwrap();
+        let rl_reset: DateTime<Utc> =
+            sqlx::query_scalar("SELECT rate_limit_reset_at FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(rl_reset >= t_later - ChronoDuration::seconds(1));
+
+        set_account_overload(&pool, seed.account_id, t_later).await.unwrap();
+        set_account_overload(&pool, seed.account_id, t_earlier).await.unwrap();
+        let ov_until: DateTime<Utc> =
+            sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(ov_until >= t_later - ChronoDuration::seconds(1));
+
+        let exp_past = Utc::now() - ChronoDuration::seconds(60);
+        update_account_codex_extra(
+            &pool,
+            seed.account_id,
+            serde_json::json!({"codex_5h_used": 42}),
+            Some(exp_past),
+        )
+        .await
+        .unwrap();
+        update_account_codex_extra(
+            &pool,
+            seed.account_id,
+            serde_json::json!({"codex_7d_used": 10}),
+            None,
+        )
+        .await
+        .unwrap();
+        let extra_val: serde_json::Value =
+            sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(extra_val.get("codex_5h_used").and_then(|v| v.as_i64()), Some(42));
+        assert_eq!(extra_val.get("codex_7d_used").and_then(|v| v.as_i64()), Some(10));
+
+        // Expired account gets auto-paused
+        let paused = auto_pause_expired_accounts(&pool).await.unwrap();
+        assert!(paused >= 1);
+        let sched_after: bool =
+            sqlx::query_scalar("SELECT schedulable FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!sched_after);
+
+        set_account_error(&pool, seed.account_id, "oauth revoked").await.unwrap();
+        let (st, msg): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_message FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(st, "error");
+        assert_eq!(msg.as_deref(), Some("oauth revoked"));
+
+        // Soft-delete test bad proxies/accounts so they don't pollute subsequent tests
+        let _ = sqlx::query("UPDATE accounts SET deleted_at = now() WHERE id IN ($1, $2)")
+            .bind(bad_enc_acc)
+            .bind(bad_json_acc)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("UPDATE proxies SET deleted_at = now() WHERE id = $1")
+            .bind(bad_pw_proxy)
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_stale_tables_and_rebuild_hourly_rollups_idempotent_r2_261() {
+        let _guard = db_serial_lock().lock().await;
+        let pool = test_db_pool().await;
+        let tag = unique_tag("rollup_clean");
+        let seed = seed_basic_entities(&pool, &tag).await;
+
+        // 1. cleanup_stale_tables (R2-052): deletes >24h OTP & >7d dedup while preserving recent rows
+        let old_email = format!("old.{}@test.example.com", tag.to_ascii_lowercase().replace('_', "."));
+        let new_email = format!("new.{}@test.example.com", tag.to_ascii_lowercase().replace('_', "."));
+        sqlx::query(
+            "INSERT INTO email_verifications (email, purpose, code_hash, expires_at) VALUES ($1, 'register', $2, now() - interval '30 hours')",
+        )
+        .bind(&old_email)
+        .bind(&[1u8; 32][..])
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO email_verifications (email, purpose, code_hash, expires_at) VALUES ($1, 'register', $2, now() + interval '10 minutes')",
+        )
+        .bind(&new_email)
+        .bind(&[2u8; 32][..])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO usage_billing_dedup (api_key_id, request_id, settled_at) VALUES ($1, $2, now() - interval '10 days')",
+        )
+        .bind(seed.api_key_id)
+        .bind(format!("dedup_old_{tag}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO usage_billing_dedup (api_key_id, request_id, settled_at) VALUES ($1, $2, now() - interval '1 hour')",
+        )
+        .bind(seed.api_key_id)
+        .bind(format!("dedup_new_{tag}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (otp_del, dedup_del) = cleanup_stale_tables(&pool).await.unwrap();
+        assert!(otp_del >= 1);
+        assert!(dedup_del >= 1);
+        let new_otp_alive: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM email_verifications WHERE email = $1)")
+                .bind(&new_email)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let new_dedup_alive: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM usage_billing_dedup WHERE api_key_id = $1 AND request_id = $2)",
+        )
+        .bind(seed.api_key_id)
+        .bind(format!("dedup_new_{tag}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(new_otp_alive);
+        assert!(new_dedup_alive);
+
+        // 2. rebuild_hourly_rollups (R2-261): pick an isolated historical hour window
+        let win_start = chrono::DateTime::parse_from_rfc3339("2025-05-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let win_end = win_start + ChronoDuration::hours(1);
+        let t_in = win_start + ChronoDuration::minutes(15);
+
+        // Pre-seed a stale corrupted rollup row in this hour -> rebuild must delete & replace it!
+        sqlx::query(
+            "INSERT INTO usage_rollups_hourly (hour_bucket, team_id, group_id, model, request_count, error_count) VALUES ($1, $2, $3, 'stale-model', 999, 999) ON CONFLICT DO NOTHING",
+        )
+        .bind(win_start)
+        .bind(seed.team_id)
+        .bind(seed.group_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Bucket A: BOTH usage_logs (2 rows) & ops_error_logs (1 row)
+        for i in 0..2 {
+            sqlx::query(
+                r#"
+                INSERT INTO usage_logs (
+                    id, request_id, user_id, team_id, api_key_id, account_id, group_id,
+                    model, requested_model, upstream_model, inbound_endpoint, upstream_endpoint,
+                    input_tokens, output_tokens, total_cost, actual_cost, duration_ms, first_token_ms, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'gpt-both', 'gpt-both', 'gpt-both', '/v1/responses', '/v1/responses', 100, 50, 0.02, 0.02, 100, 20, $8)
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(format!("rb_u_{tag}_{i}"))
+            .bind(seed.user_id)
+            .bind(seed.team_id)
+            .bind(seed.api_key_id)
+            .bind(seed.account_id)
+            .bind(seed.group_id)
+            .bind(t_in)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO ops_error_logs (
+                id, request_id, user_id, team_id, api_key_id, group_id, account_id, model,
+                endpoint, status_code, error_phase, error_category, user_safe_category, user_safe_message, internal_message, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'gpt-both', '/v1/responses', 502, 'upstream', '5xx', 'err', 'err', 'err', $8)
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(format!("rb_e_both_{tag}"))
+        .bind(seed.user_id)
+        .bind(seed.team_id)
+        .bind(seed.api_key_id)
+        .bind(seed.group_id)
+        .bind(seed.account_id)
+        .bind(t_in)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Bucket B: ONLY ops_error_logs with team_id = NULL (maps to team_id = 0)
+        sqlx::query(
+            r#"
+            INSERT INTO ops_error_logs (
+                id, request_id, group_id, model,
+                endpoint, status_code, error_phase, error_category, user_safe_category, user_safe_message, internal_message, created_at
+            ) VALUES ($1, $2, $3, 'gpt-err-only', '/v1/responses', 503, 'upstream', '5xx', 'err', 'err', 'err', $4)
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(format!("rb_e_only_{tag}"))
+        .bind(seed.group_id)
+        .bind(t_in)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Run rebuild TWICE to prove strict idempotency
+        let n1 = rebuild_hourly_rollups(&pool, win_start, win_end).await.unwrap();
+        let n2 = rebuild_hourly_rollups(&pool, win_start, win_end).await.unwrap();
+        assert_eq!(n1, n2);
+        assert!(n1 >= 2);
+
+        // Stale row was cleared
+        let stale_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM usage_rollups_hourly WHERE hour_bucket = $1 AND model = 'stale-model')",
+        )
+        .bind(win_start)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!stale_exists);
+
+        // Verify Bucket A exact aggregation (2 usage + 1 error = 3 requests, 1 error, 200 in, 100 out, $0.04)
+        let row_a = sqlx::query(
+            "SELECT request_count, error_count, input_tokens, output_tokens, actual_cost, ttft_sum_ms, ttft_count, duration_sum_ms FROM usage_rollups_hourly WHERE hour_bucket = $1 AND team_id = $2 AND group_id = $3 AND model = 'gpt-both'",
+        )
+        .bind(win_start)
+        .bind(seed.team_id)
+        .bind(seed.group_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row_a.get::<i64, _>("request_count"), 3);
+        assert_eq!(row_a.get::<i64, _>("error_count"), 1);
+        assert_eq!(row_a.get::<i64, _>("input_tokens"), 200);
+        assert_eq!(row_a.get::<i64, _>("output_tokens"), 100);
+        assert_eq!(row_a.get::<Decimal, _>("actual_cost"), Decimal::from_str("0.04").unwrap());
+        assert_eq!(row_a.get::<i64, _>("ttft_sum_ms"), 40);
+        assert_eq!(row_a.get::<i64, _>("ttft_count"), 2);
+        assert_eq!(row_a.get::<i64, _>("duration_sum_ms"), 200);
+
+        // Verify Bucket B (error-only, team_id = 0)
+        let (rc_b, ec_b): (i64, i64) = sqlx::query_as(
+            "SELECT request_count, error_count FROM usage_rollups_hourly WHERE hour_bucket = $1 AND team_id = 0 AND group_id = $2 AND model = 'gpt-err-only'",
+        )
+        .bind(win_start)
+        .bind(seed.group_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((rc_b, ec_b), (1, 1));
+
+        // Empty range returns 0
+        let empty_start = chrono::DateTime::parse_from_rfc3339("2022-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            rebuild_hourly_rollups(&pool, empty_start, empty_start + ChronoDuration::hours(1))
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Clean up test rows in default partitions for 2025-05-01
+        let _ = sqlx::query("DELETE FROM usage_logs WHERE created_at >= $1 AND created_at < $2")
+            .bind(win_start)
+            .bind(win_end)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM ops_error_logs WHERE created_at >= $1 AND created_at < $2")
+            .bind(win_start)
+            .bind(win_end)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM usage_rollups_hourly WHERE hour_bucket = $1")
+            .bind(win_start)
+            .execute(&pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_repos_database_error_branches_on_closed_pool() {
+        let closed = closed_db_pool().await;
+        let key = derive_aes_key("k");
+        let now = Utc::now();
+
+        assert!(load_runtime_settings(&closed).await.is_err());
+        assert!(save_runtime_settings(&closed, &RuntimeSettings::default(), None).await.is_err());
+        assert!(load_or_create_secret(&closed, "k", "v").await.is_err());
+        assert!(record_audit_log(&closed, None, "a@b.c", "act", "t", None, serde_json::json!({}), None).await.is_err());
+        assert!(load_model_pricing_overrides(&closed).await.is_err());
+        assert!(load_api_key_auth_by_hash(&closed, &[0u8; 32]).await.is_err());
+        assert!(load_user_quota_state(&closed, 1).await.is_err());
+        assert!(load_api_key_quota_state(&closed, 1).await.is_err());
+        assert!(load_scheduler_pool_data(&closed, &key).await.is_err());
+        assert!(auto_pause_expired_accounts(&closed).await.is_err());
+        assert!(set_account_temp_unschedulable(&closed, 1, now, "r").await.is_err());
+        assert!(set_account_rate_limited(&closed, 1, now).await.is_err());
+        assert!(set_account_overload(&closed, 1, now).await.is_err());
+        assert!(set_account_error(&closed, 1, "e").await.is_err());
+        assert!(update_account_codex_extra(&closed, 1, serde_json::json!({}), None).await.is_err());
+        assert!(cleanup_stale_tables(&closed).await.is_err());
+        assert!(rebuild_hourly_rollups(&closed, now, now + ChronoDuration::hours(1)).await.is_err());
+    }
 }

@@ -26,6 +26,37 @@ const OAUTH_MAX_BODY_BYTES: usize = 512 * 1024; // 512 KiB (R2-121)
 const MIN_OAUTH_EXPIRES_IN_SECS: i64 = 60;
 const MAX_OAUTH_EXPIRES_IN_SECS: i64 = 86_400 * 365;
 
+/// Enforce that `*_at` OAuth endpoint overrides either match the exact official URL constant
+/// or target a strict loopback host (`127.0.0.1`, `[::1]`, or `localhost`) over `http`/`https`,
+/// preventing any non-loopback SSRF or endpoint hijacking.
+fn validate_oauth_endpoint_url(endpoint_url: &str, official_url: &str) -> AppResult<()> {
+    if endpoint_url == official_url {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(endpoint_url).map_err(|_| {
+        AppError::bad_request("INVALID_OAUTH_ENDPOINT", "Invalid OAuth endpoint URL")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::bad_request(
+            "FORBIDDEN_OAUTH_ENDPOINT",
+            "OAuth endpoint override must use http or https",
+        ));
+    }
+    let is_strict_loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(dom)) => dom.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !is_strict_loopback {
+        return Err(AppError::bad_request(
+            "FORBIDDEN_OAUTH_ENDPOINT",
+            "OAuth endpoint override must match official URL or strict loopback host",
+        ));
+    }
+    Ok(())
+}
+
 /// Clamp upstream `expires_in` seconds safely so negative/zero values never cause refresh storms
 /// and huge values never panic `chrono::Duration::seconds` (R2-237).
 pub fn clamp_oauth_expires_in(raw: Option<i64>) -> i64 {
@@ -249,6 +280,32 @@ pub async fn exchange_oauth_code(
     code_verifier: &str,
     redirect_uri: &str,
 ) -> AppResult<OAuthTokenResponse> {
+    exchange_oauth_code_at(
+        pool,
+        account_id,
+        proxy,
+        code,
+        code_verifier,
+        redirect_uri,
+        OPENAI_OAUTH_TOKEN_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_oauth_code_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    token_url: &str,
+    timeout: Duration,
+) -> AppResult<OAuthTokenResponse> {
+    validate_oauth_endpoint_url(token_url, OPENAI_OAUTH_TOKEN_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let form = [
         ("grant_type", "authorization_code"),
@@ -257,24 +314,21 @@ pub async fn exchange_oauth_code(
         ("code_verifier", code_verifier),
         ("redirect_uri", redirect_uri),
     ];
-    let resp = tokio::time::timeout(
-        OAUTH_REQUEST_TIMEOUT,
-        guard.client().post(OPENAI_OAUTH_TOKEN_URL).form(&form).send(),
-    )
-    .await
-    .map_err(|_| {
-        AppError::gateway_timeout("OAUTH_EXCHANGE_TIMEOUT", "OAuth token exchange timed out")
-    })?
-    .map_err(|e| {
-        AppError::service_unavailable(
-            ErrorPhase::Upstream,
-            "OAUTH_EXCHANGE_TRANSPORT_ERROR",
-            format!("OAuth exchange network error: {e}"),
-            Some(10),
-        )
-    })?;
+    let resp = tokio::time::timeout(timeout, guard.client().post(token_url).form(&form).send())
+        .await
+        .map_err(|_| {
+            AppError::gateway_timeout("OAUTH_EXCHANGE_TIMEOUT", "OAuth token exchange timed out")
+        })?
+        .map_err(|e| {
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "OAUTH_EXCHANGE_TRANSPORT_ERROR",
+                format!("OAuth exchange network error: {e}"),
+                Some(10),
+            )
+        })?;
     let status = resp.status();
-    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, OAUTH_REQUEST_TIMEOUT).await?;
+    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout).await?;
     if !status.is_success() {
         return Err(AppError::bad_request(
             "OAUTH_EXCHANGE_FAILED",
@@ -309,6 +363,27 @@ pub async fn refresh_oauth_token(
     proxy: Option<&ProxySnapshot>,
     refresh_token: &str,
 ) -> AppResult<OAuthTokenResponse> {
+    refresh_oauth_token_at(
+        pool,
+        account_id,
+        proxy,
+        refresh_token,
+        OPENAI_OAUTH_TOKEN_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn refresh_oauth_token_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    refresh_token: &str,
+    token_url: &str,
+    timeout: Duration,
+) -> AppResult<OAuthTokenResponse> {
+    validate_oauth_endpoint_url(token_url, OPENAI_OAUTH_TOKEN_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let body = serde_json::json!({
         "client_id": OPENAI_OAUTH_CLIENT_ID,
@@ -317,29 +392,26 @@ pub async fn refresh_oauth_token(
         // R2-124: Include offline_access to preserve refresh token rotation.
         "scope": "openid profile email offline_access"
     });
-    let resp = tokio::time::timeout(
-        OAUTH_REQUEST_TIMEOUT,
-        guard.client().post(OPENAI_OAUTH_TOKEN_URL).json(&body).send(),
-    )
-    .await
-    .map_err(|_| {
-        AppError::service_unavailable(
-            ErrorPhase::Upstream,
-            "OAUTH_REFRESH_TRANSIENT",
-            "OAuth refresh timed out",
-            Some(30),
-        )
-    })?
-    .map_err(|e| {
-        AppError::service_unavailable(
-            ErrorPhase::Upstream,
-            "OAUTH_REFRESH_TRANSIENT",
-            format!("OAuth refresh transport error: {e}"),
-            Some(30),
-        )
-    })?;
+    let resp = tokio::time::timeout(timeout, guard.client().post(token_url).json(&body).send())
+        .await
+        .map_err(|_| {
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "OAUTH_REFRESH_TRANSIENT",
+                "OAuth refresh timed out",
+                Some(30),
+            )
+        })?
+        .map_err(|e| {
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "OAUTH_REFRESH_TRANSIENT",
+                format!("OAuth refresh transport error: {e}"),
+                Some(30),
+            )
+        })?;
     let status = resp.status();
-    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, OAUTH_REQUEST_TIMEOUT)
+    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout)
         .await
         .map_err(|_| {
             AppError::service_unavailable(
@@ -376,10 +448,34 @@ pub async fn fetch_wham_usage(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> AppResult<CodexQuotaSnapshot> {
+    fetch_wham_usage_at(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        CHATGPT_WHAM_USAGE_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_wham_usage_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    wham_url: &str,
+    timeout: Duration,
+) -> AppResult<CodexQuotaSnapshot> {
+    validate_oauth_endpoint_url(wham_url, CHATGPT_WHAM_USAGE_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let mut req = guard
         .client()
-        .get(CHATGPT_WHAM_USAGE_URL)
+        .get(wham_url)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("Accept", "application/json");
     if let Some(cid) = chatgpt_account_id
@@ -387,7 +483,7 @@ pub async fn fetch_wham_usage(
     {
         req = req.header("chatgpt-account-id", cid);
     }
-    let resp = tokio::time::timeout(OAUTH_REQUEST_TIMEOUT, req.send())
+    let resp = tokio::time::timeout(timeout, req.send())
         .await
         .map_err(|_| {
             AppError::gateway_timeout("WHAM_USAGE_TIMEOUT", "wham/usage request timed out")
@@ -401,7 +497,7 @@ pub async fn fetch_wham_usage(
             )
         })?;
     let status = resp.status();
-    let text = read_response_text_bounded(resp, 1024 * 1024, OAUTH_REQUEST_TIMEOUT).await?;
+    let text = read_response_text_bounded(resp, 1024 * 1024, timeout).await?;
     if !status.is_success() {
         return Err(AppError::service_unavailable(
             ErrorPhase::Upstream,
@@ -484,8 +580,32 @@ pub async fn fetch_subscription_expiry(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
+    fetch_subscription_expiry_at(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        CHATGPT_SUBSCRIPTIONS_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_subscription_expiry_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    subscriptions_url: &str,
+    timeout: Duration,
+) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
+    validate_oauth_endpoint_url(subscriptions_url, CHATGPT_SUBSCRIPTIONS_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
-    let mut url = url::Url::parse(CHATGPT_SUBSCRIPTIONS_URL).expect("valid subscriptions URL");
+    let mut url = url::Url::parse(subscriptions_url).expect("valid subscriptions URL");
     // R2-124: Properly percent-encode account_id query parameter.
     if let Some(cid) = chatgpt_account_id
         && !cid.is_empty()
@@ -493,7 +613,7 @@ pub async fn fetch_subscription_expiry(
         url.query_pairs_mut().append_pair("account_id", cid);
     }
     let resp = tokio::time::timeout(
-        OAUTH_REQUEST_TIMEOUT,
+        timeout,
         guard
             .client()
             .get(url.as_str())
@@ -516,7 +636,7 @@ pub async fn fetch_subscription_expiry(
     if !resp.status().is_success() {
         return Ok((None, None));
     }
-    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, OAUTH_REQUEST_TIMEOUT)
+    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout)
         .await
         .unwrap_or_default();
     let val: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
@@ -603,4 +723,57 @@ mod tests {
         assert_eq!(clamp_oauth_expires_in(Some(0)), 60);
         assert_eq!(clamp_oauth_expires_in(Some(i64::MAX)), 86_400 * 365);
     }
+
+    #[tokio::test]
+    async fn oauth_endpoint_override_guard_allows_official_and_strict_loopback_only() {
+        // Exact official constant and strict loopback hosts pass
+        assert!(validate_oauth_endpoint_url(OPENAI_OAUTH_TOKEN_URL, OPENAI_OAUTH_TOKEN_URL).is_ok());
+        assert!(validate_oauth_endpoint_url("http://127.0.0.1:18080/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
+        assert!(validate_oauth_endpoint_url("http://[::1]:18080/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
+        assert!(validate_oauth_endpoint_url("https://localhost:8443/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
+
+        // Non-loopback, spoofed official prefix, private/metadata IPs, bad schemes, and malformed URLs rejected
+        for bad in [
+            "not-a-url",
+            "ftp://127.0.0.1/token",
+            "file:///etc/passwd",
+            "https://evil.example.com/oauth/token",
+            "https://auth.openai.com.evil.com/oauth/token",
+            "https://auth.openai.com/other",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1/oauth/token",
+            "http://127.0.0.2/oauth/token",
+            "http://0.0.0.0:8080/oauth/token",
+            "http://localhost.evil.com/oauth/token",
+        ] {
+            assert!(
+                validate_oauth_endpoint_url(bad, OPENAI_OAUTH_TOKEN_URL).is_err(),
+                "must reject non-loopback/invalid OAuth endpoint: {bad}"
+            );
+        }
+
+        // All 4 `*_at` entry points fail closed before dialing any non-loopback target
+        let pool = UpstreamClientPool::new();
+        let to = Duration::from_secs(1);
+        assert!(matches!(
+            exchange_oauth_code_at(&pool, 1, None, "c", "v", "http://localhost/cb", "https://evil.example.com/t", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+        assert!(matches!(
+            refresh_oauth_token_at(&pool, 1, None, "rt", "http://169.254.169.254/t", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+        assert!(matches!(
+            fetch_wham_usage_at(&pool, 1, None, "at", None, "https://evil.example.com/u", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+        assert!(matches!(
+            fetch_subscription_expiry_at(&pool, 1, None, "at", None, "https://evil.example.com/s", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+    }
 }
+
+#[cfg(test)]
+#[path = "tests/oauth_tests.rs"]
+mod exhaustive_tests;

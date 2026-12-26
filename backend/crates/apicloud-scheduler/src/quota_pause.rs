@@ -263,4 +263,187 @@ mod tests {
         assert_eq!(ev.status, AccountRuntimeStatus::InactiveOrExpired);
         assert!(!ev.schedulable_now);
     }
+
+    #[test]
+    fn test_parse_helpers_and_non_finite_string_defense_r2_214() {
+        assert!(parse_rfc3339(None).is_none());
+        assert!(parse_rfc3339(Some(&serde_json::json!(123))).is_none());
+        assert!(parse_rfc3339(Some(&serde_json::json!("not-a-date"))).is_none());
+        assert!(parse_rfc3339(Some(&serde_json::json!("2026-12-25T12:00:00+08:00"))).is_some());
+
+        assert_eq!(parse_f64(Some(&serde_json::json!(85.5))), Some(85.5));
+        assert_eq!(parse_f64(Some(&serde_json::json!(90))), Some(90.0));
+        assert_eq!(parse_f64(Some(&serde_json::json!("72.25"))), Some(72.25));
+        // R2-214: Non-finite strings must be filtered out
+        for bad in ["NaN", "inf", "-inf", "Infinity", "abc", ""] {
+            assert_eq!(parse_f64(Some(&serde_json::json!(bad))), None, "bad={bad}");
+        }
+        assert_eq!(parse_f64(Some(&serde_json::json!(true))), None);
+        assert_eq!(parse_f64(None), None);
+    }
+
+    #[test]
+    fn test_all_8_runtime_tiers_priority_and_boundary_conditions() {
+        let now = Utc::now();
+        let defaults = QuotaAutoPauseDefaults {
+            default_threshold_5h: 0.0,
+            default_threshold_7d: 80.0,
+            stale_snapshot_seconds: 7200,
+        };
+
+        // 1. Error status & R2-150 credential_error precedence over everything
+        let mut acc = base_oauth_acc();
+        acc.status = "error".into();
+        acc.error_message = Some("invalid_grant".into());
+        acc.rate_limit_reset_at = Some(now + Duration::minutes(5));
+        let ev_err = evaluate_account_runtime(&acc, &defaults, now);
+        assert_eq!(ev_err.status, AccountRuntimeStatus::Error);
+        assert_eq!(ev_err.reason.as_deref(), Some("invalid_grant"));
+
+        acc.status = "active".into();
+        acc.credential_error = Some("decrypt failed".into());
+        let ev_cred = evaluate_account_runtime(&acc, &defaults, now);
+        assert_eq!(ev_cred.status, AccountRuntimeStatus::Error);
+        assert_eq!(ev_cred.reason.as_deref(), Some("decrypt failed"));
+
+        // 2. InactiveOrExpired: disabled, expired status, auto_pause_on_expired=true vs false (R2-214)
+        let mut acc_dis = base_oauth_acc();
+        acc_dis.status = "disabled".into();
+        let ev_dis = evaluate_account_runtime(&acc_dis, &defaults, now);
+        assert_eq!(ev_dis.status, AccountRuntimeStatus::InactiveOrExpired);
+        assert_eq!(ev_dis.reason.as_deref(), Some("Account disabled"));
+
+        let mut acc_exp_st = base_oauth_acc();
+        acc_exp_st.status = "expired".into();
+        acc_exp_st.auto_pause_on_expired = false;
+        let ev_exp_st = evaluate_account_runtime(&acc_exp_st, &defaults, now);
+        assert_eq!(ev_exp_st.status, AccountRuntimeStatus::InactiveOrExpired);
+        assert_eq!(ev_exp_st.reason.as_deref(), Some("Subscription expired"));
+
+        // R2-214: expires_at <= now with auto_pause_on_expired = false stays Active
+        let mut acc_no_auto = base_oauth_acc();
+        acc_no_auto.expires_at = Some(now);
+        acc_no_auto.auto_pause_on_expired = false;
+        assert_eq!(
+            evaluate_account_runtime(&acc_no_auto, &defaults, now).status,
+            AccountRuntimeStatus::Active
+        );
+        // Exact boundary expires_at == now with auto_pause_on_expired = true is expired
+        acc_no_auto.auto_pause_on_expired = true;
+        assert_eq!(
+            evaluate_account_runtime(&acc_no_auto, &defaults, now).status,
+            AccountRuntimeStatus::InactiveOrExpired
+        );
+
+        // 3. Manually paused (`schedulable = false`)
+        let mut acc_paused = base_oauth_acc();
+        acc_paused.schedulable = false;
+        let ev_p = evaluate_account_runtime(&acc_paused, &defaults, now);
+        assert_eq!(ev_p.status, AccountRuntimeStatus::Paused);
+        assert_eq!(ev_p.reason.as_deref(), Some("Scheduling paused"));
+
+        // 4. QuotaPaused: 5h & 7d custom thresholds, 100% hard ceiling, stale 100% with future reset, reset<=now -> 0%
+        let mut acc_q = base_oauth_acc();
+        acc_q.extra = serde_json::json!({
+            "codex_usage_updated_at": (now - Duration::minutes(5)).to_rfc3339(),
+            "codex_5h_used_percent": 90.0,
+            "auto_pause_5h_threshold": 90.0,
+            "codex_7d_used_percent": 95.0,
+        });
+        let ev_5h_thr = evaluate_account_runtime(&acc_q, &defaults, now);
+        assert_eq!(ev_5h_thr.status, AccountRuntimeStatus::QuotaPaused);
+        assert_eq!(ev_5h_thr.reason.as_deref(), Some("5h 90% >= 90%"));
+
+        // 5h hard ceiling 100% when threshold == 0, even when snapshot is stale as long as reset_at > now
+        acc_q.extra = serde_json::json!({
+            "codex_usage_updated_at": (now - Duration::hours(5)).to_rfc3339(),
+            "codex_5h_used_percent": 100.0,
+            "codex_5h_reset_at": (now + Duration::minutes(30)).to_rfc3339(),
+            "auto_pause_5h_threshold": 0.0,
+        });
+        let ev_5h_ceil = evaluate_account_runtime(&acc_q, &defaults, now);
+        assert_eq!(ev_5h_ceil.status, AccountRuntimeStatus::QuotaPaused);
+        assert_eq!(ev_5h_ceil.reason.as_deref(), Some("5h 100%"));
+        assert_eq!(ev_5h_ceil.effective_5h_percent, Some(100.0));
+
+        // 5h reset_at <= now resets effective_5h_percent to Some(0.0) -> Active
+        acc_q.extra["codex_5h_reset_at"] = serde_json::json!(now.to_rfc3339());
+        let ev_5h_reset = evaluate_account_runtime(&acc_q, &defaults, now);
+        assert_eq!(ev_5h_reset.status, AccountRuntimeStatus::Active);
+        assert_eq!(ev_5h_reset.effective_5h_percent, Some(0.0));
+
+        // 7d hard ceiling 100% when custom threshold == 0 (stale snapshot + future reset_at)
+        acc_q.extra = serde_json::json!({
+            "codex_usage_updated_at": (now - Duration::hours(5)).to_rfc3339(),
+            "codex_7d_used_percent": 100.0,
+            "codex_7d_reset_at": (now + Duration::days(1)).to_rfc3339(),
+            "auto_pause_7d_threshold": 0.0,
+        });
+        let ev_7d_ceil = evaluate_account_runtime(&acc_q, &defaults, now);
+        assert_eq!(ev_7d_ceil.status, AccountRuntimeStatus::QuotaPaused);
+        assert_eq!(ev_7d_ceil.reason.as_deref(), Some("7d 100%"));
+
+        // 7d reset_at <= now resets to Some(0.0) -> Active
+        acc_q.extra["codex_7d_reset_at"] = serde_json::json!((now - Duration::seconds(1)).to_rfc3339());
+        let ev_7d_reset = evaluate_account_runtime(&acc_q, &defaults, now);
+        assert_eq!(ev_7d_reset.status, AccountRuntimeStatus::Active);
+        assert_eq!(ev_7d_reset.effective_7d_percent, Some(0.0));
+
+        // Apikey account ignores codex 5h/7d quota pause even at 100%
+        let mut acc_apikey = base_oauth_acc();
+        acc_apikey.auth_type = AccountAuthType::Apikey;
+        acc_apikey.extra = serde_json::json!({
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_5h_used_percent": 100.0,
+            "codex_7d_used_percent": 100.0,
+        });
+        assert_eq!(
+            evaluate_account_runtime(&acc_apikey, &defaults, now).status,
+            AccountRuntimeStatus::Active
+        );
+
+        // CodexPat & SetupToken honor QuotaPaused
+        for auth in [AccountAuthType::CodexPat, AccountAuthType::SetupToken] {
+            let mut a = acc_apikey.clone();
+            a.auth_type = auth;
+            assert_eq!(
+                evaluate_account_runtime(&a, &defaults, now).status,
+                AccountRuntimeStatus::QuotaPaused
+            );
+        }
+
+        // 5. RateLimited > Overloaded > TempUnschedulable priority & auto-unblock at <= now
+        let mut acc_cool = base_oauth_acc();
+        acc_cool.rate_limit_reset_at = Some(now + Duration::seconds(60));
+        acc_cool.overload_until = Some(now + Duration::seconds(120));
+        acc_cool.temp_unschedulable_until = Some(now + Duration::seconds(180));
+        assert_eq!(
+            evaluate_account_runtime(&acc_cool, &defaults, now).status,
+            AccountRuntimeStatus::RateLimited
+        );
+
+        // Rate limit expired at exact `now` -> falls through to Overloaded
+        acc_cool.rate_limit_reset_at = Some(now);
+        assert_eq!(
+            evaluate_account_runtime(&acc_cool, &defaults, now).status,
+            AccountRuntimeStatus::Overloaded
+        );
+
+        // Overload expired -> falls through to TempUnschedulable (with fallback reason & explicit reason)
+        acc_cool.overload_until = Some(now - Duration::seconds(1));
+        let ev_tmp1 = evaluate_account_runtime(&acc_cool, &defaults, now);
+        assert_eq!(ev_tmp1.status, AccountRuntimeStatus::TempUnschedulable);
+        assert!(ev_tmp1.reason.as_deref().unwrap().starts_with("Temp cooldown until "));
+
+        acc_cool.temp_unschedulable_reason = Some("proxy unreachable".into());
+        let ev_tmp2 = evaluate_account_runtime(&acc_cool, &defaults, now);
+        assert_eq!(ev_tmp2.reason.as_deref(), Some("proxy unreachable"));
+
+        // TempUnschedulable expired -> Active
+        acc_cool.temp_unschedulable_until = Some(now);
+        let ev_act = evaluate_account_runtime(&acc_cool, &defaults, now);
+        assert_eq!(ev_act.status, AccountRuntimeStatus::Active);
+        assert!(ev_act.schedulable_now);
+        assert!(ev_act.reason.is_none());
+    }
 }

@@ -141,6 +141,37 @@ impl UpstreamWsPool {
         extra_headers: &[(String, String)],
         force_fresh: bool,
     ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
+        self.checkout_or_dial_with_timeouts(
+            http_pool,
+            key,
+            is_oauth,
+            proxy,
+            ws_url,
+            bearer_token,
+            extra_headers,
+            force_fresh,
+            WS_CHECKOUT_HANDOFF_TIMEOUT,
+            WS_DIAL_TIMEOUT,
+            WS_UPGRADE_TIMEOUT,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn checkout_or_dial_with_timeouts(
+        &self,
+        http_pool: &UpstreamClientPool,
+        key: WsPoolKey,
+        is_oauth: bool,
+        proxy: Option<&ProxySnapshot>,
+        ws_url: &str,
+        bearer_token: &str,
+        extra_headers: &[(String, String)],
+        force_fresh: bool,
+        handoff_timeout: Duration,
+        dial_timeout: Duration,
+        upgrade_timeout: Duration,
+    ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
         // 1. Try reusing a healthy idle connection (unless caller requested a fresh dial after stale write)
         if !force_fresh && let Some(bucket) = self.idle.get(&key).map(|r| r.clone()) {
             loop {
@@ -169,7 +200,7 @@ impl UpstreamWsPool {
                 let (ret_tx, ret_rx) = oneshot::channel();
                 if entry.checkout_tx.send(ret_tx).is_ok()
                     && let Ok(Ok(Some(ws))) =
-                        tokio::time::timeout(WS_CHECKOUT_HANDOFF_TIMEOUT, ret_rx).await
+                        tokio::time::timeout(handoff_timeout, ret_rx).await
                 {
                     debug!(?key, "Reused pooled upstream WS connection");
                     return Ok(CheckedOutWs {
@@ -208,7 +239,7 @@ impl UpstreamWsPool {
             req = req.header(k.as_str(), v.as_str());
         }
 
-        let resp = tokio::time::timeout(WS_DIAL_TIMEOUT, req.send())
+        let resp = tokio::time::timeout(dial_timeout, req.send())
             .await
             .map_err(|_| {
                 Box::new(WsDialFailure {
@@ -270,7 +301,7 @@ impl UpstreamWsPool {
             }));
         }
 
-        let ws = tokio::time::timeout(WS_UPGRADE_TIMEOUT, resp.into_websocket())
+        let ws = tokio::time::timeout(upgrade_timeout, resp.into_websocket())
             .await
             .map_err(|_| {
                 Box::new(WsDialFailure {
@@ -311,9 +342,27 @@ impl UpstreamWsPool {
     /// Return a healthy connection to `ctx_pool` after a turn finishes, spawning its
     /// background reader loop with Ping/Pong liveness timeout and bounded close timeout (R2-060, R2-204, R2-221).
     pub async fn checkin(&self, conn: CheckedOutWs) {
+        self.checkin_with_timings(
+            conn,
+            WS_IDLE_PING_INTERVAL,
+            WS_IDLE_PONG_TIMEOUT,
+            WS_CONTROL_SEND_TIMEOUT,
+            WS_CLOSE_TIMEOUT,
+        )
+        .await;
+    }
+
+    async fn checkin_with_timings(
+        &self,
+        conn: CheckedOutWs,
+        ping_interval_dur: Duration,
+        pong_timeout_dur: Duration,
+        control_send_timeout: Duration,
+        close_timeout: Duration,
+    ) {
         if conn.is_expired() {
             let ws = conn.ws;
-            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(CloseCode::NORMAL, "")).await;
+            let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::NORMAL, "")).await;
             return;
         }
         let created_at = conn.created_at;
@@ -324,27 +373,27 @@ impl UpstreamWsPool {
             oneshot::channel::<oneshot::Sender<Option<WreqWebSocket>>>();
 
         tokio::spawn(async move {
-            let mut ping_interval = tokio::time::interval(WS_IDLE_PING_INTERVAL);
+            let mut ping_interval = tokio::time::interval(ping_interval_dur);
             ping_interval.tick().await;
             let mut awaiting_pong_since: Option<Instant> = None;
 
             loop {
                 if created_at.elapsed() >= MAX_WS_CONN_AGE {
-                    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(CloseCode::NORMAL, ""))
+                    let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::NORMAL, ""))
                         .await;
                     return;
                 }
                 if let Some(sent_at) = awaiting_pong_since
-                    && sent_at.elapsed() >= WS_IDLE_PONG_TIMEOUT
+                    && sent_at.elapsed() >= pong_timeout_dur
                 {
                     // R2-060: Peer stopped answering Pong -> terminate dead idle socket immediately.
-                    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(CloseCode::AWAY, ""))
+                    let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::AWAY, ""))
                         .await;
                     return;
                 }
 
                 let pong_deadline = awaiting_pong_since
-                    .map(|t| t + WS_IDLE_PONG_TIMEOUT)
+                    .map(|t| t + pong_timeout_dur)
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
 
                 tokio::select! {
@@ -352,21 +401,21 @@ impl UpstreamWsPool {
                         if let Ok(reply) = req {
                             let _ = reply.send(Some(ws));
                         } else {
-                            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(CloseCode::NORMAL, "")).await;
+                            let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::NORMAL, "")).await;
                         }
                         return;
                     }
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(pong_deadline)), if awaiting_pong_since.is_some() => {
-                        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(CloseCode::AWAY, "")).await;
+                        let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::AWAY, "")).await;
                         return;
                     }
                     _ = ping_interval.tick() => {
                         if awaiting_pong_since.is_some() {
-                            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(CloseCode::AWAY, "")).await;
+                            let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::AWAY, "")).await;
                             return;
                         }
                         match tokio::time::timeout(
-                            WS_CONTROL_SEND_TIMEOUT,
+                            control_send_timeout,
                             ws.send(WreqWsMsg::Ping(bytes::Bytes::new())),
                         ).await {
                             Ok(Ok(())) => {
@@ -379,7 +428,7 @@ impl UpstreamWsPool {
                         match frame {
                             Some(Ok(WreqWsMsg::Ping(payload))) => {
                                 match tokio::time::timeout(
-                                    WS_CONTROL_SEND_TIMEOUT,
+                                    control_send_timeout,
                                     ws.send(WreqWsMsg::Pong(payload)),
                                 ).await {
                                     Ok(Ok(())) => {}
@@ -390,7 +439,7 @@ impl UpstreamWsPool {
                                 awaiting_pong_since = None;
                             }
                             _ => {
-                                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(CloseCode::NORMAL, "")).await;
+                                let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::NORMAL, "")).await;
                                 return;
                             }
                         }
@@ -468,3 +517,7 @@ pub fn ws_close_with_timeout(ws: WreqWebSocket) {
         let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(CloseCode::NORMAL, "")).await;
     });
 }
+
+#[cfg(test)]
+#[path = "tests/ws_tests.rs"]
+mod exhaustive_tests;
