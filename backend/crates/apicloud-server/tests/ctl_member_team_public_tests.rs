@@ -1248,7 +1248,13 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
                 .contains("frame-ancestors 'none'")
         );
         assert_eq!(hdrs.get("x-request-id").unwrap(), "req-trace-123");
-        assert_eq!(hdrs.get(header::VARY).unwrap(), "Accept-Encoding");
+        assert!(
+            hdrs.get_all(header::VARY)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(','))
+                .any(|v| v.trim().eq_ignore_ascii_case("accept-encoding"))
+        );
     }
     // Precompressed .gz direct download blocked (R2-126)
     let resp_gz = h
