@@ -3,7 +3,7 @@
 # =============================================================================
 # Stage 1: Frontend (Node 24 + pnpm + Vite 7 + Pre-compressed .gz/.br)
 # =============================================================================
-FROM node:24-alpine AS frontend-builder
+FROM node:26-alpine AS frontend-builder
 WORKDIR /src/frontend
 RUN npm install -g pnpm@10
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./

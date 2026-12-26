@@ -2,7 +2,7 @@
 # Minimal runtime packaging Dockerfile for CI prebuilt artifacts (ubuntu:24.04 matches GHA runner glibc).
 # External users building locally from source should continue to use deploy/Dockerfile.
 
-FROM ubuntu:24.04 AS runtime
+FROM ubuntu:26.04 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
