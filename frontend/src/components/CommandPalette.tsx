@@ -22,6 +22,7 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
   openRef.current = open;
   const backdropMouseDownRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listboxId = useId();
 
@@ -75,6 +76,7 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
     modalStack.push(token);
     const unlockScroll = lockBodyScroll();
     const prevActive = document.activeElement as HTMLElement | null;
+    inputRef.current?.focus();
     const onDialogKey = (e: KeyboardEvent) => {
       if (isImeComposing(e)) return;
       if (modalStack[modalStack.length - 1] !== token) return;
@@ -147,7 +149,7 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
         <div className="flex items-center gap-2.5 px-4 py-3 border-b border-[var(--border-hairline)]">
           <Search className="w-4 h-4 text-[var(--text-tertiary)] shrink-0" />
           <input
-            autoFocus
+            ref={inputRef}
             role="combobox"
             aria-expanded="true"
             aria-autocomplete="list"
