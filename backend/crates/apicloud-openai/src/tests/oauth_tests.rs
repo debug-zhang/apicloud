@@ -1,0 +1,695 @@
+use super::*;
+use crate::pool::UpstreamClientPool;
+use crate::test_support::{MockHttpAction, mk_test_proxy, spawn_mock_http_server};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+fn make_jwt(payload: &serde_json::Value, add_padding: bool) -> String {
+    let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let mut body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
+    if add_padding {
+        while !body.len().is_multiple_of(4) {
+            body.push('=');
+        }
+    }
+    format!("{hdr}.{body}.sig")
+}
+
+#[test]
+fn test_debug_redaction_and_clamp_expires_in() {
+    let pkce = PkceAuthChallenge {
+        auth_url: "https://auth.openai.com/oauth/authorize?state=SECRET_STATE".into(),
+        state: "SECRET_STATE_VALUE".into(),
+        code_verifier: "SECRET_VERIFIER_VALUE".into(),
+        redirect_uri: OPENAI_OAUTH_DEFAULT_REDIRECT_URI.into(),
+    };
+    let dbg_pkce = format!("{pkce:?}");
+    assert!(!dbg_pkce.contains("SECRET_STATE_VALUE"));
+    assert!(!dbg_pkce.contains("SECRET_VERIFIER_VALUE"));
+    assert!(dbg_pkce.contains("<redacted>"));
+
+    let tok = OAuthTokenResponse {
+        access_token: "sk-secret-access".into(),
+        refresh_token: Some("rt-secret-refresh".into()),
+        id_token: Some("eyJ-secret-id".into()),
+        expires_in: Some(3600),
+        token_type: Some("Bearer".into()),
+    };
+    let dbg_tok = format!("{tok:?}");
+    assert!(!dbg_tok.contains("sk-secret-access"));
+    assert!(!dbg_tok.contains("rt-secret-refresh"));
+    assert!(!dbg_tok.contains("eyJ-secret-id"));
+    assert!(dbg_tok.contains("<redacted>"));
+
+    assert_eq!(clamp_oauth_expires_in(None), 3600);
+    assert_eq!(clamp_oauth_expires_in(Some(59)), 60);
+    assert_eq!(clamp_oauth_expires_in(Some(7200)), 7200);
+    assert_eq!(clamp_oauth_expires_in(Some(i64::MIN)), 60);
+}
+
+#[test]
+fn test_generate_pkce_auth_url_verifier_challenge_and_redirect_variants() {
+    let p1 = generate_pkce_auth_url(None);
+    let p2 = generate_pkce_auth_url(Some("   "));
+    let p3 = generate_pkce_auth_url(Some("https://panel.example.com/cb?a=1&b=2"));
+
+    assert_eq!(p1.redirect_uri, OPENAI_OAUTH_DEFAULT_REDIRECT_URI);
+    assert_eq!(p2.redirect_uri, OPENAI_OAUTH_DEFAULT_REDIRECT_URI);
+    assert_eq!(p3.redirect_uri, "https://panel.example.com/cb?a=1&b=2");
+    assert_ne!(p1.state, p2.state);
+    assert_ne!(p1.code_verifier, p2.code_verifier);
+
+    for p in [&p1, &p3] {
+        let parsed = url::Url::parse(&p.auth_url).unwrap();
+        assert_eq!(parsed.origin().ascii_serialization(), "https://auth.openai.com");
+        let qs: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(qs.get("response_type").map(String::as_str), Some("code"));
+        assert_eq!(qs.get("client_id").map(String::as_str), Some(OPENAI_OAUTH_CLIENT_ID));
+        assert_eq!(qs.get("redirect_uri").map(String::as_str), Some(p.redirect_uri.as_str()));
+        assert_eq!(
+            qs.get("scope").map(String::as_str),
+            Some("openid profile email offline_access")
+        );
+        assert_eq!(qs.get("code_challenge_method").map(String::as_str), Some("S256"));
+        assert_eq!(qs.get("state").map(String::as_str), Some(p.state.as_str()));
+        assert_eq!(qs.get("id_token_add_organizations").map(String::as_str), Some("true"));
+        assert_eq!(qs.get("codex_cli_simplified_flow").map(String::as_str), Some("true"));
+
+        // Verify RFC 7636 S256 challenge matches verifier
+        let expected_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(p.code_verifier.as_bytes()));
+        assert_eq!(
+            qs.get("code_challenge").map(String::as_str),
+            Some(expected_challenge.as_str())
+        );
+    }
+}
+
+#[test]
+fn test_parse_id_token_claims_all_validation_and_malformed_paths() {
+    // 1. Valid JWT with trailing slash on iss, string aud, padding '=' (R2-124), and full auth claims
+    let valid_jwt = make_jwt(
+        &json!({
+            "iss": "https://auth.openai.com/",
+            "aud": OPENAI_OAUTH_CLIENT_ID,
+            "exp": 1_900_000_000i64,
+            "email": "alice@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acc_123",
+                "chatgpt_user_id": "usr_456",
+                "chatgpt_plan_type": "pro"
+            }
+        }),
+        true,
+    );
+    let claims = parse_id_token_claims(&valid_jwt);
+    assert_eq!(claims.email.as_deref(), Some("alice@example.com"));
+    assert_eq!(claims.chatgpt_account_id.as_deref(), Some("acc_123"));
+    assert_eq!(claims.chatgpt_user_id.as_deref(), Some("usr_456"));
+    assert_eq!(claims.plan_type.as_deref(), Some("pro"));
+    assert_eq!(claims.iss.as_deref(), Some("https://auth.openai.com/"));
+    assert!(claims.aud_valid);
+    assert_eq!(claims.exp, Some(1_900_000_000));
+
+    // 2. Valid JWT with array `aud` containing OPENAI_OAUTH_CLIENT_ID
+    let arr_aud = make_jwt(
+        &json!({
+            "iss": "https://auth.openai.com",
+            "aud": ["other_client", OPENAI_OAUTH_CLIENT_ID],
+            "email": "bob@example.com"
+        }),
+        false,
+    );
+    let c2 = parse_id_token_claims(&arr_aud);
+    assert_eq!(c2.email.as_deref(), Some("bob@example.com"));
+    assert!(c2.aud_valid);
+
+    // 3. Valid JWT omitting optional `iss` and `aud`
+    let minimal = make_jwt(&json!({ "email": "min@example.com" }), false);
+    let c3 = parse_id_token_claims(&minimal);
+    assert_eq!(c3.email.as_deref(), Some("min@example.com"));
+    assert!(c3.aud_valid);
+
+    // 4. R2-219: Reject untrusted issuer, mismatched aud string/array/number, bad base64, bad JSON, missing dots
+    for bad in [
+        "no-dots-token".to_string(),
+        "a.!!!not_base64!!!.c".to_string(),
+        format!("a.{}.c", URL_SAFE_NO_PAD.encode(b"{not-json")),
+        make_jwt(&json!({"iss": "https://evil.example.com", "email": "x@x.com"}), false),
+        make_jwt(&json!({"iss": "https://auth.openai.com", "aud": "wrong_client", "email": "x@x.com"}), false),
+        make_jwt(&json!({"aud": ["wrong_a", "wrong_b"], "email": "x@x.com"}), false),
+        make_jwt(&json!({"aud": 12345, "email": "x@x.com"}), false),
+    ] {
+        let parsed = parse_id_token_claims(&bad);
+        assert!(parsed.email.is_none(), "expected empty default claims for {bad}");
+        assert!(!parsed.aud_valid);
+    }
+}
+
+#[test]
+fn test_permanent_refresh_rejection_and_error_sanitization_all_branches() {
+    // All 9 structured permanent codes (both string and nested object forms)
+    for code in [
+        "invalid_grant",
+        "invalid_token",
+        "invalid_request",
+        "unauthorized_client",
+        "access_denied",
+        "account_deactivated",
+        "refresh_token_reused",
+        "refresh_token_expired",
+        "refresh_token_invalidated",
+    ] {
+        assert!(is_permanent_oauth_refresh_rejection(
+            http::StatusCode::BAD_REQUEST,
+            &format!(r#"{{"error":"{code}"}}"#)
+        ));
+        assert!(is_permanent_oauth_refresh_rejection(
+            http::StatusCode::FORBIDDEN,
+            &format!(r#"{{"error":{{"code":"{code}"}}}}"#)
+        ));
+    }
+
+    // Plain-text fallback matches and 401 temporarily exemption
+    assert!(is_permanent_oauth_refresh_rejection(
+        http::StatusCode::BAD_REQUEST,
+        "plain refresh_token_reused error"
+    ));
+    assert!(is_permanent_oauth_refresh_rejection(
+        http::StatusCode::UNAUTHORIZED,
+        "unauthorized"
+    ));
+    assert!(!is_permanent_oauth_refresh_rejection(
+        http::StatusCode::UNAUTHORIZED,
+        "Service temporarily unavailable"
+    ));
+    assert!(!is_permanent_oauth_refresh_rejection(
+        http::StatusCode::BAD_REQUEST,
+        r#"{"error":"other_transient"}"#
+    ));
+    assert!(!is_permanent_oauth_refresh_rejection(
+        http::StatusCode::INTERNAL_SERVER_ERROR,
+        r#"{"error":"invalid_grant"}"#
+    ));
+
+    // sanitize_oauth_error branches: code+desc, code only, desc only, nested /error/message, plain fallback
+    assert_eq!(
+        sanitize_oauth_error(r#"{"error":"invalid_grant","error_description":"code expired"}"#),
+        "invalid_grant: code expired"
+    );
+    assert_eq!(
+        sanitize_oauth_error(r#"{"error":{"code":"err_x","message":"nested msg"}}"#),
+        "err_x: nested msg"
+    );
+    assert_eq!(sanitize_oauth_error(r#"{"error":"only_code"}"#), "only_code");
+    assert_eq!(
+        sanitize_oauth_error(r#"{"error_description":"only_desc"}"#),
+        "only_desc"
+    );
+    assert_eq!(
+        sanitize_oauth_error(r#"{"foo":"bar"}"#),
+        "upstream rejected request"
+    );
+    assert_eq!(
+        sanitize_oauth_error("<html>raw server stack trace</html>"),
+        "upstream rejected request"
+    );
+}
+
+#[tokio::test]
+async fn test_mock_oauth_http_server_exchange_and_refresh_all_fault_injections() {
+    let last_req = Arc::new(Mutex::new(None::<(String, String)>));
+    let last_req_srv = last_req.clone();
+
+    let valid_id_token = make_jwt(
+        &json!({
+            "iss": "https://auth.openai.com",
+            "aud": OPENAI_OAUTH_CLIENT_ID,
+            "exp": Utc::now().timestamp() + 3600,
+            "email": "ok@example.com"
+        }),
+        false,
+    );
+    let expired_id_token = make_jwt(
+        &json!({
+            "iss": "https://auth.openai.com",
+            "aud": OPENAI_OAUTH_CLIENT_ID,
+            "exp": Utc::now().timestamp() - 600,
+            "email": "old@example.com"
+        }),
+        false,
+    );
+    let oversized_body = vec![b'A'; OAUTH_MAX_BODY_BYTES + 4096];
+
+    let server = spawn_mock_http_server(move |req| {
+        *last_req_srv.lock().unwrap() = Some((
+            req.path.clone(),
+            String::from_utf8_lossy(&req.body).into_owned(),
+        ));
+        match req.path.as_str() {
+            "/ok" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: json!({
+                    "access_token": "at_fresh",
+                    "refresh_token": "rt_fresh",
+                    "id_token": valid_id_token,
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                })
+                .to_string()
+                .into_bytes(),
+            },
+            "/expired-idt" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: json!({
+                    "access_token": "at_old",
+                    "id_token": expired_id_token,
+                    "expires_in": 3600
+                })
+                .to_string()
+                .into_bytes(),
+            },
+            "/400" => MockHttpAction::Respond {
+                status: 400,
+                headers: vec![],
+                body: br#"{"error":"invalid_grant","error_description":"bad code"}"#.to_vec(),
+            },
+            "/401" => MockHttpAction::Respond {
+                status: 401,
+                headers: vec![],
+                body: br#"{"error":"invalid_token"}"#.to_vec(),
+            },
+            "/429" => MockHttpAction::Respond {
+                status: 429,
+                headers: vec![],
+                body: br#"{"error":"rate_limit_exceeded"}"#.to_vec(),
+            },
+            "/500" => MockHttpAction::Respond {
+                status: 500,
+                headers: vec![],
+                body: b"internal server error".to_vec(),
+            },
+            "/bad-json" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: b"{not valid json".to_vec(),
+            },
+            "/oversized" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: oversized_body.clone(),
+            },
+            "/drop" => MockHttpAction::DropConnection,
+            "/hang" => MockHttpAction::HangForever,
+            _ => MockHttpAction::Respond {
+                status: 404,
+                headers: vec![],
+                body: b"{}".to_vec(),
+            },
+        }
+    })
+    .await;
+
+    let pool = UpstreamClientPool::new();
+    let short_timeout = Duration::from_millis(120);
+
+    // --- exchange_oauth_code_at ---
+    let tok = exchange_oauth_code_at(
+        &pool,
+        1,
+        None,
+        "code_xyz",
+        "verifier_123",
+        OPENAI_OAUTH_DEFAULT_REDIRECT_URI,
+        &server.http_url("/ok"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tok.access_token, "at_fresh");
+    assert_eq!(tok.refresh_token.as_deref(), Some("rt_fresh"));
+    let (_, sent_form) = last_req.lock().unwrap().clone().unwrap();
+    assert!(sent_form.contains("grant_type=authorization_code"));
+    assert!(sent_form.contains("code=code_xyz"));
+    assert!(sent_form.contains("code_verifier=verifier_123"));
+
+    // Expired id_token rejected (R2-219)
+    let err = exchange_oauth_code_at(
+        &pool,
+        1,
+        None,
+        "c",
+        "v",
+        OPENAI_OAUTH_DEFAULT_REDIRECT_URI,
+        &server.http_url("/expired-idt"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::Api { ref code, status: 400, .. } if code == "OAUTH_ID_TOKEN_EXPIRED"));
+
+    // 400 / 401 / 429 / 500 -> OAUTH_EXCHANGE_FAILED
+    for path in ["/400", "/401", "/429", "/500"] {
+        let err = exchange_oauth_code_at(
+            &pool,
+            1,
+            None,
+            "c",
+            "v",
+            OPENAI_OAUTH_DEFAULT_REDIRECT_URI,
+            &server.http_url(path),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::Api { ref code, status: 400, .. } if code == "OAUTH_EXCHANGE_FAILED"),
+            "path={path} got {err:?}"
+        );
+    }
+
+    // Malformed JSON -> AppError::Internal
+    let err = exchange_oauth_code_at(
+        &pool,
+        1,
+        None,
+        "c",
+        "v",
+        OPENAI_OAUTH_DEFAULT_REDIRECT_URI,
+        &server.http_url("/bad-json"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::Internal(_)));
+
+    // Oversized body -> UPSTREAM_BODY_TOO_LARGE (R2-121)
+    let err = exchange_oauth_code_at(
+        &pool,
+        1,
+        None,
+        "c",
+        "v",
+        OPENAI_OAUTH_DEFAULT_REDIRECT_URI,
+        &server.http_url("/oversized"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::Api { ref code, .. } if code == "UPSTREAM_BODY_TOO_LARGE"));
+
+    // Connection drop -> OAUTH_EXCHANGE_TRANSPORT_ERROR
+    let err = exchange_oauth_code_at(
+        &pool,
+        1,
+        None,
+        "c",
+        "v",
+        OPENAI_OAUTH_DEFAULT_REDIRECT_URI,
+        &server.http_url("/drop"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::Api { ref code, status: 503, .. } if code == "OAUTH_EXCHANGE_TRANSPORT_ERROR"));
+
+    // Hang -> OAUTH_EXCHANGE_TIMEOUT
+    let err = exchange_oauth_code_at(
+        &pool,
+        1,
+        None,
+        "c",
+        "v",
+        OPENAI_OAUTH_DEFAULT_REDIRECT_URI,
+        &server.http_url("/hang"),
+        short_timeout,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::Api { ref code, status: 504, .. } if code == "OAUTH_EXCHANGE_TIMEOUT"));
+
+    // --- refresh_oauth_token_at ---
+    let refreshed = refresh_oauth_token_at(
+        &pool,
+        2,
+        None,
+        "rt_old",
+        &server.http_url("/ok"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreshed.access_token, "at_fresh");
+    let (_, sent_json) = last_req.lock().unwrap().clone().unwrap();
+    let sent_v: serde_json::Value = serde_json::from_str(&sent_json).unwrap();
+    assert_eq!(sent_v["grant_type"], "refresh_token");
+    assert_eq!(sent_v["scope"], "openid profile email offline_access");
+
+    // Permanent 400 invalid_grant & 401 -> 401 OAUTH_REFRESH_REJECTED
+    for path in ["/400", "/401"] {
+        let err = refresh_oauth_token_at(
+            &pool,
+            2,
+            None,
+            "rt",
+            &server.http_url(path),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::Api { ref code, status: 401, .. } if code == "OAUTH_REFRESH_REJECTED"),
+            "path={path} got {err:?}"
+        );
+    }
+
+    // Transient 429 / 500 / drop / oversized / timeout -> 503 OAUTH_REFRESH_TRANSIENT (R2-124)
+    for (path, to) in [
+        ("/429", Duration::from_secs(5)),
+        ("/500", Duration::from_secs(5)),
+        ("/drop", Duration::from_secs(5)),
+        ("/oversized", Duration::from_secs(5)),
+        ("/hang", short_timeout),
+    ] {
+        let err = refresh_oauth_token_at(&pool, 2, None, "rt", &server.http_url(path), to)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::Api { ref code, status: 503, .. } if code == "OAUTH_REFRESH_TRANSIENT"),
+            "path={path} got {err:?}"
+        );
+    }
+
+    // Malformed JSON on refresh -> AppError::Internal
+    let err = refresh_oauth_token_at(
+        &pool,
+        2,
+        None,
+        "rt",
+        &server.http_url("/bad-json"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::Internal(_)));
+}
+
+#[tokio::test]
+async fn test_mock_oauth_wham_usage_and_subscription_expiry_all_branches() {
+    let captured_path = Arc::new(Mutex::new(String::new()));
+    let captured_hdr = Arc::new(Mutex::new(None::<String>));
+    let cp_srv = captured_path.clone();
+    let ch_srv = captured_hdr.clone();
+
+    let server = spawn_mock_http_server(move |req| {
+        *cp_srv.lock().unwrap() = req.path.clone();
+        *ch_srv.lock().unwrap() = req.headers.get("chatgpt-account-id").cloned();
+        let path_only = req.path.split('?').next().unwrap_or("");
+        match path_only {
+            "/wham-full" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "plan_type": "pro",
+                    "credits": { "balance": "123.45" },
+                    "rate_limit": {
+                        "primary_window": {
+                            "used_percent": 120.5,
+                            "limit_window_seconds": 18000,
+                            "reset_at": 1_900_000_000i64
+                        },
+                        "secondary_window": {
+                            "used_percent": 37.25,
+                            "limit_window_seconds": 604800,
+                            "reset_after_seconds": i64::MAX
+                        }
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            },
+            "/wham-swapped" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "plan_type": "plus",
+                    "credits": { "balance": 99.0 },
+                    "rate_limit": {
+                        "primary_window": {
+                            "used_percent": 40.0
+                        },
+                        "secondary_window": {
+                            "used_percent": 80.0
+                        }
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            },
+            "/wham-500" => MockHttpAction::Respond {
+                status: 500,
+                headers: vec![],
+                body: br#"{"error":"server_down"}"#.to_vec(),
+            },
+            "/wham-bad-json" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: b"not-json".to_vec(),
+            },
+            "/sub-ok" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "plan_type": "team",
+                    "active_until": "2027-01-15T00:00:00Z"
+                })
+                .to_string()
+                .into_bytes(),
+            },
+            "/sub-404" => MockHttpAction::Respond {
+                status: 404,
+                headers: vec![],
+                body: b"not found".to_vec(),
+            },
+            "/drop" => MockHttpAction::DropConnection,
+            "/hang" => MockHttpAction::HangForever,
+            _ => MockHttpAction::Respond {
+                status: 404,
+                headers: vec![],
+                body: b"{}".to_vec(),
+            },
+        }
+    })
+    .await;
+
+    let pool = UpstreamClientPool::new();
+    let short_to = Duration::from_millis(120);
+
+    // 1. wham/usage full payload with chatgpt-account-id header & R2-237 clamping
+    let snap = fetch_wham_usage_at(
+        &pool,
+        3,
+        None,
+        "tok_1",
+        Some("acct_ws_1"),
+        &server.http_url("/wham-full"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(captured_hdr.lock().unwrap().as_deref(), Some("acct_ws_1"));
+    assert_eq!(snap.plan_type.as_deref(), Some("pro"));
+    assert_eq!(snap.credits_balance, Some(123.45));
+    assert_eq!(snap.five_hour_used_percent, Some(100.0)); // clamped
+    assert!(snap.five_hour_reset_at.is_some());
+    assert_eq!(snap.seven_day_used_percent, Some(37.25));
+    assert_eq!(snap.seven_day_window_minutes, Some(10_080));
+    assert!(snap.seven_day_reset_at.is_some());
+
+    // 2. wham/usage missing limit_window_seconds defaults idx=0 -> 5h, idx=1 -> 7d
+    let snap2 = fetch_wham_usage_at(
+        &pool,
+        3,
+        None,
+        "tok_1",
+        None,
+        &server.http_url("/wham-swapped"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(captured_hdr.lock().unwrap().is_none());
+    assert_eq!(snap2.five_hour_used_percent, Some(40.0));
+    assert_eq!(snap2.seven_day_used_percent, Some(80.0));
+
+    // 3. wham error paths: 500, bad JSON, drop, timeout
+    assert!(matches!(
+        fetch_wham_usage_at(&pool, 3, None, "t", None, &server.http_url("/wham-500"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Api { ref code, .. } if code == "WHAM_USAGE_HTTP_ERROR"
+    ));
+    assert!(matches!(
+        fetch_wham_usage_at(&pool, 3, None, "t", None, &server.http_url("/wham-bad-json"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Internal(_)
+    ));
+    assert!(matches!(
+        fetch_wham_usage_at(&pool, 3, None, "t", None, &server.http_url("/drop"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Api { ref code, .. } if code == "WHAM_USAGE_TRANSPORT_ERROR"
+    ));
+    assert!(matches!(
+        fetch_wham_usage_at(&pool, 3, None, "t", None, &server.http_url("/hang"), short_to).await.unwrap_err(),
+        AppError::Api { ref code, .. } if code == "WHAM_USAGE_TIMEOUT"
+    ));
+
+    // 4. fetch_subscription_expiry_at: percent-encoding account_id (R2-124), 404 graceful None, drop, timeout
+    let (plan, exp) = fetch_subscription_expiry_at(
+        &pool,
+        4,
+        None,
+        "tok_sub",
+        Some("acc&inject=1 space"),
+        &server.http_url("/sub-ok"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.as_deref(), Some("team"));
+    assert!(exp.is_some());
+    assert!(
+        captured_path
+            .lock()
+            .unwrap()
+            .contains("account_id=acc%26inject%3D1+space")
+    );
+
+    let (p_none, e_none) = fetch_subscription_expiry_at(
+        &pool,
+        4,
+        None,
+        "tok_sub",
+        Some(""),
+        &server.http_url("/sub-404"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(p_none.is_none() && e_none.is_none());
+
+    assert!(matches!(
+        fetch_subscription_expiry_at(&pool, 4, None, "t", None, &server.http_url("/drop"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Api { ref code, .. } if code == "SUBSCRIPTIONS_TRANSPORT_ERROR"
+    ));
+    assert!(matches!(
+        fetch_subscription_expiry_at(&pool, 4, None, "t", None, &server.http_url("/hang"), short_to).await.unwrap_err(),
+        AppError::Api { ref code, .. } if code == "SUBSCRIPTIONS_TIMEOUT"
+    ));
+
+    // 5. Public wrapper functions exercised via invalid proxy (zero external network traffic)
+    let bad_proxy = mk_test_proxy(99, "http", "bad host\r\n", -1, None, None);
+    assert!(exchange_oauth_code(&pool, 9, Some(&bad_proxy), "c", "v", "http://x").await.is_err());
+    assert!(refresh_oauth_token(&pool, 9, Some(&bad_proxy), "rt").await.is_err());
+    assert!(fetch_wham_usage(&pool, 9, Some(&bad_proxy), "at", None).await.is_err());
+    assert!(fetch_subscription_expiry(&pool, 9, Some(&bad_proxy), "at", None).await.is_err());
+}

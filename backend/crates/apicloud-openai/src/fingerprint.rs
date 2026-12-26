@@ -497,3 +497,7 @@ mod tests {
         assert!(resolve_codex_fingerprint_ids(&acc, &hdrs, "session").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/fingerprint_tests.rs"]
+mod exhaustive_tests;

@@ -357,4 +357,262 @@ mod tests {
         cat.apply_db_overrides(vec![]);
         assert_eq!(cat.resolve("gpt-6.3-astra").input_cost_per_token, card.input_cost_per_token);
     }
+
+    #[test]
+    fn test_default_long_context_threshold_and_version_suffix_mcdc() {
+        // Tiered families opt into 272k
+        for m in [
+            "gpt-6",
+            "gpt-6.3-astra",
+            "gpt-5.6",
+            "gpt-5.6-sol",
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.3-codex-spark",
+            "gpt-5.2",
+        ] {
+            assert_eq!(default_long_context_threshold(m), Some(272_000), "model={m}");
+        }
+        // Flat-priced families do NOT get 272k threshold (R2-189)
+        for m in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o3", "o4-mini", "gpt-5.1", ""] {
+            assert_eq!(default_long_context_threshold(m), None, "model={m}");
+        }
+
+        // Safe version suffixes
+        assert!(is_safe_version_suffix("-latest"));
+        assert!(is_safe_version_suffix("-2026-12-25"));
+        assert!(is_safe_version_suffix("-0000-01-31"));
+
+        // Unsafe suffixes (wrong len, wrong delimiter, non-digit, variant names)
+        for bad in [
+            "",
+            "-2026-12-2",
+            "-2026-12-250",
+            ":2026-12-25",
+            "-2026/12-25",
+            "-2026-12/25",
+            "-202a-12-25",
+            "-2026-1b-25",
+            "-2026-12-2c",
+            "-mini",
+            "-codex-mini",
+            "-realtime-preview",
+            "-latest-2",
+        ] {
+            assert!(!is_safe_version_suffix(bad), "should reject suffix={bad}");
+        }
+    }
+
+    #[test]
+    fn test_embedded_zero_price_protection_and_all_ft_families() {
+        let cat = PricingCatalog::load_embedded();
+
+        // F-030 / R2-189: No loaded card may ever be $0/$0
+        let all_cards = cat.list_cards();
+        assert!(all_cards.len() > 20);
+        for c in &all_cards {
+            assert!(
+                c.input_cost_per_token > Decimal::ZERO || c.output_cost_per_token > Decimal::ZERO,
+                "zero-price card leaked into catalog: {}",
+                c.model
+            );
+        }
+
+        // F-030: Historical zero-cost chat models & non-chat zero models never resolve to $0/$0
+        for m in [
+            "gpt-astra-latest",
+            "gpt-luna-latest",
+            "gpt-mini-latest",
+            "gpt-sol-latest",
+            "gpt-terra-latest",
+            "container",
+            "gpt-realtime-translate",
+            "gpt-realtime-whisper",
+            "tts-1",
+            "sora-2",
+            "gpt-image-1",
+            "gpt-image-2",
+        ] {
+            let resolved = cat.resolve(m);
+            assert!(
+                resolved.input_cost_per_token > Decimal::ZERO
+                    && resolved.output_cost_per_token > Decimal::ZERO,
+                "model {m} resolved to zero input or output: {resolved:?}"
+            );
+            assert_eq!(resolved.model, m);
+        }
+
+        // R2-188: All 12 embedded fine-tuned `ft:*` families match with `:` delimiter
+        let default_card = ModelPriceCard::default();
+        let ft_families = [
+            "ft:gpt-3.5-turbo",
+            "ft:gpt-3.5-turbo-0125",
+            "ft:gpt-3.5-turbo-0613",
+            "ft:gpt-3.5-turbo-1106",
+            "ft:gpt-4-0613",
+            "ft:gpt-4.1-2025-04-14",
+            "ft:gpt-4.1-mini-2025-04-14",
+            "ft:gpt-4.1-nano-2025-04-14",
+            "ft:gpt-4o-2024-08-06",
+            "ft:gpt-4o-2024-11-20",
+            "ft:gpt-4o-mini-2024-07-18",
+            "ft:o4-mini-2025-04-16",
+        ];
+        for base in ft_families {
+            let exact = cat.resolve(base);
+            let instance = format!("{base}:acme:custom-job:id999");
+            let resolved = cat.resolve(&instance);
+            assert_eq!(resolved.model, instance);
+            assert_eq!(resolved.input_cost_per_token, exact.input_cost_per_token, "base={base}");
+            assert_eq!(resolved.output_cost_per_token, exact.output_cost_per_token, "base={base}");
+            // Verify ft:gpt-4-0613 does NOT fall back to default $2.50/$10.00
+            if base == "ft:gpt-4-0613" {
+                assert_ne!(resolved.input_cost_per_token, default_card.input_cost_per_token);
+            }
+        }
+        // ft:* with `-latest` suffix also resolves via version suffix rule
+        let ft_latest = cat.resolve("ft:gpt-3.5-turbo-latest");
+        assert_eq!(
+            ft_latest.input_cost_per_token,
+            cat.resolve("ft:gpt-3.5-turbo").input_cost_per_token
+        );
+        // Longest prefix match wins (`ft:gpt-3.5-turbo-0125` beats `ft:gpt-3.5-turbo`)
+        let ft_0125 = cat.resolve("ft:gpt-3.5-turbo-0125:org:tag:1");
+        assert_eq!(
+            ft_0125.input_cost_per_token,
+            cat.resolve("ft:gpt-3.5-turbo-0125").input_cost_per_token
+        );
+    }
+
+    #[test]
+    fn test_resolve_normalization_unknown_and_variant_isolation() {
+        let cat = PricingCatalog::load_embedded();
+        let def = ModelPriceCard::default();
+
+        // Case-insensitive + whitespace + openai/ prefix stripping; preserves original model name
+        let c1 = cat.resolve("  OpenAI/GPT-5.4-LATEST  ");
+        let base_54 = cat.resolve("gpt-5.4");
+        assert_eq!(c1.model, "  OpenAI/GPT-5.4-LATEST  ");
+        assert_eq!(c1.input_cost_per_token, base_54.input_cost_per_token);
+        assert_eq!(c1.long_context_threshold, Some(272_000));
+
+        // Variant isolation: gpt-5.4-codex-mini must NOT match gpt-5.4
+        let c_mini = cat.resolve("gpt-5.4-codex-mini");
+        assert_ne!(c_mini.input_cost_per_token, base_54.input_cost_per_token);
+
+        // Unknown / empty / whitespace models fall back to safe default card
+        for unknown in ["", "   ", "totally-unknown-model-xyz", "gpt-4o-nonexistent-variant"] {
+            let r = cat.resolve(unknown);
+            assert_eq!(r.model, unknown);
+            assert_eq!(r.input_cost_per_token, def.input_cost_per_token);
+            assert_eq!(r.output_cost_per_token, def.output_cost_per_token);
+            assert_eq!(r.long_context_threshold, None);
+        }
+        // Unknown model in tiered family still gets 272k default threshold
+        let unk_g6 = cat.resolve("gpt-6.9-experimental");
+        assert_eq!(unk_g6.input_cost_per_token, def.input_cost_per_token);
+        assert_eq!(unk_g6.long_context_threshold, Some(272_000));
+
+        // list_for_models preserves order and resolves each
+        let listed = cat.list_for_models(&["gpt-5.4".into(), "unknown-m".into()]);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].model, "gpt-5.4");
+        assert_eq!(listed[1].model, "unknown-m");
+        assert_eq!(listed[1].input_cost_per_token, def.input_cost_per_token);
+    }
+
+    #[test]
+    fn test_db_overrides_baseline_caps_zero_skip_and_group_overrides() {
+        let cat = PricingCatalog::load_embedded();
+        let orig = cat.resolve("gpt-5.4");
+
+        // DB override omitting max_input/output preserves baseline caps; custom caps override them
+        let mut ov1 = ModelPriceCard {
+            model: "  GPT-5.4 ".into(),
+            input_cost_per_token: Decimal::new(777, 8),
+            output_cost_per_token: Decimal::new(888, 8),
+            max_input_tokens: None,
+            max_output_tokens: None,
+            ..ModelPriceCard::default()
+        };
+        let ov_zero = ModelPriceCard {
+            model: "zero-override-model".into(),
+            input_cost_per_token: Decimal::ZERO,
+            output_cost_per_token: Decimal::ZERO,
+            ..ModelPriceCard::default()
+        };
+        let ov_custom = ModelPriceCard {
+            model: "custom-model".into(),
+            input_cost_per_token: Decimal::new(111, 8),
+            output_cost_per_token: Decimal::new(222, 8),
+            max_input_tokens: Some(123_456),
+            max_output_tokens: Some(65_432),
+            ..ModelPriceCard::default()
+        };
+        cat.apply_db_overrides(vec![ov1.clone(), ov_zero, ov_custom]);
+
+        let r54 = cat.resolve("gpt-5.4");
+        assert_eq!(r54.input_cost_per_token, Decimal::new(777, 8));
+        assert_eq!(r54.max_input_tokens, orig.max_input_tokens);
+        assert_eq!(r54.max_output_tokens, orig.max_output_tokens);
+
+        // Zero-price DB override is safely skipped during resolve (exact + prefix)
+        let r_zero = cat.resolve("zero-override-model");
+        assert_eq!(r_zero.input_cost_per_token, ModelPriceCard::default().input_cost_per_token);
+        let r_zero_dated = cat.resolve("zero-override-model-2026-01-01");
+        assert_eq!(r_zero_dated.input_cost_per_token, ModelPriceCard::default().input_cost_per_token);
+
+        let r_custom = cat.resolve("custom-model");
+        assert_eq!(r_custom.max_input_tokens, Some(123_456));
+        assert_eq!(r_custom.max_output_tokens, Some(65_432));
+
+        // Explicit non-None caps on existing model override baseline
+        ov1.max_input_tokens = Some(999_000);
+        ov1.max_output_tokens = Some(111_000);
+        cat.apply_db_overrides(vec![ov1]);
+        let r54_caps = cat.resolve("gpt-5.4");
+        assert_eq!(r54_caps.max_input_tokens, Some(999_000));
+        assert_eq!(r54_caps.max_output_tokens, Some(111_000));
+        // Previously added custom-model is gone after rebuild from baseline
+        assert_eq!(
+            cat.resolve("custom-model").input_cost_per_token,
+            ModelPriceCard::default().input_cost_per_token
+        );
+
+        // Group overrides (R2-065): non-object, exact key, normalized lowercase key, string/f64, negative rejected
+        cat.apply_db_overrides(vec![]);
+        let no_ov = cat.resolve_with_group_overrides("gpt-5.4", &serde_json::json!(null));
+        assert_eq!(no_ov.input_cost_per_token, orig.input_cost_per_token);
+        let arr_ov = cat.resolve_with_group_overrides("gpt-5.4", &serde_json::json!([1, 2]));
+        assert_eq!(arr_ov.input_cost_per_token, orig.input_cost_per_token);
+        let miss_ov = cat.resolve_with_group_overrides("gpt-5.4", &serde_json::json!({"other": {}}));
+        assert_eq!(miss_ov.input_cost_per_token, orig.input_cost_per_token);
+
+        let group_json = serde_json::json!({
+            "GPT-5.4": {
+                "input_cost_per_token": "0.00000123",
+                "output_cost_per_token": 0.00000456,
+                "cache_read_cost_per_token": "0",
+                "cache_creation_cost_per_token": -0.5
+            },
+            "gpt-5.2": {
+                "input_cost_per_token": "not-a-decimal",
+                "output_cost_per_token": true,
+                "cache_creation_cost_per_token": "0.00000789"
+            }
+        });
+        let g54 = cat.resolve_with_group_overrides("GPT-5.4", &group_json);
+        assert_eq!(g54.input_cost_per_token, Decimal::new(123, 8));
+        assert_eq!(g54.output_cost_per_token, Decimal::new(456, 8));
+        assert_eq!(g54.cache_read_cost_per_token, Decimal::ZERO);
+        // Negative override ignored -> keeps original
+        assert_eq!(g54.cache_creation_cost_per_token, orig.cache_creation_cost_per_token);
+
+        // Normalized lowercase fallback when caller passes uppercase
+        let orig52 = cat.resolve("gpt-5.2");
+        let g52 = cat.resolve_with_group_overrides("  GPT-5.2 ", &group_json);
+        assert_eq!(g52.input_cost_per_token, orig52.input_cost_per_token);
+        assert_eq!(g52.output_cost_per_token, orig52.output_cost_per_token);
+        assert_eq!(g52.cache_creation_cost_per_token, Decimal::new(789, 8));
+    }
 }

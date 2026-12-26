@@ -918,3 +918,7 @@ mod tests {
         assert!(est < 3000, "Multimodal Base64 must not inflate tokens: {est}");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/transform_tests.rs"]
+mod exhaustive_tests;
