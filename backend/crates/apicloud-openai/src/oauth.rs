@@ -2,7 +2,7 @@ use apicloud_core::domain::ProxySnapshot;
 use apicloud_core::error::{AppError, AppResult, ErrorPhase};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;

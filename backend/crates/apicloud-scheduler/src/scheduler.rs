@@ -10,7 +10,7 @@ use apicloud_redis::state::{
     get_account_concurrency_and_wait_batch, release_account_concurrency_slot,
 };
 use chrono::Utc;
-use rand::Rng;
+use rand::RngExt;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
