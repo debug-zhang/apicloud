@@ -1,0 +1,12 @@
+# RustSec cargo-audit policy for APICloud backend workspace.
+# Only verified-unreachable advisories may be listed here, with explicit justification
+# and an automated guard in `infra_runtime_tests.rs`.
+
+[advisories]
+ignore = [
+    # `sqlx 0.9.1` declares `sqlx-sqlite` as an optional dependency whose Cargo.lock entry
+    # references `libsqlite3-sys 0.30.1`. APICloud compiles `sqlx` with `default-features = false`
+    # and PostgreSQL-only features (`sqlite` is NEVER enabled and `cargo tree -i libsqlite3-sys`
+    # is empty; enforced by `infra_runtime_tests::test_dockerfiles_and_workflows_invariants`).
+    "RUSTSEC-2026-0459",
+]

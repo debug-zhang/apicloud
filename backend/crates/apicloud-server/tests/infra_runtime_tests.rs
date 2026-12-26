@@ -153,6 +153,10 @@ fn test_dockerfiles_and_workflows_invariants() {
             content.contains("ca-certificates"),
             "{name} must install ca-certificates"
         );
+        assert!(
+            content.contains("apt-get upgrade -y"),
+            "{name} must apply OS security updates during image build"
+        );
         assert!(content.contains("tzdata"), "{name} must install tzdata");
         assert!(
             content.contains("_RJEM_MALLOC_CONF=dirty_decay_ms:5000,muzzy_decay_ms:5000"),
@@ -248,4 +252,21 @@ fn test_dockerfiles_and_workflows_invariants() {
     assert!(security_yml.contains("pnpm audit --prod --audit-level=high"));
     assert!(security_yml.contains("aquasecurity/trivy-action@"));
     assert!(security_yml.contains("./scripts/coverage-report.sh"));
+
+    // Guard for `backend/.cargo/audit.toml` RUSTSEC-2026-0459 exemption:
+    // `sqlx` must stay strictly PostgreSQL-only so `sqlx-sqlite` / `libsqlite3-sys` is never compiled.
+    let backend_cargo_toml =
+        std::fs::read_to_string(root.join("backend/Cargo.toml")).expect("read backend/Cargo.toml");
+    let sqlx_line = backend_cargo_toml
+        .lines()
+        .find(|line| line.trim_start().starts_with("sqlx ="))
+        .expect("sqlx dependency declaration in backend/Cargo.toml");
+    assert!(
+        sqlx_line.contains("default-features = false") && sqlx_line.contains("\"postgres\""),
+        "sqlx must disable default features and enable postgres: {sqlx_line}"
+    );
+    assert!(
+        !sqlx_line.contains("\"sqlite\"") && !sqlx_line.contains("\"mysql\""),
+        "sqlx must not enable sqlite or mysql features: {sqlx_line}"
+    );
 }

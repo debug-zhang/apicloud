@@ -38,7 +38,9 @@ RUN --mount=type=cache,id=apicloud-cargo-registry,target=/usr/local/cargo/regist
 # Stage 3: Minimal Non-Root Runtime Image (debian:bookworm-slim)
 # =============================================================================
 FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
       ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 apicloud \

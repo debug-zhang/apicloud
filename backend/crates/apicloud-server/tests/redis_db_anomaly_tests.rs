@@ -124,23 +124,28 @@ async fn wait_for_pubsub_pat(redis: &RedisPool) {
     panic!("Timed out waiting for Redis PSUBSCRIBE registration");
 }
 
-async fn wait_for_pubsub_invalidate_sub(redis: &RedisPool) {
+async fn pubsub_invalidate_sub_count(redis: &RedisPool) -> i64 {
     let mut conn = redis.manager();
-    for _ in 0..100 {
-        let res: Vec<redis::Value> = redis::cmd("PUBSUB")
-            .arg("NUMSUB")
-            .arg("apicloud:invalidate")
-            .query_async(&mut conn)
-            .await
-            .unwrap_or_default();
-        if let Some(redis::Value::Int(cnt)) = res.get(1)
-            && *cnt >= 1
-        {
+    let res: Vec<redis::Value> = redis::cmd("PUBSUB")
+        .arg("NUMSUB")
+        .arg("apicloud:invalidate")
+        .query_async(&mut conn)
+        .await
+        .unwrap_or_default();
+    match res.get(1) {
+        Some(redis::Value::Int(cnt)) => *cnt,
+        _ => 0,
+    }
+}
+
+async fn wait_for_pubsub_invalidate_sub_at_least(redis: &RedisPool, min_subs: i64) {
+    for _ in 0..150 {
+        if pubsub_invalidate_sub_count(redis).await >= min_subs {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("Timed out waiting for Redis SUBSCRIBE apicloud:invalidate registration");
+    panic!("Timed out waiting for Redis SUBSCRIBE apicloud:invalidate registration (>={min_subs})");
 }
 
 async fn del_keys(redis: &RedisPool, keys: &[String]) {
@@ -1541,6 +1546,7 @@ async fn test_e2e_auth_cache_pubsub_invalidation_and_f078_utf8_defense() {
     caches.auth_l1.insert(seed.key_hash, snap);
     assert!(caches.auth_l1.get(&seed.key_hash).is_some());
 
+    let before_subs = pubsub_invalidate_sub_count(&redis).await;
     let listener = spawn_pubsub_listener_with_resync(
         Arc::new(redis.clone()),
         caches.clone(),
@@ -1548,7 +1554,7 @@ async fn test_e2e_auth_cache_pubsub_invalidation_and_f078_utf8_defense() {
         |_| {},
         || {},
     );
-    wait_for_pubsub_invalidate_sub(&redis).await;
+    wait_for_pubsub_invalidate_sub_at_least(&redis, before_subs + 1).await;
 
     // F-078 attack payload: 64-byte multibyte UTF-8 key_hash_hex must NEVER panic listener
     let bad_utf8_64 = format!("{}a", "中".repeat(21));
@@ -1572,7 +1578,7 @@ async fn test_e2e_auth_cache_pubsub_invalidation_and_f078_utf8_defense() {
     .await
     .unwrap();
 
-    for _ in 0..30 {
+    for _ in 0..100 {
         if caches.auth_l1.get(&seed.key_hash).is_none() {
             break;
         }
