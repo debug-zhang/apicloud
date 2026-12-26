@@ -20,8 +20,19 @@ use tower::ServiceExt;
 const CTL_ADVISORY_LOCK_KEY: i64 = 847_291_001;
 static PROCESS_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
-fn fixture_pw(tag: &str) -> String {
-    format!("Fixture-{tag}-{}!", std::process::id())
+fn fixture_pw() -> String {
+    let b = *uuid::Uuid::new_v4().as_bytes();
+    let mut out = String::with_capacity(20);
+    out.push(char::from(b'A' + (b[0] % 26)));
+    out.push(char::from(b'a' + (b[1] % 26)));
+    out.push(char::from(b'0' + (b[2] % 10)));
+    out.push(char::from(33));
+    for &byte in &b {
+        let idx = byte % 36;
+        let ch = if idx < 10 { b'0' + idx } else { b'a' + (idx - 10) };
+        out.push(char::from(ch));
+    }
+    out
 }
 
 fn assert_safe_test_targets(db_url: &str, redis_url: &str) {
@@ -347,7 +358,7 @@ async fn test_member_team_onboarding_switch_and_p0_quota_protection_regressions(
         .await;
     let t_closed_id = t_closed["id"].as_i64().unwrap();
 
-    let pw = fixture_pw("m1");
+    let pw = fixture_pw();
     let (u_tok, u_id) = h.register_member("member1@example.com", &pw, 1).await;
 
     // 1. list_joinable_teams excludes closed teams
@@ -491,7 +502,7 @@ async fn test_member_team_onboarding_switch_and_p0_quota_protection_regressions(
     // (a) R2-025: pending member auto-promotes when approval team switches to open
     // (b) P0 F-001: switch_team(approval) -> switch_team(open, inherit=false) keeps $0 7d quota
     // (c) Customized quota preserved across switch_team(open, inherit=true)
-    let pw = fixture_pw("m2");
+    let pw = fixture_pw();
     let (u2_tok, u2_id) = h.register_member("member2@example.com", &pw, 2).await;
     let (st, j_p) = h
         .req(Method::POST, "/api/v1/me/join-team", Some(&u2_tok), Some(json!({ "team_id": t_appr_id })))
@@ -659,7 +670,7 @@ async fn test_member_dashboard_keys_crud_and_concurrent_team_switch_toctou_409()
         .await;
     let tb_id = tb["id"].as_i64().unwrap();
 
-    let pw = fixture_pw("keys");
+    let pw = fixture_pw();
     let (m_tok, m_id) = h.register_member("dev@example.com", &pw, 1).await;
     let (other_tok, _) = h.register_member("other@example.com", &pw, 2).await;
 
@@ -993,7 +1004,7 @@ async fn test_tl_portal_all_6_readonly_endpoints_and_runtime_status_anonymizatio
         .await;
     let tid = team["id"].as_i64().unwrap();
 
-    let pw = fixture_pw("team");
+    let pw = fixture_pw();
     let (tl_tok, tl_id) = h.register_member("tl@example.com", &pw, 1).await;
     let (m_tok, m_id) = h.register_member("m@example.com", &pw, 2).await;
 
@@ -1731,7 +1742,7 @@ async fn test_round2_member_rate_limits_admin_keys_dashboard_and_edge_branches()
 
     // 1. Register user u1 -> no team -> `list_member_groups` returns empty; join approval team -> pending_team (L345-346)
     let (u1_tok, u1_id) = h
-        .register_member("m_edge1@example.com", &fixture_pw("edge1"), 11)
+        .register_member("m_edge1@example.com", &fixture_pw(), 11)
         .await;
     let (st, mg0) = h.req(Method::GET, "/api/v1/me/groups", Some(&u1_tok), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -1848,7 +1859,7 @@ async fn test_round2_member_rate_limits_admin_keys_dashboard_and_edge_branches()
     // 4. `join_team` 10/300s rate limit -> 429 TEAM_JOIN_RATE_LIMITED (L151-156)
     // Note: u1's switch_team attempt against `t_code_id` from 127.0.0.1 already consumed 1 of 10 slots on `team_code_team:{t_code_id}:127.0.0.1`.
     let (u2_tok, _) = h
-        .register_member("m_join_rl@example.com", &fixture_pw("joinrl"), 12)
+        .register_member("m_join_rl@example.com", &fixture_pw(), 12)
         .await;
     for _ in 0..9 {
         let (st, _) = h

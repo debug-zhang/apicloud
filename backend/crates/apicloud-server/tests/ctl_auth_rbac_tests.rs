@@ -22,8 +22,19 @@ use tower::ServiceExt;
 const CTL_ADVISORY_LOCK_KEY: i64 = 847_291_001;
 static PROCESS_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
-fn fixture_pw(tag: &str) -> String {
-    format!("Fixture-{tag}-{}!", std::process::id())
+fn fixture_pw() -> String {
+    let b = *uuid::Uuid::new_v4().as_bytes();
+    let mut out = String::with_capacity(20);
+    out.push(char::from(b'A' + (b[0] % 26)));
+    out.push(char::from(b'a' + (b[1] % 26)));
+    out.push(char::from(b'0' + (b[2] % 10)));
+    out.push(char::from(33));
+    for &byte in &b {
+        let idx = byte % 36;
+        let ch = if idx < 10 { b'0' + idx } else { b'a' + (idx - 10) };
+        out.push(char::from(ch));
+    }
+    out
 }
 
 fn assert_safe_test_targets(db_url: &str, redis_url: &str) {
@@ -579,7 +590,7 @@ async fn test_registration_domain_whitelist_otp_and_profile_lifecycle() {
     assert_eq!(v["error"]["code"], "OTP_MAX_ATTEMPTS");
 
     // 7. Successful registration (case-insensitive domain, blank username -> email prefix, full UserProfile R2-088)
-    let alice_reg_pw = fixture_pw("alice-reg");
+    let alice_reg_pw = fixture_pw();
     let (alice_tok, alice_id) = h.register_member("Alice@EXAMPLE.com", &alice_reg_pw, Some("   ")).await;
     let (st, me) = h.req(Method::GET, "/api/v1/auth/me", Some(&alice_tok), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -738,7 +749,7 @@ async fn test_login_rate_limit_jwt_extractor_logout_profile_and_password_change(
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    let alice_pw = fixture_pw("alice-login");
+    let alice_pw = fixture_pw();
     let (alice_tok, alice_id) = h.register_member("alice@example.com", &alice_pw, Some("Alice")).await;
 
     // 1. Login validation boundaries (empty / control char / oversized password)
@@ -998,7 +1009,7 @@ async fn test_login_rate_limit_jwt_extractor_logout_profile_and_password_change(
     assert_eq!(v["error"]["code"], "USER_DISABLED");
 
     // Change password with warm L1 cache after direct DB disable -> 403 USER_DISABLED
-    let u3_old_pw = fixture_pw("u3cp-old");
+    let u3_old_pw = fixture_pw();
     let (u3_tok, u3_id) = h.register_member("u3cp@example.com", &u3_old_pw, None).await;
     let (st, _) = h.req(Method::GET, "/api/v1/auth/me", Some(&u3_tok), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -1080,7 +1091,7 @@ async fn test_superadmin_protection_invariants_concurrency_and_bootstrap_recover
     assert_eq!(v["error"]["code"], "CANNOT_DELETE_SELF");
 
     // 2. Cannot promote disabled user to admin
-    let dis_pw = fixture_pw("dis");
+    let dis_pw = fixture_pw();
     let (_, disabled_uid) = h.register_member("dis@example.com", &dis_pw, None).await;
     let (st, _) = h
         .req(
@@ -1103,7 +1114,7 @@ async fn test_superadmin_protection_invariants_concurrency_and_bootstrap_recover
     assert_eq!(v["error"]["code"], "USER_DISABLED");
 
     // 3. Create 2nd superadmin & test concurrent mutual demotion race (F-006 regression!)
-    let admin2_pw = fixture_pw("admin2");
+    let admin2_pw = fixture_pw();
     let (_, admin2_id) = h.register_member("admin2@example.com", &admin2_pw, Some("Admin2")).await;
     let (st, _) = h
         .req(
@@ -1431,7 +1442,7 @@ async fn test_team_lead_strict_readonly_isolation_and_zero_secret_leak() {
     let team_b_id = team_b["id"].as_i64().unwrap();
 
     // Register TL, normal member, and pending applicant
-    let role_pw = fixture_pw("roles");
+    let role_pw = fixture_pw();
     let (tl_tok, tl_id) = h.register_member("tl@example.com", &role_pw, Some("TeamLead")).await;
     let (mem_tok, mem_id) = h.register_member("mem@example.com", &role_pw, Some("Member")).await;
     let (pend_tok, pend_id) = h.register_member("pend@example.com", &role_pw, Some("Pending")).await;
@@ -1686,7 +1697,7 @@ async fn test_disabled_user_never_accidentally_unblocked_matrix() {
     let appr_tid = team_appr["id"].as_i64().unwrap();
 
     // User 1: applies to approval team, then gets disabled -> approve_team_member MUST reject (F-009)
-    let u1_pw = fixture_pw("u1");
+    let u1_pw = fixture_pw();
     let (u1_tok, u1_id) = h.register_member("u1@example.com", &u1_pw, None).await;
     let (st, _) = h
         .req(Method::POST, "/api/v1/me/join-team", Some(&u1_tok), Some(json!({ "team_id": appr_tid })))
@@ -1746,7 +1757,7 @@ async fn test_disabled_user_never_accidentally_unblocked_matrix() {
     // (a) F-002 warm-L1 self-unblock via join_team / switch_team MUST fail with 403 USER_DISABLED!
     // (b) admin_update_key_status(active) MUST fail with 409 USER_NOT_ACTIVE!
     // (c) delete_team(open_tid) MUST keep User 2 strictly 'disabled'!
-    let u2_pw = fixture_pw("u2");
+    let u2_pw = fixture_pw();
     let (u2_tok, u2_id) = h.register_member("u2@example.com", &u2_pw, None).await;
     let (st, _) = h
         .req(Method::POST, "/api/v1/me/join-team", Some(&u2_tok), Some(json!({ "team_id": open_tid })))
@@ -1853,7 +1864,7 @@ async fn test_cross_pool_prevention_and_api_key_auth_invalidation_matrix() {
     let t3_id = t3["id"].as_i64().unwrap();
 
     // Register member Bob, join T1, create key K1 with IPv6 ACL to verify R2-242 + data-plane auth!
-    let bob_pw = fixture_pw("bob");
+    let bob_pw = fixture_pw();
     let (bob_tok, bob_id) = h.register_member("bob@example.com", &bob_pw, Some("Bob")).await;
     let (st, _) = h
         .req(Method::POST, "/api/v1/me/join-team", Some(&bob_tok), Some(json!({ "team_id": t1_id })))
@@ -2772,7 +2783,7 @@ async fn test_round2_lib_background_tasks_pubsub_readyz_cors_smtp_and_auth_rate_
 
     // `change-password` 10/600s limit + `load_user_profile_json` pending_team & soft-deleted 401
     let (u_tok, u_id) = h_rl
-        .register_member("pwrl@example.com", &fixture_pw("pwrl"), Some("PwUser"))
+        .register_member("pwrl@example.com", &fixture_pw(), Some("PwUser"))
         .await;
     // Member with no team -> `/api/v1/auth/me` returns team=null
     let (st, me0) = h_rl.req(Method::GET, "/api/v1/auth/me", Some(&u_tok), None).await;

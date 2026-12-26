@@ -26,8 +26,19 @@ use tower::ServiceExt;
 const CTL_ADVISORY_LOCK_KEY: i64 = 847_291_001;
 static PROCESS_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
-fn fixture_pw(tag: &str) -> String {
-    format!("Fixture-{tag}-{}!", std::process::id())
+fn fixture_pw() -> String {
+    let b = *uuid::Uuid::new_v4().as_bytes();
+    let mut out = String::with_capacity(20);
+    out.push(char::from(b'A' + (b[0] % 26)));
+    out.push(char::from(b'a' + (b[1] % 26)));
+    out.push(char::from(b'0' + (b[2] % 10)));
+    out.push(char::from(33));
+    for &byte in &b {
+        let idx = byte % 36;
+        let ch = if idx < 10 { b'0' + idx } else { b'a' + (idx - 10) };
+        out.push(char::from(ch));
+    }
+    out
 }
 
 fn assert_safe_test_targets(db_url: &str, redis_url: &str) {
@@ -407,7 +418,7 @@ async fn test_admin_teams_users_quotas_in_place_redis_and_keys_lifecycle() {
     assert_eq!(tu["has_join_code"], true);
 
     // 2. Register 2 members: M1 applies to TeamZeroDefault (approval), M2 joins TeamUnlimited (join_code)
-    let default_pw = fixture_pw("member");
+    let default_pw = fixture_pw();
     let (m1_tok, m1_id) = h.register_member("m1@example.com", &default_pw).await;
     let (m2_tok, m2_id) = h.register_member("m2@example.com", &default_pw).await;
 
@@ -1341,7 +1352,7 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let adm2_pw = fixture_pw("adm2");
+    let adm2_pw = fixture_pw();
     let (_, admin2_id) = h.register_member("adm2@example.com", &adm2_pw).await;
     let (st, _) = h
         .req(

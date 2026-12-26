@@ -1088,7 +1088,7 @@ pub async fn create_member_key(
         )
         .into());
     }
-    let mut clean_whitelist = Vec::with_capacity(req.ip_whitelist.len().min(MAX_IP_ACL_ENTRIES));
+    let mut clean_whitelist = Vec::new();
     let mut wl_set = HashSet::new();
     for raw in &req.ip_whitelist {
         let norm = normalize_and_validate_ip_acl_entry(raw)?;
@@ -1096,7 +1096,7 @@ pub async fn create_member_key(
             clean_whitelist.push(norm);
         }
     }
-    let mut clean_blacklist = Vec::with_capacity(req.ip_blacklist.len().min(MAX_IP_ACL_ENTRIES));
+    let mut clean_blacklist = Vec::new();
     let mut bl_set = HashSet::new();
     for raw in &req.ip_blacklist {
         let norm = normalize_and_validate_ip_acl_entry(raw)?;
