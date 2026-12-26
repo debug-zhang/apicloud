@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Check,
@@ -14,31 +14,104 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { apiFetch } from '../api/client';
+import { apiFetch, getStoredToken } from '../api/client';
+import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
 import { ModalDialog } from '../components/ModalDialog';
 import { TableRowsSkeleton } from '../components/PageSkeleton';
+import { RelativeTime } from '../components/RelativeTime';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
-import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import type { AccountItem, GroupItem, ProxyItem } from '../types';
-import { sortAccountsByHealth } from '../utils/format';
+import { copyToClipboard, formatMultiplier, sortAccountsByHealth } from '../utils/format';
 import { META_STALE_TIME } from '../utils/prefetch';
 
-function extractOAuthCode(raw: string): string {
+export interface ParsedOAuthCallback {
+  code: string;
+  error: string | null;
+  stateMismatch: boolean;
+}
+
+/**
+ * Strictly parses an OAuth callback URL or raw authorization code (R2-100, R2-161).
+ * - Handles uppercase protocols (HTTP://) and scheme-less localhost:1455/auth/callback?...
+ * - Explicitly detects ?error=... callbacks so denied responses are never treated as valid codes
+ * - Verifies state parameter against expectedState when present
+ */
+export function parseOAuthCallback(raw: string, expectedState?: string): ParsedOAuthCallback {
   const trimmed = raw.trim();
-  if (!trimmed) return '';
-  try {
-    if (trimmed.includes('://') || trimmed.includes('code=')) {
-      const url = new URL(trimmed.startsWith('http') ? trimmed : `https://localhost/?${trimmed.replace(/^\?/, '')}`);
-      const c = url.searchParams.get('code');
-      if (c) return c.trim();
-    }
-  } catch {
-    // fallback to raw code
+  if (!trimmed) {
+    return { code: '', error: null, stateMismatch: false };
   }
-  return trimmed;
+  const looksLikeUrlOrQuery =
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ||
+    /^localhost(?::\d+)?\//i.test(trimmed) ||
+    trimmed.includes('code=') ||
+    trimmed.includes('error=');
+
+  if (looksLikeUrlOrQuery) {
+    try {
+      let normalized = trimmed;
+      if (/^localhost(?::\d+)?\//i.test(normalized)) {
+        normalized = `http://${normalized}`;
+      } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
+        normalized = `https://localhost/?${normalized.replace(/^\?/, '')}`;
+      }
+      const url = new URL(normalized);
+      const oauthErr = url.searchParams.get('error');
+      const oauthErrDesc = url.searchParams.get('error_description');
+      if (oauthErr) {
+        return {
+          code: '',
+          error: oauthErrDesc ? `${oauthErr}: ${oauthErrDesc}` : oauthErr,
+          stateMismatch: false,
+        };
+      }
+      const cbState = url.searchParams.get('state');
+      if (expectedState && cbState && cbState !== expectedState) {
+        return {
+          code: '',
+          error: '回调链接中的 state 与当前授权会话不匹配，请使用本次生成的链接重试',
+          stateMismatch: true,
+        };
+      }
+      const code = url.searchParams.get('code')?.trim() ?? '';
+      if (!code) {
+        return {
+          code: '',
+          error: '回调链接中未包含有效的 code 参数',
+          stateMismatch: false,
+        };
+      }
+      return { code, error: null, stateMismatch: false };
+    } catch {
+      return {
+        code: '',
+        error: '无法解析回调链接格式，请粘贴完整回调 URL 或纯 code 值',
+        stateMismatch: false,
+      };
+    }
+  }
+
+  // Raw authorization code fallback (reject whitespace or obvious URL fragments)
+  if (/\s/.test(trimmed)) {
+    return {
+      code: '',
+      error: '授权码不能包含空白字符，请检查粘贴内容',
+      stateMismatch: false,
+    };
+  }
+  return { code: trimmed, error: null, stateMismatch: false };
+}
+
+function isSafeHttpsUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function formatThresholdTag(override: number | null | undefined, effective: number | undefined): string {
@@ -47,30 +120,34 @@ function formatThresholdTag(override: number | null | undefined, effective: numb
   return `≥${Number(val.toFixed(1))}%`;
 }
 
-function formatMultiplier(raw: string | undefined): string {
-  if (!raw) return '1';
-  const n = Number(raw);
-  return Number.isFinite(n) ? String(n) : raw;
-}
-
-type StatusFilter = 'all' | 'active' | 'quota_paused' | 'cooling' | 'disabled';
+type StatusFilter = 'all' | 'active' | 'quota_paused' | 'cooling' | 'error' | 'disabled';
 
 function matchesStatusFilter(acc: AccountItem, filter: StatusFilter): boolean {
   if (filter === 'all') return true;
   if (filter === 'active') return acc.runtime_status === 'active';
   if (filter === 'quota_paused') return acc.runtime_status === 'quota_paused';
+  if (filter === 'error') return acc.runtime_status === 'error';
   if (filter === 'cooling') {
-    return ['error', 'rate_limited', 'overloaded', 'temp_unschedulable'].includes(acc.runtime_status);
+    return ['rate_limited', 'overloaded', 'temp_unschedulable'].includes(acc.runtime_status);
   }
   if (filter === 'disabled') {
-    return ['disabled', 'paused', 'schedulable_off'].includes(acc.runtime_status) || acc.status !== 'active' || !acc.schedulable;
+    return (
+      ['disabled', 'paused', 'schedulable_off', 'inactive_or_expired'].includes(acc.runtime_status) ||
+      acc.status !== 'active' ||
+      !acc.schedulable
+    );
   }
   return true;
 }
 
-export function AdminAccountsPage() {
+export function AdminAccountsPage({
+  onGoSettings,
+}: {
+  onGoSettings?: () => void;
+}) {
   const qc = useQueryClient();
   const toast = useToast();
+  const hasToken = Boolean(getStoredToken());
 
   // OAuth onboarding state
   const [priority, setPriority] = useState('2');
@@ -80,14 +157,19 @@ export function AdminAccountsPage() {
   const [oauthModal, setOauthModal] = useState<{ url: string; state: string } | null>(null);
   const [oauthCode, setOauthCode] = useState('');
   const [oauthName, setOauthName] = useState('');
+  const [startingOAuth, setStartingOAuth] = useState(false);
+  const startingOAuthRef = useRef(false);
   const [oauthBusy, setOauthBusy] = useState(false);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Search & filter state
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [groupFilter, setGroupFilter] = useState('');
   const [refreshAllBusy, setRefreshAllBusy] = useState(false);
+  const [refreshingIds, setRefreshingIds] = useState<number[]>([]);
+  const refreshAbortRef = useRef<AbortController | null>(null);
 
   // Edit account modal state
   const [editAcc, setEditAcc] = useState<AccountItem | null>(null);
@@ -113,22 +195,50 @@ export function AdminAccountsPage() {
     onConfirm: () => Promise<void>;
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const confirmBusyRef = useRef(false);
 
-  const { data: rawAccounts = [], isLoading: accountsLoading, isError: accountsError, error: accountsErrObj, refetch: refetchAccounts } = useQuery<AccountItem[]>({
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      refreshAbortRef.current?.abort();
+    };
+  }, []);
+
+  const invalidateAccountDependents = () => {
+    void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+    void qc.invalidateQueries({ queryKey: ['admin-groups'] });
+    void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+    void qc.invalidateQueries({ queryKey: ['admin-overview'] });
+  };
+
+  const {
+    data: rawAccounts = [],
+    isLoading: accountsLoading,
+    isError: accountsError,
+    error: accountsErrObj,
+    refetch: refetchAccounts,
+  } = useQuery<AccountItem[]>({
     queryKey: ['admin-accounts'],
-    queryFn: async () =>
-      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts')).accounts ?? [],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts', { signal })).accounts ?? [],
+    enabled: hasToken,
     staleTime: 30_000,
   });
   const accounts = useMemo(() => sortAccountsByHealth(rawAccounts), [rawAccounts]);
+
   const { data: groups = [] } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
-    queryFn: async () => (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups')).groups ?? [],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
+    enabled: hasToken,
     staleTime: META_STALE_TIME,
   });
+
   const { data: proxies = [] } = useQuery<ProxyItem[]>({
     queryKey: ['admin-proxies'],
-    queryFn: async () => (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies')).proxies ?? [],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies', { signal })).proxies ?? [],
+    enabled: hasToken,
     staleTime: META_STALE_TIME,
   });
 
@@ -160,6 +270,22 @@ export function AdminAccountsPage() {
     });
   }, [accounts, searchQuery, statusFilter, groupFilter]);
 
+  const parsedCallback = useMemo(
+    () => parseOAuthCallback(oauthCode, oauthModal?.state),
+    [oauthCode, oauthModal?.state],
+  );
+
+  const closeOAuthModal = () => {
+    setOauthModal(null);
+    setOauthCode('');
+    setOauthName('');
+    setCopiedAuthUrl(false);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  };
+
   const openEditModal = (a: AccountItem) => {
     setEditAcc(a);
     setEditName(a.name);
@@ -168,7 +294,8 @@ export function AdminAccountsPage() {
     setEditCodexOnly(Boolean(a.codex_cli_only));
     setEditPriority(String(a.priority));
     setEditConcurrency(String(a.concurrency));
-    setEditRateMultiplier(formatMultiplier(a.rate_multiplier));
+    const multNum = Number(a.rate_multiplier);
+    setEditRateMultiplier(Number.isFinite(multNum) ? String(multNum) : '1');
     setEditGroupIds(a.group_ids ?? []);
     setEditPause5h(a.auto_pause_5h_threshold != null ? String(a.auto_pause_5h_threshold) : '');
     setEditPause7d(a.auto_pause_7d_threshold != null ? String(a.auto_pause_7d_threshold) : '');
@@ -181,10 +308,25 @@ export function AdminAccountsPage() {
 
   const saveAccountEdit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!editAcc) return;
+    if (!editAcc || editBusy) return;
     const trimmedName = editName.trim();
     if (!trimmedName) {
       toast.error(new Error('账号名称不能为空'));
+      return;
+    }
+    const prioNum = Number(editPriority.trim());
+    if (!Number.isInteger(prioNum) || prioNum < 1 || prioNum > 100) {
+      toast.error(new Error('优先级需为 1 至 100 之间的整数'));
+      return;
+    }
+    const concNum = Number(editConcurrency.trim());
+    if (!Number.isInteger(concNum) || concNum < 1 || concNum > 500) {
+      toast.error(new Error('并发上限需为 1 至 500 之间的整数'));
+      return;
+    }
+    const multNum = Number(editRateMultiplier.trim());
+    if (!Number.isFinite(multNum) || multNum < 0.0001 || multNum > 1000) {
+      toast.error(new Error('计费倍率需在 0.0001 至 1000 之间'));
       return;
     }
     const parsed5h = editPause5h.trim() === '' ? null : Number(editPause5h);
@@ -204,8 +346,8 @@ export function AdminAccountsPage() {
         name: trimmedName,
         status: editStatus,
         schedulable: editSchedulable,
-        priority: Math.max(1, Math.min(100, Number(editPriority) || 2)),
-        concurrency: Math.max(1, Math.min(500, Number(editConcurrency) || 6)),
+        priority: prioNum,
+        concurrency: concNum,
         rate_multiplier: editRateMultiplier.trim() || '1',
         group_ids: editGroupIds,
         auto_pause_5h_threshold: parsed5h,
@@ -220,8 +362,7 @@ export function AdminAccountsPage() {
         body: JSON.stringify(payload),
       });
       setEditAcc(null);
-      qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-      qc.invalidateQueries({ queryKey: ['admin-groups'] });
+      invalidateAccountDependents();
       toast.success(`已保存账号「${trimmedName}」配置`);
     } catch (ex) {
       toast.error(ex, '更新账号配置失败');
@@ -230,37 +371,63 @@ export function AdminAccountsPage() {
     }
   };
 
+  const refreshSingleQuota = async (a: AccountItem) => {
+    if (refreshingIds.includes(a.id)) return;
+    setRefreshingIds((prev) => [...prev, a.id]);
+    try {
+      await apiFetch(`/api/v1/admin/accounts/${a.id}/quota/refresh`, { method: 'POST' });
+      void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      toast.success(`已刷新账号「${a.name}」配额快照`);
+    } catch (ex) {
+      toast.error(ex, '刷新配额失败');
+    } finally {
+      setRefreshingIds((prev) => prev.filter((id) => id !== a.id));
+    }
+  };
+
   const refreshAllQuotas = async () => {
+    if (refreshAllBusy) return;
     const targets = filteredAccounts.filter((a) => ['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type));
     if (targets.length === 0) {
       toast.toast('当前列表中没有可刷新配额的 OAuth 账号', 'info');
       return;
     }
+    refreshAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    refreshAbortRef.current = ctrl;
     setRefreshAllBusy(true);
     let okCount = 0;
     let failCount = 0;
     try {
       const queue = [...targets];
-      const concurrency = Math.min(3, queue.length);
+      const workers = Math.min(2, queue.length);
       await Promise.all(
-        Array.from({ length: concurrency }, async () => {
-          while (queue.length > 0) {
+        Array.from({ length: workers }, async () => {
+          while (queue.length > 0 && !ctrl.signal.aborted) {
             const acc = queue.shift();
             if (!acc) break;
+            setRefreshingIds((prev) => (prev.includes(acc.id) ? prev : [...prev, acc.id]));
             try {
-              await apiFetch(`/api/v1/admin/accounts/${acc.id}/quota/refresh`, { method: 'POST' });
+              await apiFetch(`/api/v1/admin/accounts/${acc.id}/quota/refresh`, {
+                method: 'POST',
+                signal: ctrl.signal,
+              });
               okCount += 1;
             } catch {
-              failCount += 1;
+              if (!ctrl.signal.aborted) failCount += 1;
+            } finally {
+              setRefreshingIds((prev) => prev.filter((id) => id !== acc.id));
             }
           }
         }),
       );
-      qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-      if (failCount === 0) {
-        toast.success(`已刷新全部 ${okCount} 个账号的配额快照`);
-      } else {
-        toast.toast(`配额刷新完成：成功 ${okCount} 个，失败 ${failCount} 个`, 'info');
+      void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      if (!ctrl.signal.aborted) {
+        if (failCount === 0) {
+          toast.success(`已刷新 ${okCount} 个账号的配额快照`);
+        } else {
+          toast.toast(`配额刷新完成：成功 ${okCount} 个，失败 ${failCount} 个`, 'info');
+        }
       }
     } finally {
       setRefreshAllBusy(false);
@@ -268,6 +435,9 @@ export function AdminAccountsPage() {
   };
 
   const startOAuth = async () => {
+    if (startingOAuthRef.current) return;
+    startingOAuthRef.current = true;
+    setStartingOAuth(true);
     try {
       const res = await apiFetch<{ auth_url: string; state: string }>('/api/v1/admin/openai/oauth/url', {
         method: 'POST',
@@ -279,27 +449,41 @@ export function AdminAccountsPage() {
       setCopiedAuthUrl(false);
     } catch (ex) {
       toast.error(ex, '生成 OAuth 授权链接失败');
+    } finally {
+      startingOAuthRef.current = false;
+      setStartingOAuth(false);
     }
   };
 
   const copyAuthUrl = async () => {
     if (!oauthModal) return;
-    try {
-      await navigator.clipboard.writeText(oauthModal.url);
-      setCopiedAuthUrl(true);
-      toast.success('已复制授权链接，可直接分享给账号持有人');
-      setTimeout(() => setCopiedAuthUrl(false), 2000);
-    } catch {
+    const ok = await copyToClipboard(oauthModal.url);
+    if (!ok) {
       toast.error(new Error('复制失败，请手动选中链接复制'));
+      return;
     }
+    setCopiedAuthUrl(true);
+    toast.success('已复制授权链接，可直接分享给账号持有人');
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedAuthUrl(false), 2000);
   };
 
   const completeOAuth = async (e: FormEvent) => {
     e.preventDefault();
-    if (!oauthModal) return;
-    const code = extractOAuthCode(oauthCode);
-    if (!code) {
-      toast.error(new Error('请粘贴授权回调 code 或完整回调链接'));
+    if (!oauthModal || oauthBusy) return;
+    const parsed = parseOAuthCallback(oauthCode, oauthModal.state);
+    if (parsed.error || !parsed.code) {
+      toast.error(new Error(parsed.error || '请粘贴有效的授权回调链接或 Code'));
+      return;
+    }
+    const prioNum = Number(priority.trim());
+    const concNum = Number(concurrency.trim());
+    if (!Number.isInteger(prioNum) || prioNum < 1 || prioNum > 100) {
+      toast.error(new Error('优先级需为 1 至 100 之间的整数'));
+      return;
+    }
+    if (!Number.isInteger(concNum) || concNum < 1 || concNum > 500) {
+      toast.error(new Error('并发上限需为 1 至 500 之间的整数'));
       return;
     }
     setOauthBusy(true);
@@ -310,16 +494,15 @@ export function AdminAccountsPage() {
         body: JSON.stringify({
           name: oauthName.trim() || 'Codex OAuth Account',
           state: oauthModal.state,
-          code,
+          code: parsed.code,
           proxy_id: proxyId ? Number(proxyId) : null,
-          priority: Number(priority) || 2,
-          concurrency: Number(concurrency) || 3,
+          priority: prioNum,
+          concurrency: concNum,
           group_ids: gid ? [gid] : [],
         }),
       });
-      setOauthModal(null);
-      qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-      qc.invalidateQueries({ queryKey: ['admin-groups'] });
+      closeOAuthModal();
+      invalidateAccountDependents();
       toast.success('OpenAI OAuth 账号授权接入成功');
     } catch (ex) {
       toast.error(ex, 'OAuth 换取 Token 失败');
@@ -341,39 +524,56 @@ export function AdminAccountsPage() {
           method: 'PUT',
           body: JSON.stringify({ proxy_id: nextProxyId, confirm_proxy_change: true }),
         });
-        qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+        invalidateAccountDependents();
         toast.success(`已更新账号「${acc.name}」的出口代理`);
       },
     });
   };
 
   const hasActiveFilters = Boolean(searchQuery.trim() || statusFilter !== 'all' || groupFilter);
+  const refreshableCount = filteredAccounts.filter((a) =>
+    ['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type),
+  ).length;
 
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
         <div className="flex-1 min-w-0">
           <h1 className="text-[22px] font-semibold tracking-tight">OpenAI 账号池管理</h1>
-          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5 truncate">
+          <p
+            title="统一 OAuth PKCE 接入，支持配额自动暂停线、指纹收敛、状态重置与代理防呆锁"
+            className="text-[13px] text-[var(--text-secondary)] mt-0.5 truncate"
+          >
             统一 OAuth PKCE 接入，支持配额自动暂停线、指纹收敛、状态重置与代理防呆锁
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {refreshAllBusy ? (
+            <button
+              type="button"
+              onClick={() => refreshAbortRef.current?.abort()}
+              className="g-btn-outline px-3.5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <X className="w-4 h-4" /> 停止刷新
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={refreshableCount === 0}
+              onClick={() => void refreshAllQuotas()}
+              className="g-btn-outline px-3.5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className="w-4 h-4" />
+              {hasActiveFilters ? `刷新筛选配额 (${refreshableCount})` : '刷新全部配额'}
+            </button>
+          )}
           <button
             type="button"
-            disabled={refreshAllBusy || accounts.length === 0}
-            onClick={refreshAllQuotas}
-            className="g-btn-outline px-3.5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            disabled={startingOAuth}
+            onClick={() => void startOAuth()}
+            className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-4 h-4 ${refreshAllBusy ? 'animate-spin' : ''}`} />
-            {refreshAllBusy ? '刷新中…' : '刷新全部配额'}
-          </button>
-          <button
-            type="button"
-            onClick={startOAuth}
-            className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <ExternalLink className="w-4 h-4" /> OAuth PKCE 授权接入
+            <ExternalLink className="w-4 h-4" /> {startingOAuth ? '生成链接中…' : 'OAuth PKCE 授权接入'}
           </button>
         </div>
       </div>
@@ -408,7 +608,8 @@ export function AdminAccountsPage() {
           <option value="all">全部状态</option>
           <option value="active">正常可用</option>
           <option value="quota_paused">配额暂停</option>
-          <option value="cooling">异常 / 限流 / 冷却</option>
+          <option value="cooling">限流 / 过载 / 冷却</option>
+          <option value="error">鉴权或运行时异常</option>
           <option value="disabled">已停用 / 不可调度</option>
         </select>
         <select
@@ -443,16 +644,16 @@ export function AdminAccountsPage() {
       </div>
 
       <div className="g-card overflow-x-auto">
-        <table className="w-full text-left border-collapse text-[13px]">
+        <table aria-label="OpenAI 账号池列表" className="w-full text-left border-collapse text-[13px]">
           <thead>
             <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-              <th className="py-2.5 px-4 font-medium">账号 / 套餐 / 分组</th>
-              <th className="py-2.5 px-4 font-medium">实时状态</th>
-              <th className="py-2.5 px-4 font-medium whitespace-nowrap">5h / 7d 配额水位与暂停线</th>
-              <th className="py-2.5 px-4 font-medium whitespace-nowrap">优先级 / 并发</th>
-              <th className="py-2.5 px-4 font-medium whitespace-nowrap">仅 Codex</th>
-              <th className="py-2.5 px-4 font-medium">出口代理（防呆锁）</th>
-              <th className="py-2.5 px-4 font-medium text-right">操作</th>
+              <th scope="col" className="py-2.5 px-4 font-medium">账号 / 套餐 / 分组</th>
+              <th scope="col" className="py-2.5 px-4 font-medium">实时状态</th>
+              <th scope="col" className="py-2.5 px-4 font-medium whitespace-nowrap">5h / 7d 配额水位与暂停线</th>
+              <th scope="col" className="py-2.5 px-4 font-medium whitespace-nowrap">优先级 / 并发</th>
+              <th scope="col" className="py-2.5 px-4 font-medium whitespace-nowrap">仅 Codex</th>
+              <th scope="col" className="py-2.5 px-4 font-medium">出口代理（防呆锁）</th>
+              <th scope="col" className="py-2.5 px-4 font-medium text-right">操作</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -460,7 +661,7 @@ export function AdminAccountsPage() {
               <tr>
                 <td colSpan={7} className="py-10 text-center text-[var(--sem-red)]">
                   加载 OpenAI 账号池失败：{accountsErrObj instanceof Error ? accountsErrObj.message : '请重试'}{' '}
-                  <button type="button" onClick={() => refetchAccounts()} className="underline ml-2 cursor-pointer">
+                  <button type="button" onClick={() => void refetchAccounts()} className="underline ml-2 cursor-pointer">
                     重试
                   </button>
                 </td>
@@ -477,7 +678,8 @@ export function AdminAccountsPage() {
                     action={
                       <button
                         type="button"
-                        onClick={startOAuth}
+                        disabled={startingOAuth}
+                        onClick={() => void startOAuth()}
                         className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <ExternalLink className="w-4 h-4" /> OAuth PKCE 授权接入
@@ -514,6 +716,7 @@ export function AdminAccountsPage() {
                 const hasCustomThreshold =
                   a.auto_pause_5h_threshold != null || a.auto_pause_7d_threshold != null;
                 const reasonText = a.runtime_reason || a.error_message;
+                const rowRefreshing = refreshingIds.includes(a.id);
                 return (
                   <tr key={a.id} className="hover:bg-[var(--bg-surface-hover)]">
                     <td className="py-3 px-4">
@@ -560,6 +763,16 @@ export function AdminAccountsPage() {
                           title={reasonText}
                         >
                           {reasonText}
+                        </div>
+                      )}
+                      {a.rate_limit_reset_at && (
+                        <div className="text-[10px] text-[var(--sem-amber)] mt-0.5">
+                          限流恢复：<RelativeTime iso={a.rate_limit_reset_at} />
+                        </div>
+                      )}
+                      {a.expires_at && (
+                        <div className="text-[10px] text-[var(--text-tertiary)] mt-0.5">
+                          Token 过期：<RelativeTime iso={a.expires_at} />
                         </div>
                       )}
                     </td>
@@ -611,9 +824,9 @@ export function AdminAccountsPage() {
                           )}
                         </div>
                       )}
-                      {formatMultiplier(a.rate_multiplier) !== '1' && (
+                      {formatMultiplier(a.rate_multiplier) !== '1x' && (
                         <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5">
-                          倍率 {formatMultiplier(a.rate_multiplier)}x
+                          倍率 {formatMultiplier(a.rate_multiplier)}
                         </div>
                       )}
                     </td>
@@ -628,7 +841,7 @@ export function AdminAccountsPage() {
                                 method: 'PUT',
                                 body: JSON.stringify({ codex_cli_only: next }),
                               });
-                              qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+                              invalidateAccountDependents();
                               toast.success(`账号「${a.name}」已${next ? '开启' : '关闭'}「仅允许 Codex 官方客户端」`);
                             } catch (ex) {
                               toast.error(ex, '更新客户端开关失败');
@@ -641,6 +854,7 @@ export function AdminAccountsPage() {
                     </td>
                     <td className="py-3 px-4">
                       <select
+                        aria-label={`账号 ${a.name} 出口代理`}
                         value={a.proxy_id ? String(a.proxy_id) : ''}
                         onChange={(e) => changeProxyWithLock(a, e.target.value)}
                         className="g-input py-1 px-2 text-[12px] min-w-[185px]"
@@ -654,86 +868,81 @@ export function AdminAccountsPage() {
                       </select>
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(a)}
-                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer mr-0.5"
-                        title="编辑账号与配额暂停阈值"
-                        aria-label={`编辑账号 ${a.name}`}
-                      >
-                        <Pencil className="w-4 h-4" />
-                      </button>
-                      {['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type) && (
+                      <div className="inline-flex items-center gap-0.5">
                         <button
                           type="button"
-                          onClick={async () => {
-                            try {
-                              await apiFetch(`/api/v1/admin/accounts/${a.id}/quota/refresh`, { method: 'POST' });
-                              qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-                              toast.success(`已刷新账号「${a.name}」配额快照`);
-                            } catch (ex) {
-                              toast.error(ex, '刷新配额失败');
-                            }
-                          }}
-                          className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer mr-0.5"
-                          title="刷新 /wham/usage 配额"
-                          aria-label="刷新配额"
+                          onClick={() => openEditModal(a)}
+                          className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] hover:bg-[var(--bg-surface-alt)] cursor-pointer"
+                          title="编辑账号与配额暂停阈值"
+                          aria-label={`编辑账号 ${a.name}`}
                         >
-                          <RefreshCw className="w-4 h-4" />
+                          <Pencil className="w-4 h-4" />
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConfirmState({
-                            title: '重置账号运行状态',
-                            description: `确认重置账号「${a.name}」的运行状态？将清空报错记录、限流/过载冷却与临时不可调度标记，并恢复为正常可调度状态。`,
-                            confirmLabel: '确认重置',
-                            onConfirm: async () => {
-                              const res = await apiFetch<{ reset: boolean; quota_paused?: boolean }>(
-                                `/api/v1/admin/accounts/${a.id}/reset-status`,
-                                { method: 'POST' },
-                              );
-                              qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-                              if (res.quota_paused) {
-                                toast.toast(
-                                  `已重置账号「${a.name}」的异常与冷却状态，但该账号当前仍处于配额自动暂停，待窗口重置后自动恢复`,
-                                  'info',
+                        {['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type) && (
+                          <button
+                            type="button"
+                            disabled={rowRefreshing}
+                            onClick={() => void refreshSingleQuota(a)}
+                            className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] hover:bg-[var(--bg-surface-alt)] cursor-pointer disabled:opacity-50"
+                            title="刷新 /wham/usage 配额"
+                            aria-label={`刷新账号 ${a.name} 配额`}
+                          >
+                            <RefreshCw className={`w-4 h-4 ${rowRefreshing ? 'animate-spin' : ''}`} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfirmState({
+                              title: '重置账号运行状态',
+                              description: `确认重置账号「${a.name}」的运行状态？将清空报错记录、限流/过载冷却与临时不可调度标记，并恢复为正常可调度状态。`,
+                              confirmLabel: '确认重置',
+                              onConfirm: async () => {
+                                const res = await apiFetch<{ reset: boolean; quota_paused?: boolean }>(
+                                  `/api/v1/admin/accounts/${a.id}/reset-status`,
+                                  { method: 'POST' },
                                 );
-                              } else {
-                                toast.success(`已重置账号「${a.name}」运行状态`);
-                              }
-                            },
-                          })
-                        }
-                        className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--sem-green)] cursor-pointer mr-0.5"
-                        title="重置状态（清除异常/限流/冷却并恢复调度）"
-                        aria-label={`重置账号 ${a.name} 状态`}
-                      >
-                        <RotateCcw className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="删除账号"
-                        onClick={() =>
-                          setConfirmState({
-                            title: '删除 OpenAI 账号',
-                            description: `确认永久删除账号「${a.name}」？将立即停止调度并驱逐其连接池。`,
-                            confirmLabel: '确认删除',
-                            danger: true,
-                            onConfirm: async () => {
-                              await apiFetch(`/api/v1/admin/accounts/${a.id}`, { method: 'DELETE' });
-                              qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-                              qc.invalidateQueries({ queryKey: ['admin-groups'] });
-                              toast.success(`已删除账号「${a.name}」`);
-                            },
-                          })
-                        }
-                        className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
-                        title="删除账号"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                                invalidateAccountDependents();
+                                if (res.quota_paused) {
+                                  toast.toast(
+                                    `已重置账号「${a.name}」的异常与冷却状态，但该账号当前仍处于配额自动暂停，待窗口重置后自动恢复`,
+                                    'info',
+                                  );
+                                } else {
+                                  toast.success(`已重置账号「${a.name}」运行状态`);
+                                }
+                              },
+                            })
+                          }
+                          className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--sem-green)] hover:bg-[var(--sem-green-bg)] cursor-pointer"
+                          title="重置状态（清除异常/限流/冷却并恢复调度）"
+                          aria-label={`重置账号 ${a.name} 状态`}
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                        </button>
+                        <span className="w-px h-4 bg-[var(--border-hairline)] mx-1" aria-hidden />
+                        <button
+                          type="button"
+                          aria-label={`删除账号 ${a.name}`}
+                          onClick={() =>
+                            setConfirmState({
+                              title: '删除 OpenAI 账号',
+                              description: `确认永久删除账号「${a.name}」？将立即停止调度并驱逐其连接池。`,
+                              confirmLabel: '确认删除',
+                              danger: true,
+                              onConfirm: async () => {
+                                await apiFetch(`/api/v1/admin/accounts/${a.id}`, { method: 'DELETE' });
+                                invalidateAccountDependents();
+                                toast.success(`已删除账号「${a.name}」`);
+                              },
+                            })
+                          }
+                          className="p-2 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--sem-red)] hover:bg-[var(--sem-red-bg)] cursor-pointer"
+                          title="删除账号"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -743,7 +952,7 @@ export function AdminAccountsPage() {
         </table>
       </div>
 
-      {/* Edit Account Modal — unified ModalDialog */}
+      {/* Edit Account Modal */}
       <ModalDialog
         open={Boolean(editAcc)}
         onClose={() => setEditAcc(null)}
@@ -775,16 +984,10 @@ export function AdminAccountsPage() {
       >
         {editAcc && (
           <>
-
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 账号名称
-                <input
-                  required
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  className="g-input text-[13px]"
-                />
+                <input required maxLength={80} value={editName} onChange={(e) => setEditName(e.target.value)} className="g-input text-[13px]" />
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 账号状态
@@ -799,40 +1002,18 @@ export function AdminAccountsPage() {
               </label>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 优先级（1 最高）
-                <input
-                  type="number"
-                  min="1"
-                  max="100"
-                  value={editPriority}
-                  onChange={(e) => setEditPriority(e.target.value)}
-                  className="g-input text-[13px] font-mono-num"
-                />
+                <input type="number" min="1" max="100" value={editPriority} onChange={(e) => setEditPriority(e.target.value)} className="g-input text-[13px] font-mono-num" />
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                并发上限
-                <input
-                  type="number"
-                  min="1"
-                  max="500"
-                  value={editConcurrency}
-                  onChange={(e) => setEditConcurrency(e.target.value)}
-                  className="g-input text-[13px] font-mono-num"
-                />
+                并发上限（1–500）
+                <input type="number" min="1" max="500" value={editConcurrency} onChange={(e) => setEditConcurrency(e.target.value)} className="g-input text-[13px] font-mono-num" />
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 计费倍率
-                <input
-                  type="number"
-                  step="0.1"
-                  min="0"
-                  max="100"
-                  value={editRateMultiplier}
-                  onChange={(e) => setEditRateMultiplier(e.target.value)}
-                  className="g-input text-[13px] font-mono-num"
-                />
+                <input type="number" step="any" min="0.0001" max="1000" value={editRateMultiplier} onChange={(e) => setEditRateMultiplier(e.target.value)} className="g-input text-[13px] font-mono-num" />
               </label>
             </div>
 
@@ -858,14 +1039,14 @@ export function AdminAccountsPage() {
                   <span className="flex items-center justify-between gap-1">
                     <span>5h 窗口暂停线（%）</span>
                     <span className="text-[11px] font-mono-num text-[var(--text-tertiary)]">
-                      全局: {formatThresholdTag(null, editAcc.effective_pause_5h_threshold)}
+                      全局默认: {formatThresholdTag(null, editAcc.default_pause_5h_threshold ?? editAcc.effective_pause_5h_threshold)}
                     </span>
                   </span>
                   <input
                     type="number"
                     min="0"
                     max="100"
-                    step="1"
+                    step="any"
                     value={editPause5h}
                     onChange={(e) => setEditPause5h(e.target.value)}
                     placeholder="留空继承全局，0 不暂停"
@@ -876,14 +1057,14 @@ export function AdminAccountsPage() {
                   <span className="flex items-center justify-between gap-1">
                     <span>7d 窗口暂停线（%）</span>
                     <span className="text-[11px] font-mono-num text-[var(--text-tertiary)]">
-                      全局: {formatThresholdTag(null, editAcc.effective_pause_7d_threshold)}
+                      全局默认: {formatThresholdTag(null, editAcc.default_pause_7d_threshold ?? editAcc.effective_pause_7d_threshold)}
                     </span>
                   </span>
                   <input
                     type="number"
                     min="0"
                     max="100"
-                    step="1"
+                    step="any"
                     value={editPause7d}
                     onChange={(e) => setEditPause7d(e.target.value)}
                     placeholder="留空继承全局，0 不暂停"
@@ -893,13 +1074,20 @@ export function AdminAccountsPage() {
               </div>
               <p className="text-[11px] text-[var(--text-tertiary)] leading-relaxed">
                 填 <code className="font-mono-num">0</code> 表示不触发该窗口自动暂停；留空表示继承{' '}
-                <a
-                  href="/admin/settings"
-                  onClick={() => setEditAcc(null)}
-                  className="text-[var(--brand-primary)] hover:underline font-medium"
-                >
-                  系统设置
-                </a>{' '}
+                {onGoSettings ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditAcc(null);
+                      onGoSettings();
+                    }}
+                    className="text-[var(--brand-primary)] hover:underline font-medium cursor-pointer"
+                  >
+                    系统设置
+                  </button>
+                ) : (
+                  <span>系统设置</span>
+                )}{' '}
                 中的全局默认阈值；例如设为 <code className="font-mono-num">95</code> 表示 7d 用量达到 95% 时自动暂停调度，配额重置后自动恢复。
               </p>
             </div>
@@ -917,7 +1105,7 @@ export function AdminAccountsPage() {
                     className="g-input text-[13px] bg-[var(--bg-surface)] mt-1"
                   >
                     <option value="">
-                      继承全局默认（当前生效：{editAcc.effective_fingerprint_mode ?? 'off'}）
+                      继承全局默认（全局：{editAcc.default_fingerprint_mode ?? editAcc.effective_fingerprint_mode ?? 'off'}）
                     </option>
                     <option value="off">关闭（off — 原样透传客户端指纹）</option>
                     <option value="device">仅收敛设备 ID（device — 1 台独立随机设备 + 多会话，推荐）</option>
@@ -965,11 +1153,7 @@ export function AdminAccountsPage() {
                   <div className="text-[13px] font-medium">允许参与调度</div>
                   <div className="text-[11px] text-[var(--text-tertiary)]">关闭后该账号保留在线但不承接新请求</div>
                 </div>
-                <Switch
-                  checked={editSchedulable}
-                  ariaLabel="允许参与调度"
-                  onChange={setEditSchedulable}
-                />
+                <Switch checked={editSchedulable} ariaLabel="允许参与调度" onChange={setEditSchedulable} />
               </div>
               {['oauth', 'codex_pat', 'setup_token'].includes(editAcc.auth_type) && (
                 <div className="flex items-center justify-between gap-3">
@@ -977,11 +1161,7 @@ export function AdminAccountsPage() {
                     <div className="text-[13px] font-medium">仅允许 Codex 官方客户端</div>
                     <div className="text-[11px] text-[var(--text-tertiary)]">开启后仅 Codex CLI 请求可调度到此账号</div>
                   </div>
-                  <Switch
-                    checked={editCodexOnly}
-                    ariaLabel="仅允许 Codex 官方客户端"
-                    onChange={setEditCodexOnly}
-                  />
+                  <Switch checked={editCodexOnly} ariaLabel="仅允许 Codex 官方客户端" onChange={setEditCodexOnly} />
                 </div>
               )}
             </div>
@@ -998,7 +1178,8 @@ export function AdminAccountsPage() {
         busy={confirmBusy}
         onCancel={() => setConfirmState(null)}
         onConfirm={async () => {
-          if (!confirmState) return;
+          if (!confirmState || confirmBusyRef.current) return;
+          confirmBusyRef.current = true;
           setConfirmBusy(true);
           try {
             await confirmState.onConfirm();
@@ -1006,6 +1187,7 @@ export function AdminAccountsPage() {
           } catch (ex) {
             toast.error(ex);
           } finally {
+            confirmBusyRef.current = false;
             setConfirmBusy(false);
           }
         }}
@@ -1013,7 +1195,7 @@ export function AdminAccountsPage() {
 
       <ModalDialog
         open={Boolean(oauthModal)}
-        onClose={() => setOauthModal(null)}
+        onClose={closeOAuthModal}
         title="OpenAI OAuth PKCE 授权接入"
         icon={<ShieldAlert className="w-5 h-5 text-[var(--brand-primary)] shrink-0" />}
         ariaLabel="OpenAI OAuth PKCE 授权接入"
@@ -1022,8 +1204,14 @@ export function AdminAccountsPage() {
         onSubmit={completeOAuth}
         footer={
           <>
-            <button type="button" disabled={oauthBusy} onClick={() => setOauthModal(null)} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">取消</button>
-            <button type="submit" disabled={oauthBusy || !extractOAuthCode(oauthCode)} className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50">
+            <button type="button" disabled={oauthBusy} onClick={closeOAuthModal} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={oauthBusy || Boolean(parsedCallback.error) || !parsedCallback.code}
+              className="g-btn-primary px-5 py-2 text-[13px] cursor-pointer disabled:opacity-50"
+            >
               {oauthBusy ? '正在换取 Token…' : '完成授权并接入'}
             </button>
           </>
@@ -1031,45 +1219,50 @@ export function AdminAccountsPage() {
       >
         {oauthModal && (
           <>
-
             {/* Step 1: Copy & share auth link */}
             <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/50 p-4 flex flex-col gap-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-[13px] font-semibold">
-                  <span className="w-5 h-5 rounded-full bg-[var(--brand-primary)] text-white text-[11px] flex items-center justify-center shrink-0">1</span>
+                  <span className="w-5 h-5 rounded-full bg-[var(--brand-primary)] text-[var(--on-brand)] text-[11px] flex items-center justify-center shrink-0">
+                    1
+                  </span>
                   复制授权链接（可分享给他人打开授权）
                 </div>
                 <button
                   type="button"
-                  onClick={startOAuth}
-                  className="text-[12px] text-[var(--text-secondary)] hover:text-[var(--brand-primary)] inline-flex items-center gap-1 cursor-pointer"
+                  disabled={startingOAuth}
+                  onClick={() => void startOAuth()}
+                  className="text-[12px] text-[var(--text-secondary)] hover:text-[var(--brand-primary)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                 >
-                  <RefreshCw className="w-3 h-3" /> 重新生成
+                  <RefreshCw className={`w-3 h-3 ${startingOAuth ? 'animate-spin' : ''}`} /> 重新生成
                 </button>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
                 <input
                   readOnly
+                  aria-label="OAuth 授权链接"
                   value={oauthModal.url}
                   onFocus={(e) => e.currentTarget.select()}
-                  className="g-input font-mono-num text-[12px] flex-1 bg-[var(--bg-surface)]"
+                  className="g-input font-mono-num text-[12px] flex-1 min-w-0 bg-[var(--bg-surface)]"
                 />
                 <button
                   type="button"
-                  onClick={copyAuthUrl}
+                  onClick={() => void copyAuthUrl()}
                   className="g-btn-primary px-3.5 py-2 text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
                 >
                   {copiedAuthUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                   {copiedAuthUrl ? '已复制' : '复制链接'}
                 </button>
-                <a
-                  href={oauthModal.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="g-btn-outline px-3 py-2 text-[12px] inline-flex items-center gap-1 shrink-0 whitespace-nowrap"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" /> 打开
-                </a>
+                {isSafeHttpsUrl(oauthModal.url) && (
+                  <a
+                    href={oauthModal.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="g-btn-outline px-3 py-2 text-[12px] inline-flex items-center gap-1 shrink-0 whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" /> 打开
+                  </a>
+                )}
               </div>
               <div className="text-[11px] text-[var(--text-tertiary)]">
                 链接 30 分钟内有效；如需代他人接入，将上方链接发给账号持有人在浏览器中完成登录授权即可。
@@ -1078,7 +1271,9 @@ export function AdminAccountsPage() {
 
             {/* Step 2: Browser authorization hint */}
             <div className="rounded-xl border border-[var(--sem-amber)]/30 bg-[var(--sem-amber-bg)] px-4 py-2.5 text-[12px] text-[var(--sem-amber)] flex items-start gap-2 leading-relaxed">
-              <span className="w-5 h-5 rounded-full bg-[var(--sem-amber)] text-white text-[11px] font-semibold flex items-center justify-center shrink-0 mt-0.5">2</span>
+              <span className="w-5 h-5 rounded-full bg-[var(--sem-amber)] text-[var(--on-amber)] text-[11px] font-semibold flex items-center justify-center shrink-0 mt-0.5">
+                2
+              </span>
               <span>
                 完成 OpenAI 授权后，浏览器会跳转到 <code className="font-mono-num">http://localhost:1455/auth/callback?code=...</code>（页面显示“无法访问”属正常现象），直接复制浏览器地址栏的完整链接发回即可。
               </span>
@@ -1087,7 +1282,9 @@ export function AdminAccountsPage() {
             {/* Step 3: Paste callback URL or Code + account metadata */}
             <div className="rounded-xl border border-[var(--border-hairline)] p-4 flex flex-col gap-3">
               <div className="flex items-center gap-2 text-[13px] font-semibold">
-                <span className="w-5 h-5 rounded-full bg-[var(--brand-primary)] text-white text-[11px] flex items-center justify-center shrink-0">3</span>
+                <span className="w-5 h-5 rounded-full bg-[var(--brand-primary)] text-[var(--on-brand)] text-[11px] flex items-center justify-center shrink-0">
+                  3
+                </span>
                 粘贴回调链接或 Code，并配置账号信息
               </div>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
@@ -1103,9 +1300,14 @@ export function AdminAccountsPage() {
                   placeholder={`方式 1：粘贴完整回调链接（http://localhost:1455/auth/callback?code=...）\n方式 2：仅粘贴 code 参数的值`}
                   className="g-input text-[12px] font-mono-num resize-y leading-relaxed"
                 />
-                {oauthCode.trim() && (
+                {oauthCode.trim() && parsedCallback.error && (
+                  <span role="alert" className="text-[11px] text-[var(--sem-red)]">
+                    回调无效：{parsedCallback.error}
+                  </span>
+                )}
+                {oauthCode.trim() && !parsedCallback.error && parsedCallback.code && (
                   <span className="text-[11px] text-[var(--sem-green)]">
-                    已识别授权码：{extractOAuthCode(oauthCode).slice(0, 12)}…
+                    已识别授权码：{parsedCallback.code.slice(0, 12)}…
                   </span>
                 )}
               </label>
@@ -1115,6 +1317,7 @@ export function AdminAccountsPage() {
                   账号别名
                   <input
                     required
+                    maxLength={80}
                     value={oauthName}
                     onChange={(e) => setOauthName(e.target.value)}
                     placeholder="如 codex-pro-01"
@@ -1123,24 +1326,40 @@ export function AdminAccountsPage() {
                 </label>
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                   绑定路由池
-                  <select value={groupId || (groups[0]?.id ? String(groups[0].id) : '')} onChange={(e) => setGroupId(e.target.value)} className="g-input text-[13px]">
-                    {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+                  <select
+                    value={groupId || (groups[0]?.id ? String(groups[0].id) : '')}
+                    onChange={(e) => setGroupId(e.target.value)}
+                    className="g-input text-[13px]"
+                  >
+                    {groups.length === 0 ? (
+                      <option value="">暂未创建路由池</option>
+                    ) : (
+                      groups.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </label>
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                   绑定出口代理
                   <select value={proxyId} onChange={(e) => setProxyId(e.target.value)} className="g-input text-[13px]">
                     <option value="">直连（无代理）</option>
-                    {proxies.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    {proxies.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
                   </select>
                 </label>
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                     优先级（1 最高）
                     <input type="number" min="1" max="100" value={priority} onChange={(e) => setPriority(e.target.value)} className="g-input text-[13px] font-mono-num" />
                   </label>
                   <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                    并发上限（推荐 2–4）
+                    并发上限（1–500）
                     <input type="number" min="1" max="500" value={concurrency} onChange={(e) => setConcurrency(e.target.value)} className="g-input text-[13px] font-mono-num" />
                   </label>
                 </div>

@@ -1,0 +1,401 @@
+use super::*;
+use crate::test_support::{MockHttpAction, mk_test_proxy, spawn_mock_http_server};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+#[test]
+fn test_proxy_config_fingerprint_changes_on_every_field() {
+    assert_eq!(proxy_config_fingerprint(None), 0);
+    let base = mk_test_proxy(1, "http", "1.2.3.4", 8080, Some("user"), Some("pass"));
+    let fp_base = proxy_config_fingerprint(Some(&base));
+    assert_ne!(fp_base, 0);
+    assert_eq!(fp_base, proxy_config_fingerprint(Some(&base)));
+
+    let mut diff_id = base.clone();
+    diff_id.id = 2;
+    assert_ne!(fp_base, proxy_config_fingerprint(Some(&diff_id)));
+
+    let mut diff_proto = base.clone();
+    diff_proto.protocol = "socks5".into();
+    assert_ne!(fp_base, proxy_config_fingerprint(Some(&diff_proto)));
+
+    let mut diff_host = base.clone();
+    diff_host.host = "5.6.7.8".into();
+    assert_ne!(fp_base, proxy_config_fingerprint(Some(&diff_host)));
+
+    let mut diff_port = base.clone();
+    diff_port.port = 8081;
+    assert_ne!(fp_base, proxy_config_fingerprint(Some(&diff_port)));
+
+    let mut diff_user = base.clone();
+    diff_user.username = Some("user2".into());
+    assert_ne!(fp_base, proxy_config_fingerprint(Some(&diff_user)));
+
+    let mut diff_pass = base.clone();
+    diff_pass.password_plain = Some("pass2".into());
+    assert_ne!(fp_base, proxy_config_fingerprint(Some(&diff_pass)));
+}
+
+#[test]
+fn test_pool_builds_all_protocols_special_credentials_and_h1_fallback_modes() {
+    let pool = UpstreamClientPool::default();
+
+    // Direct + HTTP + HTTPS + SOCKS5 + SOCKS5H + special characters & password-only (R2-187)
+    let proxies = vec![
+        mk_test_proxy(1, "http", "1.2.3.4", 8080, Some("u#/@:%"), Some("p#/@:% space中文")),
+        mk_test_proxy(2, "https", "proxy.example.com", 8443, Some("only-user"), None),
+        mk_test_proxy(3, "socks5", "1.2.3.5", 1080, None, Some("only#pass/1")),
+        mk_test_proxy(4, "socks5h", "2001:db8::1", 1081, None, None),
+    ];
+
+    for p in &proxies {
+        let og = pool.acquire_oauth_client(100 + p.id, Some(p)).unwrap();
+        let ag = pool.acquire_apikey_client(100 + p.id, Some(p)).unwrap();
+        assert!(!Arc::ptr_eq(&og.entry, &ag.entry));
+        // Accessing client() works cleanly
+        let _ = og.client();
+        let _ = ag.client();
+    }
+
+    // Trigger H1 fallback on proxy 1 and verify both OAuthFirefoxH1Fallback & ApiKeyH1Fallback build
+    let cfg = TransportCooldownSettings {
+        h2_fallback_error_threshold: 2,
+        h2_fallback_window_seconds: 60,
+        h2_fallback_ttl_seconds: 600,
+        ..Default::default()
+    };
+    pool.record_proxy_h2_error(1, &cfg);
+    assert!(!pool.is_proxy_in_h1_fallback(Some(1)));
+    assert!(!pool.is_proxy_in_h1_fallback(None));
+    tracing::subscriber::with_default(crate::test_support::EnabledTracingSubscriber, || {
+        pool.record_proxy_h2_error(1, &cfg);
+    });
+    assert!(pool.is_proxy_in_h1_fallback(Some(1)));
+
+    let h1_oauth = pool.acquire_oauth_client(200, Some(&proxies[0])).unwrap();
+    let h1_api = pool.acquire_apikey_client(200, Some(&proxies[0])).unwrap();
+    assert!(!Arc::ptr_eq(&h1_oauth.entry, &h1_api.entry));
+
+    // Proxy config edit (different password) immediately isolates pool key (R2-023)
+    let mut edited = proxies[1].clone();
+    edited.password_plain = Some("rotated-secret".into());
+    let before = pool.acquire_oauth_client(102, Some(&proxies[1])).unwrap();
+    let after = pool.acquire_oauth_client(102, Some(&edited)).unwrap();
+    assert!(!Arc::ptr_eq(&before.entry, &after.entry));
+}
+
+#[test]
+fn test_invalid_proxy_url_returns_sanitized_upstream_error_without_leak() {
+    let pool = UpstreamClientPool::new();
+    let bad_proxy = mk_test_proxy(
+        99,
+        "http",
+        "bad host\r\nsecret.internal",
+        -1,
+        Some("topsecret_user"),
+        Some("topsecret_password"),
+    );
+    let err = pool.acquire_oauth_client(1, Some(&bad_proxy)).err().unwrap();
+    match err {
+        AppError::Api {
+            status,
+            code,
+            message,
+            phase,
+            ..
+        } => {
+            assert_eq!(status, 503);
+            assert_eq!(phase, ErrorPhase::Upstream);
+            assert_eq!(code, "UPSTREAM_PROXY_INVALID");
+            assert!(!message.contains("topsecret"));
+            assert!(!message.contains("secret.internal"));
+        }
+        other => panic!("expected AppError::Api 503 Upstream, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_evict_account_evict_proxy_and_h2_window_expiry() {
+    let pool = UpstreamClientPool::new();
+    let p1 = mk_test_proxy(10, "http", "1.2.3.10", 8080, None, None);
+    let p2 = mk_test_proxy(20, "http", "1.2.3.20", 8080, None, None);
+
+    let g1 = pool.acquire_oauth_client(1, Some(&p1)).unwrap();
+    let g2 = pool.acquire_oauth_client(2, Some(&p2)).unwrap();
+    assert_eq!(g1.entry.in_flight.load(Ordering::Relaxed), 1);
+    drop(g1);
+    drop(g2);
+
+    // Evict account 1 only
+    pool.evict_account(1);
+    assert_eq!(pool.clients.len(), 1);
+    assert!(pool.clients.iter().all(|r| r.key().account_id == 2));
+
+    // Trip H2 fallback on proxy 20 then evict proxy 20 -> clears both clients and h2_fallbacks
+    let cfg = TransportCooldownSettings {
+        h2_fallback_error_threshold: 1,
+        h2_fallback_window_seconds: 60,
+        h2_fallback_ttl_seconds: 600,
+        ..Default::default()
+    };
+    pool.record_proxy_h2_error(20, &cfg);
+    assert!(pool.is_proxy_in_h1_fallback(Some(20)));
+    let _h1 = pool.acquire_oauth_client(2, Some(&p2)).unwrap();
+    pool.evict_proxy(20);
+    assert!(!pool.is_proxy_in_h1_fallback(Some(20)));
+    assert!(pool.clients.is_empty());
+
+    // Window expiration resets error counter instead of falsely tripping on stale errors
+    let cfg2 = TransportCooldownSettings {
+        h2_fallback_error_threshold: 2,
+        h2_fallback_window_seconds: 10,
+        h2_fallback_ttl_seconds: 60,
+        ..Default::default()
+    };
+    pool.record_proxy_h2_error(30, &cfg2);
+    if let Some(mut st) = pool.h2_fallbacks.get_mut(&30) {
+        st.window_start = Instant::now() - Duration::from_secs(30);
+    }
+    pool.record_proxy_h2_error(30, &cfg2);
+    assert!(!pool.is_proxy_in_h1_fallback(Some(30)));
+    assert_eq!(pool.h2_fallbacks.get(&30).unwrap().errors, 1);
+
+    // Fallback TTL expiration returns false from is_proxy_in_h1_fallback
+    pool.record_proxy_h2_error(30, &cfg2);
+    assert!(pool.is_proxy_in_h1_fallback(Some(30)));
+    if let Some(mut st) = pool.h2_fallbacks.get_mut(&30) {
+        st.fallback_until = Some(Instant::now() - Duration::from_secs(1));
+    }
+    assert!(!pool.is_proxy_in_h1_fallback(Some(30)));
+}
+
+#[tokio::test]
+async fn test_concurrent_acquire_same_key_shares_entry_and_tracks_in_flight() {
+    let pool = Arc::new(UpstreamClientPool::new());
+    // Multi-thread barrier races acquire_inner across OS threads so at least two callers
+    // simultaneously miss the initial get() and exercise the DashMap entry().or_insert_with race branch.
+    let barrier = Arc::new(std::sync::Barrier::new(6));
+    let ptrs: Vec<usize> = std::thread::scope(|s| {
+        let mut joins = Vec::new();
+        for _ in 0..6 {
+            let p = pool.clone();
+            let b = barrier.clone();
+            joins.push(s.spawn(move || {
+                b.wait();
+                let g = p.acquire_apikey_client(77, None).unwrap();
+                Arc::as_ptr(&g.entry) as usize
+            }));
+        }
+        joins.into_iter().map(|j| j.join().unwrap()).collect()
+    });
+    assert!(ptrs.iter().all(|&p| p == ptrs[0]));
+    let final_g = pool.acquire_apikey_client(77, None).unwrap();
+    assert_eq!(final_g.entry.in_flight.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn test_spawn_evictor_prunes_idle_clients_and_expired_h2_fallbacks() {
+    let pool = Arc::new(UpstreamClientPool::new());
+    let g_active = pool.acquire_oauth_client(1, None).unwrap();
+    let g_idle = pool.acquire_oauth_client(2, None).unwrap();
+    let g_recent = pool.acquire_oauth_client(3, None).unwrap();
+
+    // Mark g_idle as last used 20 minutes ago (> 900s TTL) and release it
+    g_idle
+        .entry
+        .last_used_sec
+        .store(chrono::Utc::now().timestamp() - 1200, Ordering::Relaxed);
+    drop(g_idle);
+    // g_recent is released but recently used -> kept
+    drop(g_recent);
+    // g_active is kept because in_flight > 0 even if timestamp is old
+    g_active
+        .entry
+        .last_used_sec
+        .store(chrono::Utc::now().timestamp() - 2000, Ordering::Relaxed);
+
+    // Insert one expired H2 fallback (> 3600s old and not in fallback) and one active H2 fallback
+    pool.h2_fallbacks.insert(
+        101,
+        H2FallbackState {
+            window_start: Instant::now() - Duration::from_secs(7200),
+            errors: 1,
+            fallback_until: None,
+        },
+    );
+    pool.h2_fallbacks.insert(
+        102,
+        H2FallbackState {
+            window_start: Instant::now(),
+            errors: 3,
+            fallback_until: Some(Instant::now() + Duration::from_secs(600)),
+        },
+    );
+
+    // tokio::time::interval fires its first tick immediately, executing a full eviction sweep
+    let handle = pool.clone().spawn_evictor();
+    for _ in 0..20 {
+        if !pool.clients.iter().any(|r| r.key().account_id == 2)
+            && !pool.h2_fallbacks.contains_key(&101)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(pool.clients.iter().any(|r| r.key().account_id == 1));
+    assert!(!pool.clients.iter().any(|r| r.key().account_id == 2));
+    assert!(pool.clients.iter().any(|r| r.key().account_id == 3));
+    assert!(!pool.h2_fallbacks.contains_key(&101));
+    assert!(pool.h2_fallbacks.contains_key(&102));
+
+    handle.abort();
+    drop(g_active);
+}
+
+#[tokio::test]
+async fn test_ssrf_safe_dns_resolver_blocks_loopback_and_unresolvable_hosts() {
+    let resolver = SsrfSafeDnsResolver;
+
+    // Unless APICLOUD_ALLOW_PRIVATE_UPSTREAM is set in parent env, localhost MUST be blocked
+    if !apicloud_core::validation::allow_private_upstream_for_tests() {
+        let name = Name::new("localhost".into());
+        let err = resolver.resolve(name).await.err().unwrap();
+        assert!(
+            err.to_string().contains("non-public IP"),
+            "unexpected resolver error: {err}"
+        );
+    }
+
+    // Public IP literal resolves locally without external DNS and passes SSRF gate
+    let public_ip = Name::new("1.1.1.1".into());
+    let addrs: Vec<SocketAddr> = resolver.resolve(public_ip).await.unwrap().collect();
+    assert!(!addrs.is_empty());
+    assert_eq!(addrs[0].ip().to_string(), "1.1.1.1");
+
+    // Unresolvable TLD (.invalid per RFC 2606) returns DNS lookup error
+    let bad_name = Name::new("nonexistent-apicloud-test.invalid".into());
+    assert!(resolver.resolve(bad_name).await.is_err());
+}
+
+#[tokio::test]
+async fn test_bounded_readers_redirects_decompression_bomb_and_truncation() {
+    // Prepare a real zstd-compressed payload (4 KiB of zeros compresses tiny, expands to 4096B)
+    // and test both normal read, non-UTF8 lossy text, oversized rejection, 302 no-redirect,
+    // truncated stream error, and read timeout.
+    let big_plain = vec![b'A'; 4096];
+    let zstd_bomb = zstd::stream::encode_all(&big_plain[..], 3).unwrap();
+
+    let server = spawn_mock_http_server(move |req| match req.path.as_str() {
+        "/ok" => MockHttpAction::Respond {
+            status: 200,
+            headers: vec![],
+            body: b"hello \xff\xfe world".to_vec(),
+        },
+        "/redirect" => MockHttpAction::Respond {
+            status: 302,
+            headers: vec![("Location".into(), "/secret".into())],
+            body: b"redirecting".to_vec(),
+        },
+        "/bomb" => MockHttpAction::Respond {
+            status: 200,
+            headers: vec![("Content-Encoding".into(), "zstd".into())],
+            body: zstd_bomb.clone(),
+        },
+        "/truncated" => MockHttpAction::RawAndClose(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial".to_vec(),
+        ),
+        "/bad-gzip" => MockHttpAction::Respond {
+            status: 200,
+            headers: vec![("Content-Encoding".into(), "gzip".into())],
+            body: b"not valid gzip bytes at all".to_vec(),
+        },
+        "/slow-body" => MockHttpAction::HeadersThenHang {
+            status: 200,
+            headers: vec![],
+            declared_content_length: 100,
+            initial_chunk: b"hi".to_vec(),
+        },
+        _ => MockHttpAction::Respond {
+            status: 404,
+            headers: vec![],
+            body: b"not found".to_vec(),
+        },
+    })
+    .await;
+
+    let pool = UpstreamClientPool::new();
+    let guard = pool.acquire_apikey_client(1, None).unwrap();
+
+    // 1. Normal text read with lossy non-UTF-8 handling
+    let resp = guard.client().get(server.http_url("/ok")).send().await.unwrap();
+    let text = read_response_text_bounded(resp, 1024, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(text.starts_with("hello ") && text.ends_with(" world"));
+
+    // 2. R2-007: 302 redirect is NOT followed automatically
+    let redir = guard
+        .client()
+        .get(server.http_url("/redirect"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redir.status().as_u16(), 302);
+
+    // 3. R2-121: Decompression bomb exceeding max_bytes rejected with 502 UPSTREAM_BODY_TOO_LARGE
+    let bomb_resp = guard
+        .client()
+        .get(server.http_url("/bomb"))
+        .send()
+        .await
+        .unwrap();
+    let err = read_response_bytes_bounded(bomb_resp, 512, Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    match err {
+        AppError::Api { status, code, .. } => {
+            assert_eq!(status, 502);
+            assert_eq!(code, "UPSTREAM_BODY_TOO_LARGE");
+        }
+        other => panic!("expected UPSTREAM_BODY_TOO_LARGE, got {other:?}"),
+    }
+
+    // 4. R2-122: Truncated body & corrupt gzip surface UPSTREAM_BODY_READ_ERROR (never silent empty bytes)
+    for path in ["/truncated", "/bad-gzip"] {
+        let resp = guard
+            .client()
+            .get(server.http_url(path))
+            .send()
+            .await
+            .unwrap();
+        let err = read_response_bytes_bounded(resp, 4096, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        match err {
+            AppError::Api { status, code, .. } => {
+                assert_eq!(status, 502);
+                assert_eq!(code, "UPSTREAM_BODY_READ_ERROR");
+            }
+            other => panic!("expected UPSTREAM_BODY_READ_ERROR for {path}, got {other:?}"),
+        }
+    }
+
+    // 5. Slow body times out cleanly with 504 UPSTREAM_BODY_READ_TIMEOUT
+    let slow_resp = guard
+        .client()
+        .get(server.http_url("/slow-body"))
+        .send()
+        .await
+        .unwrap();
+    let err = read_response_bytes_bounded(slow_resp, 4096, Duration::from_millis(60))
+        .await
+        .unwrap_err();
+    match err {
+        AppError::Api { status, code, .. } => {
+            assert_eq!(status, 504);
+            assert_eq!(code, "UPSTREAM_BODY_READ_TIMEOUT");
+        }
+        other => panic!("expected UPSTREAM_BODY_READ_TIMEOUT, got {other:?}"),
+    }
+}

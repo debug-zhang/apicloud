@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react';
-import { Lock, Mail } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Eye, EyeOff, Lock, Mail } from 'lucide-react';
 import { apiFetch, setStoredToken } from '../api/client';
 import type { UserProfile } from '../types';
 
@@ -11,31 +11,49 @@ interface LoginPageProps {
 export function LoginPage({ onSuccess, onGoRegister }: LoginPageProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (loading) return;
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     setLoading(true);
     setError(null);
     try {
       const res = await apiFetch<{ token: string; user: UserProfile }>('/api/v1/auth/login', {
         method: 'POST',
         skipAuth: true,
+        signal: ctrl.signal,
         body: JSON.stringify({ email: email.trim(), password }),
       });
+      if (!mountedRef.current || ctrl.signal.aborted) return;
       setStoredToken(res.token);
       onSuccess(res.user);
     } catch (err) {
+      if (!mountedRef.current || ctrl.signal.aborted) return;
       setError(err instanceof Error ? err.message : '登录失败，请检查邮箱和密码');
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   };
 
   return (
     <div className="max-w-md mx-auto pt-8">
-      <div className="g-card p-7 flex flex-col gap-5">
+      <div className="g-card p-6 sm:p-7 flex flex-col gap-5">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">登录 APICloud</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-1">
@@ -45,7 +63,9 @@ export function LoginPage({ onSuccess, onGoRegister }: LoginPageProps) {
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
           <div className="flex flex-col gap-1.5">
-            <label htmlFor="login-email" className="text-[12px] font-medium text-[var(--text-secondary)]">邮箱</label>
+            <label htmlFor="login-email" className="text-[12px] font-medium text-[var(--text-secondary)]">
+              邮箱
+            </label>
             <div className="relative">
               <Mail className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -62,24 +82,34 @@ export function LoginPage({ onSuccess, onGoRegister }: LoginPageProps) {
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <label htmlFor="login-password" className="text-[12px] font-medium text-[var(--text-secondary)]">密码</label>
+            <label htmlFor="login-password" className="text-[12px] font-medium text-[var(--text-secondary)]">
+              密码
+            </label>
             <div className="relative">
               <Lock className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 id="login-password"
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 required
                 autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="g-input w-full pl-9"
+                className="g-input w-full pl-9 pr-10"
               />
+              <button
+                type="button"
+                aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                onClick={() => setShowPassword((v) => !v)}
+                className="p-1.5 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
             </div>
           </div>
 
           {error && (
-            <div className="text-[13px] text-[var(--sem-red)] bg-[var(--sem-red-bg)] px-3 py-2 rounded-lg">
+            <div role="alert" className="text-[13px] text-[var(--sem-red)] bg-[var(--sem-red-bg)] px-3 py-2 rounded-lg">
               {error}
             </div>
           )}

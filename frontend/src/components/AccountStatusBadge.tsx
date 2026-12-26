@@ -58,18 +58,19 @@ const STYLE_MAP: Record<string, { bg: string; dot: string; key: I18nKey }> = {
   },
 };
 
-export function AccountStatusBadge({ status }: { status: string }) {
+export function AccountStatusBadge({ status }: { status?: string | null }) {
   const { t } = useI18n();
-  const normalized = status.trim().toLowerCase();
+  const raw = typeof status === 'string' ? status.trim() : '';
+  const normalized = raw.toLowerCase();
   const cfg = STYLE_MAP[normalized];
   if (!cfg) {
     return (
       <span
-        title={`未知运行状态: ${status}`}
-        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium whitespace-nowrap bg-[var(--sem-gray-bg)] text-[var(--text-secondary)]"
+        title={`未知运行状态: ${raw || '未知状态'}`}
+        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[12px] font-medium whitespace-nowrap bg-[var(--sem-gray-bg)] text-[var(--text-secondary)] max-w-[140px]"
       >
-        <span className="w-1.5 h-1.5 rounded-full bg-[var(--text-tertiary)]" />
-        {status.trim() || '未知状态'}
+        <span className="w-1.5 h-1.5 rounded-full bg-[var(--text-tertiary)] shrink-0" />
+        <span className="truncate">{raw || '未知状态'}</span>
       </span>
     );
   }

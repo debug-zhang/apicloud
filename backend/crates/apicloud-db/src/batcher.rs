@@ -1,29 +1,33 @@
 use apicloud_core::domain::{OpsErrorLogEvent, UsageSettlementEvent};
+use apicloud_core::error::{AppError, AppResult};
+use apicloud_core::validation::strip_nul_bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use rust_decimal::Decimal;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 const MAX_PENDING_RETRY_USAGE: usize = 2048;
+const MAX_PENDING_RETRY_ERRORS: usize = 1024;
+const COMMIT_CHUNK_SIZE: usize = 256;
 
 enum BatchCommand {
     Usage(Box<UsageSettlementEvent>),
     ErrorLog(Box<OpsErrorLogEvent>),
-    Flush(oneshot::Sender<()>),
-    Shutdown(oneshot::Sender<()>),
+    Flush(oneshot::Sender<Result<(), String>>),
+    Shutdown(oneshot::Sender<Result<(), String>>),
 }
 
 /// Transactional micro-batcher with:
-/// - `flush_now()` synchronous barrier (used by CACHE_MISS singleflight before PG read!)
-/// - Deadlock-free `(api_key_id, request_id)` dedup sort & ascending PK lock ordering
-/// - `quota_reset_at` fence eliminating ABA ghost-refill after Admin one-click quota reset
-/// - Exact business-timezone calendar 1d/7d + rolling 5h window updates sorted by `settled_at ASC`
-/// - Batched UNNEST bulk inserts & in-memory rollup pre-aggregation (F-018)
-/// - Bounded retry retention so transient PG outages do not silently drop billing events
+/// - `flush_now()` returning `AppResult<()>` so CACHE_MISS hydration fails closed on DB errors (R2-043)
+/// - Input NUL sanitization + deterministic 22xxx/23xxx poison-pill isolation (R2-041)
+/// - Chunked commits & zero-clone reference retries (R2-051)
+/// - Admission-timestamp ABA `quota_reset_at` fence (R2-017) & aligned `$0` 5h anchor (R2-225)
+/// - 300s 5h out-of-order jitter tolerance (R2-042) & TZ-shift safe 1d/7d accumulation (R2-226)
 /// - Graceful shutdown drain guaranteeing zero lost settlements
 #[derive(Clone)]
 pub struct SettlementBatcher {
@@ -32,28 +36,43 @@ pub struct SettlementBatcher {
 
 impl SettlementBatcher {
     pub fn spawn(pool: PgPool) -> Self {
-        let (tx, rx) = mpsc::channel(4096);
-        tokio::spawn(run_batch_loop(pool, rx));
-        Self { tx }
+        let (batcher, _handle) = Self::spawn_with_handle(pool);
+        batcher
     }
 
-    pub async fn enqueue_usage(&self, ev: UsageSettlementEvent) {
+    pub fn spawn_with_handle(pool: PgPool) -> (Self, JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel(4096);
+        let handle = tokio::spawn(run_batch_loop(pool, rx));
+        (Self { tx }, handle)
+    }
+
+    pub async fn enqueue_usage(&self, mut ev: UsageSettlementEvent) {
+        sanitize_usage_event(&mut ev);
         if let Err(e) = self.tx.send(BatchCommand::Usage(Box::new(ev))).await {
             error!("SettlementBatcher channel closed while enqueuing usage: {e}");
         }
     }
 
-    pub fn try_enqueue_error(&self, ev: OpsErrorLogEvent) {
+    pub fn try_enqueue_error(&self, mut ev: OpsErrorLogEvent) {
+        sanitize_error_event(&mut ev);
         if let Err(e) = self.tx.try_send(BatchCommand::ErrorLog(Box::new(ev))) {
             warn!("Error log batcher dropped event (backpressure/closed): {e}");
         }
     }
 
-    /// Synchronous flush barrier: waits until all previously queued settlements are committed to PG.
-    pub async fn flush_now(&self) {
+    /// Synchronous flush barrier returning `AppResult<()>` (R2-043).
+    /// Fails closed if PG cannot commit buffered settlements so hydration never reads stale totals.
+    pub async fn flush_now(&self) -> AppResult<()> {
         let (ack_tx, ack_rx) = oneshot::channel();
-        if self.tx.send(BatchCommand::Flush(ack_tx)).await.is_ok() {
-            let _ = ack_rx.await;
+        self.tx
+            .send(BatchCommand::Flush(ack_tx))
+            .await
+            .map_err(|_| AppError::Database("SettlementBatcher channel closed".into()))?;
+        match tokio::time::timeout(Duration::from_secs(10), ack_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(msg))) => Err(AppError::Database(msg)),
+            Ok(Err(_)) => Err(AppError::Database("SettlementBatcher dropped flush ack".into())),
+            Err(_) => Err(AppError::Database("SettlementBatcher flush timed out".into())),
         }
     }
 
@@ -61,13 +80,86 @@ impl SettlementBatcher {
     pub async fn shutdown(&self) {
         let (ack_tx, ack_rx) = oneshot::channel();
         if self.tx.send(BatchCommand::Shutdown(ack_tx)).await.is_ok() {
-            let _ = ack_rx.await;
+            let _ = tokio::time::timeout(Duration::from_secs(15), ack_rx).await;
         }
         info!("SettlementBatcher drained and shut down cleanly");
     }
 }
 
-const MAX_PENDING_RETRY_ERRORS: usize = 1024;
+fn sanitize_opt_string(opt: &mut Option<String>) {
+    if let Some(s) = opt.as_mut()
+        && s.contains('\0')
+    {
+        *s = strip_nul_bytes(s);
+    }
+}
+
+fn sanitize_usage_event(ev: &mut UsageSettlementEvent) {
+    if ev.request_id.contains('\0') {
+        ev.request_id = strip_nul_bytes(&ev.request_id);
+    }
+    sanitize_opt_string(&mut ev.upstream_request_id);
+    sanitize_opt_string(&mut ev.session_id);
+    if ev.model.contains('\0') {
+        ev.model = strip_nul_bytes(&ev.model);
+    }
+    if ev.requested_model.contains('\0') {
+        ev.requested_model = strip_nul_bytes(&ev.requested_model);
+    }
+    if ev.upstream_model.contains('\0') {
+        ev.upstream_model = strip_nul_bytes(&ev.upstream_model);
+    }
+    if ev.inbound_endpoint.contains('\0') {
+        ev.inbound_endpoint = strip_nul_bytes(&ev.inbound_endpoint);
+    }
+    if ev.upstream_endpoint.contains('\0') {
+        ev.upstream_endpoint = strip_nul_bytes(&ev.upstream_endpoint);
+    }
+    sanitize_opt_string(&mut ev.openai_ws_mode);
+    sanitize_opt_string(&mut ev.service_tier);
+    sanitize_opt_string(&mut ev.reasoning_effort);
+    sanitize_opt_string(&mut ev.user_agent);
+    sanitize_opt_string(&mut ev.ip_address);
+}
+
+fn sanitize_error_event(ev: &mut OpsErrorLogEvent) {
+    if ev.request_id.contains('\0') {
+        ev.request_id = strip_nul_bytes(&ev.request_id);
+    }
+    sanitize_opt_string(&mut ev.model);
+    if ev.endpoint.contains('\0') {
+        ev.endpoint = strip_nul_bytes(&ev.endpoint);
+    }
+    if ev.error_phase.contains('\0') {
+        ev.error_phase = strip_nul_bytes(&ev.error_phase);
+    }
+    if ev.error_category.contains('\0') {
+        ev.error_category = strip_nul_bytes(&ev.error_category);
+    }
+    if ev.user_safe_category.contains('\0') {
+        ev.user_safe_category = strip_nul_bytes(&ev.user_safe_category);
+    }
+    if ev.user_safe_message.contains('\0') {
+        ev.user_safe_message = strip_nul_bytes(&ev.user_safe_message);
+    }
+    if ev.internal_message.contains('\0') {
+        ev.internal_message = strip_nul_bytes(&ev.internal_message);
+    }
+    sanitize_opt_string(&mut ev.client_ip);
+    sanitize_opt_string(&mut ev.user_agent);
+    sanitize_opt_string(&mut ev.cf_ray);
+}
+
+/// Returns true if a SQLx/PostgreSQL error is a deterministic data/constraint violation (22xxx / 23xxx)
+/// that will never succeed on retry and must be isolated rather than poison-pilling healthy events (R2-041).
+fn is_deterministic_data_error(e: &sqlx::Error) -> bool {
+    if let sqlx::Error::Database(db_err) = e
+        && let Some(code) = db_err.code()
+    {
+        return code.starts_with("22") || code.starts_with("23");
+    }
+    false
+}
 
 #[derive(Default)]
 struct RetryBackoff {
@@ -89,7 +181,7 @@ impl RetryBackoff {
 
     fn record_failure(&mut self) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1).min(5);
-        let secs = 1u64 << (self.consecutive_failures - 1); // 1s, 2s, 4s, 8s, 16s
+        let secs = 1u64 << (self.consecutive_failures - 1);
         self.not_before = Some(tokio::time::Instant::now() + Duration::from_secs(secs.min(15)));
     }
 }
@@ -113,8 +205,8 @@ async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
                             usage_buf.drain(0..drop_n);
                             error!(dropped = drop_n, "Usage buffer exceeded retry cap; dropped oldest events");
                         }
-                        if usage_buf.len() >= 256 && !usage_backoff.in_cooldown() {
-                            flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, false).await;
+                        if usage_buf.len() >= COMMIT_CHUNK_SIZE && !usage_backoff.in_cooldown() {
+                            let _ = flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, false).await;
                         }
                     }
                     Some(BatchCommand::ErrorLog(ev)) => {
@@ -125,7 +217,7 @@ async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
                             error!(dropped = drop_n, "Error log buffer exceeded retry cap; dropped oldest events");
                         }
                         if err_buf.len() >= 128 && !err_backoff.in_cooldown() {
-                            flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, false).await;
+                            let _ = flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, false).await;
                         }
                     }
                     Some(BatchCommand::Flush(ack)) => {
@@ -154,9 +246,14 @@ async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
                                 }
                             }
                         }
-                        flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, true).await;
+                        // R2-043: Respect backoff on regular Flush to avoid 70s storms; force only on Shutdown
+                        let flush_res = if !shutting_down && usage_backoff.in_cooldown() && !usage_buf.is_empty() {
+                            Err("SettlementBatcher in DB retry cooldown; refusing stale hydration".to_string())
+                        } else {
+                            flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, shutting_down).await
+                        };
                         for a in pending_acks {
-                            let _ = a.send(());
+                            let _ = a.send(flush_res.clone());
                         }
                         if shutting_down {
                             return;
@@ -174,14 +271,14 @@ async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
                                 }
                             }
                         }
-                        flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, true).await;
+                        let flush_res = flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, true).await;
                         for a in pending_acks {
-                            let _ = a.send(());
+                            let _ = a.send(flush_res.clone());
                         }
                         return;
                     }
                     None => {
-                        flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, true).await;
+                        let _ = flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, true).await;
                         return;
                     }
                 }
@@ -190,7 +287,7 @@ async fn run_batch_loop(pool: PgPool, mut rx: mpsc::Receiver<BatchCommand>) {
                 if (!usage_buf.is_empty() && !usage_backoff.in_cooldown())
                     || (!err_buf.is_empty() && !err_backoff.in_cooldown())
                 {
-                    flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, false).await;
+                    let _ = flush_all(&pool, &mut usage_buf, &mut err_buf, &mut usage_backoff, &mut err_backoff, false).await;
                 }
             }
         }
@@ -203,77 +300,194 @@ async fn flush_all(
     err_buf: &mut Vec<OpsErrorLogEvent>,
     usage_backoff: &mut RetryBackoff,
     err_backoff: &mut RetryBackoff,
-    force: bool,
-) {
-    if !usage_buf.is_empty() && (force || !usage_backoff.in_cooldown()) {
-        let batch = std::mem::take(usage_buf);
-        let delays_ms = [50u64, 150, 350];
-        let mut last_err = None;
-        for attempt in 0..=delays_ms.len() {
-            match commit_usage_batch(pool, batch.clone()).await {
-                Ok(()) => {
-                    last_err = None;
+    is_shutdown: bool,
+) -> Result<(), String> {
+    let mut usage_err: Option<String> = None;
+
+    if !usage_buf.is_empty() && (is_shutdown || !usage_backoff.in_cooldown()) {
+        let all_usage = std::mem::take(usage_buf);
+        let mut remaining: Vec<UsageSettlementEvent> = Vec::new();
+        let mut iter = all_usage.into_iter();
+        let mut chunk = Vec::with_capacity(COMMIT_CHUNK_SIZE);
+
+        loop {
+            chunk.clear();
+            for _ in 0..COMMIT_CHUNK_SIZE {
+                if let Some(ev) = iter.next() {
+                    chunk.push(ev);
+                } else {
                     break;
                 }
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            match commit_usage_chunk_with_isolation(pool, &chunk).await {
+                Ok(()) => {
+                    usage_backoff.record_success();
+                }
                 Err(e) => {
-                    last_err = Some(e);
-                    if attempt < delays_ms.len() {
-                        tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
-                    }
+                    usage_backoff.record_failure();
+                    let msg = format!("Failed to commit usage chunk: {e}");
+                    error!(
+                        chunk_len = chunk.len(),
+                        consecutive_failures = usage_backoff.consecutive_failures,
+                        error = %e,
+                        "Retaining failed usage chunk in bounded retry buffer"
+                    );
+                    usage_err = Some(msg);
+                    remaining.append(&mut chunk);
+                    remaining.extend(iter);
+                    break;
                 }
             }
         }
-        if let Some(e) = last_err {
-            usage_backoff.record_failure();
-            error!(
-                batch_len = batch.len(),
-                consecutive_failures = usage_backoff.consecutive_failures,
-                error = %e,
-                "Failed to commit usage batch after retries; retaining in bounded retry buffer with backoff"
-            );
-            let keep = batch.len().min(MAX_PENDING_RETRY_USAGE);
-            let skip = batch.len().saturating_sub(keep);
+
+        if !remaining.is_empty() {
+            let keep = remaining.len().min(MAX_PENDING_RETRY_USAGE);
+            let skip = remaining.len().saturating_sub(keep);
             if skip > 0 {
                 error!(dropped = skip, "Usage retry buffer saturated; dropping oldest events");
             }
-            usage_buf.extend(batch.into_iter().skip(skip));
-        } else {
-            usage_backoff.record_success();
+            usage_buf.extend(remaining.into_iter().skip(skip));
         }
     }
-    if !err_buf.is_empty() && (force || !err_backoff.in_cooldown()) {
-        let errs = std::mem::take(err_buf);
-        let delays_ms = [50u64, 150];
-        let mut last_err = None;
-        for attempt in 0..=delays_ms.len() {
-            match commit_error_batch(pool, errs.clone()).await {
-                Ok(()) => {
-                    last_err = None;
+
+    if !err_buf.is_empty() && (is_shutdown || !err_backoff.in_cooldown()) {
+        let all_errs = std::mem::take(err_buf);
+        let mut remaining: Vec<OpsErrorLogEvent> = Vec::new();
+        let mut iter = all_errs.into_iter();
+        let mut chunk = Vec::with_capacity(COMMIT_CHUNK_SIZE);
+
+        loop {
+            chunk.clear();
+            for _ in 0..COMMIT_CHUNK_SIZE {
+                if let Some(ev) = iter.next() {
+                    chunk.push(ev);
+                } else {
                     break;
                 }
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            match commit_error_chunk_with_isolation(pool, &chunk).await {
+                Ok(()) => {
+                    err_backoff.record_success();
+                }
                 Err(e) => {
-                    last_err = Some(e);
-                    if attempt < delays_ms.len() {
-                        tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
-                    }
+                    err_backoff.record_failure();
+                    error!(
+                        chunk_len = chunk.len(),
+                        consecutive_failures = err_backoff.consecutive_failures,
+                        error = %e,
+                        "Retaining failed ops_error_logs chunk in bounded retry buffer"
+                    );
+                    remaining.append(&mut chunk);
+                    remaining.extend(iter);
+                    break;
                 }
             }
         }
-        if let Some(e) = last_err {
-            err_backoff.record_failure();
-            error!(
-                batch_len = errs.len(),
-                consecutive_failures = err_backoff.consecutive_failures,
-                error = %e,
-                "Failed to commit ops_error_logs batch after retries; retaining in bounded retry buffer"
-            );
-            let keep = errs.len().min(MAX_PENDING_RETRY_ERRORS);
-            let skip = errs.len().saturating_sub(keep);
-            err_buf.extend(errs.into_iter().skip(skip));
-        } else {
-            err_backoff.record_success();
+
+        if !remaining.is_empty() {
+            let keep = remaining.len().min(MAX_PENDING_RETRY_ERRORS);
+            let skip = remaining.len().saturating_sub(keep);
+            err_buf.extend(remaining.into_iter().skip(skip));
         }
     }
+
+    match usage_err {
+        Some(msg) => Err(msg),
+        None => Ok(()),
+    }
+}
+
+/// Commit a usage chunk by reference (zero clone, R2-051) with transient retry + poison-pill isolation (R2-041).
+async fn commit_usage_chunk_with_isolation(
+    pool: &PgPool,
+    chunk: &[UsageSettlementEvent],
+) -> Result<(), sqlx::Error> {
+    let delays_ms = [50u64, 150];
+    let mut last_err = None;
+    for attempt in 0..=delays_ms.len() {
+        match commit_usage_batch(pool, chunk).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if is_deterministic_data_error(&e) {
+                    // Isolate poison-pill rows individually so healthy events still commit (R2-041)
+                    warn!(
+                        chunk_len = chunk.len(),
+                        error = %e,
+                        "Deterministic PG data/constraint error in usage batch; isolating individual events"
+                    );
+                    for ev in chunk {
+                        if let Err(row_err) = commit_usage_batch(pool, std::slice::from_ref(ev)).await {
+                            if is_deterministic_data_error(&row_err) {
+                                error!(
+                                    request_id = %ev.request_id,
+                                    user_id = ev.user_id,
+                                    api_key_id = ev.api_key_id,
+                                    error = %row_err,
+                                    "Quarantined poison-pill usage event to protect batcher pipeline"
+                                );
+                            } else {
+                                return Err(row_err);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                last_err = Some(e);
+                if attempt < delays_ms.len() {
+                    tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+                }
+            }
+        }
+    }
+    Err(last_err.expect("attempt loop recorded error"))
+}
+
+/// Commit an error-log chunk by reference with transient retry + poison-pill isolation (R2-041).
+async fn commit_error_chunk_with_isolation(
+    pool: &PgPool,
+    chunk: &[OpsErrorLogEvent],
+) -> Result<(), sqlx::Error> {
+    let delays_ms = [50u64, 150];
+    let mut last_err = None;
+    for attempt in 0..=delays_ms.len() {
+        match commit_error_batch(pool, chunk).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if is_deterministic_data_error(&e) {
+                    warn!(
+                        chunk_len = chunk.len(),
+                        error = %e,
+                        "Deterministic PG data/constraint error in error log batch; isolating individual events"
+                    );
+                    for ev in chunk {
+                        if let Err(row_err) = commit_error_batch(pool, std::slice::from_ref(ev)).await {
+                            if is_deterministic_data_error(&row_err) {
+                                error!(
+                                    request_id = %ev.request_id,
+                                    error = %row_err,
+                                    "Quarantined poison-pill error log event"
+                                );
+                            } else {
+                                return Err(row_err);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                last_err = Some(e);
+                if attempt < delays_ms.len() {
+                    tokio::time::sleep(Duration::from_millis(delays_ms[attempt])).await;
+                }
+            }
+        }
+    }
+    Err(last_err.expect("attempt loop recorded error"))
 }
 
 #[derive(Default)]
@@ -292,10 +506,14 @@ struct RollupAgg {
 
 async fn commit_usage_batch(
     pool: &PgPool,
-    mut batch: Vec<UsageSettlementEvent>,
+    batch_slice: &[UsageSettlementEvent],
 ) -> Result<(), sqlx::Error> {
-    // 1. Sort strictly by (api_key_id ASC, request_id ASC) to prevent dedup PK index deadlocks
-    batch.sort_by(|a, b| {
+    if batch_slice.is_empty() {
+        return Ok(());
+    }
+    // 1. Sort references strictly by (api_key_id ASC, request_id ASC) to prevent dedup PK index deadlocks
+    let mut sorted_refs: Vec<&UsageSettlementEvent> = batch_slice.iter().collect();
+    sorted_refs.sort_by(|a, b| {
         a.api_key_id
             .cmp(&b.api_key_id)
             .then_with(|| a.request_id.cmp(&b.request_id))
@@ -304,9 +522,9 @@ async fn commit_usage_batch(
     let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
 
     // 2. Idempotent bulk dedup insert
-    let dedup_key_ids: Vec<i64> = batch.iter().map(|e| e.api_key_id).collect();
-    let dedup_req_ids: Vec<&str> = batch.iter().map(|e| e.request_id.as_str()).collect();
-    let dedup_settled: Vec<DateTime<Utc>> = batch.iter().map(|e| e.settled_at).collect();
+    let dedup_key_ids: Vec<i64> = sorted_refs.iter().map(|e| e.api_key_id).collect();
+    let dedup_req_ids: Vec<&str> = sorted_refs.iter().map(|e| e.request_id.as_str()).collect();
+    let dedup_settled: Vec<DateTime<Utc>> = sorted_refs.iter().map(|e| e.settled_at).collect();
 
     let inserted: Vec<(i64, String)> = sqlx::query_as(
         r#"
@@ -322,10 +540,10 @@ async fn commit_usage_batch(
     .fetch_all(&mut *tx)
     .await?;
 
-    let accepted: HashSet<(i64, String)> = inserted.into_iter().collect();
-    let fresh: Vec<UsageSettlementEvent> = batch
+    let mut accepted: HashSet<(i64, String)> = inserted.into_iter().collect();
+    let fresh: Vec<&UsageSettlementEvent> = sorted_refs
         .into_iter()
-        .filter(|e| accepted.contains(&(e.api_key_id, e.request_id.clone())))
+        .filter(|e| accepted.remove(&(e.api_key_id, e.request_id.clone())))
         .collect();
 
     if fresh.is_empty() {
@@ -334,12 +552,11 @@ async fn commit_usage_batch(
     }
 
     // 3. Lock-ordered (users.id ASC -> api_keys.id ASC -> accounts.id ASC) quota updates
-    //    Sort per-entity events by settled_at ASC so older delayed settlements never reset newer windows (F-015)
     let mut by_user: BTreeMap<i64, Vec<&UsageSettlementEvent>> = BTreeMap::new();
     let mut by_key: BTreeMap<i64, Vec<&UsageSettlementEvent>> = BTreeMap::new();
     let mut by_account: BTreeMap<i64, DateTime<Utc>> = BTreeMap::new();
 
-    for ev in &fresh {
+    for &ev in &fresh {
         by_user.entry(ev.user_id).or_default().push(ev);
         by_key.entry(ev.api_key_id).or_default().push(ev);
         by_account
@@ -363,43 +580,46 @@ async fn commit_usage_batch(
                 .timestamp_opt(ev.week_monday_midnight_epoch, 0)
                 .single()
                 .unwrap_or(midnight_dt);
+            // R2-017: Use admission timestamp for ABA reset fence so in-flight requests admitted before reset cannot refill
+            let admitted_at = ev.admitted_at.unwrap_or(ev.settled_at);
             sqlx::query(
                 r#"
                 UPDATE users SET
                     window_5h_start = CASE
-                        WHEN $2 < quota_reset_at THEN window_5h_start
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN window_5h_start
                         WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $2
                         ELSE window_5h_start
                     END,
                     usage_5h = CASE
-                        WHEN $2 < quota_reset_at THEN usage_5h
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN usage_5h
                         WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $3
-                        WHEN $2 >= window_5h_start THEN usage_5h + $3
+                        WHEN $2 >= window_5h_start - interval '300 seconds' THEN usage_5h + $3
                         ELSE usage_5h
                     END,
                     window_1d_start = CASE
-                        WHEN $2 < quota_reset_at THEN window_1d_start
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN window_1d_start
                         WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $4
                         ELSE window_1d_start
                     END,
                     usage_1d = CASE
-                        WHEN $2 < quota_reset_at THEN usage_1d
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN usage_1d
                         WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $3
-                        WHEN window_1d_start = $4 THEN usage_1d + $3
-                        ELSE usage_1d
+                        ELSE usage_1d + $3
                     END,
                     window_7d_start = CASE
-                        WHEN $2 < quota_reset_at THEN window_7d_start
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN window_7d_start
                         WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $5
                         ELSE window_7d_start
                     END,
                     usage_7d = CASE
-                        WHEN $2 < quota_reset_at THEN usage_7d
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN usage_7d
                         WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $3
-                        WHEN window_7d_start = $5 THEN usage_7d + $3
-                        ELSE usage_7d
+                        ELSE usage_7d + $3
                     END,
-                    usage_total = usage_total + $3,
+                    usage_total = CASE
+                        WHEN $6 < quota_reset_at THEN usage_total
+                        ELSE usage_total + $3
+                    END,
                     last_active_at = GREATEST(COALESCE(last_active_at, $2), $2),
                     updated_at = now()
                 WHERE id = $1
@@ -410,6 +630,7 @@ async fn commit_usage_batch(
             .bind(ev.actual_cost)
             .bind(midnight_dt)
             .bind(week_monday_dt)
+            .bind(admitted_at)
             .execute(&mut *tx)
             .await?;
         }
@@ -426,43 +647,45 @@ async fn commit_usage_batch(
                 .timestamp_opt(ev.week_monday_midnight_epoch, 0)
                 .single()
                 .unwrap_or(midnight_dt);
+            let admitted_at = ev.admitted_at.unwrap_or(ev.settled_at);
             sqlx::query(
                 r#"
                 UPDATE api_keys SET
                     window_5h_start = CASE
-                        WHEN $2 < quota_reset_at THEN window_5h_start
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN window_5h_start
                         WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $2
                         ELSE window_5h_start
                     END,
                     usage_5h = CASE
-                        WHEN $2 < quota_reset_at THEN usage_5h
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN usage_5h
                         WHEN window_5h_start IS NULL OR $2 >= window_5h_start + interval '5 hours' THEN $3
-                        WHEN $2 >= window_5h_start THEN usage_5h + $3
+                        WHEN $2 >= window_5h_start - interval '300 seconds' THEN usage_5h + $3
                         ELSE usage_5h
                     END,
                     window_1d_start = CASE
-                        WHEN $2 < quota_reset_at THEN window_1d_start
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN window_1d_start
                         WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $4
                         ELSE window_1d_start
                     END,
                     usage_1d = CASE
-                        WHEN $2 < quota_reset_at THEN usage_1d
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN usage_1d
                         WHEN window_1d_start IS NULL OR window_1d_start < $4 THEN $3
-                        WHEN window_1d_start = $4 THEN usage_1d + $3
-                        ELSE usage_1d
+                        ELSE usage_1d + $3
                     END,
                     window_7d_start = CASE
-                        WHEN $2 < quota_reset_at THEN window_7d_start
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN window_7d_start
                         WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $5
                         ELSE window_7d_start
                     END,
                     usage_7d = CASE
-                        WHEN $2 < quota_reset_at THEN usage_7d
+                        WHEN $6 < quota_reset_at OR $3 <= 0 THEN usage_7d
                         WHEN window_7d_start IS NULL OR window_7d_start < $5 THEN $3
-                        WHEN window_7d_start = $5 THEN usage_7d + $3
-                        ELSE usage_7d
+                        ELSE usage_7d + $3
                     END,
-                    quota_used = quota_used + $3,
+                    quota_used = CASE
+                        WHEN $6 < quota_reset_at THEN quota_used
+                        ELSE quota_used + $3
+                    END,
                     last_used_at = GREATEST(COALESCE(last_used_at, $2), $2),
                     updated_at = now()
                 WHERE id = $1
@@ -473,6 +696,7 @@ async fn commit_usage_batch(
             .bind(ev.actual_cost)
             .bind(midnight_dt)
             .bind(week_monday_dt)
+            .bind(admitted_at)
             .execute(&mut *tx)
             .await?;
         }
@@ -494,7 +718,7 @@ async fn commit_usage_batch(
     .execute(&mut *tx)
     .await?;
 
-    // 4. Bulk UNNEST insert into partitioned usage_logs (F-018: 1 RTT instead of N)
+    // 4. Bulk UNNEST insert into partitioned usage_logs
     let mut ids: Vec<Uuid> = Vec::with_capacity(fresh.len());
     let mut req_ids: Vec<&str> = Vec::with_capacity(fresh.len());
     let mut up_req_ids: Vec<Option<&str>> = Vec::with_capacity(fresh.len());
@@ -534,7 +758,7 @@ async fn commit_usage_batch(
 
     let mut rollups: BTreeMap<(DateTime<Utc>, i64, i64, String), RollupAgg> = BTreeMap::new();
 
-    for ev in &fresh {
+    for &ev in &fresh {
         ids.push(ev.id);
         req_ids.push(&ev.request_id);
         up_req_ids.push(ev.upstream_request_id.as_deref());
@@ -744,9 +968,10 @@ async fn commit_usage_batch(
     Ok(())
 }
 
+
 async fn commit_error_batch(
     pool: &PgPool,
-    errs: Vec<OpsErrorLogEvent>,
+    errs: &[OpsErrorLogEvent],
 ) -> Result<(), sqlx::Error> {
     if errs.is_empty() {
         return Ok(());
@@ -778,7 +1003,7 @@ async fn commit_error_batch(
 
     let mut err_rollups: BTreeMap<(DateTime<Utc>, i64, i64, String), i64> = BTreeMap::new();
 
-    for ev in &errs {
+    for ev in errs {
         ids.push(ev.id);
         req_ids.push(&ev.request_id);
         user_ids.push(ev.user_id);
@@ -803,9 +1028,7 @@ async fn commit_error_batch(
         created_ats.push(ev.created_at);
     }
 
-    // Idempotent insert via ON CONFLICT (id, created_at) DO NOTHING prevents poison-pill retries
-    // and ensures usage_rollups_hourly error_count is never double-counted (CR-B2-03).
-    let inserted_ids: HashSet<Uuid> = sqlx::query_scalar(
+    let mut inserted_ids: HashSet<Uuid> = sqlx::query_scalar(
         r#"
         INSERT INTO ops_error_logs (
             id, request_id, user_id, team_id, api_key_id, group_id, account_id, proxy_id,
@@ -850,8 +1073,8 @@ async fn commit_error_batch(
     .into_iter()
     .collect();
 
-    for ev in &errs {
-        if !inserted_ids.contains(&ev.id) {
+    for ev in errs {
+        if !inserted_ids.remove(&ev.id) {
             continue;
         }
         if let (Some(gid), Some(model)) = (ev.group_id, &ev.model) {
@@ -904,4 +1127,764 @@ async fn commit_error_batch(
 
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{closed_db_pool, seed_basic_entities, test_db_pool, unique_tag};
+    use chrono::Duration as ChronoDuration;
+    use sqlx::Row;
+    use std::str::FromStr;
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_usage_event(
+        user_id: i64,
+        team_id: Option<i64>,
+        api_key_id: i64,
+        account_id: i64,
+        group_id: i64,
+        request_id: String,
+        cost: Decimal,
+        admitted_at: Option<DateTime<Utc>>,
+        settled_at: DateTime<Utc>,
+        midnight_epoch: i64,
+        monday_epoch: i64,
+    ) -> UsageSettlementEvent {
+        UsageSettlementEvent {
+            id: Uuid::now_v7(),
+            request_id,
+            upstream_request_id: Some("up_req_1".into()),
+            session_id: Some("sess_1".into()),
+            user_id,
+            team_id,
+            api_key_id,
+            account_id,
+            group_id,
+            model: "gpt-5.4".into(),
+            requested_model: "gpt-5.4".into(),
+            upstream_model: "gpt-5.4".into(),
+            inbound_endpoint: "/v1/responses".into(),
+            upstream_endpoint: "/v1/responses".into(),
+            stream: true,
+            openai_ws_mode: Some("ctx_pool".into()),
+            service_tier: Some("default".into()),
+            reasoning_effort: Some("medium".into()),
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 10,
+            cache_creation_tokens: 5,
+            input_cost: cost,
+            output_cost: Decimal::ZERO,
+            cache_read_cost: Decimal::ZERO,
+            cache_creation_cost: Decimal::ZERO,
+            total_cost: cost,
+            actual_cost: cost,
+            account_cost: cost,
+            rate_multiplier: Decimal::ONE,
+            long_context_applied: false,
+            duration_ms: 120,
+            first_token_ms: Some(25),
+            user_agent: Some("codex_cli_rs/0.177.3".into()),
+            ip_address: Some("198.51.100.1".into()),
+            admitted_at,
+            settled_at,
+            today_midnight_epoch: midnight_epoch,
+            week_monday_midnight_epoch: monday_epoch,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_error_event(
+        user_id: Option<i64>,
+        team_id: Option<i64>,
+        api_key_id: Option<i64>,
+        group_id: Option<i64>,
+        account_id: Option<i64>,
+        model: Option<String>,
+        request_id: String,
+        created_at: DateTime<Utc>,
+    ) -> OpsErrorLogEvent {
+        OpsErrorLogEvent {
+            id: Uuid::now_v7(),
+            request_id,
+            user_id,
+            team_id,
+            api_key_id,
+            group_id,
+            account_id,
+            proxy_id: None,
+            model,
+            endpoint: "/v1/responses".into(),
+            status_code: 502,
+            upstream_status_code: Some(502),
+            error_phase: "upstream".into(),
+            error_category: "upstream_5xx".into(),
+            user_safe_category: "upstream_error".into(),
+            user_safe_message: "Upstream error".into(),
+            internal_message: "mock upstream error".into(),
+            duration_ms: 42,
+            client_ip: Some("198.51.100.2".into()),
+            user_agent: Some("codex_cli_rs/0.177.3".into()),
+            cf_ray: Some("ray-123".into()),
+            created_at,
+        }
+    }
+
+    #[test]
+    fn test_sanitize_events_retry_backoff_and_deterministic_error_classifier() {
+        let now = Utc::now();
+        let mut ue = make_usage_event(1, Some(1), 1, 1, 1, "r\x00x".into(), Decimal::ONE, None, now, 0, 0);
+        ue.upstream_request_id = Some("u\x00r".into());
+        ue.session_id = Some("s\x00x".into());
+        ue.model = "gpt\x00-5.4".into();
+        ue.requested_model = "req\x00m".into();
+        ue.upstream_model = "up\x00m".into();
+        ue.inbound_endpoint = "/v1/\x00r".into();
+        ue.upstream_endpoint = "/v1/\x00u".into();
+        ue.openai_ws_mode = Some("ctx\x00pool".into());
+        ue.service_tier = Some("auto\x00poison".into());
+        ue.reasoning_effort = Some("hi\x00gh".into());
+        ue.user_agent = Some("ua\x00x".into());
+        ue.ip_address = Some("1.2\x00.3.4".into());
+        sanitize_usage_event(&mut ue);
+        assert_eq!(ue.request_id, "rx");
+        assert_eq!(ue.upstream_request_id.as_deref(), Some("ur"));
+        assert_eq!(ue.session_id.as_deref(), Some("sx"));
+        assert_eq!(ue.model, "gpt-5.4");
+        assert_eq!(ue.requested_model, "reqm");
+        assert_eq!(ue.upstream_model, "upm");
+        assert_eq!(ue.inbound_endpoint, "/v1/r");
+        assert_eq!(ue.upstream_endpoint, "/v1/u");
+        assert_eq!(ue.openai_ws_mode.as_deref(), Some("ctxpool"));
+        assert_eq!(ue.service_tier.as_deref(), Some("autopoison"));
+        assert_eq!(ue.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(ue.user_agent.as_deref(), Some("uax"));
+        assert_eq!(ue.ip_address.as_deref(), Some("1.2.3.4"));
+
+        let mut ee = make_error_event(Some(1), Some(1), Some(1), Some(1), Some(1), Some("m\x00x".into()), "e\x00x".into(), now);
+        ee.endpoint = "/v1/\x00e".into();
+        ee.error_phase = "ph\x00".into();
+        ee.error_category = "cat\x00".into();
+        ee.user_safe_category = "sc\x00".into();
+        ee.user_safe_message = "sm\x00".into();
+        ee.internal_message = "im\x00".into();
+        ee.client_ip = Some("ip\x00".into());
+        ee.user_agent = Some("ua\x00".into());
+        ee.cf_ray = Some("cf\x00".into());
+        sanitize_error_event(&mut ee);
+        assert_eq!(ee.request_id, "ex");
+        assert_eq!(ee.model.as_deref(), Some("mx"));
+        assert_eq!(ee.endpoint, "/v1/e");
+        assert_eq!(ee.error_phase, "ph");
+        assert_eq!(ee.error_category, "cat");
+        assert_eq!(ee.user_safe_category, "sc");
+        assert_eq!(ee.user_safe_message, "sm");
+        assert_eq!(ee.internal_message, "im");
+        assert_eq!(ee.client_ip.as_deref(), Some("ip"));
+        assert_eq!(ee.user_agent.as_deref(), Some("ua"));
+        assert_eq!(ee.cf_ray.as_deref(), Some("cf"));
+
+        // RetryBackoff progression & reset
+        let mut rb = RetryBackoff::default();
+        assert!(!rb.in_cooldown());
+        for i in 1..=7 {
+            rb.record_failure();
+            assert!(rb.in_cooldown());
+            assert_eq!(rb.consecutive_failures, i.min(5));
+        }
+        rb.record_success();
+        assert!(!rb.in_cooldown());
+        assert_eq!(rb.consecutive_failures, 0);
+
+        // Non-Database sqlx error returns false
+        assert!(!is_deterministic_data_error(&sqlx::Error::RowNotFound));
+    }
+
+    #[tokio::test]
+    async fn test_usage_error_batching_dedup_aba_windows_tz_shift_and_zero_5h_alignment() {
+        let pool = test_db_pool().await;
+        let tag = unique_tag("batch_win");
+        let seed = seed_basic_entities(&pool, &tag).await;
+        let (batcher, handle) = SettlementBatcher::spawn_with_handle(pool.clone());
+
+        let now = Utc::now();
+        let midnight = now.timestamp() - now.timestamp().rem_euclid(86_400);
+        let monday = midnight - 86_400;
+
+        // 1. R2-225: $0 cost event must NOT anchor window_5h_start / window_1d_start / window_7d_start
+        let ev_zero = make_usage_event(
+            seed.user_id,
+            Some(seed.team_id),
+            seed.api_key_id,
+            seed.account_id,
+            seed.group_id,
+            format!("req_zero_{tag}"),
+            Decimal::ZERO,
+            Some(now),
+            now,
+            midnight,
+            monday,
+        );
+        batcher.enqueue_usage(ev_zero).await;
+        batcher.flush_now().await.unwrap();
+
+        let row0 = sqlx::query(
+            "SELECT window_5h_start, window_1d_start, window_7d_start, usage_total FROM users WHERE id = $1",
+        )
+        .bind(seed.user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(row0.get::<Option<DateTime<Utc>>, _>("window_5h_start").is_none());
+        assert!(row0.get::<Option<DateTime<Utc>>, _>("window_1d_start").is_none());
+        assert!(row0.get::<Option<DateTime<Utc>>, _>("window_7d_start").is_none());
+
+        // 2. R2-042 out-of-order 5h tolerance (<= 300s) + >300s ignored + dedup replay
+        let t_anchor = now + ChronoDuration::seconds(10);
+        let req_main = format!("req_main_{tag}");
+        let ev_first = make_usage_event(
+            seed.user_id,
+            Some(seed.team_id),
+            seed.api_key_id,
+            seed.account_id,
+            seed.group_id,
+            req_main.clone(),
+            Decimal::from_str("0.05000000").unwrap(),
+            Some(t_anchor),
+            t_anchor,
+            midnight,
+            monday,
+        );
+        // Duplicate of req_main in the SAME batch -> must be deduplicated
+        let ev_dup = make_usage_event(
+            seed.user_id,
+            Some(seed.team_id),
+            seed.api_key_id,
+            seed.account_id,
+            seed.group_id,
+            req_main.clone(),
+            Decimal::from_str("0.05000000").unwrap(),
+            Some(t_anchor),
+            t_anchor,
+            midnight,
+            monday,
+        );
+        batcher.enqueue_usage(ev_first).await;
+        batcher.enqueue_usage(ev_dup.clone()).await;
+        batcher.flush_now().await.unwrap();
+
+        // Cross-batch replay of ALL-duplicate batch -> covers commit_usage_batch `fresh.is_empty()` branch!
+        batcher.enqueue_usage(ev_dup).await;
+        batcher.flush_now().await.unwrap();
+
+        // Next batch: earlier timestamp within 300s tolerance (t_anchor - 20s) + R2-226 TZ shift (midnight earlier than window_1d_start)
+        let ev_ooo_ok = make_usage_event(
+            seed.user_id,
+            Some(seed.team_id),
+            seed.api_key_id,
+            seed.account_id,
+            seed.group_id,
+            format!("req_ooo_ok_{tag}"),
+            Decimal::from_str("0.03000000").unwrap(),
+            Some(t_anchor - ChronoDuration::seconds(20)),
+            t_anchor - ChronoDuration::seconds(20),
+            midnight - 28_800,
+            monday - 28_800,
+        );
+        // Earlier than 300s tolerance (t_anchor - 305s) -> excluded from usage_5h, kept in 1d/7d/total
+        let ev_ooo_old = make_usage_event(
+            seed.user_id,
+            Some(seed.team_id),
+            seed.api_key_id,
+            seed.account_id,
+            seed.group_id,
+            format!("req_ooo_old_{tag}"),
+            Decimal::from_str("0.02000000").unwrap(),
+            Some(t_anchor - ChronoDuration::seconds(305)),
+            t_anchor - ChronoDuration::seconds(305),
+            midnight,
+            monday,
+        );
+        batcher.enqueue_usage(ev_ooo_ok).await;
+        batcher.enqueue_usage(ev_ooo_old).await;
+        batcher.flush_now().await.unwrap();
+
+        let u_row = sqlx::query(
+            "SELECT usage_5h, usage_1d, usage_7d, usage_total FROM users WHERE id = $1",
+        )
+        .bind(seed.user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(u_row.get::<Decimal, _>("usage_5h"), Decimal::from_str("0.08000000").unwrap());
+        assert_eq!(u_row.get::<Decimal, _>("usage_1d"), Decimal::from_str("0.10000000").unwrap());
+        assert_eq!(u_row.get::<Decimal, _>("usage_7d"), Decimal::from_str("0.10000000").unwrap());
+        assert_eq!(u_row.get::<Decimal, _>("usage_total"), Decimal::from_str("0.10000000").unwrap());
+
+        let k_row = sqlx::query(
+            "SELECT usage_5h, usage_1d, usage_7d, quota_used FROM api_keys WHERE id = $1",
+        )
+        .bind(seed.api_key_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(k_row.get::<Decimal, _>("usage_5h"), Decimal::from_str("0.08000000").unwrap());
+        assert_eq!(k_row.get::<Decimal, _>("quota_used"), Decimal::from_str("0.10000000").unwrap());
+
+        // 3. R2-017 ABA quota_reset_at fence: admin resets user & key at t_reset
+        let t_reset = t_anchor + ChronoDuration::seconds(60);
+        sqlx::query(
+            "UPDATE users SET usage_5h = 0, usage_1d = 0, usage_7d = 0, usage_total = 0, window_5h_start = NULL, window_1d_start = NULL, window_7d_start = NULL, quota_reset_at = $2 WHERE id = $1",
+        )
+        .bind(seed.user_id)
+        .bind(t_reset)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE api_keys SET usage_5h = 0, usage_1d = 0, usage_7d = 0, quota_used = 0, window_5h_start = NULL, window_1d_start = NULL, window_7d_start = NULL, quota_reset_at = $2 WHERE id = $1",
+        )
+        .bind(seed.api_key_id)
+        .bind(t_reset)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Stale event admitted BEFORE t_reset, settled AFTER t_reset -> MUST NOT pollute reset counters!
+        let ev_stale = make_usage_event(
+            seed.user_id,
+            Some(seed.team_id),
+            seed.api_key_id,
+            seed.account_id,
+            seed.group_id,
+            format!("req_aba_stale_{tag}"),
+            Decimal::from_str("0.99000000").unwrap(),
+            Some(t_reset - ChronoDuration::seconds(5)),
+            t_reset + ChronoDuration::seconds(5),
+            midnight,
+            monday,
+        );
+        // Fresh event admitted AFTER t_reset -> MUST be counted!
+        let ev_fresh = make_usage_event(
+            seed.user_id,
+            Some(seed.team_id),
+            seed.api_key_id,
+            seed.account_id,
+            seed.group_id,
+            format!("req_aba_fresh_{tag}"),
+            Decimal::from_str("0.07000000").unwrap(),
+            Some(t_reset + ChronoDuration::seconds(1)),
+            t_reset + ChronoDuration::seconds(6),
+            midnight,
+            monday,
+        );
+        batcher.enqueue_usage(ev_stale).await;
+        batcher.enqueue_usage(ev_fresh).await;
+        batcher.flush_now().await.unwrap();
+
+        let u_after: Decimal = sqlx::query_scalar("SELECT usage_total FROM users WHERE id = $1")
+            .bind(seed.user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let k_after: Decimal = sqlx::query_scalar("SELECT quota_used FROM api_keys WHERE id = $1")
+            .bind(seed.api_key_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(u_after, Decimal::from_str("0.07000000").unwrap());
+        assert_eq!(k_after, Decimal::from_str("0.07000000").unwrap());
+
+        // 4. Error log batching: with (group_id, model) updates rollup; duplicate ID ignored; missing group_id/model skips rollup
+        let err_with_rollup = make_error_event(
+            Some(seed.user_id),
+            Some(seed.team_id),
+            Some(seed.api_key_id),
+            Some(seed.group_id),
+            Some(seed.account_id),
+            Some("gpt-5.4".into()),
+            format!("err_r_{tag}"),
+            now,
+        );
+        let err_dup = err_with_rollup.clone();
+        let err_no_model = make_error_event(
+            Some(seed.user_id),
+            Some(seed.team_id),
+            Some(seed.api_key_id),
+            Some(seed.group_id),
+            None,
+            None,
+            format!("err_nm_{tag}"),
+            now,
+        );
+        batcher.try_enqueue_error(err_with_rollup);
+        batcher.try_enqueue_error(err_dup);
+        batcher.try_enqueue_error(err_no_model);
+        batcher.flush_now().await.unwrap();
+
+        let hour_ts = now.timestamp() - now.timestamp().rem_euclid(3600);
+        let hour_bucket = Utc.timestamp_opt(hour_ts, 0).single().unwrap();
+        let err_cnt: i64 = sqlx::query_scalar(
+            "SELECT error_count FROM usage_rollups_hourly WHERE hour_bucket = $1 AND team_id = $2 AND group_id = $3 AND model = 'gpt-5.4'",
+        )
+        .bind(hour_bucket)
+        .bind(seed.team_id)
+        .bind(seed.group_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(err_cnt, 1, "duplicate error UUID and model-less error must not inflate rollup");
+
+        batcher.shutdown().await;
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_poison_pill_isolation_and_empty_batch_helpers_r2_041() {
+        let pool = test_db_pool().await;
+        let tag = unique_tag("poison");
+        let seed = seed_basic_entities(&pool, &tag).await;
+        let now = Utc::now();
+        let midnight = now.timestamp() - now.timestamp().rem_euclid(86_400);
+
+        // Empty slices return Ok immediately
+        commit_usage_batch(&pool, &[]).await.unwrap();
+        commit_error_batch(&pool, &[]).await.unwrap();
+
+        // Bypass enqueue sanitization to inject a genuine PG 22021 NUL poison pill alongside healthy rows!
+        let healthy_u = make_usage_event(
+            seed.user_id,
+            Some(seed.team_id),
+            seed.api_key_id,
+            seed.account_id,
+            seed.group_id,
+            format!("req_good_{tag}"),
+            Decimal::from_str("0.01000000").unwrap(),
+            Some(now),
+            now,
+            midnight,
+            midnight,
+        );
+        let mut poison_u = make_usage_event(
+            seed.user_id,
+            Some(seed.team_id),
+            seed.api_key_id,
+            seed.account_id,
+            seed.group_id,
+            format!("req_bad_{tag}"),
+            Decimal::from_str("0.01000000").unwrap(),
+            Some(now),
+            now,
+            midnight,
+            midnight,
+        );
+        poison_u.service_tier = Some("auto\0poison".into());
+
+        commit_usage_chunk_with_isolation(&pool, &[healthy_u.clone(), poison_u])
+            .await
+            .unwrap();
+
+        let good_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM usage_logs WHERE request_id = $1)")
+                .bind(&healthy_u.request_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(good_exists, "healthy usage row must commit despite poison pill in same chunk");
+
+        // Error batch poison-pill isolation (22021)
+        let healthy_e = make_error_event(
+            Some(seed.user_id),
+            Some(seed.team_id),
+            Some(seed.api_key_id),
+            Some(seed.group_id),
+            Some(seed.account_id),
+            Some("gpt-5.4".into()),
+            format!("err_good_{tag}"),
+            now,
+        );
+        let mut poison_e = make_error_event(
+            Some(seed.user_id),
+            Some(seed.team_id),
+            Some(seed.api_key_id),
+            Some(seed.group_id),
+            Some(seed.account_id),
+            Some("gpt-5.4".into()),
+            format!("err_bad_{tag}"),
+            now,
+        );
+        poison_e.internal_message = "bad\0utf8".into();
+
+        commit_error_chunk_with_isolation(&pool, &[healthy_e.clone(), poison_e])
+            .await
+            .unwrap();
+
+        let good_e_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM ops_error_logs WHERE id = $1)")
+                .bind(healthy_e.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(good_e_exists, "healthy error log must commit despite poison pill in same chunk");
+    }
+
+    #[tokio::test]
+    async fn test_batch_size_threshold_timer_flush_and_graceful_shutdown_drain() {
+        let pool = test_db_pool().await;
+        let tag = unique_tag("drain");
+        let seed = seed_basic_entities(&pool, &tag).await;
+        let now = Utc::now();
+        let midnight = now.timestamp() - now.timestamp().rem_euclid(86_400);
+
+        // 1. Timer flush (200ms ticker without calling flush_now) + spawn() wrapper
+        let batcher_bg = SettlementBatcher::spawn(pool.clone());
+        let timer_req = format!("req_timer_{tag}");
+        batcher_bg
+            .enqueue_usage(make_usage_event(
+                seed.user_id,
+                Some(seed.team_id),
+                seed.api_key_id,
+                seed.account_id,
+                seed.group_id,
+                timer_req.clone(),
+                Decimal::from_str("0.00500000").unwrap(),
+                Some(now),
+                now,
+                midnight,
+                midnight,
+            ))
+            .await;
+        // Poll deterministically for the 200ms ticker to flush buffered usage (no brittle fixed sleep)
+        let mut timer_ok = false;
+        for _ in 0..100 {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM usage_logs WHERE request_id = $1)")
+                    .bind(&timer_req)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if exists {
+                timer_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(timer_ok, "200ms ticker must flush buffered usage automatically");
+        // Drop all senders -> exercises rx.recv() == None graceful drain exit branch
+        drop(batcher_bg);
+
+        // 2. Auto flush on >= COMMIT_CHUNK_SIZE (256) usage & >= 128 error + shutdown zero data loss
+        let (batcher, handle) = SettlementBatcher::spawn_with_handle(pool.clone());
+        let total_usage = 270usize;
+        for i in 0..total_usage {
+            let ev_ts = now + ChronoDuration::milliseconds(i as i64);
+            batcher
+                .enqueue_usage(make_usage_event(
+                    seed.user_id,
+                    Some(seed.team_id),
+                    seed.api_key_id,
+                    seed.account_id,
+                    seed.group_id,
+                    format!("req_bulk_{tag}_{i}"),
+                    Decimal::from_str("0.00100000").unwrap(),
+                    Some(ev_ts),
+                    ev_ts,
+                    midnight,
+                    midnight,
+                ))
+                .await;
+        }
+        let total_errs = 135usize;
+        for i in 0..total_errs {
+            batcher.try_enqueue_error(make_error_event(
+                Some(seed.user_id),
+                Some(seed.team_id),
+                Some(seed.api_key_id),
+                Some(seed.group_id),
+                Some(seed.account_id),
+                Some("gpt-5.4".into()),
+                format!("err_bulk_{tag}_{i}"),
+                now,
+            ));
+        }
+
+        // Concurrent flush_now + shutdown coalescing
+        let b_clone = batcher.clone();
+        let f_task = tokio::spawn(async move { b_clone.flush_now().await });
+        batcher.shutdown().await;
+        let _ = f_task.await.unwrap();
+        handle.await.unwrap();
+
+        let u_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM usage_logs WHERE api_key_id = $1 AND request_id LIKE $2",
+        )
+        .bind(seed.api_key_id)
+        .bind(format!("req_bulk_{tag}_%"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let e_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ops_error_logs WHERE api_key_id = $1 AND request_id LIKE $2",
+        )
+        .bind(seed.api_key_id)
+        .bind(format!("err_bulk_{tag}_%"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(u_cnt as usize, total_usage, "zero usage loss on chunk flush + shutdown");
+        assert_eq!(e_cnt as usize, total_errs, "zero error log loss on chunk flush + shutdown");
+    }
+
+    #[tokio::test]
+    async fn test_db_fault_fail_closed_cooldown_retry_cap_and_closed_channel_r2_043() {
+        let closed = closed_db_pool().await;
+        let (batcher, handle) = SettlementBatcher::spawn_with_handle(closed);
+        let now = Utc::now();
+
+        // 1. Enqueue usage + error on dead pool -> flush_now MUST fail closed (R2-043)
+        batcher
+            .enqueue_usage(make_usage_event(
+                1,
+                Some(1),
+                1,
+                1,
+                1,
+                "req_dead_1".into(),
+                Decimal::ONE,
+                Some(now),
+                now,
+                0,
+                0,
+            ))
+            .await;
+        batcher.try_enqueue_error(make_error_event(
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some("gpt-5.4".into()),
+            "err_dead_1".into(),
+            now,
+        ));
+        let first_err = batcher.flush_now().await.unwrap_err();
+        assert!(matches!(first_err, AppError::Database(ref m) if m.contains("Failed to commit usage chunk")));
+
+        // 2. Immediate second flush_now hits RetryBackoff cooldown without hammering PG!
+        let cooldown_err = batcher.flush_now().await.unwrap_err();
+        assert!(
+            matches!(cooldown_err, AppError::Database(ref m) if m.contains("cooldown")),
+            "expected cooldown rejection, got {cooldown_err:?}"
+        );
+
+        // 3. Exceed MAX_PENDING_RETRY_USAGE (2048) & MAX_PENDING_RETRY_ERRORS (1024) to cover bounded drop
+        for i in 0..(MAX_PENDING_RETRY_USAGE + 10) {
+            batcher
+                .enqueue_usage(make_usage_event(
+                    1,
+                    Some(1),
+                    1,
+                    1,
+                    1,
+                    format!("req_cap_{i}"),
+                    Decimal::ONE,
+                    Some(now),
+                    now,
+                    0,
+                    0,
+                ))
+                .await;
+        }
+        for i in 0..(MAX_PENDING_RETRY_ERRORS + 10) {
+            batcher.try_enqueue_error(make_error_event(
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some("gpt-5.4".into()),
+                format!("err_cap_{i}"),
+                now,
+            ));
+        }
+
+        // Shutdown drains loop cleanly even on dead pool
+        batcher.shutdown().await;
+        handle.await.unwrap();
+
+        // 4. Subsequent operations on closed channel return errors / log safely without panicking
+        batcher
+            .enqueue_usage(make_usage_event(
+                1,
+                None,
+                1,
+                1,
+                1,
+                "req_after_shutdown".into(),
+                Decimal::ZERO,
+                None,
+                now,
+                0,
+                0,
+            ))
+            .await;
+        batcher.try_enqueue_error(make_error_event(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "err_after_shutdown".into(),
+            now,
+        ));
+        let closed_err = batcher.flush_now().await.unwrap_err();
+        assert!(matches!(closed_err, AppError::Database(ref m) if m.contains("channel closed")));
+
+        // 5. Direct flush_all saturation test (> MAX_PENDING_RETRY_USAGE / ERRORS on closed pool)
+        //    covers bounded truncation inside flush_all (R2-051)
+        let closed2 = closed_db_pool().await;
+        let mut ub: Vec<UsageSettlementEvent> = (0..(MAX_PENDING_RETRY_USAGE + 5))
+            .map(|i| {
+                make_usage_event(
+                    1,
+                    None,
+                    1,
+                    1,
+                    1,
+                    format!("sat_u_{i}"),
+                    Decimal::ONE,
+                    Some(now),
+                    now,
+                    0,
+                    0,
+                )
+            })
+            .collect();
+        let mut eb: Vec<OpsErrorLogEvent> = (0..(MAX_PENDING_RETRY_ERRORS + 5))
+            .map(|i| make_error_event(None, None, None, None, None, None, format!("sat_e_{i}"), now))
+            .collect();
+        let mut u_bo = RetryBackoff::default();
+        let mut e_bo = RetryBackoff::default();
+        let res = flush_all(&closed2, &mut ub, &mut eb, &mut u_bo, &mut e_bo, true).await;
+        assert!(res.is_err());
+        assert_eq!(ub.len(), MAX_PENDING_RETRY_USAGE);
+        assert_eq!(eb.len(), MAX_PENDING_RETRY_ERRORS);
+
+        // 6. Deterministic Flush + Shutdown coalescing test in run_batch_loop (pre-queued before spawn)
+        let pool_live = test_db_pool().await;
+        let (tx, rx) = mpsc::channel(32);
+        let (a1_tx, a1_rx) = oneshot::channel();
+        let (a2_tx, a2_rx) = oneshot::channel();
+        let (s_tx, s_rx) = oneshot::channel();
+        tx.send(BatchCommand::Flush(a1_tx)).await.unwrap();
+        tx.send(BatchCommand::Flush(a2_tx)).await.unwrap();
+        tx.send(BatchCommand::Shutdown(s_tx)).await.unwrap();
+        let loop_handle = tokio::spawn(run_batch_loop(pool_live, rx));
+        assert!(a1_rx.await.unwrap().is_ok());
+        assert!(a2_rx.await.unwrap().is_ok());
+        assert!(s_rx.await.unwrap().is_ok());
+        loop_handle.await.unwrap();
+    }
 }

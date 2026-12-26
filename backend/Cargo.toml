@@ -15,23 +15,25 @@ edition = "2024"
 license-file = "../LICENSE"
 
 [workspace.dependencies]
-# Async runtime & web
-tokio = { version = "1", features = ["full"] }
-axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
-tower = { version = "0.5", features = ["util", "timeout"] }
-tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "compression-br", "fs", "limit", "request-id", "set-header"] }
+# Async runtime & web (R2-218: tightened to actually used features)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+axum = { version = "0.8", features = ["ws"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "compression-br", "fs"] }
 futures-util = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 bytes = "1"
 http = "1"
 memchr = "2"
+multer = "3"
 
-# Database & Redis (pure rustls/ring — zero openssl-sys / aws-lc-sys)
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "json", "rust_decimal", "macros", "migrate", "ipnetwork"] }
-redis = { version = "0.28", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots", "connection-manager", "script", "aio"] }
+# Database & Redis (pure rustls/ring with OS native root certificates — honors container ca-certificates, R2-057)
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "chrono", "uuid", "json", "rust_decimal", "macros", "migrate"] }
+redis = { version = "0.28", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls", "connection-manager", "script", "aio"] }
 
 # Unified BoringSSL Firefox fingerprint + standard HTTP/2 + WebSocket client
-wreq = { version = "0.16", default-features = false, features = ["tokio-rt", "gzip", "brotli", "deflate", "zstd", "json", "form", "multipart", "socks", "stream", "ws", "hickory-dns", "webpki-roots"] }
+wreq = { version = "0.16", default-features = false, features = ["tokio-rt", "gzip", "brotli", "deflate", "zstd", "json", "form", "socks", "stream", "ws", "hickory-dns", "webpki-roots"] }
 wreq-util = { version = "0.2", default-features = false, features = ["tokio-rt", "emulation", "emulation-compression"] }
 
 # Concurrency & Caching
@@ -42,7 +44,7 @@ dashmap = "6"
 # Serialization, Decimal, Time, Compression
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rust_decimal = { version = "1", features = ["serde-with-str", "maths"] }
+rust_decimal = { version = "1" }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
@@ -59,11 +61,13 @@ base64 = "0.22"
 rand = "0.9"
 regex = "1"
 url = "2"
+zeroize = "1"
+subtle = "2"
 
 # Email & Observability
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 thiserror = "2"
 anyhow = "1"
 
@@ -79,7 +83,7 @@ apicloud-scheduler = { path = "crates/apicloud-scheduler" }
 
 [profile.release]
 lto = "thin"
-codegen-units = 16
+codegen-units = 4
 strip = true
 opt-level = 3
 panic = "unwind"

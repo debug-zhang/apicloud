@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 const ALPHA: f64 = 0.2;
 const RPM_WINDOW: Duration = Duration::from_secs(60);
+const OVERLOAD_RELAX_WINDOW: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct AccountEwma {
@@ -44,6 +45,15 @@ pub struct AccountHealthTelemetry {
 }
 
 impl AccountHealthTelemetry {
+    /// Returns `None` when no real samples have been observed yet (R2-150).
+    pub fn ttft_ms_opt(&self) -> Option<f64> {
+        if self.samples > 0 {
+            Some(self.ttft_ms)
+        } else {
+            None
+        }
+    }
+
     /// Compute adaptive soft concurrency ceiling for fragile accounts experiencing elevated 503/error rates.
     /// Healthy accounts always get their full configured `base_concurrency`.
     pub fn effective_concurrency(&self, base_concurrency: i32, adaptive_enabled: bool) -> i32 {
@@ -60,12 +70,11 @@ impl AccountHealthTelemetry {
         base
     }
 
-    /// Compute exponential overload cooldown backoff (capped at `max_secs`).
+    /// Compute exponential overload cooldown backoff strictly capped at `max_secs` (R2-214).
     pub fn overload_backoff_seconds(&self, base_secs: u64, max_secs: u64) -> u64 {
+        let cap = max_secs.max(1);
         let shift = self.overload_streak.saturating_sub(1).min(4);
-        base_secs
-            .saturating_mul(1u64 << shift)
-            .min(max_secs.max(base_secs))
+        base_secs.saturating_mul(1u64 << shift).min(cap)
     }
 }
 
@@ -92,13 +101,40 @@ impl EwmaTracker {
     }
 
     pub fn record_success(&self, account_id: i64, ttft_ms: f64) {
-        let now = Instant::now();
+        self.record_success_at(account_id, ttft_ms, Instant::now());
+    }
+
+    /// Testability helper: time-injectable variant of `record_success` (behavior-equivalent).
+    pub(crate) fn record_success_at(&self, account_id: i64, ttft_ms: f64, now: Instant) {
+        let safe_ttft = if ttft_ms.is_finite() && ttft_ms >= 0.0 {
+            ttft_ms
+        } else {
+            2500.0
+        };
         let mut entry = self.map.entry(account_id).or_default();
         if entry.samples == 0 {
-            entry.ttft_ms = ttft_ms;
+            entry.ttft_ms = safe_ttft;
             entry.error_rate = 0.0;
         } else {
-            entry.ttft_ms = ALPHA * ttft_ms + (1.0 - ALPHA) * entry.ttft_ms;
+            entry.ttft_ms = ALPHA * safe_ttft + (1.0 - ALPHA) * entry.ttft_ms;
+            entry.error_rate *= 1.0 - ALPHA;
+        }
+        entry.samples += 1;
+        entry.overload_streak = 0;
+        prune_rpm_window(&mut entry.recent_request_timestamps, now);
+        entry.recent_request_timestamps.push_back(now);
+    }
+
+    /// Record a non-streaming success without polluting TTFT with full response duration (R2-239).
+    pub fn record_success_no_ttft(&self, account_id: i64) {
+        self.record_success_no_ttft_at(account_id, Instant::now());
+    }
+
+    pub(crate) fn record_success_no_ttft_at(&self, account_id: i64, now: Instant) {
+        let mut entry = self.map.entry(account_id).or_default();
+        if entry.samples == 0 {
+            entry.error_rate = 0.0;
+        } else {
             entry.error_rate *= 1.0 - ALPHA;
         }
         entry.samples += 1;
@@ -108,7 +144,10 @@ impl EwmaTracker {
     }
 
     pub fn record_error(&self, account_id: i64) {
-        let now = Instant::now();
+        self.record_error_at(account_id, Instant::now());
+    }
+
+    pub(crate) fn record_error_at(&self, account_id: i64, now: Instant) {
         let mut entry = self.map.entry(account_id).or_default();
         if entry.samples == 0 {
             entry.error_rate = 1.0;
@@ -120,9 +159,12 @@ impl EwmaTracker {
         entry.recent_request_timestamps.push_back(now);
     }
 
-    /// Record a 503 / `server_is_overloaded` event; increments `overload_streak` and returns the new streak.
+    /// Record a 503 / `server_is_overloaded` event; resets stale (>600s) streaks before incrementing (R2-068).
     pub fn record_overload(&self, account_id: i64) -> u32 {
-        let now = Instant::now();
+        self.record_overload_at(account_id, Instant::now())
+    }
+
+    pub(crate) fn record_overload_at(&self, account_id: i64, now: Instant) -> u32 {
         let mut entry = self.map.entry(account_id).or_default();
         if entry.samples == 0 {
             entry.error_rate = 1.0;
@@ -130,6 +172,11 @@ impl EwmaTracker {
             entry.error_rate = ALPHA * 1.0 + (1.0 - ALPHA) * entry.error_rate;
         }
         entry.samples += 1;
+        if let Some(last) = entry.last_overload_at
+            && now.duration_since(last) > OVERLOAD_RELAX_WINDOW
+        {
+            entry.overload_streak = 0;
+        }
         entry.overload_streak = entry.overload_streak.saturating_add(1);
         entry.overload_count = entry.overload_count.saturating_add(1);
         entry.last_overload_at = Some(now);
@@ -142,22 +189,29 @@ impl EwmaTracker {
         self.map.remove(&account_id);
     }
 
+    /// Read-only shared lock lookup eliminating 3xN write-lock contention during scheduling (R2-068).
     pub fn get(&self, account_id: i64) -> AccountHealthTelemetry {
-        let now = Instant::now();
-        if let Some(mut r) = self.map.get_mut(&account_id) {
-            prune_rpm_window(&mut r.recent_request_timestamps, now);
-            // Automatically relax overload_streak if no overload happened in the last 10 minutes
+        self.get_at(account_id, Instant::now())
+    }
+
+    pub(crate) fn get_at(&self, account_id: i64, now: Instant) -> AccountHealthTelemetry {
+        if let Some(r) = self.map.get(&account_id) {
             let active_streak = match r.last_overload_at {
-                Some(ts) if now.duration_since(ts) > Duration::from_secs(600) => 0,
+                Some(ts) if now.duration_since(ts) > OVERLOAD_RELAX_WINDOW => 0,
                 _ => r.overload_streak,
             };
+            let rpm_1m = r
+                .recent_request_timestamps
+                .iter()
+                .filter(|&&ts| now.duration_since(ts) <= RPM_WINDOW)
+                .count();
             AccountHealthTelemetry {
                 ttft_ms: r.ttft_ms,
                 error_rate: r.error_rate,
                 samples: r.samples,
                 overload_streak: active_streak,
                 overload_count: r.overload_count,
-                rpm_1m: r.recent_request_timestamps.len(),
+                rpm_1m,
             }
         } else {
             AccountHealthTelemetry {
@@ -180,9 +234,12 @@ mod tests {
     fn test_overload_streak_adaptive_concurrency_and_backoff() {
         let tracker = EwmaTracker::new();
         assert_eq!(tracker.get(1).effective_concurrency(6, true), 6);
+        assert_eq!(tracker.get(1).ttft_ms_opt(), None);
 
         assert_eq!(tracker.record_overload(1), 1);
         assert_eq!(tracker.get(1).overload_backoff_seconds(20, 300), 20);
+        // R2-214: cap strictly honored even if base_secs > max_secs
+        assert_eq!(tracker.get(1).overload_backoff_seconds(400, 300), 300);
         assert_eq!(tracker.record_overload(1), 2);
         assert_eq!(tracker.get(1).overload_backoff_seconds(20, 300), 40);
         assert_eq!(tracker.get(1).effective_concurrency(6, true), 3);
@@ -191,8 +248,172 @@ mod tests {
         assert_eq!(tracker.get(1).effective_concurrency(6, true), 1);
         assert_eq!(tracker.get(1).rpm_1m, 3);
 
-        // Clean recovery resets overload_streak immediately
         tracker.record_success(1, 800.0);
         assert_eq!(tracker.get(1).overload_streak, 0);
+        assert!(tracker.get(1).ttft_ms_opt().is_some());
+    }
+
+    #[test]
+    fn test_cold_start_non_finite_ttft_defense_and_ewma_convergence() {
+        let tracker = EwmaTracker::new();
+        let cold = tracker.get(42);
+        assert_eq!(cold.ttft_ms, 2500.0);
+        assert_eq!(cold.ttft_ms_opt(), None);
+        assert_eq!(cold.error_rate, 0.0);
+        assert_eq!(cold.samples, 0);
+        assert_eq!(cold.overload_streak, 0);
+        assert_eq!(cold.overload_count, 0);
+        assert_eq!(cold.rpm_1m, 0);
+
+        // Non-finite and negative latencies are sanitized to 2500.0
+        for (aid, bad_ttft) in [
+            (10, f64::NAN),
+            (11, f64::INFINITY),
+            (12, f64::NEG_INFINITY),
+            (13, -1.0),
+        ] {
+            tracker.record_success(aid, bad_ttft);
+            let h = tracker.get(aid);
+            assert_eq!(h.ttft_ms, 2500.0, "aid={aid}");
+            assert_eq!(h.ttft_ms_opt(), Some(2500.0));
+            assert_eq!(h.error_rate, 0.0);
+            assert_eq!(h.samples, 1);
+        }
+
+        // Exact EWMA convergence: first sample sets exact value, subsequent apply ALPHA=0.2
+        tracker.record_success(20, 1000.0);
+        assert!((tracker.get(20).ttft_ms - 1000.0).abs() < 1e-9);
+        tracker.record_success(20, 2000.0); // 0.2*2000 + 0.8*1000 = 1200
+        assert!((tracker.get(20).ttft_ms - 1200.0).abs() < 1e-9);
+
+        // Extreme spike followed by steady latencies converges cleanly without NaN
+        tracker.record_success(20, 1_000_000.0);
+        for _ in 0..80 {
+            tracker.record_success(20, 500.0);
+        }
+        let converged = tracker.get(20);
+        assert!(converged.ttft_ms.is_finite());
+        assert!((converged.ttft_ms - 500.0).abs() < 0.05);
+
+        // R2-239: record_success_no_ttft never mutates ttft_ms (both cold and warm paths)
+        tracker.record_success_no_ttft(30);
+        assert_eq!(tracker.get(30).ttft_ms, 2500.0);
+        assert_eq!(tracker.get(30).error_rate, 0.0);
+        assert_eq!(tracker.get(30).samples, 1);
+
+        tracker.record_success(31, 420.0);
+        tracker.record_error(31); // err = 0.2*1 + 0.8*0 = 0.2
+        assert!((tracker.get(31).error_rate - 0.2).abs() < 1e-9);
+        tracker.record_overload(31); // streak = 1
+        tracker.record_success_no_ttft(31);
+        let h31 = tracker.get(31);
+        assert!((h31.ttft_ms - 420.0).abs() < 1e-9);
+        assert_eq!(h31.overload_streak, 0);
+        assert!(h31.error_rate < 0.36);
+
+        // Cold record_error sets error_rate = 1.0
+        tracker.record_error(32);
+        assert_eq!(tracker.get(32).error_rate, 1.0);
+        assert_eq!(tracker.get(32).samples, 1);
+
+        // Reset clears all state back to cold defaults
+        tracker.reset_account(31);
+        assert_eq!(tracker.get(31).samples, 0);
+        assert_eq!(tracker.get(31).ttft_ms_opt(), None);
+    }
+
+    #[test]
+    fn test_time_windows_rpm_prune_overload_relax_and_adaptive_mcdc() {
+        let tracker = EwmaTracker::new();
+        let t0 = Instant::now();
+
+        // RPM window: 60s inclusive retained, >60s pruned
+        tracker.record_success_at(1, 500.0, t0);
+        tracker.record_success_at(1, 600.0, t0 + Duration::from_secs(30));
+        assert_eq!(tracker.get_at(1, t0 + Duration::from_secs(60)).rpm_1m, 2);
+        assert_eq!(tracker.get_at(1, t0 + Duration::from_secs(61)).rpm_1m, 1);
+        assert_eq!(tracker.get_at(1, t0 + Duration::from_secs(91)).rpm_1m, 0);
+        // Writing after >60s triggers prune_rpm_window eviction on the deque
+        tracker.record_success_at(1, 700.0, t0 + Duration::from_secs(92));
+        assert_eq!(tracker.get_at(1, t0 + Duration::from_secs(92)).rpm_1m, 1);
+
+        // R2-068: Overload streak relaxes after >600s in both get_at and record_overload_at
+        assert_eq!(tracker.record_overload_at(2, t0), 1);
+        assert_eq!(tracker.record_overload_at(2, t0 + Duration::from_secs(10)), 2);
+        // At +600s from last overload (t0 + 610s) -> still active (not strictly > 600s)
+        assert_eq!(tracker.get_at(2, t0 + Duration::from_secs(610)).overload_streak, 2);
+        // At +601s from last overload (t0 + 611s) -> relaxed to 0
+        assert_eq!(tracker.get_at(2, t0 + Duration::from_secs(611)).overload_streak, 0);
+        // Subsequent overload after relaxation resets stale streak before incrementing -> 1 (not 3!)
+        assert_eq!(tracker.record_overload_at(2, t0 + Duration::from_secs(612)), 1);
+        assert_eq!(tracker.get_at(2, t0 + Duration::from_secs(612)).overload_count, 3);
+
+        // effective_concurrency MC/DC matrix
+        let mk = |samples, error_rate, overload_streak| AccountHealthTelemetry {
+            ttft_ms: 500.0,
+            error_rate,
+            samples,
+            overload_streak,
+            overload_count: overload_streak as u64,
+            rpm_1m: 0,
+        };
+        assert_eq!(mk(10, 0.9, 5).effective_concurrency(8, false), 8);
+        assert_eq!(mk(10, 0.9, 5).effective_concurrency(1, true), 1);
+        assert_eq!(mk(10, 0.9, 5).effective_concurrency(0, true), 1);
+        assert_eq!(mk(10, 0.9, 5).effective_concurrency(-3, true), 1);
+        assert_eq!(mk(1, 0.0, 3).effective_concurrency(8, true), 1);
+        assert_eq!(mk(6, 0.50, 0).effective_concurrency(8, true), 1);
+        assert_eq!(mk(5, 0.90, 0).effective_concurrency(8, true), 4); // samples<6 falls to >=4 && >=0.25
+        assert_eq!(mk(4, 0.25, 0).effective_concurrency(8, true), 4);
+        assert_eq!(mk(4, 0.25, 0).effective_concurrency(3, true), 1); // (3/2).max(1) = 1
+        assert_eq!(mk(3, 0.99, 0).effective_concurrency(8, true), 8); // samples<4 stays full
+        assert_eq!(mk(1, 0.0, 2).effective_concurrency(8, true), 4);
+        assert_eq!(mk(10, 0.24, 1).effective_concurrency(8, true), 8);
+
+        // R2-214: overload_backoff_seconds bounds, shift cap (<= 16x), overflow & max_secs=0 clamp
+        assert_eq!(mk(0, 0.0, 0).overload_backoff_seconds(10, 300), 10);
+        assert_eq!(mk(0, 0.0, 1).overload_backoff_seconds(10, 300), 10);
+        assert_eq!(mk(0, 0.0, 2).overload_backoff_seconds(10, 300), 20);
+        assert_eq!(mk(0, 0.0, 3).overload_backoff_seconds(10, 300), 40);
+        assert_eq!(mk(0, 0.0, 4).overload_backoff_seconds(10, 300), 80);
+        assert_eq!(mk(0, 0.0, 5).overload_backoff_seconds(10, 300), 160);
+        assert_eq!(mk(0, 0.0, 99).overload_backoff_seconds(10, 300), 160); // shift capped at 4
+        assert_eq!(mk(0, 0.0, 5).overload_backoff_seconds(u64::MAX, 300), 300);
+        assert_eq!(mk(0, 0.0, 1).overload_backoff_seconds(10, 0), 1);
+    }
+
+    #[test]
+    fn test_ewma_concurrent_read_write_safety() {
+        use std::sync::Arc;
+
+        let tracker = Arc::new(EwmaTracker::new());
+        let mut handles = Vec::new();
+        for tid in 0..8i64 {
+            let tr = tracker.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..300i64 {
+                    let aid = (i + tid) % 5;
+                    match (i + tid) % 5 {
+                        0 => tr.record_success(aid, (i % 5000) as f64),
+                        1 => tr.record_success_no_ttft(aid),
+                        2 => tr.record_error(aid),
+                        3 => {
+                            let _ = tr.record_overload(aid);
+                        }
+                        _ => {
+                            let h = tr.get(aid);
+                            assert!(h.ttft_ms.is_finite());
+                            assert!((0.0..=1.0).contains(&h.error_rate));
+                        }
+                    }
+                    if i % 97 == 0 {
+                        tr.reset_account(aid);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

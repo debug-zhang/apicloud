@@ -76,4 +76,73 @@ mod tests {
         let p2 = budget.try_acquire(500 * 1024).unwrap();
         assert_eq!(p2.reserved_kb, 500);
     }
+
+    #[test]
+    fn test_body_memory_budget_boundaries_errors_and_concurrency() {
+        // R2-DB-29: budget_mb = 0 is clamped to 1 MiB (1024 KiB)
+        let b0 = BodyMemoryBudget::new(0);
+        assert_eq!(b0.available_kb(), 1024);
+
+        // Zero-byte and sub-KiB payloads reserve minimum 1 KiB; exact KiB boundaries round up via div_ceil
+        let p_zero = b0.try_acquire(0).unwrap();
+        assert_eq!(p_zero.reserved_kb, 1);
+        assert_eq!(b0.available_kb(), 1023);
+        let p_one = b0.try_acquire(1).unwrap();
+        assert_eq!(p_one.reserved_kb, 1);
+        let p_exact = b0.try_acquire(1024).unwrap();
+        assert_eq!(p_exact.reserved_kb, 1);
+        let p_over = b0.try_acquire(1025).unwrap();
+        assert_eq!(p_over.reserved_kb, 2);
+        assert_eq!(b0.available_kb(), 1019);
+        drop((p_zero, p_one, p_exact, p_over));
+        assert_eq!(b0.available_kb(), 1024);
+
+        // Exceeds total budget -> 400 REQUEST_BODY_TOO_LARGE
+        let err_large = b0.try_acquire(1024 * 1024 + 1).err().unwrap();
+        assert_eq!(err_large.status_code(), 400);
+        assert!(matches!(
+            err_large,
+            AppError::Api { ref code, .. } if code == "REQUEST_BODY_TOO_LARGE"
+        ));
+
+        // Extreme usize::MAX payload triggers u32::try_from overflow path -> 400 REQUEST_BODY_TOO_LARGE
+        let err_overflow = b0.try_acquire(usize::MAX).err().unwrap();
+        assert_eq!(err_overflow.status_code(), 400);
+
+        // Temporarily exhausted budget -> 503 GATEWAY_MEMORY_BUDGET_EXHAUSTED with retry_after=Some(2)
+        let hold = b0.try_acquire(900 * 1024).unwrap();
+        let err_busy = b0.try_acquire(200 * 1024).err().unwrap();
+        assert_eq!(err_busy.status_code(), 503);
+        assert!(matches!(
+            err_busy,
+            AppError::Api {
+                ref code,
+                phase: ErrorPhase::Internal,
+                retry_after: Some(2),
+                ..
+            } if code == "GATEWAY_MEMORY_BUDGET_EXHAUSTED"
+        ));
+        drop(hold);
+        assert_eq!(b0.available_kb(), 1024);
+
+        // Overflowing budget_mb = usize::MAX saturates safely to u32::MAX KiB
+        let b_max = BodyMemoryBudget::new(usize::MAX);
+        assert_eq!(b_max.available_kb(), u32::MAX as usize);
+
+        // Multi-threaded clone/acquire/drop concurrency stress test
+        let shared = BodyMemoryBudget::new(2); // 2048 KiB
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = shared.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..200 {
+                    let _ = b.try_acquire(((i % 64) + 1) * 1024);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(shared.available_kb(), 2048);
+    }
 }

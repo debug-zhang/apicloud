@@ -1,12 +1,14 @@
 use apicloud_core::domain::ProxySnapshot;
 use apicloud_core::error::{AppError, AppResult, ErrorPhase};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fmt;
+use std::time::Duration;
 
-use crate::pool::UpstreamClientPool;
+use crate::pool::{UpstreamClientPool, read_response_text_bounded};
 
 pub const OPENAI_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const OPENAI_OAUTH_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
@@ -19,7 +21,50 @@ pub const CHATGPT_SUBSCRIPTIONS_URL: &str = "https://chatgpt.com/backend-api/sub
 pub const CHATGPT_ACCOUNTS_CHECK_URL: &str =
     "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const OAUTH_MAX_BODY_BYTES: usize = 512 * 1024; // 512 KiB (R2-121)
+const MIN_OAUTH_EXPIRES_IN_SECS: i64 = 60;
+const MAX_OAUTH_EXPIRES_IN_SECS: i64 = 86_400 * 365;
+
+/// Enforce that `*_at` OAuth endpoint overrides either match the exact official URL constant
+/// or target a strict loopback host (`127.0.0.1`, `[::1]`, or `localhost`) over `http`/`https`,
+/// preventing any non-loopback SSRF or endpoint hijacking.
+fn validate_oauth_endpoint_url(endpoint_url: &str, official_url: &str) -> AppResult<()> {
+    if endpoint_url == official_url {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(endpoint_url).map_err(|_| {
+        AppError::bad_request("INVALID_OAUTH_ENDPOINT", "Invalid OAuth endpoint URL")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::bad_request(
+            "FORBIDDEN_OAUTH_ENDPOINT",
+            "OAuth endpoint override must use http or https",
+        ));
+    }
+    let is_strict_loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(dom)) => dom.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !is_strict_loopback {
+        return Err(AppError::bad_request(
+            "FORBIDDEN_OAUTH_ENDPOINT",
+            "OAuth endpoint override must match official URL or strict loopback host",
+        ));
+    }
+    Ok(())
+}
+
+/// Clamp upstream `expires_in` seconds safely so negative/zero values never cause refresh storms
+/// and huge values never panic `chrono::Duration::seconds` (R2-237).
+pub fn clamp_oauth_expires_in(raw: Option<i64>) -> i64 {
+    raw.unwrap_or(3600)
+        .clamp(MIN_OAUTH_EXPIRES_IN_SECS, MAX_OAUTH_EXPIRES_IN_SECS)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PkceAuthChallenge {
     pub auth_url: String,
     pub state: String,
@@ -27,7 +72,17 @@ pub struct PkceAuthChallenge {
     pub redirect_uri: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl fmt::Debug for PkceAuthChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PkceAuthChallenge")
+            .field("redirect_uri", &self.redirect_uri)
+            .field("state", &"<redacted>")
+            .field("code_verifier", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthTokenResponse {
     pub access_token: String,
     #[serde(default)]
@@ -40,12 +95,30 @@ pub struct OAuthTokenResponse {
     pub token_type: Option<String>,
 }
 
+impl fmt::Debug for OAuthTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenResponse")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("id_token", &self.id_token.as_ref().map(|_| "<redacted>"))
+            .field("expires_in", &self.expires_in)
+            .field("token_type", &self.token_type)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IdTokenClaims {
     pub email: Option<String>,
     pub chatgpt_account_id: Option<String>,
     pub chatgpt_user_id: Option<String>,
     pub plan_type: Option<String>,
+    pub iss: Option<String>,
+    pub aud_valid: bool,
+    pub exp: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -100,17 +173,45 @@ pub fn generate_pkce_auth_url(redirect_uri: Option<&str>) -> PkceAuthChallenge {
     }
 }
 
-/// Decode unverified JWT payload claims from OpenAI `id_token`.
+/// Decode JWT payload claims from OpenAI `id_token` with basic `iss`/`aud`/`exp` checks (R2-124, R2-219).
 pub fn parse_id_token_claims(id_token: &str) -> IdTokenClaims {
     let Some(payload_b64) = id_token.split('.').nth(1) else {
         return IdTokenClaims::default();
     };
-    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
+    // R2-124: Strip optional base64url `=` padding before decoding.
+    let trimmed_b64 = payload_b64.trim().trim_end_matches('=');
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(trimmed_b64) else {
         return IdTokenClaims::default();
     };
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return IdTokenClaims::default();
     };
+
+    let iss = val
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    // R2-219: Validate `iss` if present (must be auth.openai.com).
+    if let Some(ref issuer) = iss {
+        let norm = issuer.trim_end_matches('/');
+        if norm != "https://auth.openai.com" {
+            return IdTokenClaims::default();
+        }
+    }
+    // R2-219: Validate `aud` matches OPENAI_OAUTH_CLIENT_ID when present.
+    let aud_valid = match val.get("aud") {
+        Some(serde_json::Value::String(s)) => s == OPENAI_OAUTH_CLIENT_ID,
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .any(|v| v.as_str() == Some(OPENAI_OAUTH_CLIENT_ID)),
+        None => true,
+        _ => false,
+    };
+    if !aud_valid {
+        return IdTokenClaims::default();
+    }
+    let exp = val.get("exp").and_then(|v| v.as_i64());
+
     let auth_obj = val.get("https://api.openai.com/auth");
     IdTokenClaims {
         email: val
@@ -129,7 +230,45 @@ pub fn parse_id_token_claims(id_token: &str) -> IdTokenClaims {
             .and_then(|o| o.get("chatgpt_plan_type"))
             .and_then(|v| v.as_str())
             .map(ToString::to_string),
+        iss,
+        aud_valid,
+        exp,
     }
+}
+
+/// Check if an OAuth token error response indicates a permanent grant rejection vs transient failure (R2-124).
+pub fn is_permanent_oauth_refresh_rejection(status: http::StatusCode, body_text: &str) -> bool {
+    if !matches!(status.as_u16(), 400 | 401 | 403) {
+        return false;
+    }
+    let lower = body_text.to_ascii_lowercase();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_text) {
+        let code = v
+            .get("error")
+            .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(|c| c.as_str())))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            code.as_str(),
+            "invalid_grant"
+                | "invalid_token"
+                | "invalid_request"
+                | "unauthorized_client"
+                | "access_denied"
+                | "account_deactivated"
+                | "refresh_token_reused"
+                | "refresh_token_expired"
+                | "refresh_token_invalidated"
+        ) {
+            return true;
+        }
+    }
+    lower.contains("invalid_grant")
+        || lower.contains("refresh_token_reused")
+        || lower.contains("refresh_token_expired")
+        || lower.contains("refresh_token_invalidated")
+        || lower.contains("account_deactivated")
+        || (status.as_u16() == 401 && !lower.contains("temporarily"))
 }
 
 /// Exchange OAuth authorization code using the account's unified `wreq` Firefox client (`auth.openai.com`).
@@ -141,6 +280,32 @@ pub async fn exchange_oauth_code(
     code_verifier: &str,
     redirect_uri: &str,
 ) -> AppResult<OAuthTokenResponse> {
+    exchange_oauth_code_at(
+        pool,
+        account_id,
+        proxy,
+        code,
+        code_verifier,
+        redirect_uri,
+        OPENAI_OAUTH_TOKEN_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_oauth_code_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    token_url: &str,
+    timeout: Duration,
+) -> AppResult<OAuthTokenResponse> {
+    validate_oauth_endpoint_url(token_url, OPENAI_OAUTH_TOKEN_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let form = [
         ("grant_type", "authorization_code"),
@@ -149,12 +314,11 @@ pub async fn exchange_oauth_code(
         ("code_verifier", code_verifier),
         ("redirect_uri", redirect_uri),
     ];
-    let resp = guard
-        .client()
-        .post(OPENAI_OAUTH_TOKEN_URL)
-        .form(&form)
-        .send()
+    let resp = tokio::time::timeout(timeout, guard.client().post(token_url).form(&form).send())
         .await
+        .map_err(|_| {
+            AppError::gateway_timeout("OAUTH_EXCHANGE_TIMEOUT", "OAuth token exchange timed out")
+        })?
         .map_err(|e| {
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
@@ -164,51 +328,112 @@ pub async fn exchange_oauth_code(
             )
         })?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout).await?;
     if !status.is_success() {
         return Err(AppError::bad_request(
             "OAUTH_EXCHANGE_FAILED",
-            format!("OAuth exchange failed ({status}): {}", sanitize_oauth_error(&text)),
+            format!(
+                "OAuth exchange failed ({status}): {}",
+                sanitize_oauth_error(&text)
+            ),
         ));
     }
-    serde_json::from_str(&text)
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("Invalid OAuth token JSON: {e}")))
+    let tok: OAuthTokenResponse = serde_json::from_str(&text)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Invalid OAuth token JSON: {e}")))?;
+    // R2-219: Reject obviously expired freshly-exchanged id_token (allow 300s clock skew).
+    if let Some(ref idt) = tok.id_token {
+        let claims = parse_id_token_claims(idt);
+        if let Some(exp) = claims.exp
+            && exp + 300 < Utc::now().timestamp()
+        {
+            return Err(AppError::bad_request(
+                "OAUTH_ID_TOKEN_EXPIRED",
+                "OAuth id_token is already expired",
+            ));
+        }
+    }
+    Ok(tok)
 }
 
 /// Refresh OpenAI OAuth access token via the SAME unified `(account_id, proxy_id)` `wreq` Firefox client.
+/// Distinguishes permanent rejection (`OAUTH_REFRESH_REJECTED`) from transient 429/5xx/network errors (`OAUTH_REFRESH_TRANSIENT`) (R2-124).
 pub async fn refresh_oauth_token(
     pool: &UpstreamClientPool,
     account_id: i64,
     proxy: Option<&ProxySnapshot>,
     refresh_token: &str,
 ) -> AppResult<OAuthTokenResponse> {
+    refresh_oauth_token_at(
+        pool,
+        account_id,
+        proxy,
+        refresh_token,
+        OPENAI_OAUTH_TOKEN_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn refresh_oauth_token_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    refresh_token: &str,
+    token_url: &str,
+    timeout: Duration,
+) -> AppResult<OAuthTokenResponse> {
+    validate_oauth_endpoint_url(token_url, OPENAI_OAUTH_TOKEN_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let body = serde_json::json!({
         "client_id": OPENAI_OAUTH_CLIENT_ID,
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
-        "scope": "openid profile email"
+        // R2-124: Include offline_access to preserve refresh token rotation.
+        "scope": "openid profile email offline_access"
     });
-    let resp = guard
-        .client()
-        .post(OPENAI_OAUTH_TOKEN_URL)
-        .json(&body)
-        .send()
+    let resp = tokio::time::timeout(timeout, guard.client().post(token_url).json(&body).send())
         .await
+        .map_err(|_| {
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "OAUTH_REFRESH_TRANSIENT",
+                "OAuth refresh timed out",
+                Some(30),
+            )
+        })?
         .map_err(|e| {
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
-                "OAUTH_REFRESH_TRANSPORT_ERROR",
+                "OAUTH_REFRESH_TRANSIENT",
                 format!("OAuth refresh transport error: {e}"),
                 Some(30),
             )
         })?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout)
+        .await
+        .map_err(|_| {
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "OAUTH_REFRESH_TRANSIENT",
+                "OAuth refresh response read failed",
+                Some(30),
+            )
+        })?;
     if !status.is_success() {
-        return Err(AppError::unauthorized(
-            "OAUTH_REFRESH_REJECTED",
-            format!("OAuth refresh failed ({status}): {}", sanitize_oauth_error(&text)),
+        let msg = format!(
+            "OAuth refresh failed ({status}): {}",
+            sanitize_oauth_error(&text)
+        );
+        if is_permanent_oauth_refresh_rejection(status, &text) {
+            return Err(AppError::unauthorized("OAUTH_REFRESH_REJECTED", msg));
+        }
+        return Err(AppError::service_unavailable(
+            ErrorPhase::Upstream,
+            "OAUTH_REFRESH_TRANSIENT",
+            msg,
+            Some(30),
         ));
     }
     serde_json::from_str(&text)
@@ -223,31 +448,64 @@ pub async fn fetch_wham_usage(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> AppResult<CodexQuotaSnapshot> {
+    fetch_wham_usage_at(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        CHATGPT_WHAM_USAGE_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_wham_usage_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    wham_url: &str,
+    timeout: Duration,
+) -> AppResult<CodexQuotaSnapshot> {
+    validate_oauth_endpoint_url(wham_url, CHATGPT_WHAM_USAGE_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let mut req = guard
         .client()
-        .get(CHATGPT_WHAM_USAGE_URL)
+        .get(wham_url)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("Accept", "application/json");
     if let Some(cid) = chatgpt_account_id
-        && !cid.is_empty() {
-            req = req.header("chatgpt-account-id", cid);
-        }
-    let resp = req.send().await.map_err(|e| {
-        AppError::service_unavailable(
-            ErrorPhase::Upstream,
-            "WHAM_USAGE_TRANSPORT_ERROR",
-            format!("wham/usage transport error: {e}"),
-            Some(30),
-        )
-    })?;
+        && !cid.is_empty()
+    {
+        req = req.header("chatgpt-account-id", cid);
+    }
+    let resp = tokio::time::timeout(timeout, req.send())
+        .await
+        .map_err(|_| {
+            AppError::gateway_timeout("WHAM_USAGE_TIMEOUT", "wham/usage request timed out")
+        })?
+        .map_err(|e| {
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "WHAM_USAGE_TRANSPORT_ERROR",
+                format!("wham/usage transport error: {e}"),
+                Some(30),
+            )
+        })?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_response_text_bounded(resp, 1024 * 1024, timeout).await?;
     if !status.is_success() {
         return Err(AppError::service_unavailable(
             ErrorPhase::Upstream,
             "WHAM_USAGE_HTTP_ERROR",
-            format!("wham/usage failed ({status}): {}", sanitize_oauth_error(&text)),
+            format!(
+                "wham/usage failed ({status}): {}",
+                sanitize_oauth_error(&text)
+            ),
             Some(30),
         ));
     }
@@ -261,23 +519,28 @@ pub async fn fetch_wham_usage(
             .map(ToString::to_string),
         credits_balance: raw
             .pointer("/credits/balance")
-            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())),
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+            .filter(|f| f.is_finite()),
         raw: raw.clone(),
         ..Default::default()
     };
 
-    // Normalize primary & secondary windows (GW-20: avoid window collision when limit_window_seconds is missing)
     let now = Utc::now();
     for (idx, ptr) in ["/rate_limit/primary_window", "/rate_limit/secondary_window"]
         .iter()
         .enumerate()
     {
         if let Some(win) = raw.pointer(ptr) {
-            let used = win.get("used_percent").and_then(|v| v.as_f64());
+            let used = win
+                .get("used_percent")
+                .and_then(|v| v.as_f64())
+                .filter(|f| f.is_finite())
+                .map(|f| f.clamp(0.0, 100.0));
             let mins = win
                 .get("limit_window_seconds")
                 .and_then(|v| v.as_i64())
-                .map(|s| s / 60);
+                .map(|s| (s / 60).clamp(1, 60 * 24 * 365));
+            // R2-237: Clamp reset_after_seconds and use TimeDelta::try_seconds to prevent chrono panics.
             let reset_at = win
                 .get("reset_at")
                 .and_then(|v| v.as_i64())
@@ -285,7 +548,8 @@ pub async fn fetch_wham_usage(
                 .or_else(|| {
                     win.get("reset_after_seconds")
                         .and_then(|v| v.as_i64())
-                        .map(|s| now + Duration::seconds(s))
+                        .and_then(|s| TimeDelta::try_seconds(s.clamp(0, 86_400 * 365)))
+                        .map(|d| now + d)
                 });
 
             let is_short = match mins {
@@ -308,8 +572,7 @@ pub async fn fetch_wham_usage(
     Ok(snap)
 }
 
-/// Fetch subscription expiry timestamp from `chatgpt.com/backend-api/subscriptions` (Firefox fingerprint)
-/// so `accounts.expires_at` always stays synced without external Python crons.
+/// Fetch subscription expiry timestamp & plan type from `chatgpt.com/backend-api/subscriptions`.
 pub async fn fetch_subscription_expiry(
     pool: &UpstreamClientPool,
     account_id: i64,
@@ -317,31 +580,66 @@ pub async fn fetch_subscription_expiry(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
+    fetch_subscription_expiry_at(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        CHATGPT_SUBSCRIPTIONS_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_subscription_expiry_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    subscriptions_url: &str,
+    timeout: Duration,
+) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
+    validate_oauth_endpoint_url(subscriptions_url, CHATGPT_SUBSCRIPTIONS_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
-    let mut url = CHATGPT_SUBSCRIPTIONS_URL.to_string();
+    let mut url = url::Url::parse(subscriptions_url).expect("valid subscriptions URL");
+    // R2-124: Properly percent-encode account_id query parameter.
     if let Some(cid) = chatgpt_account_id
-        && !cid.is_empty() {
-            url = format!("{CHATGPT_SUBSCRIPTIONS_URL}?account_id={cid}");
-        }
-    let resp = guard
-        .client()
-        .get(&url)
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| {
-            AppError::service_unavailable(
-                ErrorPhase::Upstream,
-                "SUBSCRIPTIONS_TRANSPORT_ERROR",
-                format!("subscriptions fetch error: {e}"),
-                Some(30),
-            )
-        })?;
+        && !cid.is_empty()
+    {
+        url.query_pairs_mut().append_pair("account_id", cid);
+    }
+    let resp = tokio::time::timeout(
+        timeout,
+        guard
+            .client()
+            .get(url.as_str())
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("Accept", "application/json")
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        AppError::gateway_timeout("SUBSCRIPTIONS_TIMEOUT", "subscriptions fetch timed out")
+    })?
+    .map_err(|e| {
+        AppError::service_unavailable(
+            ErrorPhase::Upstream,
+            "SUBSCRIPTIONS_TRANSPORT_ERROR",
+            format!("subscriptions fetch error: {e}"),
+            Some(30),
+        )
+    })?;
     if !resp.status().is_success() {
         return Ok((None, None));
     }
-    let val: serde_json::Value = resp.json().await.unwrap_or_default();
+    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout)
+        .await
+        .unwrap_or_default();
+    let val: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
     let plan = val
         .get("plan_type")
         .and_then(|v| v.as_str())
@@ -358,7 +656,10 @@ fn sanitize_oauth_error(raw: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
         let code = v
             .get("error")
-            .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(|c| c.as_str())))
+            .and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("code").and_then(|c| c.as_str()))
+            })
             .unwrap_or("");
         let desc = v
             .get("error_description")
@@ -378,7 +679,6 @@ fn sanitize_oauth_error(raw: &str) -> String {
     "upstream rejected request".to_string()
 }
 
-#[allow(dead_code)]
 fn clip(s: &str, max: usize) -> String {
     let mut chars = s.chars();
     let prefix: String = chars.by_ref().take(max).collect();
@@ -391,7 +691,7 @@ fn clip(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clip;
+    use super::*;
 
     #[test]
     fn clip_handles_multibyte_utf8_safely() {
@@ -400,4 +700,80 @@ mod tests {
         assert_eq!(out, "代理返回错误...");
         assert_eq!(clip("short", 10), "short");
     }
+
+    #[test]
+    fn permanent_vs_transient_oauth_refresh_classification() {
+        assert!(is_permanent_oauth_refresh_rejection(
+            http::StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid_grant"}"#
+        ));
+        assert!(!is_permanent_oauth_refresh_rejection(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":"rate_limit_exceeded"}"#
+        ));
+        assert!(!is_permanent_oauth_refresh_rejection(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "upstream unavailable"
+        ));
+    }
+
+    #[test]
+    fn clamp_expires_in_bounds() {
+        assert_eq!(clamp_oauth_expires_in(Some(-10)), 60);
+        assert_eq!(clamp_oauth_expires_in(Some(0)), 60);
+        assert_eq!(clamp_oauth_expires_in(Some(i64::MAX)), 86_400 * 365);
+    }
+
+    #[tokio::test]
+    async fn oauth_endpoint_override_guard_allows_official_and_strict_loopback_only() {
+        // Exact official constant and strict loopback hosts pass
+        assert!(validate_oauth_endpoint_url(OPENAI_OAUTH_TOKEN_URL, OPENAI_OAUTH_TOKEN_URL).is_ok());
+        assert!(validate_oauth_endpoint_url("http://127.0.0.1:18080/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
+        assert!(validate_oauth_endpoint_url("http://[::1]:18080/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
+        assert!(validate_oauth_endpoint_url("https://localhost:8443/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
+
+        // Non-loopback, spoofed official prefix, private/metadata IPs, bad schemes, and malformed URLs rejected
+        for bad in [
+            "not-a-url",
+            "ftp://127.0.0.1/token",
+            "file:///etc/passwd",
+            "https://evil.example.com/oauth/token",
+            "https://auth.openai.com.evil.com/oauth/token",
+            "https://auth.openai.com/other",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1/oauth/token",
+            "http://127.0.0.2/oauth/token",
+            "http://0.0.0.0:8080/oauth/token",
+            "http://localhost.evil.com/oauth/token",
+        ] {
+            assert!(
+                validate_oauth_endpoint_url(bad, OPENAI_OAUTH_TOKEN_URL).is_err(),
+                "must reject non-loopback/invalid OAuth endpoint: {bad}"
+            );
+        }
+
+        // All 4 `*_at` entry points fail closed before dialing any non-loopback target
+        let pool = UpstreamClientPool::new();
+        let to = Duration::from_secs(1);
+        assert!(matches!(
+            exchange_oauth_code_at(&pool, 1, None, "c", "v", "http://localhost/cb", "https://evil.example.com/t", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+        assert!(matches!(
+            refresh_oauth_token_at(&pool, 1, None, "rt", "http://169.254.169.254/t", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+        assert!(matches!(
+            fetch_wham_usage_at(&pool, 1, None, "at", None, "https://evil.example.com/u", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+        assert!(matches!(
+            fetch_subscription_expiry_at(&pool, 1, None, "at", None, "https://evil.example.com/s", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+    }
 }
+
+#[cfg(test)]
+#[path = "tests/oauth_tests.rs"]
+mod exhaustive_tests;

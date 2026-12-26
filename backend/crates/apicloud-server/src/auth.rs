@@ -9,18 +9,29 @@ use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use chrono::{Duration, Utc};
-use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::Semaphore;
 
 use crate::http_error::HttpError;
 use crate::state::AppState;
 
-fn default_token_version() -> i32 {
-    1
-}
+const JWT_ISSUER: &str = "apicloud";
+const JWT_AUDIENCE: &str = "apicloud-web";
+const MAX_ARGON2_CONCURRENCY: usize = 8;
+static ARGON2_SEMAPHORE: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(MAX_ARGON2_CONCURRENCY));
+// Precomputed valid Argon2id dummy hash for timing-equalized unknown-email login checks (R2-011).
+static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
+    let salt = SaltString::from_b64("YXBpY2xvdWRkdW1teXNhbHQ").expect("valid dummy salt");
+    Argon2::default()
+        .hash_password(b"apicloud-dummy-password-for-timing", &salt)
+        .expect("dummy hash")
+        .to_string()
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtClaims {
@@ -29,8 +40,10 @@ pub struct JwtClaims {
     pub role: String,
     pub exp: usize,
     pub iat: usize,
-    #[serde(default = "default_token_version")]
+    /// R2-128: Strictly required token_version (no default fallback to 1).
     pub tv: i32,
+    pub iss: String,
+    pub aud: String,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +83,34 @@ pub fn verify_password(plain: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+/// Offload Argon2id hashing to blocking thread pool under a concurrency semaphore (R2-011, R2-248).
+pub async fn hash_password_async(plain: String) -> AppResult<String> {
+    let _permit = ARGON2_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Argon2 semaphore closed: {e}")))?;
+    tokio::task::spawn_blocking(move || hash_password(&plain))
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Argon2 join failed: {e}")))?
+}
+
+/// Offload Argon2id verification to blocking thread pool under a concurrency semaphore (R2-011).
+pub async fn verify_password_async(plain: String, hash: String) -> AppResult<bool> {
+    let _permit = ARGON2_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Argon2 semaphore closed: {e}")))?;
+    tokio::task::spawn_blocking(move || verify_password(&plain, &hash))
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("Argon2 join failed: {e}")))
+}
+
+/// Timing-equalized dummy Argon2 verification for non-existent accounts during login (R2-011).
+pub async fn dummy_verify_password_async(plain: String) {
+    let hash = DUMMY_PASSWORD_HASH.clone();
+    let _ = verify_password_async(plain, hash).await;
+}
+
 pub fn issue_jwt(
     secret: &str,
     user_id: i64,
@@ -79,7 +120,7 @@ pub fn issue_jwt(
     expire_hours: i64,
 ) -> AppResult<String> {
     let now = Utc::now();
-    let exp = (now + Duration::hours(expire_hours)).timestamp() as usize;
+    let exp = (now + Duration::hours(expire_hours.clamp(1, 8760))).timestamp() as usize;
     let claims = JwtClaims {
         sub: user_id,
         email: email.to_string(),
@@ -87,9 +128,11 @@ pub fn issue_jwt(
         exp,
         iat: now.timestamp() as usize,
         tv: token_version,
+        iss: JWT_ISSUER.to_string(),
+        aud: JWT_AUDIENCE.to_string(),
     };
     encode(
-        &Header::default(),
+        &Header::new(Algorithm::HS256),
         &claims,
         &EncodingKey::from_secret(secret.as_bytes()),
     )
@@ -97,10 +140,14 @@ pub fn issue_jwt(
 }
 
 pub fn verify_jwt(secret: &str, token: &str) -> AppResult<AuthUser> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.leeway = 5; // R2-128: tighten leeway from 60s default
+    validation.set_issuer(&[JWT_ISSUER]);
+    validation.set_audience(&[JWT_AUDIENCE]);
     let data = decode::<JwtClaims>(
         token,
         &DecodingKey::from_secret(secret.as_bytes()),
-        &Validation::default(),
+        &validation,
     )
     .map_err(|_| AppError::unauthorized("INVALID_TOKEN", "Invalid or expired session token"))?;
 
@@ -138,9 +185,8 @@ impl FromRequestParts<AppState> for AuthUser {
                     "Bearer token required",
                 ))
             })?;
-        let user = verify_jwt(&state.jwt_secret, token).map_err(HttpError)?;
+        let user = verify_jwt(state.jwt_secret.as_str(), token).map_err(HttpError)?;
 
-        // Verify user is still not disabled/deleted and token_version matches (12s L1 cache invalidated on AuthAll)
         let (st, role_str, db_tv) =
             if let Some(cached) = state.caches.user_status_l1.get(&user.user_id) {
                 cached
@@ -166,10 +212,18 @@ impl FromRequestParts<AppState> for AuthUser {
                 triple
             };
 
+        let db_role = SystemRole::from_db(&role_str);
         if st == "disabled" {
             return Err(HttpError(AppError::forbidden(
                 "USER_DISABLED",
                 "User account is disabled",
+            )));
+        }
+        // R2-019: Administrators must strictly be `active` (never `pending_team`).
+        if db_role == SystemRole::Admin && st != "active" {
+            return Err(HttpError(AppError::forbidden(
+                "ADMIN_INACTIVE",
+                "Administrator account is not active",
             )));
         }
         if user.token_version != db_tv {
@@ -182,27 +236,48 @@ impl FromRequestParts<AppState> for AuthUser {
         Ok(AuthUser {
             user_id: user.user_id,
             email: user.email,
-            role: SystemRole::from_db(&role_str),
+            role: db_role,
             token_version: db_tv,
         })
     }
 }
 
-/// Strictly verify that the authenticated user is either an Admin OR an active Team Lead (`team_role = 'tl'`)
-/// of the exact requested `team_id`. Used on all strictly read-only `/api/v1/team/{team_id}/*` endpoints.
+/// Strictly verify that the team exists (404 if missing/deleted, R2-198) and the authenticated user
+/// is either an Admin OR an active Team Lead (`team_role = 'tl'`, `join_status = 'active'`, `u.status = 'active'`, R2-139).
 pub async fn require_team_lead_or_admin(
     state: &AppState,
     user: &AuthUser,
     team_id: i64,
 ) -> AppResult<()> {
+    let team_exists: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM teams WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(team_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let Some(team_status) = team_exists else {
+        return Err(AppError::not_found("TEAM_NOT_FOUND", "Team not found"));
+    };
+
     if user.role == SystemRole::Admin {
         return Ok(());
     }
+
+    if team_status != "active" {
+        return Err(AppError::forbidden(
+            "TEAM_DISABLED",
+            "Team is not active",
+        ));
+    }
+
     let row = sqlx::query(
         r#"
         SELECT tm.team_role, tm.join_status
         FROM team_members tm
         JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL AND t.status = 'active'
+        JOIN users u ON u.id = tm.user_id AND u.deleted_at IS NULL AND u.status = 'active'
         WHERE tm.team_id = $1 AND tm.user_id = $2
         "#,
     )
@@ -232,31 +307,100 @@ pub async fn require_team_lead_or_admin(
     }
 }
 
-/// Extract trusted client IP (CF-Connecting-IP > X-Real-IP > peer SocketAddr > 127.0.0.1).
-/// Strictly validates IP syntax so spoofed non-IP header strings cannot bypass rate limits (SEC-06).
+fn cached_trusted_proxy_config() -> &'static (Vec<String>, Option<String>) {
+    static CFG: std::sync::OnceLock<(Vec<String>, Option<String>)> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let cidrs = std::env::var("TRUSTED_PROXY_CIDRS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let ip_hdr = std::env::var("PROXY_IP_HEADER")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        (cidrs, ip_hdr)
+    })
+}
+
+fn is_loopback_or_private_peer(ip: IpAddr) -> bool {
+    match canonicalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Extract trusted client IP (R2-002, R2-003):
+/// - When `trust_proxy` is true:
+///   * If `TRUSTED_PROXY_CIDRS` is set, TCP peer must match one of those CIDRs/IPs.
+///   * If `TRUSTED_PROXY_CIDRS` is unset/empty, only loopback or private/ULA peer IPs are trusted
+///     (prevents direct public clients from spoofing forwarded headers).
+///   * If `PROXY_IP_HEADER` is configured, reads ONLY that single authoritative header;
+///     otherwise reads `x-real-ip` first, falling back to `cf-connecting-ip`.
+/// - Otherwise returns the real TCP peer IP from `ConnectInfo<SocketAddr>`.
 pub fn extract_real_ip_with_peer(
     headers: &HeaderMap,
     trust_proxy: bool,
     peer: Option<SocketAddr>,
 ) -> String {
-    if trust_proxy {
-        for hdr in ["cf-connecting-ip", "x-real-ip"] {
-            if let Some(v) = headers.get(hdr).and_then(|h| h.to_str().ok()) {
+    let (trusted_cidrs, configured_hdr) = cached_trusted_proxy_config();
+    let peer_is_trusted = match peer {
+        Some(addr) => {
+            let canon = canonicalize_ip(addr.ip());
+            if trusted_cidrs.is_empty() {
+                is_loopback_or_private_peer(canon)
+            } else {
+                let peer_ip = canon.to_string();
+                trusted_cidrs
+                    .iter()
+                    .any(|cidr| ip_matches_acl_entry(&peer_ip, cidr))
+            }
+        }
+        // Without peer ConnectInfo (oneshot tests), allow header when trust_proxy is enabled
+        None => true,
+    };
+
+    if trust_proxy && peer_is_trusted {
+        if let Some(single_hdr) = configured_hdr.as_deref() {
+            if let Some(v) = headers.get(single_hdr).and_then(|h| h.to_str().ok()) {
                 let candidate = v.split(',').next().unwrap_or("").trim();
                 if let Ok(ip) = candidate.parse::<IpAddr>() {
-                    return ip.to_string();
+                    return canonicalize_ip(ip).to_string();
+                }
+            }
+        } else {
+            for hdr in ["x-real-ip", "cf-connecting-ip"] {
+                if let Some(v) = headers.get(hdr).and_then(|h| h.to_str().ok()) {
+                    let candidate = v.split(',').next().unwrap_or("").trim();
+                    if let Ok(ip) = candidate.parse::<IpAddr>() {
+                        return canonicalize_ip(ip).to_string();
+                    }
                 }
             }
         }
     }
     if let Some(addr) = peer {
-        return addr.ip().to_string();
+        return canonicalize_ip(addr.ip()).to_string();
     }
     "127.0.0.1".to_string()
 }
 
-pub fn extract_real_ip(headers: &HeaderMap, trust_proxy: bool) -> String {
-    extract_real_ip_with_peer(headers, trust_proxy, None)
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
 }
 
 /// Optional peer extractor that never fails in oneshot tests without ConnectInfo.
@@ -280,12 +424,12 @@ pub fn extract_api_key_from_headers(headers: &HeaderMap) -> Option<String> {
         && let Some(k) = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
-        {
-            let trimmed = k.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+    {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
         }
+    }
     if let Some(k) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         let trimmed = k.trim();
         if !trimmed.is_empty() {
@@ -296,7 +440,7 @@ pub fn extract_api_key_from_headers(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Authenticate API key via L1 moka -> L1 Negative Cache -> PostgreSQL.
-/// Enforces key status, expiry, user status, group status, and IP ACL.
+/// Enforces key status, expiry, user status, team active status, group status, and IP ACL (R2-142).
 pub async fn authenticate_api_key(
     state: &AppState,
     raw_key: &str,
@@ -360,16 +504,23 @@ pub async fn authenticate_api_key(
             ));
         }
         if let Some(exp) = snap.key_expires_at
-            && exp <= Utc::now() {
-                return Err(AppError::forbidden(
-                    "API_KEY_EXPIRED",
-                    "API key has expired",
-                ));
-            }
+            && exp <= Utc::now()
+        {
+            return Err(AppError::forbidden(
+                "API_KEY_EXPIRED",
+                "API key has expired",
+            ));
+        }
         if snap.group.status != "active" {
             return Err(AppError::forbidden(
                 "GROUP_DISABLED",
                 "Routing group is disabled",
+            ));
+        }
+        if snap.user_role != SystemRole::Admin && !snap.team_active {
+            return Err(AppError::forbidden(
+                "TEAM_INACTIVE",
+                "Your team is currently disabled",
             ));
         }
         if !snap.group_permitted_for_team {
@@ -381,4 +532,422 @@ pub async fn authenticate_api_key(
     }
 
     Ok(snap)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use axum::http::{HeaderValue, Request, header};
+    use std::net::Ipv4Addr;
+
+    const TEST_SECRET: &str = "unit-test-jwt-secret-0123456789abcdef0123456789";
+
+    #[test]
+    fn require_admin_allows_admin_and_rejects_member() {
+        let admin = AuthUser {
+            user_id: 1,
+            email: "admin@test.local".into(),
+            role: SystemRole::Admin,
+            token_version: 1,
+        };
+        assert!(admin.require_admin().is_ok());
+
+        let member = AuthUser {
+            user_id: 2,
+            email: "member@test.local".into(),
+            role: SystemRole::Member,
+            token_version: 1,
+        };
+        let err = member.require_admin().unwrap_err();
+        match err {
+            AppError::Api { status, code, .. } => {
+                assert_eq!(status, 403);
+                assert_eq!(code, "ADMIN_REQUIRED");
+            }
+            other => panic!("expected 403 ADMIN_REQUIRED, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn password_hash_and_verify_sync_and_async_branches() {
+        let hash = hash_password("StrongPass123!").expect("hash_password");
+        assert!(verify_password("StrongPass123!", &hash));
+        assert!(!verify_password("WrongPass123!", &hash));
+        assert!(!verify_password("StrongPass123!", "not-a-valid-phc-string"));
+
+        let async_hash = hash_password_async("AsyncPass456!".into())
+            .await
+            .expect("hash_password_async");
+        assert!(
+            verify_password_async("AsyncPass456!".into(), async_hash.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !verify_password_async("WrongAsync".into(), async_hash)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !verify_password_async("anything".into(), "corrupt".into())
+                .await
+                .unwrap()
+        );
+
+        // Timing-equalized dummy check should complete cleanly without panicking.
+        dummy_verify_password_async("nonexistent-user-pass".into()).await;
+    }
+
+    #[test]
+    fn jwt_issue_verify_expiry_tamper_secret_and_claims_matrix() {
+        let tok_admin =
+            issue_jwt(TEST_SECRET, 42, "a@corp.dev", SystemRole::Admin, 7, 24).expect("issue");
+        let parsed = verify_jwt(TEST_SECRET, &tok_admin).expect("verify");
+        assert_eq!(parsed.user_id, 42);
+        assert_eq!(parsed.email, "a@corp.dev");
+        assert_eq!(parsed.role, SystemRole::Admin);
+        assert_eq!(parsed.token_version, 7);
+
+        // Clamped expire_hours (<=0 -> 1h, >8760 -> 8760h)
+        let tok_zero_hr =
+            issue_jwt(TEST_SECRET, 1, "m@corp.dev", SystemRole::Member, 1, 0).expect("issue 0h");
+        assert_eq!(verify_jwt(TEST_SECRET, &tok_zero_hr).unwrap().role, SystemRole::Member);
+        let tok_huge_hr =
+            issue_jwt(TEST_SECRET, 1, "m@corp.dev", SystemRole::Member, 1, 99_999)
+                .expect("issue huge");
+        assert_eq!(verify_jwt(TEST_SECRET, &tok_huge_hr).unwrap().user_id, 1);
+
+        // Wrong secret
+        let err = verify_jwt("wrong-secret-0123456789abcdef", &tok_admin).unwrap_err();
+        assert_eq!(err.status_code(), 401);
+
+        // Tampered token signature/payload
+        let mut parts: Vec<&str> = tok_admin.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let tampered_sig = format!("{}X", &parts[2][..parts[2].len() - 1]);
+        parts[2] = &tampered_sig;
+        assert_eq!(verify_jwt(TEST_SECRET, &parts.join(".")).unwrap_err().status_code(), 401);
+        assert_eq!(verify_jwt(TEST_SECRET, "not.a.jwt").unwrap_err().status_code(), 401);
+
+        let now = Utc::now().timestamp();
+
+        // Within 5s leeway (exp = now - 2s) -> accepted
+        let near_claims = JwtClaims {
+            sub: 9,
+            email: "near@corp.dev".into(),
+            role: "member".into(),
+            exp: (now - 2) as usize,
+            iat: (now - 100) as usize,
+            tv: 2,
+            iss: JWT_ISSUER.into(),
+            aud: JWT_AUDIENCE.into(),
+        };
+        let near_tok = encode(
+            &Header::new(Algorithm::HS256),
+            &near_claims,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(verify_jwt(TEST_SECRET, &near_tok).unwrap().user_id, 9);
+
+        // Beyond 5s leeway (exp = now - 15s, R2-128) -> rejected
+        let expired_claims = JwtClaims {
+            exp: (now - 15) as usize,
+            ..near_claims.clone()
+        };
+        let expired_tok = encode(
+            &Header::new(Algorithm::HS256),
+            &expired_claims,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(verify_jwt(TEST_SECRET, &expired_tok).unwrap_err().status_code(), 401);
+
+        // Wrong issuer
+        let bad_iss = JwtClaims {
+            exp: (now + 3600) as usize,
+            iss: "other-issuer".into(),
+            ..near_claims.clone()
+        };
+        let bad_iss_tok = encode(
+            &Header::new(Algorithm::HS256),
+            &bad_iss,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(verify_jwt(TEST_SECRET, &bad_iss_tok).unwrap_err().status_code(), 401);
+
+        // Wrong audience
+        let bad_aud = JwtClaims {
+            exp: (now + 3600) as usize,
+            aud: "other-aud".into(),
+            ..near_claims.clone()
+        };
+        let bad_aud_tok = encode(
+            &Header::new(Algorithm::HS256),
+            &bad_aud,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(verify_jwt(TEST_SECRET, &bad_aud_tok).unwrap_err().status_code(), 401);
+
+        // Wrong algorithm (HS384 rejected when validator requires HS256)
+        let valid_claims = JwtClaims {
+            exp: (now + 3600) as usize,
+            ..near_claims
+        };
+        let hs384_tok = encode(
+            &Header::new(Algorithm::HS384),
+            &valid_claims,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(verify_jwt(TEST_SECRET, &hs384_tok).unwrap_err().status_code(), 401);
+
+        // Missing required `tv` claim (R2-128) -> rejected
+        let missing_tv = serde_json::json!({
+            "sub": 1,
+            "email": "u@corp.dev",
+            "role": "member",
+            "exp": (now + 3600) as usize,
+            "iat": now as usize,
+            "iss": JWT_ISSUER,
+            "aud": JWT_AUDIENCE,
+        });
+        let missing_tv_tok = encode(
+            &Header::new(Algorithm::HS256),
+            &missing_tv,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(verify_jwt(TEST_SECRET, &missing_tv_tok).unwrap_err().status_code(), 401);
+    }
+
+    #[test]
+    fn canonicalize_and_loopback_private_peer_matrix() {
+        assert_eq!(
+            canonicalize_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+        );
+        let mapped: IpAddr = "::ffff:192.0.2.5".parse().unwrap();
+        assert_eq!(canonicalize_ip(mapped), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5)));
+        let pure_v6: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(canonicalize_ip(pure_v6), pure_v6);
+
+        // Trusted loopback / private / link-local / CGNAT / ULA peers
+        for trusted in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.1.2.3",
+        ] {
+            let ip: IpAddr = trusted.parse().unwrap();
+            assert!(is_loopback_or_private_peer(ip), "{trusted} should be trusted");
+        }
+
+        // Public peers must NOT be trusted implicitly
+        for public in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.32.0.1",
+            "203.0.113.10",
+            "::ffff:203.0.113.10",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(!is_loopback_or_private_peer(ip), "{public} must NOT be trusted");
+        }
+    }
+
+    #[test]
+    fn extract_real_ip_default_empty_cidr_branches() {
+        // When launched by subprocess test with custom env, skip default assertions
+        if std::env::var("APICLOUD_TEST_SUBPROC_PROXY_CFG").is_ok() {
+            return;
+        }
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-real-ip", HeaderValue::from_static("198.51.100.10"));
+        hdrs.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.20"));
+
+        // trust_proxy=false ignores forwarded headers and uses canonicalized peer (or 127.0.0.1)
+        let pub_peer: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        assert_eq!(extract_real_ip_with_peer(&hdrs, false, Some(pub_peer)), "203.0.113.9");
+        assert_eq!(extract_real_ip_with_peer(&hdrs, false, None), "127.0.0.1");
+        let mapped_pub: SocketAddr = "[::ffff:203.0.113.9]:443".parse().unwrap();
+        assert_eq!(extract_real_ip_with_peer(&hdrs, false, Some(mapped_pub)), "203.0.113.9");
+
+        // trust_proxy=true with PUBLIC direct peer MUST ignore spoofed X-Real-IP / CF-Connecting-IP (R2-002)
+        assert_eq!(extract_real_ip_with_peer(&hdrs, true, Some(pub_peer)), "203.0.113.9");
+        assert_eq!(extract_real_ip_with_peer(&hdrs, true, Some(mapped_pub)), "203.0.113.9");
+
+        // trust_proxy=true with loopback/private/ULA peer trusts x-real-ip first, then cf-connecting-ip
+        let loop_peer: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let priv_peer: SocketAddr = "10.0.0.2:8080".parse().unwrap();
+        let ula_peer: SocketAddr = "[fd00::1]:8080".parse().unwrap();
+        assert_eq!(extract_real_ip_with_peer(&hdrs, true, Some(loop_peer)), "198.51.100.10");
+        assert_eq!(extract_real_ip_with_peer(&hdrs, true, Some(priv_peer)), "198.51.100.10");
+        assert_eq!(extract_real_ip_with_peer(&hdrs, true, Some(ula_peer)), "198.51.100.10");
+
+        // Multi-hop comma list picks first hop and canonicalizes IPv4-mapped IPv6
+        let mut multi = HeaderMap::new();
+        multi.insert(
+            "x-real-ip",
+            HeaderValue::from_static(" ::ffff:198.51.100.33 , 10.0.0.1 "),
+        );
+        assert_eq!(extract_real_ip_with_peer(&multi, true, Some(priv_peer)), "198.51.100.33");
+
+        // Invalid x-real-ip falls back to valid cf-connecting-ip
+        let mut fallback_cf = HeaderMap::new();
+        fallback_cf.insert("x-real-ip", HeaderValue::from_static("not-an-ip"));
+        fallback_cf.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_static("198.51.100.44, 198.51.100.45"),
+        );
+        assert_eq!(
+            extract_real_ip_with_peer(&fallback_cf, true, Some(priv_peer)),
+            "198.51.100.44"
+        );
+
+        // Both headers invalid or absent -> fall back to peer IP
+        let mut invalid = HeaderMap::new();
+        invalid.insert("x-real-ip", HeaderValue::from_static("bad"));
+        invalid.insert("cf-connecting-ip", HeaderValue::from_static("also-bad"));
+        assert_eq!(extract_real_ip_with_peer(&invalid, true, Some(priv_peer)), "10.0.0.2");
+        assert_eq!(extract_real_ip_with_peer(&HeaderMap::new(), true, Some(priv_peer)), "10.0.0.2");
+
+        // peer=None (oneshot test mode) trusts headers when trust_proxy=true, else 127.0.0.1
+        assert_eq!(extract_real_ip_with_peer(&hdrs, true, None), "198.51.100.10");
+        assert_eq!(extract_real_ip_with_peer(&HeaderMap::new(), true, None), "127.0.0.1");
+    }
+
+    #[test]
+    fn extract_real_ip_custom_trusted_proxy_cidrs_and_header_via_subprocess() {
+        // Re-exec this exact test binary in a clean child process so the `OnceLock` in
+        // `cached_trusted_proxy_config()` initializes with explicit TRUSTED_PROXY_CIDRS & PROXY_IP_HEADER!
+        if std::env::var("APICLOUD_TEST_SUBPROC_PROXY_CFG").as_deref() == Ok("1") {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("x-custom-client-ip", HeaderValue::from_static("198.51.100.77, 10.0.0.1"));
+            hdrs.insert("x-real-ip", HeaderValue::from_static("198.51.100.88"));
+            hdrs.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.99"));
+
+            // Matching explicit CIDR peer (even though public!) IS trusted, and ONLY reads PROXY_IP_HEADER
+            let allowed_peer: SocketAddr = "203.0.113.42:443".parse().unwrap();
+            assert_eq!(
+                extract_real_ip_with_peer(&hdrs, true, Some(allowed_peer)),
+                "198.51.100.77"
+            );
+
+            // Private peer NOT in TRUSTED_PROXY_CIDRS must NOT be trusted (explicit CIDR overrides default private trust)
+            let unlisted_priv: SocketAddr = "10.0.0.5:8080".parse().unwrap();
+            assert_eq!(
+                extract_real_ip_with_peer(&hdrs, true, Some(unlisted_priv)),
+                "10.0.0.5"
+            );
+
+            // Configured header missing or invalid -> MUST NOT fall back to x-real-ip / cf-connecting-ip (R2-003)
+            let mut without_custom = HeaderMap::new();
+            without_custom.insert("x-real-ip", HeaderValue::from_static("198.51.100.88"));
+            without_custom.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.99"));
+            assert_eq!(
+                extract_real_ip_with_peer(&without_custom, true, Some(allowed_peer)),
+                "203.0.113.42"
+            );
+
+            let mut bad_custom = HeaderMap::new();
+            bad_custom.insert("x-custom-client-ip", HeaderValue::from_static("invalid-ip"));
+            bad_custom.insert("x-real-ip", HeaderValue::from_static("198.51.100.88"));
+            assert_eq!(
+                extract_real_ip_with_peer(&bad_custom, true, Some(allowed_peer)),
+                "203.0.113.42"
+            );
+
+            // IPv6 CIDR peer match
+            let allowed_v6: SocketAddr = "[2001:db8::9]:443".parse().unwrap();
+            assert_eq!(
+                extract_real_ip_with_peer(&hdrs, true, Some(allowed_v6)),
+                "198.51.100.77"
+            );
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("auth::unit_tests::extract_real_ip_custom_trusted_proxy_cidrs_and_header_via_subprocess")
+            .arg("--nocapture")
+            .env("APICLOUD_TEST_SUBPROC_PROXY_CFG", "1")
+            .env("TRUSTED_PROXY_CIDRS", "203.0.113.0/24, 2001:db8::/32")
+            .env("PROXY_IP_HEADER", "X-Custom-Client-IP")
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            output.status.success(),
+            "subprocess proxy config test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn extract_api_key_from_headers_all_branches() {
+        let mut h = HeaderMap::new();
+        assert_eq!(extract_api_key_from_headers(&h), None);
+
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer sk-upper-123"));
+        assert_eq!(extract_api_key_from_headers(&h).as_deref(), Some("sk-upper-123"));
+
+        // Lowercase bearer + surrounding whitespace
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("bearer   sk-lower-456  "));
+        h.insert("x-api-key", HeaderValue::from_static("sk-fallback-789"));
+        assert_eq!(extract_api_key_from_headers(&h).as_deref(), Some("sk-lower-456"));
+
+        // Empty bearer falls back to x-api-key
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer    "));
+        assert_eq!(extract_api_key_from_headers(&h).as_deref(), Some("sk-fallback-789"));
+
+        // Non-bearer scheme falls back to x-api-key
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic dXNlcjpwYXNz"));
+        assert_eq!(extract_api_key_from_headers(&h).as_deref(), Some("sk-fallback-789"));
+
+        // Whitespace-only x-api-key -> None
+        h.remove(header::AUTHORIZATION);
+        h.insert("x-api-key", HeaderValue::from_static("   "));
+        assert_eq!(extract_api_key_from_headers(&h), None);
+
+        // Clean x-api-key
+        h.insert("x-api-key", HeaderValue::from_static("  sk-header-only  "));
+        assert_eq!(extract_api_key_from_headers(&h).as_deref(), Some("sk-header-only"));
+    }
+
+    #[tokio::test]
+    async fn optional_peer_addr_extractor_with_and_without_connect_info() {
+        let req_none = Request::builder().uri("/").body(()).unwrap();
+        let (mut parts_none, _) = req_none.into_parts();
+        let extracted_none = OptionalPeerAddr::from_request_parts(&mut parts_none, &())
+            .await
+            .unwrap();
+        assert_eq!(extracted_none.0, None);
+
+        let peer: SocketAddr = "198.51.100.5:54321".parse().unwrap();
+        let mut req_some = Request::builder().uri("/").body(()).unwrap();
+        req_some.extensions_mut().insert(ConnectInfo(peer));
+        let (mut parts_some, _) = req_some.into_parts();
+        let extracted_some = OptionalPeerAddr::from_request_parts(&mut parts_some, &())
+            .await
+            .unwrap();
+        assert_eq!(extracted_some.0, Some(peer));
+    }
 }

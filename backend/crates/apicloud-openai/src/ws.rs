@@ -1,5 +1,5 @@
 use apicloud_core::domain::ProxySnapshot;
-use apicloud_core::error::{AppError, AppResult, ErrorPhase};
+use apicloud_core::error::{AppError, ErrorPhase};
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -13,29 +13,65 @@ use wreq::ws::{
     message::{CloseCode, Message as WreqWsMsg},
 };
 
-use crate::pool::UpstreamClientPool;
+use crate::pool::{UpstreamClientPool, proxy_config_fingerprint};
 
 const MAX_WS_CONN_AGE: Duration = Duration::from_secs(60 * 60); // 60m max_age retirement
 const WS_IDLE_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_IDLE_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const WS_CHECKOUT_HANDOFF_TIMEOUT: Duration = Duration::from_millis(500);
+const WS_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const UPSTREAM_WS_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+pub const UPSTREAM_WS_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32 MiB
+pub const UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 
-/// Handshake compatibility key preventing cross-user context bleeding on pooled upstream WS connections.
+/// Structured upstream WS handshake failure preserving HTTP status, headers, and body
+/// so gateway callers can run `classify_upstream_error` accurately (R2-061).
+#[derive(Debug)]
+pub struct WsDialFailure {
+    pub status: Option<u16>,
+    pub headers: http::HeaderMap,
+    pub body: String,
+    pub error: AppError,
+}
+
+/// Handshake compatibility key preventing cross-user / cross-credential / cross-fingerprint bleeding.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WsPoolKey {
     pub account_id: i64,
     pub proxy_id: Option<i64>,
+    pub proxy_fingerprint: u64,
     pub handshake_compat_key: String,
 }
 
-pub fn compute_handshake_compat_key(api_key_id: i64, headers: &http::HeaderMap) -> String {
+/// Compute handshake compatibility key including `ws_url`, `fingerprint_mode`, and token digest (R2-060).
+pub fn compute_handshake_compat_key(
+    api_key_id: i64,
+    headers: &http::HeaderMap,
+    ws_url: &str,
+    fingerprint_mode: &str,
+    bearer_token: &str,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"api_key_id=");
     hasher.update(api_key_id.to_string().as_bytes());
+    hasher.update(b"\nws_url=");
+    hasher.update(ws_url.as_bytes());
+    hasher.update(b"\nfp_mode=");
+    hasher.update(fingerprint_mode.as_bytes());
+    hasher.update(b"\ntoken_hash=");
+    let tok_digest = Sha256::digest(bearer_token.as_bytes());
+    hasher.update(&tok_digest[..8]);
     hasher.update(b"\n");
     for name in [
         "session-id",
         "session_id",
+        "conversation_id",
         "x-codex-installation-id",
         "x-codex-beta-features",
+        "x-openai-internal-codex-responses-lite",
         "openai-beta",
         "originator",
         "user-agent",
@@ -55,9 +91,6 @@ pub fn compute_handshake_compat_key(api_key_id: i64, headers: &http::HeaderMap) 
     s
 }
 
-/// An idle upstream WS connection supervised by a background Tokio reader task that
-/// answers upstream `Ping -> Pong`, sends 30s keepalive pings, and immediately evicts
-/// the connection on unexpected business frames or 60m max_age.
 struct IdleWsEntry {
     created_at: Instant,
     checkout_tx: oneshot::Sender<oneshot::Sender<Option<WreqWebSocket>>>,
@@ -67,6 +100,7 @@ pub struct CheckedOutWs {
     pub ws: WreqWebSocket,
     pub created_at: Instant,
     pub key: WsPoolKey,
+    pub reused: bool,
 }
 
 impl CheckedOutWs {
@@ -75,8 +109,7 @@ impl CheckedOutWs {
     }
 }
 
-/// Upstream `ctx_pool` WebSocket manager sharing the EXACT SAME `wreq` BoringSSL Firefox client pool
-/// for `wss://chatgpt.com/backend-api/codex/responses` (single-turn exclusive checkout + idle reader loop).
+/// Upstream `ctx_pool` WebSocket manager sharing the EXACT SAME `wreq` BoringSSL Firefox client pool.
 pub struct UpstreamWsPool {
     idle: DashMap<WsPoolKey, Arc<Mutex<VecDeque<IdleWsEntry>>>>,
 }
@@ -95,6 +128,7 @@ impl UpstreamWsPool {
     }
 
     /// Checkout an exclusively-owned upstream WS connection (or dial a fresh one via `wreq`).
+    /// Never holds `bucket.lock()` across `ret_rx.await` (R2-221) and preserves HTTP handshake errors (R2-061).
     #[allow(clippy::too_many_arguments)]
     pub async fn checkout_or_dial(
         &self,
@@ -105,130 +139,307 @@ impl UpstreamWsPool {
         ws_url: &str,
         bearer_token: &str,
         extra_headers: &[(String, String)],
-    ) -> AppResult<CheckedOutWs> {
-        // Try reusing a healthy idle connection first
-        if let Some(bucket) = self.idle.get(&key).map(|r| r.clone()) {
-            let mut guard = bucket.lock().await;
-            while let Some(entry) = guard.pop_front() {
-                if entry.created_at.elapsed() >= MAX_WS_CONN_AGE {
-                    continue;
-                }
+        force_fresh: bool,
+    ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
+        self.checkout_or_dial_with_timeouts(
+            http_pool,
+            key,
+            is_oauth,
+            proxy,
+            ws_url,
+            bearer_token,
+            extra_headers,
+            force_fresh,
+            WS_CHECKOUT_HANDOFF_TIMEOUT,
+            WS_DIAL_TIMEOUT,
+            WS_UPGRADE_TIMEOUT,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn checkout_or_dial_with_timeouts(
+        &self,
+        http_pool: &UpstreamClientPool,
+        key: WsPoolKey,
+        is_oauth: bool,
+        proxy: Option<&ProxySnapshot>,
+        ws_url: &str,
+        bearer_token: &str,
+        extra_headers: &[(String, String)],
+        force_fresh: bool,
+        handoff_timeout: Duration,
+        dial_timeout: Duration,
+        upgrade_timeout: Duration,
+    ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
+        // 1. Try reusing a healthy idle connection (unless caller requested a fresh dial after stale write)
+        if !force_fresh && let Some(bucket) = self.idle.get(&key).map(|r| r.clone()) {
+            loop {
+                let maybe_entry = {
+                    let mut guard = bucket.lock().await;
+                    let mut chosen = None;
+                    while let Some(entry) = guard.pop_front() {
+                        if entry.created_at.elapsed() < MAX_WS_CONN_AGE
+                            && !entry.checkout_tx.is_closed()
+                        {
+                            chosen = Some(entry);
+                            break;
+                        }
+                    }
+                    chosen
+                };
+                // Bucket lock is released BEFORE awaiting handoff (R2-221).
+                let Some(entry) = maybe_entry else {
+                    // Clean up empty bucket safely without TOCTOU (R2-060).
+                    self.idle.remove_if(&key, |_, v| {
+                        Arc::ptr_eq(v, &bucket)
+                            && v.try_lock().map(|g| g.is_empty()).unwrap_or(false)
+                    });
+                    break;
+                };
                 let (ret_tx, ret_rx) = oneshot::channel();
                 if entry.checkout_tx.send(ret_tx).is_ok()
-                    && let Ok(Some(ws)) = ret_rx.await
+                    && let Ok(Ok(Some(ws))) =
+                        tokio::time::timeout(handoff_timeout, ret_rx).await
                 {
-                    let now_empty = guard.is_empty();
-                    drop(guard);
-                    if now_empty {
-                        self.idle.remove_if(&key, |_, v| Arc::ptr_eq(v, &bucket));
-                    }
                     debug!(?key, "Reused pooled upstream WS connection");
                     return Ok(CheckedOutWs {
                         ws,
                         created_at: entry.created_at,
                         key,
+                        reused: true,
                     });
                 }
             }
-            let now_empty = guard.is_empty();
-            drop(guard);
-            if now_empty {
-                self.idle.remove_if(&key, |_, v| Arc::ptr_eq(v, &bucket));
-            }
         }
 
-        // Dial fresh upstream WS using unified wreq client (BoringSSL Firefox for OAuth!)
-        let client_guard = if is_oauth {
-            http_pool.acquire_oauth_client(key.account_id, proxy)?
+        // 2. Dial fresh upstream WS using unified wreq client
+        let client_guard = (if is_oauth {
+            http_pool.acquire_oauth_client(key.account_id, proxy)
         } else {
-            http_pool.acquire_apikey_client(key.account_id, proxy)?
-        };
+            http_pool.acquire_apikey_client(key.account_id, proxy)
+        })
+        .map_err(|error| {
+            Box::new(WsDialFailure {
+                status: None,
+                headers: http::HeaderMap::new(),
+                body: String::new(),
+                error,
+            })
+        })?;
 
         let mut req = client_guard
             .client()
             .websocket(ws_url)
+            .max_frame_size(UPSTREAM_WS_MAX_FRAME_SIZE)
+            .max_message_size(UPSTREAM_WS_MAX_MESSAGE_SIZE)
+            .max_write_buffer_size(UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE)
             .header("Authorization", format!("Bearer {bearer_token}"));
         for (k, v) in extra_headers {
             req = req.header(k.as_str(), v.as_str());
         }
 
-        let resp = req.send().await.map_err(|e| {
-            let status_hint = e
-                .status()
-                .map(|s| format!(" (HTTP {})", s.as_u16()))
-                .unwrap_or_default();
-            AppError::service_unavailable(
-                ErrorPhase::Upstream,
-                "UPSTREAM_WS_DIAL_FAILED",
-                format!("Upstream WebSocket dial failed{status_hint}: {e}"),
-                Some(10),
-            )
-        })?;
+        let resp = tokio::time::timeout(dial_timeout, req.send())
+            .await
+            .map_err(|_| {
+                Box::new(WsDialFailure {
+                    status: None,
+                    headers: http::HeaderMap::new(),
+                    body: String::new(),
+                    error: AppError::gateway_timeout(
+                        "UPSTREAM_WS_DIAL_TIMEOUT",
+                        "Upstream WebSocket handshake timed out",
+                    ),
+                })
+            })?
+            .map_err(|e| {
+                let st = e.status().map(|s| s.as_u16());
+                let status_hint = st.map(|c| format!(" (HTTP {c})")).unwrap_or_default();
+                Box::new(WsDialFailure {
+                    status: st,
+                    headers: http::HeaderMap::new(),
+                    body: String::new(),
+                    error: AppError::service_unavailable(
+                        ErrorPhase::Upstream,
+                        "UPSTREAM_WS_DIAL_FAILED",
+                        format!("Upstream WebSocket dial failed{status_hint}: {e}"),
+                        Some(10),
+                    ),
+                })
+            })?;
 
         let up_status = resp.status();
-        let ws = resp.into_websocket().await.map_err(|e| {
-            AppError::service_unavailable(
-                ErrorPhase::Upstream,
-                "UPSTREAM_WS_UPGRADE_FAILED",
-                format!("Upstream WebSocket upgrade failed (HTTP {}): {e}", up_status.as_u16()),
-                Some(10),
-            )
-        })?;
+        let up_headers = resp.headers().clone();
+        let is_expected_upgrade = (resp.version() == http::Version::HTTP_2
+            && up_status == http::StatusCode::OK)
+            || (resp.version() != http::Version::HTTP_2
+                && up_status == http::StatusCode::SWITCHING_PROTOCOLS);
+        if !is_expected_upgrade {
+            // Preserve HTTP status and headers for classify_upstream_error (R2-061).
+            let ct_hint = up_headers
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let body_hint = if ct_hint.to_ascii_lowercase().contains("text/html") {
+                "<html>websocket handshake rejected</html>".to_string()
+            } else {
+                format!("HTTP {} websocket handshake rejected", up_status.as_u16())
+            };
+            return Err(Box::new(WsDialFailure {
+                status: Some(up_status.as_u16()),
+                headers: up_headers,
+                body: body_hint,
+                error: AppError::service_unavailable(
+                    ErrorPhase::Upstream,
+                    "UPSTREAM_WS_UPGRADE_REJECTED",
+                    format!(
+                        "Upstream WebSocket upgrade rejected (HTTP {})",
+                        up_status.as_u16()
+                    ),
+                    Some(10),
+                ),
+            }));
+        }
+
+        let ws = tokio::time::timeout(upgrade_timeout, resp.into_websocket())
+            .await
+            .map_err(|_| {
+                Box::new(WsDialFailure {
+                    status: Some(up_status.as_u16()),
+                    headers: up_headers.clone(),
+                    body: String::new(),
+                    error: AppError::gateway_timeout(
+                        "UPSTREAM_WS_UPGRADE_TIMEOUT",
+                        "Upstream WebSocket upgrade timed out",
+                    ),
+                })
+            })?
+            .map_err(|e| {
+                Box::new(WsDialFailure {
+                    status: Some(up_status.as_u16()),
+                    headers: up_headers,
+                    body: String::new(),
+                    error: AppError::service_unavailable(
+                        ErrorPhase::Upstream,
+                        "UPSTREAM_WS_UPGRADE_FAILED",
+                        format!(
+                            "Upstream WebSocket upgrade failed (HTTP {}): {e}",
+                            up_status.as_u16()
+                        ),
+                        Some(10),
+                    ),
+                })
+            })?;
 
         Ok(CheckedOutWs {
             ws,
             created_at: Instant::now(),
             key,
+            reused: false,
         })
     }
 
     /// Return a healthy connection to `ctx_pool` after a turn finishes, spawning its
-    /// background reader loop (answers Ping -> Pong, evicts on dirty frames or 60m max_age).
+    /// background reader loop with Ping/Pong liveness timeout and bounded close timeout (R2-060, R2-204, R2-221).
     pub async fn checkin(&self, conn: CheckedOutWs) {
+        self.checkin_with_timings(
+            conn,
+            WS_IDLE_PING_INTERVAL,
+            WS_IDLE_PONG_TIMEOUT,
+            WS_CONTROL_SEND_TIMEOUT,
+            WS_CLOSE_TIMEOUT,
+        )
+        .await;
+    }
+
+    async fn checkin_with_timings(
+        &self,
+        conn: CheckedOutWs,
+        ping_interval_dur: Duration,
+        pong_timeout_dur: Duration,
+        control_send_timeout: Duration,
+        close_timeout: Duration,
+    ) {
         if conn.is_expired() {
             let ws = conn.ws;
-            let _ = ws.close(CloseCode::NORMAL, "").await;
+            let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::NORMAL, "")).await;
             return;
         }
         let created_at = conn.created_at;
         let key = conn.key;
         let mut ws = conn.ws;
 
-        let (checkout_tx, mut checkout_rx) = oneshot::channel::<oneshot::Sender<Option<WreqWebSocket>>>();
+        let (checkout_tx, mut checkout_rx) =
+            oneshot::channel::<oneshot::Sender<Option<WreqWebSocket>>>();
 
         tokio::spawn(async move {
-            let mut ping_interval = tokio::time::interval(WS_IDLE_PING_INTERVAL);
+            let mut ping_interval = tokio::time::interval(ping_interval_dur);
             ping_interval.tick().await;
+            let mut awaiting_pong_since: Option<Instant> = None;
+
             loop {
                 if created_at.elapsed() >= MAX_WS_CONN_AGE {
-                    let _ = ws.close(CloseCode::NORMAL, "").await;
+                    let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::NORMAL, ""))
+                        .await;
                     return;
                 }
+                if let Some(sent_at) = awaiting_pong_since
+                    && sent_at.elapsed() >= pong_timeout_dur
+                {
+                    // R2-060: Peer stopped answering Pong -> terminate dead idle socket immediately.
+                    let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::AWAY, ""))
+                        .await;
+                    return;
+                }
+
+                let pong_deadline = awaiting_pong_since
+                    .map(|t| t + pong_timeout_dur)
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+
                 tokio::select! {
                     req = &mut checkout_rx => {
                         if let Ok(reply) = req {
                             let _ = reply.send(Some(ws));
                         } else {
-                            let _ = ws.close(CloseCode::NORMAL, "").await;
+                            let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::NORMAL, "")).await;
                         }
                         return;
                     }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(pong_deadline)), if awaiting_pong_since.is_some() => {
+                        let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::AWAY, "")).await;
+                        return;
+                    }
                     _ = ping_interval.tick() => {
-                        if ws.send(WreqWsMsg::Ping(bytes::Bytes::new())).await.is_err() {
+                        if awaiting_pong_since.is_some() {
+                            let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::AWAY, "")).await;
                             return;
+                        }
+                        match tokio::time::timeout(
+                            control_send_timeout,
+                            ws.send(WreqWsMsg::Ping(bytes::Bytes::new())),
+                        ).await {
+                            Ok(Ok(())) => {
+                                awaiting_pong_since = Some(Instant::now());
+                            }
+                            _ => return,
                         }
                     }
                     frame = ws.next() => {
                         match frame {
                             Some(Ok(WreqWsMsg::Ping(payload))) => {
-                                if ws.send(WreqWsMsg::Pong(payload)).await.is_err() {
-                                    return;
+                                match tokio::time::timeout(
+                                    control_send_timeout,
+                                    ws.send(WreqWsMsg::Pong(payload)),
+                                ).await {
+                                    Ok(Ok(())) => {}
+                                    _ => return,
                                 }
                             }
-                            Some(Ok(WreqWsMsg::Pong(_))) => {}
-                            // Any unexpected business frame, close, or error during idle -> evict immediately!
+                            Some(Ok(WreqWsMsg::Pong(_))) => {
+                                awaiting_pong_since = None;
+                            }
                             _ => {
-                                let _ = ws.close(CloseCode::NORMAL, "").await;
+                                let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::NORMAL, "")).await;
                                 return;
                             }
                         }
@@ -237,12 +448,14 @@ impl UpstreamWsPool {
             }
         });
 
-        // Periodically prune expired/empty idle buckets to prevent unbounded DashMap growth (GW-06)
-        if self.idle.len() > 1024 {
+        // R2-060: Periodically prune expired or dead (closed) idle entries.
+        if self.idle.len() > 256 {
             self.idle.retain(|_, v| {
                 v.try_lock()
                     .map(|mut g| {
-                        g.retain(|e| e.created_at.elapsed() < MAX_WS_CONN_AGE);
+                        g.retain(|e| {
+                            e.created_at.elapsed() < MAX_WS_CONN_AGE && !e.checkout_tx.is_closed()
+                        });
                         !g.is_empty()
                     })
                     .unwrap_or(true)
@@ -254,6 +467,7 @@ impl UpstreamWsPool {
             .or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(4))))
             .clone();
         let mut guard = bucket.lock().await;
+        guard.retain(|e| e.created_at.elapsed() < MAX_WS_CONN_AGE && !e.checkout_tx.is_closed());
         if guard.len() >= 4 {
             guard.pop_front();
         }
@@ -270,4 +484,40 @@ impl UpstreamWsPool {
     pub fn evict_proxy(&self, proxy_id: i64) {
         self.idle.retain(|k, _| k.proxy_id != Some(proxy_id));
     }
+
+    pub fn evict_all(&self) {
+        self.idle.clear();
+    }
+
+    pub fn make_key(
+        account_id: i64,
+        proxy: Option<&ProxySnapshot>,
+        handshake_compat_key: String,
+    ) -> WsPoolKey {
+        WsPoolKey {
+            account_id,
+            proxy_id: proxy.map(|p| p.id),
+            proxy_fingerprint: proxy_config_fingerprint(proxy),
+            handshake_compat_key,
+        }
+    }
 }
+
+pub fn make_ws_pool_key_helper(
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    handshake_compat_key: String,
+) -> WsPoolKey {
+    UpstreamWsPool::make_key(account_id, proxy, handshake_compat_key)
+}
+
+#[allow(dead_code)]
+pub fn ws_close_with_timeout(ws: WreqWebSocket) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(CloseCode::NORMAL, "")).await;
+    });
+}
+
+#[cfg(test)]
+#[path = "tests/ws_tests.rs"]
+mod exhaustive_tests;

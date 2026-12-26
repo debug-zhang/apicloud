@@ -1,61 +1,63 @@
 -- admit_request.lua
 -- Single-RTT admission check:
 -- 1. Detects CACHE_MISS on user or key quota hash (never falls through as 0!)
--- 2. Enforces user RPM + user concurrency slot ZSET
+-- 2. Enforces user RPM, group RPM (R2-066), and user concurrency slot ZSET
 -- 3. Enforces user & key 5h/1d/7d/total quotas (in exact 10^-8 integer micro-units; -1 = NULL unlimited, 0 = blocked)
--- 4. Reserves BOTH user-level and key-level inflight quota (F-016) + acquires user concurrency slot + updates active_index
+-- 4. Reserves BOTH user-level and key-level inflight quota (F-016) + acquires user concurrency slot
 -- 5. Reads sticky session & previous_response_id affinity in the same RTT
 --
 -- KEYS:
 --   1: quota:user:{uid}
 --   2: quota:key:{kid}
 --   3: concurrency:user:{uid}
---   4: concurrency:user:active_index
---   5: inflight:user:{uid}           (ZSET req_id -> expire_sec)
---   6: inflight:user:amt:{uid}       (HASH req_id -> micros_str)
---   7: rpm:user:{uid}:{min_bucket}
---   8: sticky_session:{gid}:{hash}   (may be placeholder if no session)
---   9: openai:resp:{gid}:{resp_id}   (may be placeholder if no previous_response_id)
---  10: inflight:key:{kid}            (ZSET req_id -> expire_sec)
---  11: inflight:key:amt:{kid}        (HASH req_id -> micros_str)
+--   4: inflight:user:{uid}           (ZSET req_id -> expire_sec)
+--   5: inflight:user:amt:{uid}       (HASH req_id -> micros_str)
+--   6: rpm:user:{uid}:{min_bucket}
+--   7: sticky_session:{gid}:{hash}   (placeholder if no session)
+--   8: openai:resp:{gid}:{resp_id}   (placeholder if no previous_response_id)
+--   9: inflight:key:{kid}            (ZSET req_id -> expire_sec)
+--  10: inflight:key:amt:{kid}        (HASH req_id -> micros_str)
+--  11: rpm:group:{gid}:{min_bucket}  (placeholder if no group RPM limit)
 --
 -- ARGV:
 --   1: req_id
 --   2: user_concurrency_limit (int)
 --   3: slot_ttl_sec (int)
 --   4: user_rpm_limit (-1 = unlimited, >=0 = cap)
---   5: est_cost_micros_str (integer string, e.g. "500000")
+--   5: est_cost_micros_str (non-negative integer string, e.g. "500000")
 --   6: inflight_ttl_sec (int)
 --   7: now_sec (int)
 --   8: today_midnight_tz_sec (int)
 --   9: has_sticky_key ("1" or "0")
 --  10: has_resp_key ("1" or "0")
 --  11: week_monday_midnight_tz_sec (int)
+--  12: group_rpm_limit (-1 = unlimited, >=0 = cap)
 
 local u_quota_key  = KEYS[1]
 local k_quota_key  = KEYS[2]
 local u_conc_key   = KEYS[3]
-local u_active_idx = KEYS[4]
-local u_inf_zset   = KEYS[5]
-local u_inf_hash   = KEYS[6]
-local u_rpm_key    = KEYS[7]
-local sticky_key   = KEYS[8]
-local resp_key     = KEYS[9]
-local k_inf_zset   = KEYS[10]
-local k_inf_hash   = KEYS[11]
+local u_inf_zset   = KEYS[4]
+local u_inf_hash   = KEYS[5]
+local u_rpm_key    = KEYS[6]
+local sticky_key   = KEYS[7]
+local resp_key     = KEYS[8]
+local k_inf_zset   = KEYS[9]
+local k_inf_hash   = KEYS[10]
+local g_rpm_key    = KEYS[11]
 
 local req_id         = ARGV[1]
-local u_conc_limit   = tonumber(ARGV[2])
-local slot_ttl       = tonumber(ARGV[3])
-local u_rpm_limit    = tonumber(ARGV[4])
+local u_conc_limit   = tonumber(ARGV[2]) or 1
+local slot_ttl       = math.max(10, tonumber(ARGV[3]) or 900)
+local u_rpm_limit    = tonumber(ARGV[4]) or -1
 local est_cost_str   = ARGV[5]
-local est_cost       = tonumber(est_cost_str) or 0
-local inf_ttl        = tonumber(ARGV[6])
-local now_sec        = tonumber(ARGV[7])
-local today_midnight = tonumber(ARGV[8])
+local est_cost       = math.max(0, tonumber(est_cost_str) or 0)
+local inf_ttl        = math.max(10, tonumber(ARGV[6]) or 900)
+local now_sec        = tonumber(ARGV[7]) or 0
+local today_midnight = tonumber(ARGV[8]) or 0
 local has_sticky     = ARGV[9] == "1"
 local has_resp       = ARGV[10] == "1"
 local week_monday    = tonumber(ARGV[11]) or today_midnight
+local g_rpm_limit    = tonumber(ARGV[12]) or -1
 
 -- 1. Strictly detect missing quota caches
 local u_exists = redis.call('EXISTS', u_quota_key)
@@ -107,7 +109,6 @@ local user_inflight = sum_active_inflight(u_inf_zset, u_inf_hash)
 local key_inflight  = sum_active_inflight(k_inf_zset, k_inf_hash)
 
 -- 2. Check Quota Windows (-1 = NULL unlimited; 0 = blocked)
---    5h = rolling 5h, 1d = calendar day (00:00-23:59), 7d = calendar week (Mon 00:00-Sun 23:59)
 local function check_window(hkey, lim_field, u_field, w_field, boundary_sec, is_5h, inflight_add, err_code)
     local lim = tonumber(redis.call('HGET', hkey, lim_field) or '-1')
     if lim == nil or lim < 0 then
@@ -139,7 +140,7 @@ if err then return {'ERR', err, ''} end
 err = check_window(u_quota_key, 'limit_total', 'usage_total', '', 0, false, user_inflight, 'USER_QUOTA_TOTAL_EXCEEDED')
 if err then return {'ERR', err, ''} end
 
--- 3. Check API Key Sub-Limits (with real key_inflight reservation! F-016)
+-- 3. Check API Key Sub-Limits
 err = check_window(k_quota_key, 'limit_5h', 'usage_5h', 'win_5h', 0, true, key_inflight, 'KEY_QUOTA_5H_EXCEEDED')
 if err then return {'ERR', err, ''} end
 err = check_window(k_quota_key, 'limit_1d', 'usage_1d', 'win_1d', today_midnight, false, key_inflight, 'KEY_QUOTA_1D_EXCEEDED')
@@ -149,7 +150,7 @@ if err then return {'ERR', err, ''} end
 err = check_window(k_quota_key, 'limit_total', 'usage_total', '', 0, false, key_inflight, 'KEY_QUOTA_TOTAL_EXCEEDED')
 if err then return {'ERR', err, ''} end
 
--- 4. Check User RPM
+-- 4. Check User RPM & Group RPM (R2-066)
 if u_rpm_limit >= 0 then
     if u_rpm_limit == 0 then
         return {'ERR', 'USER_RPM_EXCEEDED', ''}
@@ -157,6 +158,16 @@ if u_rpm_limit >= 0 then
     local cur_rpm = tonumber(redis.call('GET', u_rpm_key) or '0') or 0
     if cur_rpm >= u_rpm_limit then
         return {'ERR', 'USER_RPM_EXCEEDED', ''}
+    end
+end
+
+if g_rpm_limit >= 0 then
+    if g_rpm_limit == 0 then
+        return {'ERR', 'GROUP_RPM_EXCEEDED', ''}
+    end
+    local cur_g_rpm = tonumber(redis.call('GET', g_rpm_key) or '0') or 0
+    if cur_g_rpm >= g_rpm_limit then
+        return {'ERR', 'GROUP_RPM_EXCEEDED', ''}
     end
 end
 
@@ -170,23 +181,29 @@ end
 -- Commit mutations atomically
 redis.call('ZADD', u_conc_key, now_sec + slot_ttl, req_id)
 redis.call('EXPIRE', u_conc_key, slot_ttl + 60)
-redis.call('ZADD', u_active_idx, now_sec + slot_ttl, u_conc_key)
 
 if u_rpm_limit > 0 then
     local n = redis.call('INCR', u_rpm_key)
-    if n == 1 then
+    if n == 1 or redis.call('TTL', u_rpm_key) < 0 then
         redis.call('EXPIRE', u_rpm_key, 120)
+    end
+end
+
+if g_rpm_limit > 0 then
+    local gn = redis.call('INCR', g_rpm_key)
+    if gn == 1 or redis.call('TTL', g_rpm_key) < 0 then
+        redis.call('EXPIRE', g_rpm_key, 120)
     end
 end
 
 if est_cost > 0 then
     redis.call('ZADD', u_inf_zset, now_sec + inf_ttl, req_id)
-    redis.call('HSET', u_inf_hash, req_id, est_cost_str)
+    redis.call('HSET', u_inf_hash, req_id, tostring(est_cost))
     redis.call('EXPIRE', u_inf_zset, inf_ttl + 60)
     redis.call('EXPIRE', u_inf_hash, inf_ttl + 60)
 
     redis.call('ZADD', k_inf_zset, now_sec + inf_ttl, req_id)
-    redis.call('HSET', k_inf_hash, req_id, est_cost_str)
+    redis.call('HSET', k_inf_hash, req_id, tostring(est_cost))
     redis.call('EXPIRE', k_inf_zset, inf_ttl + 60)
     redis.call('EXPIRE', k_inf_hash, inf_ttl + 60)
 end

@@ -3,26 +3,35 @@ target/
 backend/target/
 **/*.rs.bk
 *.pdb
+prebuilt/
 
 # Node / Frontend
 node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/coverage/
 frontend/.vite/
 *.tsbuildinfo
 
 # Local env & secrets (NEVER commit)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 deploy/.env
+deploy/.env.*
+!deploy/.env.example
 .cloudflare/
 ops/
 AGENTS.md
 *.pem
 *.key
+*.p12
+*.pfx
 *.dump
 *.sql.bak
+*.sql.gz
+id_rsa*
+id_ed25519*
 
 # IDE / OS
 .DS_Store

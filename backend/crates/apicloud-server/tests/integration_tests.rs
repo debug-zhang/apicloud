@@ -1,5 +1,5 @@
 use apicloud_core::config::BootstrapConfig;
-use apicloud_core::crypto::hmac_sha256;
+use apicloud_core::crypto::{derive_hmac_subkey, encrypt_secret, hmac_sha256};
 use apicloud_core::domain::UsageSettlementEvent;
 use apicloud_redis::lua::{
     AdmitOutcome, AdmitParams, QuotaHydration, SettleParams, StickyAcquireOutcome, admit_request,
@@ -292,16 +292,34 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         .await
         .expect("init_app_state failed (ensure PG 19 on 5439 & Redis 8 on 6389 are running)");
 
-    // Clean test database & Redis cleanly before assertions
+    // Clean test database & Redis cleanly before assertions without FLUSHDB/FLUSHALL (R2-217)
     let mut conn = state.redis.manager();
-    let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+    {
+        let mut cursor: u64 = 0;
+        loop {
+            let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("COUNT")
+                .arg(500)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            if !keys.is_empty() {
+                let _: i64 = redis::cmd("DEL").arg(&keys).query_async(&mut conn).await.unwrap();
+            }
+            if next_cursor == 0 {
+                break;
+            }
+            cursor = next_cursor;
+        }
+    }
     sqlx::query(
         "TRUNCATE audit_logs, email_verifications, api_keys, team_groups, team_members, account_groups, accounts, proxies, teams, groups, settings, users RESTART IDENTITY CASCADE",
     )
     .execute(&state.db)
     .await
     .unwrap();
-    sqlx::query("TRUNCATE usage_logs, ops_error_logs")
+    sqlx::query("TRUNCATE usage_logs, ops_error_logs, usage_rollups_hourly")
         .execute(&state.db)
         .await
         .unwrap();
@@ -339,6 +357,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             user_concurrency_limit: 5,
             slot_ttl_sec: 60,
             user_rpm_limit: -1,
+            group_rpm_limit: -1,
             est_cost_micros: 100_000,
             inflight_ttl_sec: 60,
             now_sec: now_s,
@@ -368,6 +387,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             win_5h: 0,
             win_1d: day_start - 86_400, // yesterday -> must reset on calendar day boundary!
             win_7d: week_monday,
+            reset_at: 0,
         },
         3600,
     )
@@ -388,6 +408,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             win_5h: 0,
             win_1d: 0,
             win_7d: 0,
+            reset_at: 0,
         },
         3600,
     )
@@ -405,6 +426,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             user_concurrency_limit: 5,
             slot_ttl_sec: 60,
             user_rpm_limit: -1,
+            group_rpm_limit: -1,
             est_cost_micros: 100_000,
             inflight_ttl_sec: 60,
             now_sec: now_s,
@@ -428,6 +450,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             req_id: "req_big_1".into(),
             actual_cost_micros: 125_000_000,
             now_sec: now_s,
+            admitted_at_sec: now_s,
             today_midnight_tz_sec: day_start,
             week_monday_midnight_tz_sec: week_monday,
             account_id: Some(1),
@@ -482,6 +505,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             req_id: "req_a".into(),
             actual_cost_micros: 0,
             now_sec: now_s,
+            admitted_at_sec: now_s,
             today_midnight_tz_sec: day_start,
             week_monday_midnight_tz_sec: week_monday,
             account_id: Some(501),
@@ -605,10 +629,12 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     let register_user = |email: String, username: String| {
         let app_c = app.clone();
         let db_c = state.db.clone();
-        let aes_c = state.aes_key;
+        let aes_c = *state.aes_key_ref();
         async move {
             let code = "654321";
-            let hash = hmac_sha256(&aes_c, &format!("{email}:register:{code}"));
+            // R2-213: Use domain-separated HMAC subkey matching auth_routes.rs
+            let subkey = derive_hmac_subkey(&aes_c, "otp");
+            let hash = hmac_sha256(&subkey, &format!("{email}:register:{code}"));
             sqlx::query(
                 "INSERT INTO email_verifications (email, purpose, code_hash, expires_at) VALUES ($1, 'register', $2, $3)",
             )
@@ -885,7 +911,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "host={forbidden_host} body={blocked_proxy}");
-        assert_eq!(blocked_proxy["error"]["code"], "FORBIDDEN_PROXY_HOST");
+        assert_eq!(blocked_proxy["error"]["code"], "FORBIDDEN_OUTBOUND_HOST");
     }
 
     let (st, p1) = req_json(
@@ -899,42 +925,63 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     assert_eq!(st, StatusCode::OK, "{p1}");
     let proxy1_id = p1["id"].as_i64().unwrap();
 
-    let (st, a1) = req_json(
+    // R2-007: create_account MUST reject loopback/private base_url SSRF via API
+    let (st, ssrf_acc) = req_json(
         &app,
         Method::POST,
         "/api/v1/admin/accounts",
         Some(&admin_tok),
         Some(json!({
-            "name": "mock-openai-1",
+            "name": "ssrf-loopback-account",
             "auth_type": "apikey",
-            "credentials": { "api_key": "sk-upstream-1", "base_url": mock_url_1 },
+            "credentials": { "api_key": "sk-upstream-ssrf", "base_url": mock_url_1 },
             "priority": 1,
             "concurrency": 5,
             "group_ids": [1]
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{a1}");
-    let acc1_id = a1["id"].as_i64().unwrap();
+    assert_eq!(st, StatusCode::BAD_REQUEST, "SSRF loopback base_url must be rejected: {ssrf_acc}");
 
-    let (st, a2) = req_json(
-        &app,
-        Method::POST,
-        "/api/v1/admin/accounts",
-        Some(&admin_tok),
-        Some(json!({
-            "name": "mock-openai-2",
-            "auth_type": "apikey",
-            "credentials": { "api_key": "sk-upstream-2", "base_url": mock_url_2 },
-            "priority": 2,
-            "concurrency": 5,
-            "group_ids": [1]
-        })),
+    // Seed local mock upstream accounts directly in DB for E2E gateway relay tests
+    let enc_creds_1 = encrypt_secret(
+        state.aes_key_ref(),
+        &json!({ "api_key": "sk-upstream-1", "base_url": mock_url_1 }).to_string(),
     )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{a2}");
+    .unwrap();
+    let acc1_id: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (name, auth_type, credentials_encrypted, extra, priority, concurrency) VALUES ('mock-openai-1', 'apikey', $1, '{}'::jsonb, 1, 5) RETURNING id",
+    )
+    .bind(&enc_creds_1)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, 1)")
+        .bind(acc1_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
 
-    // 4a. Proxy change safety lock
+    let enc_creds_2 = encrypt_secret(
+        state.aes_key_ref(),
+        &json!({ "api_key": "sk-upstream-2", "base_url": mock_url_2 }).to_string(),
+    )
+    .unwrap();
+    let acc2_id: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (name, auth_type, credentials_encrypted, extra, priority, concurrency) VALUES ('mock-openai-2', 'apikey', $1, '{}'::jsonb, 2, 5) RETURNING id",
+    )
+    .bind(&enc_creds_2)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, 1)")
+        .bind(acc2_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    state.reload_scheduler_snapshot().await;
+
+    // 4a. Proxy change safety lock + R2-008/R2-213 DB assertion that `proxy_id: null` truly unbinds!
     let (st, lock_err) = req_json(
         &app,
         Method::PUT,
@@ -955,6 +1002,14 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    let bound_pid: Option<i64> =
+        sqlx::query_scalar("SELECT proxy_id FROM accounts WHERE id = $1")
+            .bind(acc1_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(bound_pid, Some(proxy1_id), "proxy_id must be bound in DB");
+
     let (st, _) = req_json(
         &app,
         Method::PUT,
@@ -964,6 +1019,16 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    let unbound_pid: Option<i64> =
+        sqlx::query_scalar("SELECT proxy_id FROM accounts WHERE id = $1")
+            .bind(acc1_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        unbound_pid, None,
+        "R2-008/R2-213: proxy_id: null MUST clear accounts.proxy_id to NULL in DB!"
+    );
 
     // 4b. Client allowlist gate: reject Claude Code, browsers, curl, and /v1/messages; allow Codex CLI & OpenAI SDK!
     for blocked_ua in [
@@ -1056,7 +1121,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     );
 
     // 4e. Flush settlement micro-batcher and verify PG usage_logs + team_id snapshot + UUIDv7!
-    state.batcher.flush_now().await;
+    state.batcher.flush_now().await.unwrap();
     let usage_rows = sqlx::query(
         "SELECT id, team_id, model, actual_cost FROM usage_logs WHERE user_id = $1 ORDER BY created_at ASC",
     )
@@ -1121,12 +1186,13 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
             first_token_ms: Some(50),
             user_agent: None,
             ip_address: None,
+            admitted_at: Some(Utc::now() - Duration::seconds(10)),
             settled_at: Utc::now() - Duration::seconds(10), // BEFORE reset!
             today_midnight_epoch: day_start,
             week_monday_midnight_epoch: week_monday,
         })
         .await;
-    state.batcher.flush_now().await;
+    state.batcher.flush_now().await.unwrap();
 
     let (bob_used_after_aba,): (Decimal,) =
         sqlx::query_as("SELECT usage_7d FROM users WHERE id = $1")
@@ -1161,9 +1227,21 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         "Reassigning user must disable keys bound to old team's exclusive pool"
     );
 
-    // 4h. GET /v1/usage & POST /api/v1/public/key-lookup work cleanly
-    let (st, v1_usage) = req_json(&app, Method::GET, "/v1/usage", Some(&bob_ak), None).await;
+    // 4h. GET /v1/usage (with allowed OpenAI SDK UA, R2-246) & POST /api/v1/public/key-lookup work cleanly
+    let (st, v1_usage) = req_json_with_ua(
+        &app,
+        Method::GET,
+        "/v1/usage",
+        Some(&bob_ak),
+        Some("OpenAI/Python 1.66.0"),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v1_usage}");
+    assert!(
+        v1_usage.get("user_quota").is_none(),
+        "R2-227: /v1/usage must not leak global user_quota"
+    );
     let (st, lookup) = req_json(
         &app,
         Method::POST,
@@ -1209,6 +1287,19 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         "Disabled user was unbanned after team deletion: {carol_login}"
     );
     assert_eq!(carol_login["error"]["code"], "USER_DISABLED");
+
+    // R2-015: Deleting Team A placed Bob into pending_team & bumped token_version, revoking old JWT;
+    // re-login Bob to verify session refresh works cleanly.
+    let (st, bob_login_after_del) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "email": "bob@corp.test", "password": "UserPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bob_login_after_del}");
+    let bob_tok = bob_login_after_del["token"].as_str().unwrap().to_string();
 
     // 4j. Update display name (validation + success)
     let (st, bad_name) = req_json(
@@ -1294,7 +1385,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         Some(json!({ "role": "member" })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{self_demote}");
+    assert_eq!(st, StatusCode::CONFLICT, "{self_demote}");
     assert_eq!(self_demote["error"]["code"], "CANNOT_DEMOTE_SELF");
 
     // Promoting a disabled user to admin must be rejected
@@ -1306,7 +1397,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         Some(json!({ "role": "admin" })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{dis_prom}");
+    assert_eq!(st, StatusCode::CONFLICT, "{dis_prom}");
     assert_eq!(dis_prom["error"]["code"], "USER_DISABLED");
 
     let (st, demote) = req_json(
@@ -1319,7 +1410,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     .await;
     assert_eq!(st, StatusCode::OK, "{demote}");
 
-    // Immediately after demotion, Bob's existing JWT must be rejected on admin endpoints (403)
+    // R2-015: Demoting admin bumps token_version, so Bob's old JWT is immediately revoked (401)!
     let (st, bob_admin_after) = req_json(
         &app,
         Method::GET,
@@ -1328,8 +1419,30 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{bob_admin_after}");
-    assert_eq!(bob_admin_after["error"]["code"], "ADMIN_REQUIRED");
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{bob_admin_after}");
+
+    // Re-login Bob to get fresh JWT with updated token_version and member role
+    let (st, bob_relogin) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "email": "bob@corp.test", "password": "UserPassword123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bob_relogin}");
+    let bob_tok = bob_relogin["token"].as_str().unwrap().to_string();
+
+    let (st, bob_admin_relogin) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/admin/users",
+        Some(&bob_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{bob_admin_relogin}");
+    assert_eq!(bob_admin_relogin["error"]["code"], "ADMIN_REQUIRED");
 
     // Bob uses switch-team to move from Team B -> Team C (approval) -> pending + audit log recorded
     let (st, sw) = req_json(
@@ -1418,7 +1531,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         Some(json!({ "status": "disabled" })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{self_dis}");
+    assert_eq!(st, StatusCode::CONFLICT, "{self_dis}");
     assert_eq!(self_dis["error"]["code"], "CANNOT_DISABLE_SELF");
 
     let (st, missing_code) = req_json(
@@ -1473,7 +1586,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{self_del}");
+    assert_eq!(st, StatusCode::CONFLICT, "{self_del}");
     assert_eq!(self_del["error"]["code"], "CANNOT_DELETE_SELF");
 
     let (st, del_carol) = req_json(
@@ -1705,7 +1818,7 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "SSRF must reject {bad_host}: {ssrf_res}");
-        assert_eq!(ssrf_res["error"]["code"], "FORBIDDEN_PROXY_HOST", "{ssrf_res}");
+        assert_eq!(ssrf_res["error"]["code"], "FORBIDDEN_OUTBOUND_HOST", "{ssrf_res}");
     }
 
     // F-029 & F-040: partial settings patch preserves registration allowlist & validates weights
@@ -1754,7 +1867,8 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
 
     // Register Dave to verify F-001, F-079, F-003, F-005, F-008, F-009, F-033, F-043, F-046
     let dave_code = "654321";
-    let dave_code_hash = hmac_sha256(&state.aes_key, &format!("dave@corp.test:register:{dave_code}"));
+    let dave_subkey = derive_hmac_subkey(state.aes_key_ref(), "otp");
+    let dave_code_hash = hmac_sha256(&dave_subkey, &format!("dave@corp.test:register:{dave_code}"));
     sqlx::query(
         "INSERT INTO email_verifications (email, purpose, code_hash, expires_at) VALUES ('dave@corp.test', 'register', $1, $2)",
     )
@@ -2019,6 +2133,214 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "F-009: approving member on deleted team must 404: {approve_deleted}");
+
+    // -------------------------------------------------------------------------
+    // 4q. Round-2 Audit Regression Suite (P0 R2-001, P1 R2-078/R2-079/R2-010/R2-118/R2-195)
+    // -------------------------------------------------------------------------
+    // R2-001 [P0]: Existing $0 member (quota_customized=FALSE) switching via approval -> open(inherit=false)
+    // MUST NOT have quota_limit_7d lifted to NULL (unlimited)!
+    let (eve_tok, eve_id) = register_user("eve@corp.test".into(), "Eve".into()).await;
+    let (st, t_zero) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/admin/teams",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "Team Zero Default",
+            "slug": "team-zero-default",
+            "join_policy": "open",
+            "inherit_default_quota_on_open_join": true,
+            "default_group_id": 1,
+            "group_ids": [1]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t_zero}");
+    let team_zero_id = t_zero["id"].as_i64().unwrap();
+    let zero_q7_db: Option<Decimal> =
+        sqlx::query_scalar("SELECT default_quota_7d FROM teams WHERE id = $1")
+            .bind(team_zero_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(zero_q7_db, Some(Decimal::ZERO), "Omitted default_quota_7d must default to $0");
+
+    // R2-078 [P1]: Explicit default_quota_7d: null creates unlimited (NULL) team!
+    let (st, t_unlim) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/admin/teams",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "Team Unlimited Explicit",
+            "slug": "team-unlim-explicit",
+            "join_policy": "open",
+            "inherit_default_quota_on_open_join": false,
+            "default_quota_7d": null,
+            "default_group_id": 1,
+            "group_ids": [1]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t_unlim}");
+    let team_unlim_id = t_unlim["id"].as_i64().unwrap();
+    let unlim_q7_db: Option<Decimal> =
+        sqlx::query_scalar("SELECT default_quota_7d FROM teams WHERE id = $1")
+            .bind(team_unlim_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(unlim_q7_db, None, "R2-078: explicit default_quota_7d: null must persist NULL");
+
+    // Eve joins Team Zero -> gets $0 7d quota and initial_zero_lifted = TRUE
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/join-team",
+        Some(&eve_tok),
+        Some(json!({ "team_id": team_zero_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Eve switches to approval team C (becomes pending), then calls join-team on open(inherit=false) team
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/switch-team",
+        Some(&eve_tok),
+        Some(json!({ "team_id": team_c_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/join-team",
+        Some(&eve_tok),
+        Some(json!({ "team_id": team_unlim_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let eve_q7_after: Option<Decimal> =
+        sqlx::query_scalar("SELECT quota_limit_7d FROM users WHERE id = $1")
+            .bind(eve_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        eve_q7_after,
+        Some(Decimal::ZERO),
+        "R2-001 [P0]: 2-hop switch-team(approval) -> join-team(open, inherit=false) MUST NOT lift $0 to NULL!"
+    );
+
+    // R2-079 [P1]: Admin can disable, re-enable, and delete any user's API key
+    let (st, eve_k) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/keys",
+        Some(&eve_tok),
+        Some(json!({ "name": "eve-admin-gov-key", "group_id": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eve_k}");
+    let eve_kid = eve_k["id"].as_i64().unwrap();
+    let (st, dis_k) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/keys/{eve_kid}/status"),
+        Some(&admin_tok),
+        Some(json!({ "status": "disabled" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dis_k}");
+    let (st, en_k) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/keys/{eve_kid}/status"),
+        Some(&admin_tok),
+        Some(json!({ "status": "active" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{en_k}");
+    let (st, del_k) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/admin/keys/{eve_kid}"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_k}");
+
+    // R2-010 & R2-195: Proxy fallback_mode='proxy' + backup_proxy_id bind & explicit unbind
+    let (st, p_primary) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/admin/proxies",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "proxy-with-backup",
+            "protocol": "http",
+            "host": "8.8.8.8",
+            "port": 18080,
+            "fallback_mode": "proxy",
+            "backup_proxy_id": proxy1_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "R2-010: fallback_mode='proxy' must succeed: {p_primary}");
+    let p_primary_id = p_primary["id"].as_i64().unwrap();
+    // Deleting referenced backup proxy must fail 409
+    let (st, ref_err) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/admin/proxies/{proxy1_id}"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ref_err}");
+    // Unbind backup_proxy_id via update_proxy -> now backup proxy can be deleted cleanly!
+    let (st, unbind_p) = req_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/admin/proxies/{p_primary_id}"),
+        Some(&admin_tok),
+        Some(json!({ "fallback_mode": "none", "backup_proxy_id": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{unbind_p}");
+    let (st, del_p1) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/admin/proxies/{proxy1_id}"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_p1}");
+
+    // R2-118 [P1]: Security headers including CSP must be present even on fallback routes
+    let sec_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/nonexistent-route")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sec_resp.status(), StatusCode::NOT_FOUND);
+    assert!(
+        sec_resp.headers().contains_key("content-security-policy"),
+        "R2-026/R2-118: CSP header must be present"
+    );
+    assert!(
+        sec_resp.headers().contains_key("x-frame-options"),
+        "R2-118: X-Frame-Options header must be present"
+    );
 
     // Graceful shutdown drains batcher cleanly
     state.batcher.shutdown().await;

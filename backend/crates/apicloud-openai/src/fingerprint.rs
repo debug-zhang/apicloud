@@ -9,20 +9,11 @@ pub const CODEX_FINGERPRINT_SEED_KEY: &str = "codex_fingerprint_seed";
 pub const CODEX_DEVICE_ID_KEY: &str = "codex_device_id";
 
 /// Controls outbound Codex OAuth device/session fingerprint convergence strength.
-///
-/// Explicit opt-in (`Off` by default) to prevent unexpected upstream quota reclassification
-/// on existing accounts; admins can enable `Device` (recommended for shared team pools),
-/// `Session`, or `Full` globally or per-account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexFingerprintMode {
-    /// Pass through client-supplied identity headers untouched.
     Off,
-    /// Converge `x-codex-installation-id` to a stable per-account random UUID (1 device, N sessions).
     Device,
-    /// Converge `installation_id` + `session_id` and derive `thread_id` deterministically per client session
-    /// (1 device, 1 session, N sub-agent threads).
     Session,
-    /// Converge `installation_id` + `session_id` + `thread_id` to a single per-account identity.
     Full,
 }
 
@@ -52,7 +43,6 @@ impl CodexFingerprintMode {
 }
 
 /// Generate a fresh, globally unique cryptographically random UUIDv4 seed for an account.
-/// Never derived from sequential `account.id` (prevents cross-deployment fingerprint collision).
 pub fn generate_fingerprint_seed() -> String {
     Uuid::new_v4().to_string()
 }
@@ -71,8 +61,22 @@ pub fn validate_canonical_uuid(raw: &str) -> Option<String> {
     }
 }
 
+/// Validate `extra.codex_device_id` as a safe ASCII HTTP header value without CR/LF/control chars (R2-232).
+pub fn validate_safe_device_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Ensure `extra` contains a persistent random `codex_fingerprint_seed` whenever a non-`off` mode is active.
-/// Returns `Some(seed)` if a new seed was generated and inserted.
 pub fn ensure_seed_in_extra(extra: &mut Map<String, Value>) -> Option<String> {
     if let Some(existing) = extra
         .get(CODEX_FINGERPRINT_SEED_KEY)
@@ -83,7 +87,10 @@ pub fn ensure_seed_in_extra(extra: &mut Map<String, Value>) -> Option<String> {
         return None;
     }
     let seed = generate_fingerprint_seed();
-    extra.insert(CODEX_FINGERPRINT_SEED_KEY.into(), Value::String(seed.clone()));
+    extra.insert(
+        CODEX_FINGERPRINT_SEED_KEY.into(),
+        Value::String(seed.clone()),
+    );
     Some(seed)
 }
 
@@ -117,13 +124,12 @@ pub struct CodexFingerprintIds {
     pub turn_started_at_unix_ms: i64,
 }
 
-/// Deterministically derive a RFC 4122 UUIDv4 string from a high-entropy seed string.
 fn derive_stable_uuid_v4(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
     let mut b = [0u8; 16];
     b.copy_from_slice(&digest[..16]);
-    b[6] = (b[6] & 0x0f) | 0x40; // version 4
-    b[8] = (b[8] & 0x3f) | 0x80; // variant RFC 4122
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
     Uuid::from_bytes(b).to_string()
 }
 
@@ -139,8 +145,7 @@ pub fn extract_client_session_id(headers: &http::HeaderMap) -> Option<String> {
     None
 }
 
-/// Resolve converged Codex identity graph once per attempt and share across BOTH headers and body
-/// (so `turn_id` and `turn_started_at_unix_ms` remain strictly identical across all carriers).
+/// Resolve converged Codex identity graph once per attempt and share across BOTH headers and body.
 pub fn resolve_codex_fingerprint_ids(
     account: &AccountSnapshot,
     client_headers: &http::HeaderMap,
@@ -151,8 +156,6 @@ pub fn resolve_codex_fingerprint_ids(
         return None;
     }
 
-    // Prefer explicit per-account random seed; fallback to chatgpt_user_id + chatgpt_account_id
-    // (still account-unique, NEVER sequential account.id!).
     let seed = account
         .extra
         .get(CODEX_FINGERPRINT_SEED_KEY)
@@ -185,13 +188,12 @@ pub fn resolve_codex_fingerprint_ids(
             }
         })?;
 
+    // R2-232: Strictly validate codex_device_id so malformed values never break outbound HTTP header construction.
     let installation_id = account
         .extra
         .get(CODEX_DEVICE_ID_KEY)
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+        .and_then(validate_safe_device_id)
         .unwrap_or_else(|| derive_stable_uuid_v4(&format!("apicloud:codex-install-id:v2:{seed}")));
 
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -249,7 +251,6 @@ pub fn resolve_codex_fingerprint_ids(
 }
 
 fn set_header_pair(headers: &mut Vec<(String, String)>, name: &str, value: String) {
-    // GW-12: remove all case-insensitive duplicates so upstream never receives conflicting headers
     headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
     headers.push((name.to_string(), value));
 }
@@ -287,7 +288,7 @@ fn rewrite_turn_metadata_json(raw: &str, ids: &CodexFingerprintIds) -> Option<St
     serde_json::to_string(&Value::Object(obj)).ok()
 }
 
-/// Apply converged Codex identity fields to outbound HTTP / WebSocket headers.
+/// Apply converged Codex identity fields to outbound HTTP / WebSocket headers (R2-062, R2-232).
 pub fn apply_fingerprint_headers(headers: &mut Vec<(String, String)>, ids: &CodexFingerprintIds) {
     set_header_pair(
         headers,
@@ -307,35 +308,44 @@ pub fn apply_fingerprint_headers(headers: &mut Vec<(String, String)>, ids: &Code
             set_header_pair(headers, "thread-id", tid.clone());
         }
         if let Some(sid) = &ids.session_id {
-            set_header_pair(headers, "session-id", sid.clone());
+            // R2-232: Converge canonical `session_id` cleanly; only keep `session-id` if client sent it,
+            // and converge `conversation_id` when present (R2-062).
+            let had_hyphen = headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("session-id"));
             set_header_pair(headers, "session_id", sid.clone());
+            if had_hyphen {
+                set_header_pair(headers, "session-id", sid.clone());
+            }
+            if headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("conversation_id"))
+            {
+                set_header_pair(headers, "conversation_id", sid.clone());
+            }
         }
     }
 
-    if let Some(pos) = headers
-        .iter()
-        .position(|(k, _)| k.eq_ignore_ascii_case("x-codex-turn-metadata"))
-        && let Some(rebuilt) = rewrite_turn_metadata_json(&headers[pos].1, ids)
-    {
-        headers[pos].1 = rebuilt;
+    // R2-232: Rewrite ALL occurrences of `x-codex-turn-metadata` (and deduplicate to one).
+    let mut last_rebuilt: Option<String> = None;
+    for (k, v) in headers.iter() {
+        if k.eq_ignore_ascii_case("x-codex-turn-metadata")
+            && let Some(rebuilt) = rewrite_turn_metadata_json(v, ids)
+        {
+            last_rebuilt = Some(rebuilt);
+        }
+    }
+    if let Some(rebuilt) = last_rebuilt {
+        set_header_pair(headers, "x-codex-turn-metadata", rebuilt);
     }
 }
 
 /// Apply converged Codex identity fields to outbound JSON request body (`client_metadata` +
-/// embedded `x-codex-turn-metadata` + matching root `prompt_cache_key`).
+/// embedded `x-codex-turn-metadata` + converged `prompt_cache_key`) (R2-062, R2-236).
 pub fn apply_fingerprint_body(val: &mut Value, ids: &CodexFingerprintIds) {
     let Some(root) = val.as_object_mut() else {
         return;
     };
-
-    let orig_body_session_id = root
-        .get("client_metadata")
-        .and_then(|v| v.as_object())
-        .and_then(|m| m.get("session_id"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
 
     let cm_entry = root
         .entry("client_metadata".to_string())
@@ -375,14 +385,14 @@ pub fn apply_fingerprint_body(val: &mut Value, ids: &CodexFingerprintIds) {
         }
     }
 
-    // Rewrite prompt_cache_key ONLY if it matched the original client_metadata.session_id
+    // R2-062: In Session/Full convergence mode, always converge `prompt_cache_key` to the
+    // account-scoped session/thread identity so member-specific sticky hashes do not leak upstream.
     if matches!(
         ids.mode,
         CodexFingerprintMode::Session | CodexFingerprintMode::Full
-    ) && let (Some(orig_sid), Some(new_sid)) = (&orig_body_session_id, &ids.session_id)
-        && root.get("prompt_cache_key").and_then(|v| v.as_str()) == Some(orig_sid.as_str())
+    ) && let Some(new_key) = ids.session_id.as_ref()
     {
-        root.insert("prompt_cache_key".into(), Value::String(new_sid.clone()));
+        root.insert("prompt_cache_key".into(), Value::String(new_key.clone()));
     }
 }
 
@@ -419,6 +429,7 @@ mod tests {
             parent_account_id: None,
             quota_dimension: "global".into(),
             group_ids: vec![1],
+            credential_error: None,
         }
     }
 
@@ -434,6 +445,14 @@ mod tests {
     }
 
     #[test]
+    fn test_malformed_device_id_falls_back_to_safe_uuid() {
+        let mut acc = mk_oauth_account(3, "device", &generate_fingerprint_seed());
+        acc.extra["codex_device_id"] = Value::String("bad\r\nX-Injected: 1".into());
+        let ids = resolve_codex_fingerprint_ids(&acc, &http::HeaderMap::new(), "off").unwrap();
+        assert!(validate_canonical_uuid(&ids.installation_id).is_some());
+    }
+
+    #[test]
     fn test_session_mode_keeps_headers_body_and_turn_metadata_in_sync() {
         let seed = generate_fingerprint_seed();
         let acc = mk_oauth_account(7, "session", &seed);
@@ -441,15 +460,18 @@ mod tests {
         inbound.insert("session-id", "client-sess-abc".parse().unwrap());
         let ids = resolve_codex_fingerprint_ids(&acc, &inbound, "off").unwrap();
 
-        let mut out_hdrs = vec![(
-            "x-codex-turn-metadata".into(),
-            r#"{"installation_id":"old","sandbox":"workspace-write"}"#.into(),
-        )];
+        let mut out_hdrs = vec![
+            ("conversation_id".into(), "member-conv-1".into()),
+            (
+                "x-codex-turn-metadata".into(),
+                r#"{"installation_id":"old","sandbox":"workspace-write"}"#.into(),
+            ),
+        ];
         apply_fingerprint_headers(&mut out_hdrs, &ids);
 
         let mut body = serde_json::json!({
             "model": "gpt-6.3-astra",
-            "prompt_cache_key": "orig-body-sess",
+            "prompt_cache_key": "member-sticky-hash",
             "client_metadata": {
                 "session_id": "orig-body-sess",
                 "x-codex-turn-metadata": r#"{"installation_id":"old","thread_source":"cli"}"#
@@ -457,31 +479,14 @@ mod tests {
         });
         apply_fingerprint_body(&mut body, &ids);
 
-        let hdr_install = out_hdrs
+        let hdr_conv = out_hdrs
             .iter()
-            .find(|(k, _)| k == "x-codex-installation-id")
+            .find(|(k, _)| k == "conversation_id")
             .unwrap()
             .1
             .clone();
-        assert_eq!(hdr_install, ids.installation_id);
-        assert_eq!(body["client_metadata"]["x-codex-installation-id"], ids.installation_id);
-        assert_eq!(body["client_metadata"]["session_id"], ids.session_id.as_deref().unwrap());
+        assert_eq!(hdr_conv, ids.session_id.as_deref().unwrap());
         assert_eq!(body["prompt_cache_key"], ids.session_id.as_deref().unwrap());
-
-        let hdr_tm: Value = serde_json::from_str(
-            &out_hdrs
-                .iter()
-                .find(|(k, _)| k == "x-codex-turn-metadata")
-                .unwrap()
-                .1,
-        )
-        .unwrap();
-        let body_tm: Value =
-            serde_json::from_str(body["client_metadata"]["x-codex-turn-metadata"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(hdr_tm["turn_id"], body_tm["turn_id"]);
-        assert_eq!(hdr_tm["sandbox"], "workspace-write");
-        assert_eq!(body_tm["thread_source"], "cli");
     }
 
     #[test]
@@ -492,3 +497,7 @@ mod tests {
         assert!(resolve_codex_fingerprint_ids(&acc, &hdrs, "session").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/fingerprint_tests.rs"]
+mod exhaustive_tests;

@@ -142,17 +142,18 @@ impl ModelAllowlist {
     }
 }
 
+/// Character-level wildcard match (`*` = any chars, `?` = any single UTF-8 char) (R2-262).
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == t[ti] || p[pi] == b'?') {
+        if pi < p.len() && (p[pi] == t[ti] || p[pi] == '?') {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
+        } else if pi < p.len() && p[pi] == '*' {
             star_p = Some(pi);
             star_t = ti;
             pi += 1;
@@ -164,7 +165,7 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
+    while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()
@@ -217,7 +218,7 @@ pub struct GroupSnapshot {
     pub policy_rev: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProxySnapshot {
     pub id: i64,
     pub name: String,
@@ -229,6 +230,24 @@ pub struct ProxySnapshot {
     pub status: String,
     pub fallback_mode: String,
     pub backup_proxy_id: Option<i64>,
+}
+
+/// Redacted Debug implementation to prevent leaking proxy credentials into logs (R2-202).
+impl std::fmt::Debug for ProxySnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxySnapshot")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("host", &"[REDACTED]")
+            .field("port", &self.port)
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field("password_plain", &self.password_plain.as_ref().map(|_| "[REDACTED]"))
+            .field("status", &self.status)
+            .field("fallback_mode", &self.fallback_mode)
+            .field("backup_proxy_id", &self.backup_proxy_id)
+            .finish()
+    }
 }
 
 fn encode_userinfo(s: &str) -> String {
@@ -251,25 +270,32 @@ impl ProxySnapshot {
             "socks5h" => "socks5h",
             _ => "http",
         };
-        match (&self.username, &self.password_plain) {
-            (Some(u), Some(p)) if !u.is_empty() => {
-                format!(
-                    "{scheme}://{}:{}@{}:{}",
-                    encode_userinfo(u),
-                    encode_userinfo(p),
-                    self.host,
-                    self.port
-                )
-            }
-            (Some(u), None) if !u.is_empty() => {
-                format!("{scheme}://{}@{}:{}", encode_userinfo(u), self.host, self.port)
-            }
-            _ => format!("{scheme}://{}:{}", self.host, self.port),
+        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let user = self.username.as_deref().unwrap_or("");
+        let pass = self.password_plain.as_deref().unwrap_or("");
+        if !user.is_empty() && !pass.is_empty() {
+            format!(
+                "{scheme}://{}:{}@{host_fmt}:{}",
+                encode_userinfo(user),
+                encode_userinfo(pass),
+                self.port
+            )
+        } else if !user.is_empty() {
+            format!("{scheme}://{}@{host_fmt}:{}", encode_userinfo(user), self.port)
+        } else if !pass.is_empty() {
+            // R2-187: Support password-only proxy authentication instead of silently dropping password
+            format!("{scheme}://:{}@{host_fmt}:{}", encode_userinfo(pass), self.port)
+        } else {
+            format!("{scheme}://{host_fmt}:{}", self.port)
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AccountSnapshot {
     pub id: i64,
     pub name: String,
@@ -293,6 +319,27 @@ pub struct AccountSnapshot {
     pub parent_account_id: Option<i64>,
     pub quota_dimension: String,
     pub group_ids: Vec<i64>,
+    /// Explicit reason when credentials fail decryption/parsing (R2-150).
+    #[serde(default)]
+    pub credential_error: Option<String>,
+}
+
+/// Redacted Debug implementation to prevent leaking OAuth tokens / API keys into logs (R2-202).
+impl std::fmt::Debug for AccountSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSnapshot")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("auth_type", &self.auth_type)
+            .field("status", &self.status)
+            .field("proxy_id", &self.proxy_id)
+            .field("priority", &self.priority)
+            .field("concurrency", &self.concurrency)
+            .field("schedulable", &self.schedulable)
+            .field("credentials", &"[REDACTED]")
+            .field("credential_error", &self.credential_error)
+            .finish()
+    }
 }
 
 impl AccountSnapshot {
@@ -382,6 +429,8 @@ pub struct ApiKeyAuthSnapshot {
     pub user_quota_limit_total: Option<Decimal>,
     pub team_id: Option<i64>,
     #[serde(default = "default_true_flag")]
+    pub team_active: bool,
+    #[serde(default = "default_true_flag")]
     pub group_permitted_for_team: bool,
     pub group: GroupSnapshot,
 }
@@ -427,6 +476,9 @@ pub struct UsageSettlementEvent {
     pub first_token_ms: Option<i32>,
     pub user_agent: Option<String>,
     pub ip_address: Option<String>,
+    /// Admission timestamp for accurate ABA reset fence (R2-017).
+    #[serde(default)]
+    pub admitted_at: Option<DateTime<Utc>>,
     pub settled_at: DateTime<Utc>,
     pub today_midnight_epoch: i64,
     pub week_monday_midnight_epoch: i64,
@@ -475,5 +527,300 @@ mod tests {
 
         al.enabled = false;
         assert!(al.allows("anything"));
+    }
+
+    #[test]
+    fn test_enums_db_mapping_sort_tier_and_serde() {
+        assert_eq!(SystemRole::Admin.as_str(), "admin");
+        assert_eq!(SystemRole::Member.as_str(), "member");
+        assert_eq!(SystemRole::from_db("admin"), SystemRole::Admin);
+        assert_eq!(SystemRole::from_db("member"), SystemRole::Member);
+        assert_eq!(SystemRole::from_db("unknown"), SystemRole::Member);
+        assert_eq!(serde_json::to_string(&SystemRole::Admin).unwrap(), "\"admin\"");
+        assert_eq!(serde_json::from_str::<SystemRole>("\"member\"").unwrap(), SystemRole::Member);
+
+        assert_eq!(TeamRole::Tl.as_str(), "tl");
+        assert_eq!(TeamRole::Member.as_str(), "member");
+        assert_eq!(TeamRole::from_db("tl"), TeamRole::Tl);
+        assert_eq!(TeamRole::from_db("member"), TeamRole::Member);
+        assert_eq!(TeamRole::from_db("owner"), TeamRole::Member);
+        assert_eq!(serde_json::to_string(&TeamRole::Tl).unwrap(), "\"tl\"");
+
+        let auth_cases = [
+            (AccountAuthType::Oauth, "oauth", true),
+            (AccountAuthType::Apikey, "apikey", false),
+            (AccountAuthType::CodexPat, "codex_pat", true),
+            (AccountAuthType::SetupToken, "setup_token", true),
+        ];
+        for (variant, s, oauth_like) in auth_cases {
+            assert_eq!(variant.as_str(), s);
+            assert_eq!(AccountAuthType::from_db(s), variant);
+            assert_eq!(variant.is_codex_oauth_like(), oauth_like);
+            let j = serde_json::to_string(&variant).unwrap();
+            assert_eq!(j, format!("\"{s}\""));
+            assert_eq!(serde_json::from_str::<AccountAuthType>(&j).unwrap(), variant);
+        }
+        assert_eq!(AccountAuthType::from_db("legacy"), AccountAuthType::Apikey);
+
+        let status_tiers = [
+            (AccountRuntimeStatus::Active, 0, "\"active\""),
+            (AccountRuntimeStatus::QuotaPaused, 0, "\"quota_paused\""),
+            (AccountRuntimeStatus::TempUnschedulable, 1, "\"temp_unschedulable\""),
+            (AccountRuntimeStatus::RateLimited, 1, "\"rate_limited\""),
+            (AccountRuntimeStatus::Overloaded, 1, "\"overloaded\""),
+            (AccountRuntimeStatus::Error, 1, "\"error\""),
+            (AccountRuntimeStatus::Paused, 2, "\"paused\""),
+            (AccountRuntimeStatus::InactiveOrExpired, 2, "\"inactive_or_expired\""),
+        ];
+        for (st, tier, json_str) in status_tiers {
+            assert_eq!(st.sort_tier(), tier);
+            assert_eq!(serde_json::to_string(&st).unwrap(), json_str);
+            assert_eq!(serde_json::from_str::<AccountRuntimeStatus>(json_str).unwrap(), st);
+        }
+    }
+
+    #[test]
+    fn test_wildcard_match_unicode_backtracking_and_manifest_defaults() {
+        // R2-262: `?` matches single multi-byte UTF-8 char, not single byte
+        assert!(wildcard_match("模型-?", "模型-中"));
+        assert!(wildcard_match("模型-?", "模型-🚀"));
+        assert!(!wildcard_match("模型-?", "模型-中文"));
+        assert!(wildcard_match("模型-*", "模型-中文🚀"));
+        assert!(wildcard_match("", ""));
+        assert!(!wildcard_match("", "a"));
+        assert!(wildcard_match("***", ""));
+        assert!(wildcard_match("***", "anything"));
+        assert!(wildcard_match("*a*b*c", "xxaxxbxxc"));
+        assert!(wildcard_match("*a*b*c", "aaabbbccc"));
+        assert!(!wildcard_match("*a*b*c", "xxaxxbxxd"));
+        assert!(wildcard_match("gpt-*", "gpt-"));
+        assert!(!wildcard_match("gpt-?", "gpt-"));
+
+        // Enabled empty allowlist denies all
+        let empty_enabled = ModelAllowlist {
+            enabled: true,
+            models: vec![],
+        };
+        assert!(!empty_enabled.allows("gpt-5.4"));
+
+        // CodexModelsManifestConfig serde default sets fallback_to_scheduler=true
+        let cfg: CodexModelsManifestConfig = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.enabled);
+        assert!(cfg.account_ids.is_empty());
+        assert!(cfg.fallback_to_scheduler);
+    }
+
+    #[test]
+    fn test_proxy_snapshot_url_encoding_ipv6_password_only_and_redacted_debug() {
+        let mk_proxy = |protocol: &str, host: &str, user: Option<&str>, pass: Option<&str>| {
+            ProxySnapshot {
+                id: 7,
+                name: "edge-proxy".into(),
+                protocol: protocol.into(),
+                host: host.into(),
+                port: 1080,
+                username: user.map(ToString::to_string),
+                password_plain: pass.map(ToString::to_string),
+                status: "active".into(),
+                fallback_mode: "direct".into(),
+                backup_proxy_id: Some(8),
+            }
+        };
+
+        // Schemes + unknown scheme falls back to http
+        assert_eq!(mk_proxy("http", "1.2.3.4", None, None).to_proxy_url(), "http://1.2.3.4:1080");
+        assert_eq!(mk_proxy("https", "p.example.com", None, None).to_proxy_url(), "https://p.example.com:1080");
+        assert_eq!(mk_proxy("socks5", "1.2.3.4", None, None).to_proxy_url(), "socks5://1.2.3.4:1080");
+        assert_eq!(mk_proxy("socks5h", "1.2.3.4", None, None).to_proxy_url(), "socks5h://1.2.3.4:1080");
+        assert_eq!(mk_proxy("ftp", "1.2.3.4", None, None).to_proxy_url(), "http://1.2.3.4:1080");
+
+        // R2-024: Bare IPv6 wrapped in brackets; already-bracketed IPv6 not double-wrapped
+        assert_eq!(
+            mk_proxy("socks5", "2001:db8::1", None, None).to_proxy_url(),
+            "socks5://[2001:db8::1]:1080"
+        );
+        assert_eq!(
+            mk_proxy("http", "[2001:db8::1]", None, None).to_proxy_url(),
+            "http://[2001:db8::1]:1080"
+        );
+
+        // User + password with reserved URL chars (# / @ : ? % space) + unreserved (-._~)
+        let special = mk_proxy(
+            "http",
+            "proxy.example.com",
+            Some("u-1.2_3~@x"),
+            Some("p#a/b:c?d%e f"),
+        );
+        assert_eq!(
+            special.to_proxy_url(),
+            "http://u-1.2_3~%40x:p%23a%2Fb%3Ac%3Fd%25e%20f@proxy.example.com:1080"
+        );
+
+        // User only (empty/None password)
+        assert_eq!(
+            mk_proxy("http", "1.2.3.4", Some("alice"), None).to_proxy_url(),
+            "http://alice@1.2.3.4:1080"
+        );
+        assert_eq!(
+            mk_proxy("http", "1.2.3.4", Some("alice"), Some("")).to_proxy_url(),
+            "http://alice@1.2.3.4:1080"
+        );
+
+        // R2-187: Password-only proxy authentication preserved (`scheme://:pass@host:port`)
+        assert_eq!(
+            mk_proxy("socks5", "1.2.3.4", None, Some("s#ecret/1")).to_proxy_url(),
+            "socks5://:s%23ecret%2F1@1.2.3.4:1080"
+        );
+        assert_eq!(
+            mk_proxy("socks5", "1.2.3.4", Some(""), Some("pw")).to_proxy_url(),
+            "socks5://:pw@1.2.3.4:1080"
+        );
+
+        // R2-202: Redacted Debug must never leak host, username, or password
+        let dbg = format!("{special:?}");
+        assert!(!dbg.contains("proxy.example.com"));
+        assert!(!dbg.contains("u-1.2_3~@x"));
+        assert!(!dbg.contains("p#a/b:c?d%e f"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_account_snapshot_helpers_and_redacted_debug() {
+        let mut acc = AccountSnapshot {
+            id: 42,
+            name: "oauth-acc".into(),
+            auth_type: AccountAuthType::Oauth,
+            status: "active".into(),
+            error_message: None,
+            credentials: serde_json::json!({
+                "access_token": "SECRET_OAUTH_TOKEN_XYZ",
+                "base_url": "https://custom.openai.example/v1///",
+                "plan_type": "FREE",
+                "model_mapping": {
+                    "gpt-5.4": "gpt-5.4-2026-01-01",
+                    "bad-val": 123
+                }
+            }),
+            extra: serde_json::json!({
+                "plan_type": "pro",
+                "openai_ws_mode": "passthrough",
+                "codex_cli_only": true,
+                "openai_long_context_billing_enabled": false
+            }),
+            proxy_id: Some(3),
+            priority: 1,
+            concurrency: 5,
+            load_factor: Decimal::ONE,
+            rate_multiplier: Decimal::ONE,
+            schedulable: true,
+            expires_at: None,
+            auto_pause_on_expired: true,
+            rate_limit_reset_at: None,
+            overload_until: None,
+            temp_unschedulable_until: None,
+            temp_unschedulable_reason: None,
+            parent_account_id: None,
+            quota_dimension: "global".into(),
+            group_ids: vec![1, 2],
+            credential_error: None,
+        };
+
+        // R2-202: Debug redacts credentials
+        let dbg = format!("{acc:?}");
+        assert!(!dbg.contains("SECRET_OAUTH_TOKEN_XYZ"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // credentials.plan_type takes precedence over extra.plan_type
+        assert_eq!(acc.plan_type(), Some("FREE"));
+        assert!(acc.is_free_plan());
+        assert_eq!(acc.base_url(), "https://custom.openai.example/v1");
+        assert_eq!(acc.ws_mode(), "passthrough");
+        assert!(acc.codex_cli_only());
+        assert!(!acc.long_context_billing_enabled());
+        assert!(acc.model_mapping().is_some());
+        assert_eq!(acc.map_model("gpt-5.4"), "gpt-5.4-2026-01-01");
+        assert_eq!(acc.map_model("bad-val"), "bad-val");
+        assert_eq!(acc.map_model("unmapped"), "unmapped");
+
+        // Fallback to extra.plan_type and defaults when fields omitted / empty
+        acc.credentials = serde_json::json!({
+            "base_url": "   ",
+            "model_mapping": {}
+        });
+        assert_eq!(acc.plan_type(), Some("pro"));
+        assert!(!acc.is_free_plan());
+        assert_eq!(acc.base_url(), "https://api.openai.com");
+        assert!(acc.model_mapping().is_none());
+        assert_eq!(acc.map_model("gpt-5.4"), "gpt-5.4");
+
+        acc.extra = serde_json::json!({});
+        assert_eq!(acc.plan_type(), None);
+        assert!(!acc.is_free_plan());
+        assert_eq!(acc.ws_mode(), "ctx_pool");
+        assert!(!acc.codex_cli_only());
+        assert!(acc.long_context_billing_enabled());
+    }
+
+    #[test]
+    fn test_api_key_auth_snapshot_default_flags() {
+        let raw = r#"{
+            "api_key_id": 1,
+            "key_prefix": "sk-abc",
+            "key_last4": "1234",
+            "key_name": "k",
+            "key_status": "active",
+            "key_expires_at": null,
+            "key_quota_limit": null,
+            "key_rate_limit_5h": null,
+            "key_rate_limit_1d": null,
+            "key_rate_limit_7d": null,
+            "ip_whitelist": [],
+            "ip_blacklist": [],
+            "user_id": 2,
+            "user_email": "a@b.co",
+            "user_role": "member",
+            "user_status": "active",
+            "user_concurrency_limit": 5,
+            "user_rpm_limit": null,
+            "user_quota_limit_5h": null,
+            "user_quota_limit_1d": null,
+            "user_quota_limit_7d": null,
+            "user_quota_limit_total": null,
+            "team_id": 10,
+            "group": {
+                "id": 1,
+                "name": "g",
+                "status": "active",
+                "rate_multiplier": "1",
+                "peak_rate_enabled": false,
+                "peak_start": null,
+                "peak_end": null,
+                "peak_rate_multiplier": "1",
+                "rpm_limit": null,
+                "long_context_pricing_enabled": false,
+                "model_allowlist": {"enabled": false, "models": []},
+                "codex_models_manifest_config": {},
+                "model_pricing_overrides": {},
+                "allow_image_generation": false,
+                "image_price_1k": "0.04",
+                "image_price_2k": "0.08",
+                "image_price_4k": "0.16",
+                "allow_alpha_search": false,
+                "web_search_price_per_call": "0.01",
+                "allow_messages_dispatch": false,
+                "messages_dispatch_model_config": {},
+                "force_openai_fast": false,
+                "force_openai_ultrafast": false,
+                "free_openai_fast": false,
+                "max_reasoning_effort": null,
+                "max_reasoning_effort_over_limit": "downgrade",
+                "reasoning_effort_mappings": {},
+                "require_oauth_only": false,
+                "policy_rev": 1
+            }
+        }"#;
+        let snap: ApiKeyAuthSnapshot = serde_json::from_str(raw).unwrap();
+        assert!(snap.team_active);
+        assert!(snap.group_permitted_for_team);
     }
 }

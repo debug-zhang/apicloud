@@ -61,20 +61,35 @@ const OFFICIAL_OPENAI_SDK_UA_PREFIXES: &[&str] = &[
     "go-openai/",
 ];
 
-const BLOCKED_CLIENT_MARKERS: &[&str] = &[
+const OFFICIAL_CODEX_APP_SERVER_PREFIXES: &[&str] = &[
+    "codex_app_server/",
+    "codex-app-server/",
+];
+
+const OFFICIAL_CODEX_APP_SERVER_ORIGINATORS: &[&str] = &[
+    "codex_app_server",
+    "codex-app-server",
+];
+
+/// Strictly blocked non-OpenAI / CLI script markers (never allowed even if wrapped with Codex prefixes).
+const HARD_BLOCKED_CLIENT_MARKERS: &[&str] = &[
     "claude-code",
     "claude-cli",
     "claude_code",
     "anthropic",
+    "postmanruntime/",
+    "insomnia/",
+    "curl/",
+    "wget/",
+];
+
+/// Browser engine markers that block generic browsers, evaluated AFTER official Codex desktop/Electron prefixes (R2-233).
+const BROWSER_CLIENT_MARKERS: &[&str] = &[
     "mozilla/",
     "chrome/",
     "safari/",
     "firefox/",
     "edg/",
-    "postmanruntime/",
-    "insomnia/",
-    "curl/",
-    "wget/",
 ];
 
 fn normalize_header(raw: Option<&str>) -> String {
@@ -124,20 +139,39 @@ fn looks_like_structured_client_ua(ua_lower: &str) -> bool {
         && ver.bytes().next().is_some_and(|b| b.is_ascii_digit())
 }
 
-/// Strict official Codex client detection (prefix-only + trailing `(name; ver)` recovery +
-/// originator paired with a structured Codex-compatible UA).
-/// Rejects empty User-Agent spoofing and browser/script User-Agents.
-pub fn is_codex_official_client(user_agent: Option<&str>, originator: Option<&str>) -> bool {
+/// Strict official Codex client detection (R2-233):
+/// - Hard-blocks Claude/Anthropic/curl/wget/Postman markers unconditionally.
+/// - Evaluates official Codex prefixes (including Electron-based `codex_vscode/` & `codex_chatgpt_desktop/`)
+///   BEFORE browser engine markers (`chrome/`/`safari/`/`edg/`) to avoid false positives on official extensions.
+/// - Requires either a `codex*` prefix OR a valid official `originator` header for trailing `(name; ver)` recovery
+///   to prevent arbitrary `mybot/1 (codex-tui; 0)` spoofing.
+/// - Honors `allow_app_server_clients` for `codex_app_server` clients.
+pub fn is_codex_official_client_with_policy(
+    user_agent: Option<&str>,
+    originator: Option<&str>,
+    allow_app_server_clients: bool,
+) -> bool {
     let ua = normalize_header(user_agent);
-    if ua.is_empty() || BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
+    if ua.is_empty() || HARD_BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
         return false;
+    }
+    if OFFICIAL_CODEX_APP_SERVER_PREFIXES
+        .iter()
+        .any(|p| ua.starts_with(p))
+        || OFFICIAL_CODEX_APP_SERVER_ORIGINATORS.contains(&normalize_header(originator).as_str())
+    {
+        return allow_app_server_clients && looks_like_structured_client_ua(&ua);
     }
     if OFFICIAL_CODEX_UA_PREFIXES.iter().any(|p| ua.starts_with(p)) {
         return true;
     }
+    if BROWSER_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
+        return false;
+    }
     if let Some(trailer) = extract_codex_ua_trailer_name(&ua)
         && OFFICIAL_CODEX_ORIGINATORS.contains(&trailer)
         && looks_like_structured_client_ua(&ua)
+        && (ua.starts_with("codex") || is_codex_official_originator(originator))
     {
         return true;
     }
@@ -145,6 +179,10 @@ pub fn is_codex_official_client(user_agent: Option<&str>, originator: Option<&st
     is_codex_official_originator(originator)
         && looks_like_structured_client_ua(&ua)
         && ua.starts_with("codex")
+}
+
+pub fn is_codex_official_client(user_agent: Option<&str>, originator: Option<&str>) -> bool {
+    is_codex_official_client_with_policy(user_agent, originator, false)
 }
 
 const VALID_STAINLESS_LANGS: &[&str] = &[
@@ -171,7 +209,10 @@ pub fn is_valid_stainless_lang(val: Option<&str>) -> bool {
 /// Detect official OpenAI SDKs (Python/Node/Go/Java/Rust/.NET/Ruby/PHP).
 pub fn is_openai_sdk_client(user_agent: Option<&str>, has_valid_stainless_lang: bool) -> bool {
     let ua = normalize_header(user_agent);
-    if ua.is_empty() || BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
+    if ua.is_empty()
+        || HARD_BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m))
+        || BROWSER_CLIENT_MARKERS.iter().any(|m| ua.contains(m))
+    {
         return false;
     }
     if OFFICIAL_OPENAI_SDK_UA_PREFIXES
@@ -193,7 +234,16 @@ pub fn classify_inbound_client(
     originator: Option<&str>,
     has_stainless_lang: bool,
 ) -> InboundClientKind {
-    if is_codex_official_client(user_agent, originator) {
+    classify_inbound_client_with_policy(user_agent, originator, has_stainless_lang, false)
+}
+
+pub fn classify_inbound_client_with_policy(
+    user_agent: Option<&str>,
+    originator: Option<&str>,
+    has_stainless_lang: bool,
+    allow_app_server_clients: bool,
+) -> InboundClientKind {
+    if is_codex_official_client_with_policy(user_agent, originator, allow_app_server_clients) {
         InboundClientKind::CodexOfficial
     } else if is_openai_sdk_client(user_agent, has_stainless_lang) {
         InboundClientKind::OpenAiSdk
@@ -209,7 +259,12 @@ pub fn enforce_gateway_client_allowlist(
     has_stainless_lang: bool,
     policy: &CodexClientPolicy,
 ) -> Result<InboundClientKind, AppError> {
-    let kind = classify_inbound_client(user_agent, originator, has_stainless_lang);
+    let kind = classify_inbound_client_with_policy(
+        user_agent,
+        originator,
+        has_stainless_lang,
+        policy.allow_app_server_clients,
+    );
     if policy.enforce_allowed_clients && kind == InboundClientKind::Other {
         return Err(AppError::forbidden(
             "CLIENT_NOT_ALLOWED",
@@ -272,6 +327,7 @@ mod tests {
             parent_account_id: None,
             quota_dimension: "shared".into(),
             group_ids: vec![1],
+            credential_error: None,
         }
     }
 
@@ -285,12 +341,45 @@ mod tests {
             ),
             InboundClientKind::CodexOfficial
         );
-        // Originator override recovered from trailing `(codex-tui; ver)`
+        // R2-233: Official Electron-based codex_vscode extension containing Chrome/Electron tokens is allowed
+        assert_eq!(
+            classify_inbound_client(
+                Some("codex_vscode/0.1.0 (Macintosh; Chrome/130.0 Electron/33.0)"),
+                Some("codex_vscode"),
+                false
+            ),
+            InboundClientKind::CodexOfficial
+        );
+        // Originator override recovered from trailing `(codex-tui; ver)` when paired with official originator
         assert_eq!(
             classify_inbound_client(
                 Some("custom_orig/0.177.3 (macOS; arm64) (codex-tui; 0.177.3)"),
-                None,
+                Some("codex-tui"),
                 false
+            ),
+            InboundClientKind::CodexOfficial
+        );
+        // R2-233: Arbitrary bot spoofing `(codex-tui; 0)` without official originator/prefix is rejected
+        assert_eq!(
+            classify_inbound_client(Some("mybot/1 (codex-tui; 0)"), None, false),
+            InboundClientKind::Other
+        );
+        // R2-233: allow_app_server_clients switch wired
+        assert_eq!(
+            classify_inbound_client_with_policy(
+                Some("codex_app_server/1.0.0"),
+                None,
+                false,
+                false
+            ),
+            InboundClientKind::Other
+        );
+        assert_eq!(
+            classify_inbound_client_with_policy(
+                Some("codex_app_server/1.0.0"),
+                None,
+                false,
+                true
             ),
             InboundClientKind::CodexOfficial
         );
@@ -342,5 +431,192 @@ mod tests {
 
         // API Key account -> always bypasses OAuth-only restriction
         assert!(enforce_account_codex_only(InboundClientKind::OpenAiSdk, &apikey_acc, &policy).is_ok());
+    }
+
+    #[test]
+    fn test_all_official_originators_ua_prefixes_and_stainless_langs() {
+        for orig in OFFICIAL_CODEX_ORIGINATORS {
+            assert!(is_codex_official_originator(Some(orig)));
+            assert!(is_codex_official_originator(Some(&format!("  {}  ", orig.to_ascii_uppercase()))));
+        }
+        assert!(!is_codex_official_originator(None));
+        assert!(!is_codex_official_originator(Some("")));
+        assert!(!is_codex_official_originator(Some("   ")));
+        assert!(!is_codex_official_originator(Some("unknown_originator")));
+
+        for pref in OFFICIAL_CODEX_UA_PREFIXES {
+            let ua = format!("{pref}1.2.3");
+            assert!(is_codex_official_client(Some(&ua), None), "prefix={pref}");
+            assert_eq!(
+                classify_inbound_client(Some(&ua.to_ascii_uppercase()), None, false),
+                InboundClientKind::CodexOfficial
+            );
+        }
+
+        for pref in OFFICIAL_OPENAI_SDK_UA_PREFIXES {
+            let ua = format!("{pref}1.0.0");
+            assert!(is_openai_sdk_client(Some(&ua), false), "sdk prefix={pref}");
+            assert_eq!(
+                classify_inbound_client(Some(&ua), None, false),
+                InboundClientKind::OpenAiSdk
+            );
+        }
+
+        for lang in VALID_STAINLESS_LANGS {
+            assert!(is_valid_stainless_lang(Some(lang)));
+            assert!(is_valid_stainless_lang(Some(&format!(" {} ", lang.to_ascii_uppercase()))));
+        }
+        assert!(!is_valid_stainless_lang(None));
+        assert!(!is_valid_stainless_lang(Some("")));
+        assert!(!is_valid_stainless_lang(Some("cobol")));
+    }
+
+    #[test]
+    fn test_hard_block_browser_trailer_and_f036_r2_233_regressions() {
+        // Hard-blocked markers are rejected even when wrapped with official Codex or OpenAI SDK prefixes
+        for marker in HARD_BLOCKED_CLIENT_MARKERS {
+            let spoof_codex = format!("codex_cli_rs/1.0 ({marker})");
+            let spoof_sdk = format!("openai-python/1.0 ({marker})");
+            assert_eq!(
+                classify_inbound_client(Some(&spoof_codex), Some("codex_cli_rs"), true),
+                InboundClientKind::Other,
+                "codex spoof with marker={marker}"
+            );
+            assert_eq!(
+                classify_inbound_client(Some(&spoof_sdk), None, true),
+                InboundClientKind::Other,
+                "sdk spoof with marker={marker}"
+            );
+        }
+
+        // All browser markers rejected for non-official Codex / OpenAI SDK UAs
+        for bmarker in BROWSER_CLIENT_MARKERS {
+            let ua = format!("custom/1.0 ({bmarker}130.0)");
+            assert_eq!(
+                classify_inbound_client(Some(&ua), Some("codex_cli_rs"), false),
+                InboundClientKind::Other
+            );
+            let sdk_ua = format!("openai-js/4.0 ({bmarker}130.0)");
+            assert_eq!(
+                classify_inbound_client(Some(&sdk_ua), None, true),
+                InboundClientKind::Other
+            );
+        }
+
+        // F-036: Empty UA + official originator is rejected
+        assert!(!is_codex_official_client(None, Some("codex_cli_rs")));
+        assert!(!is_codex_official_client(Some("   "), Some("codex_cli_rs")));
+        // F-036: Unrelated UA + official originator without trailer is rejected
+        assert!(!is_codex_official_client(Some("python/3.12"), Some("codex_cli_rs")));
+        // F-036: Structured codex* UA + official originator IS accepted
+        assert!(is_codex_official_client(Some("codex_custom/1.2.3"), Some("codex_cli_rs")));
+        // Non-structured codex* UA + official originator is rejected
+        assert!(!is_codex_official_client(Some("codex_custom"), Some("codex_cli_rs")));
+        assert!(!is_codex_official_client(Some("codex_custom/alpha"), Some("codex_cli_rs")));
+
+        // F-036: Trailer without `; <digit-version>` (e.g. `(codex foo)`) is rejected
+        assert_eq!(extract_codex_ua_trailer_name("codex-x/1.0 (codex foo)"), None);
+        assert_eq!(extract_codex_ua_trailer_name("codex-x/1.0 (codex-tui; )"), None);
+        assert_eq!(extract_codex_ua_trailer_name("codex-x/1.0 (; 1.0)"), None);
+        assert_eq!(extract_codex_ua_trailer_name("codex-x/1.0 (codex-tui; v1.0)"), None);
+        assert_eq!(extract_codex_ua_trailer_name("codex-x/1.0 (unclosed; 1.0"), None);
+        assert_eq!(extract_codex_ua_trailer_name("no-parens"), None);
+        assert_eq!(
+            extract_codex_ua_trailer_name("codex-x/1.0 (os; arm64) (codex-tui; 0.177.3)"),
+            Some("codex-tui")
+        );
+        // Trailer with codex prefix (no originator needed) passes
+        assert!(is_codex_official_client(
+            Some("codex_custom/1.0 (codex_exec; 2.0)"),
+            None
+        ));
+
+        // looks_like_structured_client_ua boundaries
+        assert!(!looks_like_structured_client_ua(""));
+        assert!(!looks_like_structured_client_ua("nover"));
+        assert!(!looks_like_structured_client_ua("/1.0"));
+        assert!(!looks_like_structured_client_ua("prod/"));
+        assert!(!looks_like_structured_client_ua("bad@prod/1.0"));
+        assert!(!looks_like_structured_client_ua("prod/v1.0"));
+        assert!(looks_like_structured_client_ua("my_prod-1.2/0.1.0 extra"));
+
+        // App-server client policy (prefix & originator variants, structured vs unstructured)
+        for ua in ["codex_app_server/2.0", "codex-app-server/2.0"] {
+            assert!(!is_codex_official_client_with_policy(Some(ua), None, false));
+            assert!(is_codex_official_client_with_policy(Some(ua), None, true));
+        }
+        assert!(!is_codex_official_client_with_policy(
+            Some("codex_app_server/alpha"),
+            None,
+            true
+        ));
+        assert!(is_codex_official_client_with_policy(
+            Some("helper/1.0"),
+            Some("codex-app-server"),
+            true
+        ));
+        assert!(!is_codex_official_client_with_policy(
+            Some("helper/1.0"),
+            Some("codex_app_server"),
+            false
+        ));
+
+        // Stainless SDK detection boundaries (F-036: arbitrary *openai* scripts rejected)
+        assert!(is_openai_sdk_client(Some("openai/1.2.3"), true));
+        assert!(is_openai_sdk_client(Some("openai-custom/2.0"), true));
+        assert!(!is_openai_sdk_client(Some("openai-custom/2.0"), false));
+        assert!(!is_openai_sdk_client(Some("my-openai-bot/1.0"), true));
+        assert!(!is_openai_sdk_client(Some("openai/abc"), true));
+        assert!(!is_openai_sdk_client(None, true));
+    }
+
+    #[test]
+    fn test_enforce_gateway_and_account_codex_only_matrix() {
+        let mut policy = crate::config::RuntimeSettings::default().codex_client;
+        policy.enforce_allowed_clients = true;
+        policy.allow_app_server_clients = false;
+
+        // Gate 1: Allowed vs blocked
+        assert_eq!(
+            enforce_gateway_client_allowlist(Some("codex_cli_rs/0.1"), None, false, &policy).unwrap(),
+            InboundClientKind::CodexOfficial
+        );
+        assert_eq!(
+            enforce_gateway_client_allowlist(Some("openai-python/1.0"), None, true, &policy).unwrap(),
+            InboundClientKind::OpenAiSdk
+        );
+        let err = enforce_gateway_client_allowlist(Some("curl/8.0"), None, false, &policy).unwrap_err();
+        assert_eq!(err.status_code(), 403);
+        assert!(matches!(err, AppError::Api { ref code, .. } if code == "CLIENT_NOT_ALLOWED"));
+
+        // Gate 1 disabled -> returns Ok(Other)
+        policy.enforce_allowed_clients = false;
+        assert_eq!(
+            enforce_gateway_client_allowlist(Some("curl/8.0"), None, false, &policy).unwrap(),
+            InboundClientKind::Other
+        );
+
+        // Gate 1 app_server switch
+        policy.enforce_allowed_clients = true;
+        policy.allow_app_server_clients = true;
+        assert_eq!(
+            enforce_gateway_client_allowlist(Some("codex_app_server/1.0"), None, false, &policy).unwrap(),
+            InboundClientKind::CodexOfficial
+        );
+
+        // Gate 2: Global enforce_codex_cli_only=true affects all OAuth-like types (Oauth, CodexPat, SetupToken)
+        policy.enforce_codex_cli_only = true;
+        for auth_type in [AccountAuthType::Oauth, AccountAuthType::CodexPat, AccountAuthType::SetupToken] {
+            let acc = dummy_account(auth_type, false);
+            assert!(enforce_account_codex_only(InboundClientKind::CodexOfficial, &acc, &policy).is_ok());
+            let e1 = enforce_account_codex_only(InboundClientKind::OpenAiSdk, &acc, &policy).unwrap_err();
+            assert_eq!(e1.status_code(), 403);
+            let e2 = enforce_account_codex_only(InboundClientKind::Other, &acc, &policy).unwrap_err();
+            assert_eq!(e2.status_code(), 403);
+            assert!(matches!(e2, AppError::Api { ref code, .. } if code == "CODEX_CLI_ONLY"));
+        }
+        // Apikey still bypasses even when global enforce_codex_cli_only=true
+        let apikey = dummy_account(AccountAuthType::Apikey, true);
+        assert!(enforce_account_codex_only(InboundClientKind::Other, &apikey, &policy).is_ok());
     }
 }

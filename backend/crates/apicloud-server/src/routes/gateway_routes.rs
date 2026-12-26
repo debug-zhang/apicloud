@@ -9,7 +9,7 @@ use apicloud_core::domain::{
 use apicloud_core::error::{AppError, ErrorCategory, ErrorPhase};
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, decimal_usd_to_micros,
-    safe_pagination,
+    reject_nul_bytes, safe_pagination,
 };
 use apicloud_db::repos::{
     set_account_error, set_account_overload, set_account_rate_limited,
@@ -17,39 +17,50 @@ use apicloud_db::repos::{
 };
 use apicloud_openai::catalog::{
     build_local_codex_fallback_manifest, build_standard_models_list, codex_manifest_cache_key,
-    compute_etag, find_standard_model, validate_codex_manifest_health,
+    codex_manifest_to_standard_list, compute_etag, etag_matches_if_none_match,
+    find_standard_model, validate_codex_manifest_health,
 };
 use apicloud_openai::fingerprint::{
-    apply_fingerprint_body, apply_fingerprint_headers, resolve_codex_fingerprint_ids,
+    apply_fingerprint_body, apply_fingerprint_headers, effective_fingerprint_mode,
+    resolve_codex_fingerprint_ids,
 };
+use apicloud_openai::pool::read_response_bytes_bounded;
 use apicloud_openai::sse::{
-    FirstOutputStage, ResponsesToChatSseTranslator, SseFrameInspector, extract_usage_from_value,
-    parse_codex_ratelimit_headers,
+    FirstOutputStage, MAX_FIRST_OUTPUT_STAGE_BYTES, ResponsesToChatSseTranslator,
+    SseFrameInspector, extract_usage_from_value, parse_codex_ratelimit_headers,
 };
 use apicloud_openai::transform::{
-    chat_completions_to_responses, compress_zstd, derive_session_hash, estimate_input_tokens_safe,
-    parse_and_validate_ingress, responses_json_to_chat_completion, strip_invalid_encrypted_content,
+    chat_completions_to_responses, compress_zstd_async, derive_session_hash,
+    estimate_input_tokens_safe, parse_and_validate_ingress, parse_unique_json_object,
+    responses_json_to_chat_completion, strip_invalid_encrypted_content_in_value,
     transform_for_codex_oauth,
 };
 use apicloud_openai::upstream_error::{
     UpstreamErrorAction, classify_upstream_error, extract_retry_after_from_json,
 };
-use apicloud_openai::ws::{WsPoolKey, compute_handshake_compat_key};
+use apicloud_openai::ws::{
+    UPSTREAM_WS_MAX_FRAME_SIZE, UPSTREAM_WS_MAX_MESSAGE_SIZE, UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE,
+    UpstreamWsPool, compute_handshake_compat_key, ws_close_with_timeout,
+};
 use apicloud_redis::cache::QuotaEntityKey;
 use apicloud_redis::lua::{
     AdmitOutcome, AdmitParams, SettleParams, admit_request, settle_request,
 };
 use apicloud_redis::state::{
     acquire_ws_ingress_lease, check_ip_rate_limit, clear_sticky_session, get_models_manifest_cache,
-    parse_response_owner, refresh_ws_ingress_lease, release_account_concurrency_slot,
-    release_ws_ingress_lease, set_models_manifest_cache, set_response_owner,
+    parse_response_owner, refresh_request_slots, refresh_ws_ingress_lease,
+    release_account_concurrency_slot, release_ws_ingress_lease, rollback_rpm_counters,
+    set_models_manifest_cache, set_response_owner,
 };
-use apicloud_scheduler::scheduler::{ScheduleRequest, ScheduledAccount};
+use apicloud_scheduler::scheduler::{
+    ScheduleRequest, ScheduledAccount, resolve_active_proxy_fail_closed,
+};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket as AxumWebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{OriginalUri, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::{Duration, Utc};
@@ -57,6 +68,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
@@ -64,10 +76,13 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 use wreq::ws::message::Message as WreqWsMsg;
 
-use crate::auth::{authenticate_api_key, extract_api_key_from_headers, extract_real_ip};
-use crate::http_error::ApiResult;
+use crate::auth::{
+    OptionalPeerAddr, authenticate_api_key, extract_api_key_from_headers,
+    extract_real_ip_with_peer,
+};
+use crate::http_error::{ApiResult, AppPath, AppQuery, HttpError};
 use crate::routes::public_routes::build_key_usage_payload;
-use crate::state::AppState;
+use crate::state::{AppState, OAuthRefreshOutcome};
 
 const CHATGPT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const CHATGPT_CODEX_COMPACT_URL: &str = "https://chatgpt.com/backend-api/codex/responses/compact";
@@ -75,92 +90,330 @@ const CHATGPT_CODEX_WS_URL: &str = "wss://chatgpt.com/backend-api/codex/response
 const CHATGPT_CODEX_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
 const CHATGPT_ALPHA_SEARCH_URL: &str = "https://chatgpt.com/backend-api/codex/alpha/search";
 
+const MAX_NON_STREAM_RESPONSE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (R2-121)
+const MAX_ERROR_BODY_BYTES: usize = 256 * 1024; // 256 KiB (R2-121)
+const MAX_MODELS_MANIFEST_BYTES: usize = 2 * 1024 * 1024; // 2 MiB (R2-121)
+const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Pre-buffer middleware rejecting unauthenticated, forbidden, or over-budget POST payloads
+/// BEFORE Axum buffers large bodies into heap memory (R2-004).
+pub async fn gateway_pre_auth_middleware(
+    State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    // Exempt intentionally blocked Anthropic endpoints and silent Codex telemetry endpoint
+    if matches!(
+        path,
+        "/v1/messages"
+            | "/messages"
+            | "/v1/messages/count_tokens"
+            | "/messages/count_tokens"
+            | "/v1/analytics/codex/turn-costs"
+    ) {
+        return next.run(req).await;
+    }
+
+    let settings = state.settings.load();
+    if let Err(e) = check_inbound_client_gate(req.headers(), &settings.codex_client) {
+        return HttpError(e).into_response();
+    }
+
+    if let Err(e) = authenticate_gateway_key(&state, req.headers(), peer, true).await {
+        return HttpError(e).into_response();
+    }
+
+    if *req.method() == Method::POST
+        && let Some(cl) = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > state.cfg.max_body_size_bytes
+    {
+        return HttpError(AppError::bad_request(
+            "PAYLOAD_TOO_LARGE",
+            "Request body exceeds maximum allowed size",
+        ))
+        .into_response();
+    }
+
+    next.run(req).await
+}
+
+/// Sanitize a URL for safe debug logging by stripping any embedded userinfo and query parameters (R2-202).
+fn redact_url_for_log(raw: &str) -> String {
+    if let Ok(mut u) = url::Url::parse(raw) {
+        let _ = u.set_username("");
+        let _ = u.set_password(None);
+        u.set_query(None);
+        u.set_fragment(None);
+        u.to_string()
+    } else {
+        "<invalid-url>".to_string()
+    }
+}
+
+/// Convert an HTTP/HTTPS upstream `base_url` to a WS/WSS responses endpoint cleanly using `url::Url` (R2-241).
+fn build_apikey_ws_url(base_url: &str) -> Result<String, AppError> {
+    let mut parsed = url::Url::parse(base_url.trim()).map_err(|_| {
+        AppError::service_unavailable(
+            ErrorPhase::Upstream,
+            "INVALID_UPSTREAM_BASE_URL",
+            "Configured upstream base_url is invalid",
+            Some(10),
+        )
+    })?;
+    let ws_scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "https" | "wss" => "wss",
+        "http" | "ws" => "ws",
+        _ => {
+            return Err(AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "INVALID_UPSTREAM_BASE_URL",
+                "Unsupported upstream base_url scheme",
+                Some(10),
+            ));
+        }
+    };
+    let _ = parsed.set_scheme(ws_scheme);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let path = parsed.path().trim_end_matches('/');
+    let next_path = if path.ends_with("/v1") {
+        format!("{path}/responses")
+    } else {
+        format!("{path}/v1/responses")
+    };
+    parsed.set_path(&next_path);
+    Ok(parsed.to_string())
+}
+
+/// Map sanitized upstream 4xx responses to semantic `ErrorCategory` so Codex CLI receives
+/// actionable error messages (`context_length_exceeded`, `content_policy`, etc.) (R2-220).
+fn classify_client_4xx_category(status: u16, raw_body: &str) -> ErrorCategory {
+    if status >= 500 {
+        return ErrorCategory::Upstream5xx;
+    }
+    if status == 404 {
+        return ErrorCategory::NotFound;
+    }
+    let lower = raw_body.to_ascii_lowercase();
+    if lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("context window")
+    {
+        return ErrorCategory::ContextLimit;
+    }
+    if lower.contains("content_policy")
+        || lower.contains("usage policy")
+        || lower.contains("safety")
+        || lower.contains("flagged")
+    {
+        return ErrorCategory::ContentPolicy;
+    }
+    if lower.contains("model_not_found")
+        || lower.contains("does not exist")
+        || lower.contains("unsupported model")
+    {
+        return ErrorCategory::ModelUnsupported;
+    }
+    ErrorCategory::InvalidRequest
+}
+
+/// RAII guard guaranteeing WS ingress lease is ALWAYS released on handshake cancel/panic (R2-005, R2-204).
+struct WsIngressLeaseGuard {
+    state: AppState,
+    api_key_id: i64,
+    user_id: i64,
+    conn_id: String,
+    released: bool,
+}
+
+impl WsIngressLeaseGuard {
+    fn new(state: AppState, user_id: i64, api_key_id: i64, conn_id: String) -> Self {
+        Self {
+            state,
+            api_key_id,
+            user_id,
+            conn_id,
+            released: false,
+        }
+    }
+
+    async fn release(mut self) {
+        self.released = true;
+        let _ = release_ws_ingress_lease(
+            &self.state.redis,
+            self.user_id,
+            self.api_key_id,
+            &self.conn_id,
+        )
+        .await;
+    }
+}
+
+impl Drop for WsIngressLeaseGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let redis = self.state.redis.clone();
+            let uid = self.user_id;
+            let kid = self.api_key_id;
+            let cid = self.conn_id.clone();
+            tokio::spawn(async move {
+                let _ = release_ws_ingress_lease(&redis, uid, kid, &cid).await;
+            });
+        }
+    }
+}
+
 /// RAII guard guaranteeing Redis concurrency slots & inflight reservations are ALWAYS settled
 /// even if the request handler errors, cancels, or the client disconnects mid-flight.
 struct AdmissionGuard {
     state: AppState,
     params: SettleParams,
+    admitted_at: chrono::DateTime<Utc>,
+    admitted_min_bucket: i64,
+    user_rpm_limit: i32,
+    group_rpm_limit: i32,
     settled: bool,
 }
 
 impl AdmissionGuard {
-    fn new(state: AppState, params: SettleParams) -> Self {
+    fn new(
+        state: AppState,
+        params: SettleParams,
+        admitted_at: chrono::DateTime<Utc>,
+        user_rpm_limit: i32,
+        group_rpm_limit: i32,
+    ) -> Self {
+        let admitted_min_bucket = admitted_at.timestamp() / 60;
         Self {
             state,
             params,
+            admitted_at,
+            admitted_min_bucket,
+            user_rpm_limit,
+            group_rpm_limit,
             settled: false,
         }
     }
 
-    fn set_account(&mut self, account_id: i64) {
-        self.params.account_id = Some(account_id);
+    fn set_account_from_scheduled(&mut self, scheduled: &mut ScheduledAccount) {
+        if let Some(mut slot_guard) = scheduled.slot_guard.take() {
+            slot_guard.disarm();
+        }
+        self.params.account_id = Some(scheduled.account.id);
     }
 
-    /// Prevent failed or overloaded completions from pinning/overwriting sticky session affinity.
     fn skip_sticky_update(&mut self) {
         self.params.sticky_session_hash = None;
     }
 
+    async fn refresh_slots(&self) {
+        let now_sec = Utc::now().timestamp();
+        if let Err(e) = refresh_request_slots(
+            &self.state.redis,
+            self.params.user_id,
+            self.params.api_key_id,
+            self.params.account_id,
+            &self.params.req_id,
+            now_sec,
+            900,
+        )
+        .await
+        {
+            warn!(req_id = %self.params.req_id, error = %e, "Failed to refresh request slot TTL");
+        }
+    }
+
+    /// Roll back RPM counters when admission passed but scheduling failed before upstream dispatch (R2-239).
+    async fn rollback_rpm_on_pre_dispatch_failure(&self) {
+        let _ = rollback_rpm_counters(
+            &self.state.redis,
+            self.params.user_id,
+            self.params.group_id,
+            self.admitted_min_bucket,
+            self.user_rpm_limit > 0,
+            self.group_rpm_limit > 0,
+        )
+        .await;
+    }
+
     async fn release_current_account(&mut self) {
-        // F-053: cancel-safe release — await Redis ZREM BEFORE clearing account_id
         if let Some(prev_aid) = self.params.account_id {
-            if let Err(e) =
-                release_account_concurrency_slot(&self.state.redis, prev_aid, &self.params.req_id)
-                    .await
+            if let Err(e) = release_account_concurrency_slot(
+                &self.state.redis,
+                prev_aid,
+                &self.params.req_id,
+            )
+            .await
             {
                 warn!(
                     req_id = %self.params.req_id,
                     account_id = prev_aid,
                     error = %e,
-                    "Failed to release upstream account concurrency slot before failover"
+                    "Failed to release upstream account concurrency slot; scheduling async retry"
                 );
+                // R2-204: Retry slot release asynchronously on transient Redis error so slot does not leak 900s.
+                let redis = self.state.redis.clone();
+                let rid = self.params.req_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let _ = release_account_concurrency_slot(&redis, prev_aid, &rid).await;
+                });
             }
             self.params.account_id = None;
         }
     }
 
-    /// Recompute current business-day/week boundaries at settlement time (F-015),
-    /// settle Redis quota & enqueue PG micro-batch atomically under quota read locks (F-054),
-    /// and mark settled AFTER await completes for cancel safety (F-053).
+    /// Cancel-safe atomic settlement (R2-186): runs Redis settlement + PG batcher enqueue inside a
+    /// detached task so outer handler cancellation can NEVER split Redis deduction from PG persistence!
     async fn settle_now_with_usage(
         mut self,
         cost_micros: i64,
         usage_event: Option<UsageSettlementEvent>,
     ) {
-        let now = Utc::now();
-        self.params.now_sec = now.timestamp();
-        self.params.today_midnight_tz_sec =
-            business_day_midnight_epoch(now, self.state.cfg.timezone);
-        self.params.week_monday_midnight_tz_sec =
-            business_week_monday_midnight_epoch(now, self.state.cfg.timezone);
-        self.params.actual_cost_micros = cost_micros;
-
-        let u_lock = self
-            .state
-            .caches
-            .quota_lock(QuotaEntityKey::User(self.params.user_id));
-        let k_lock = self
-            .state
-            .caches
-            .quota_lock(QuotaEntityKey::ApiKey(self.params.api_key_id));
-        let _u_read = u_lock.read().await;
-        let _k_read = k_lock.read().await;
-        if let Err(e) = settle_request(&self.state.redis, &self.params).await {
-            warn!(
-                req_id = %self.params.req_id,
-                user_id = self.params.user_id,
-                api_key_id = self.params.api_key_id,
-                error = %e,
-                "Failed to settle request in Redis"
-            );
-        }
-        if let Some(mut ev) = usage_event {
-            ev.settled_at = now;
-            ev.today_midnight_epoch = self.params.today_midnight_tz_sec;
-            ev.week_monday_midnight_epoch = self.params.week_monday_midnight_tz_sec;
-            self.state.batcher.enqueue_usage(ev).await;
-        }
         self.settled = true;
+        let state = self.state.clone();
+        let mut params = self.params.clone();
+        let admitted_at = self.admitted_at;
+        let handle = state.bg_tasks.spawn(async move {
+            let now = Utc::now();
+            params.now_sec = now.timestamp();
+            params.today_midnight_tz_sec = business_day_midnight_epoch(now, state.cfg.timezone);
+            params.week_monday_midnight_tz_sec =
+                business_week_monday_midnight_epoch(now, state.cfg.timezone);
+            params.actual_cost_micros = cost_micros;
+
+            let u_lock = state
+                .caches
+                .quota_lock(QuotaEntityKey::User(params.user_id));
+            let k_lock = state
+                .caches
+                .quota_lock(QuotaEntityKey::ApiKey(params.api_key_id));
+            let _u_read = u_lock.read().await;
+            let _k_read = k_lock.read().await;
+            if let Err(e) = settle_request(&state.redis, &params).await {
+                warn!(
+                    req_id = %params.req_id,
+                    user_id = params.user_id,
+                    api_key_id = params.api_key_id,
+                    error = %e,
+                    "Failed to settle request in Redis"
+                );
+            }
+            if let Some(mut ev) = usage_event {
+                ev.admitted_at = Some(admitted_at);
+                ev.settled_at = now;
+                ev.today_midnight_epoch = params.today_midnight_tz_sec;
+                ev.week_monday_midnight_epoch = params.week_monday_midnight_tz_sec;
+                state.batcher.enqueue_usage(ev).await;
+            }
+        });
+        let _ = handle.await;
     }
 
     async fn settle_now(self, cost_micros: i64) {
@@ -179,9 +432,8 @@ impl Drop for AdmissionGuard {
             params.week_monday_midnight_tz_sec =
                 business_week_monday_midnight_epoch(now, state.cfg.timezone);
             params.actual_cost_micros = 0;
-            // Never overwrite existing sticky session binding on abnormal/failed abort (#9499)
             params.sticky_session_hash = None;
-            tokio::spawn(async move {
+            state.bg_tasks.spawn(async move {
                 let u_lock = state
                     .caches
                     .quota_lock(QuotaEntityKey::User(params.user_id));
@@ -205,9 +457,10 @@ impl Drop for AdmissionGuard {
 async fn authenticate_gateway_key(
     state: &AppState,
     headers: &HeaderMap,
+    peer: Option<SocketAddr>,
     enforce_active: bool,
 ) -> Result<(Arc<ApiKeyAuthSnapshot>, String), AppError> {
-    let client_ip = extract_real_ip(headers, state.cfg.trust_proxy_headers);
+    let client_ip = extract_real_ip_with_peer(headers, state.cfg.trust_proxy_headers, peer);
     let raw_key = extract_api_key_from_headers(headers).ok_or_else(|| {
         AppError::unauthorized(
             "API_KEY_REQUIRED",
@@ -216,6 +469,39 @@ async fn authenticate_gateway_key(
     })?;
     let snap = authenticate_api_key(state, &raw_key, &client_ip, enforce_active).await?;
     Ok((snap, client_ip))
+}
+
+/// Estimate conservative admission pre-reservation cost in micro-USD based on actual prompt size & model card (R2-032).
+fn estimate_admission_cost_micros(
+    state: &AppState,
+    snap: &ApiKeyAuthSnapshot,
+    model: &str,
+    estimated_input_tokens: i64,
+    service_tier: Option<&str>,
+) -> i64 {
+    let card = state
+        .pricing
+        .resolve_with_group_overrides(model, &snap.group.model_pricing_overrides);
+    let usage = TokenUsage {
+        input_tokens: estimated_input_tokens.max(100),
+        output_tokens: 256, // modest expected minimum completion
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+    };
+    let bd = calculate_token_cost(
+        &card,
+        &usage,
+        &snap.group,
+        rust_decimal::Decimal::ONE,
+        true,
+        service_tier,
+        Utc::now(),
+        state.cfg.timezone,
+    );
+    // Clamp between $0.0001 and $0.50 so normal users aren't blocked by over-reservation while low-quota abuse is stopped
+    decimal_usd_to_micros(bd.actual_cost)
+        .unwrap_or(10_000)
+        .clamp(10_000, 50_000_000)
 }
 
 async fn admit_with_rehydration(
@@ -231,6 +517,8 @@ async fn admit_with_rehydration(
     let midnight = business_day_midnight_epoch(now, state.cfg.timezone);
     let week_monday = business_week_monday_midnight_epoch(now, state.cfg.timezone);
     let settings = state.settings.load();
+    let user_rpm_limit = snap.user_rpm_limit.unwrap_or(-1);
+    let group_rpm_limit = snap.group.rpm_limit.unwrap_or(-1);
 
     let params = AdmitParams {
         user_id: snap.user_id,
@@ -239,8 +527,9 @@ async fn admit_with_rehydration(
         req_id: req_id.to_string(),
         user_concurrency_limit: snap.user_concurrency_limit,
         slot_ttl_sec: 900,
-        user_rpm_limit: snap.user_rpm_limit.unwrap_or(-1),
-        est_cost_micros,
+        user_rpm_limit,
+        group_rpm_limit,
+        est_cost_micros: est_cost_micros.max(0),
         inflight_ttl_sec: 900,
         now_sec,
         today_midnight_tz_sec: midnight,
@@ -255,7 +544,6 @@ async fn admit_with_rehydration(
                 sticky_account_id,
                 response_owner_raw,
             } => {
-                // Verify ownership on previous_response_id
                 let resp_acc_id = response_owner_raw
                     .as_deref()
                     .and_then(parse_response_owner)
@@ -275,6 +563,7 @@ async fn admit_with_rehydration(
                         req_id: req_id.to_string(),
                         actual_cost_micros: 0,
                         now_sec,
+                        admitted_at_sec: now_sec,
                         today_midnight_tz_sec: midnight,
                         week_monday_midnight_tz_sec: week_monday,
                         account_id: None,
@@ -282,11 +571,13 @@ async fn admit_with_rehydration(
                         sticky_ttl_sec: settings.scheduler.sticky_session_ttl_seconds,
                         expected_prev_sticky_account: sticky_account_id,
                     },
+                    now,
+                    user_rpm_limit,
+                    group_rpm_limit,
                 );
                 return Ok((guard, sticky_account_id, resp_acc_id));
             }
             AdmitOutcome::CacheMiss { which } if attempt == 0 => {
-                // Flush micro-batch + write-locked atomic PG -> Redis hydration!
                 state
                     .hydrate_missing_quota(&which, snap.user_id, snap.api_key_id)
                     .await?;
@@ -358,45 +649,79 @@ fn check_codex_client_gate(
     enforce_account_codex_only(client_kind, account, policy)
 }
 
+fn with_no_store_headers(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp
+}
+
 // =============================================================================
 // 1. POST /v1/responses, /responses, /backend-api/codex/responses, /compact, /input_tokens
 // =============================================================================
 
 pub async fn responses_http(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    handle_responses_inner(state, headers, body, "/v1/responses", false, false).await
+    handle_responses_inner(state, peer, headers, body, "/v1/responses", false, false).await
 }
 
 pub async fn responses_compact(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    handle_responses_inner(state, headers, body, "/v1/responses/compact", true, false).await
+    handle_responses_inner(
+        state,
+        peer,
+        headers,
+        body,
+        "/v1/responses/compact",
+        true,
+        false,
+    )
+    .await
 }
 
 pub async fn responses_input_tokens(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
     let settings = state.settings.load();
     let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
-    let (_snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
-    // F-056: enforce global large-body memory budget on input_tokens endpoint
+    let (snap, _ip) = authenticate_gateway_key(&state, &headers, peer, true).await?;
+    // R2-120: Rate-limit input_tokens per API key and reject non-object / duplicate-key JSON.
+    if !check_ip_rate_limit(
+        &state.redis,
+        "v1_input_tokens",
+        &snap.api_key_id.to_string(),
+        120,
+        60,
+    )
+    .await?
+    {
+        return Err(
+            AppError::rate_limited("INPUT_TOKENS_RATE_LIMITED", "Too many requests", Some(10))
+                .into(),
+        );
+    }
     let _body_permit = state.body_budget.try_acquire(body.len())?;
-    let val: Value = serde_json::from_slice(&body)
-        .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
-    // Safely skip inline Base64 image data URIs when estimating tokens (#7148)
+    let val = parse_unique_json_object(&body)?;
     let approx = estimate_input_tokens_safe(&val);
-    Ok(Json(json!({
-        "object": "response.input_tokens",
-        "input_tokens": approx
-    }))
-    .into_response())
+    Ok(with_no_store_headers(
+        Json(json!({
+            "object": "response.input_tokens",
+            "input_tokens": approx
+        }))
+        .into_response(),
+    ))
 }
 
 /// Sanitize upstream error body before returning to callers (F-027) or logging (F-081).
@@ -419,24 +744,99 @@ fn sanitize_upstream_error_message(raw: &str, status: u16) -> String {
     "Upstream rejected the request parameters.".to_string()
 }
 
+/// Dispatch HTTP request with optional backup proxy failover when primary proxy transport fails (R2-063).
+#[allow(clippy::too_many_arguments)]
+async fn send_upstream_with_proxy_failover(
+    state: &AppState,
+    acc: &AccountSnapshot,
+    is_oauth: bool,
+    primary_proxy: Option<&ProxySnapshot>,
+    backup_proxy: Option<&ProxySnapshot>,
+    upstream_url: &str,
+    bearer: &str,
+    extra_headers: &[(String, String)],
+    send_bytes: Bytes,
+    compressed_zstd: bool,
+    timeout: std::time::Duration,
+) -> Result<(wreq::Response, Option<i64>), (String, bool, Option<i64>)> {
+    let mut proxies_to_try: Vec<(Option<&ProxySnapshot>, Option<i64>)> =
+        vec![(primary_proxy, primary_proxy.map(|p| p.id))];
+    if let Some(bp) = backup_proxy {
+        proxies_to_try.push((Some(bp), Some(bp.id)));
+    } else if primary_proxy.is_some_and(|p| p.fallback_mode == "direct") {
+        proxies_to_try.push((None, None));
+    }
+
+    let mut last_err = ("Upstream transport error".to_string(), false, primary_proxy.map(|p| p.id));
+    for (px, px_id) in proxies_to_try.iter() {
+        let cg = match if is_oauth {
+            state.http_pool.acquire_oauth_client(acc.id, *px)
+        } else {
+            state.http_pool.acquire_apikey_client(acc.id, *px)
+        } {
+            Ok(g) => g,
+            Err(e) => {
+                last_err = (e.to_string(), false, *px_id);
+                continue;
+            }
+        };
+        let mut rb = cg
+            .client()
+            .post(upstream_url)
+            .header("Authorization", format!("Bearer {bearer}"))
+            .header("Content-Type", "application/json");
+        for (hk, hv) in extra_headers {
+            rb = rb.header(hk.as_str(), hv.as_str());
+        }
+        if compressed_zstd {
+            rb = rb.header("Content-Encoding", "zstd");
+        }
+        let body_for_try = send_bytes.clone();
+        match tokio::time::timeout(timeout, rb.body(body_for_try).send()).await {
+            Ok(Ok(r)) => return Ok((r, *px_id)),
+            Ok(Err(e)) => {
+                last_err = (e.to_string(), false, *px_id);
+            }
+            Err(_) => {
+                last_err = ("Upstream request timed out".to_string(), true, *px_id);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_responses_inner(
     state: AppState,
+    peer: Option<SocketAddr>,
     headers: HeaderMap,
     raw_body: Bytes,
     inbound_endpoint: &str,
     is_compact: bool,
-    convert_to_chat_completion: bool,
+    from_chat_completions: bool,
 ) -> ApiResult<Response> {
     let started = Instant::now();
     let req_id = format!("req_{}", Uuid::now_v7().simple());
     let settings = state.settings.load();
     let client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
-    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, peer, true).await?;
 
-    // Global large-body memory budget permit (F-056: wrapped in Option so we drop it immediately after dispatch)
     let mut body_permit = Some(state.body_budget.try_acquire(raw_body.len())?);
 
-    let (parsed_val, mut meta) = parse_and_validate_ingress(&raw_body)?;
+    // R2-004 / R2-059: For `/v1/chat/completions`, parse once with UniqueTopLevelObject AFTER auth+budget,
+    // keep original Chat Completions body for native API Key passthrough, and convert to Responses for OAuth!
+    let (original_chat_val, parsed_val, mut meta) = if from_chat_completions {
+        let chat_val = parse_unique_json_object(&raw_body)?;
+        let resp_val = chat_completions_to_responses(&chat_val)?;
+        let resp_bytes = serde_json::to_vec(&resp_val)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+        let (pv, m) = parse_and_validate_ingress(&resp_bytes)?;
+        (Some(chat_val), pv, m)
+    } else {
+        let (pv, m) = parse_and_validate_ingress(&raw_body)?;
+        (None, pv, m)
+    };
+
     if meta.model.is_empty() {
         return Err(AppError::bad_request("MODEL_REQUIRED", "Field 'model' is required").into());
     }
@@ -447,6 +847,15 @@ async fn handle_responses_inner(
         )
         .into());
     }
+
+    let estimated_input_tokens = estimate_input_tokens_safe(&parsed_val);
+    let est_cost_micros = estimate_admission_cost_micros(
+        &state,
+        &snap,
+        &meta.model,
+        estimated_input_tokens,
+        meta.service_tier.as_deref(),
+    );
 
     let sticky_hash = derive_session_hash(&headers, meta.prompt_cache_key.as_deref());
     debug!(
@@ -460,19 +869,20 @@ async fn handle_responses_inner(
         stream = meta.stream,
         is_compact,
         body_bytes = raw_body.len(),
+        est_cost_micros,
         has_sticky = sticky_hash.is_some(),
         has_prev_resp = meta.previous_response_id.is_some(),
         reasoning_effort = ?meta.reasoning_effort,
         service_tier = ?meta.service_tier,
         client_ip = %client_ip,
-        ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or(""),
         "Gateway HTTP request admitted for routing"
     );
-    let (mut guard, sticky_aid, resp_aid) = admit_with_rehydration(
+
+    let (mut guard, sticky_aid, mut resp_aid) = admit_with_rehydration(
         &state,
         &snap,
         &req_id,
-        10_000, // 0.0001 USD conservative inflight pre-reserve
+        est_cost_micros,
         sticky_hash.clone(),
         meta.previous_response_id.clone(),
     )
@@ -482,13 +892,17 @@ async fn handle_responses_inner(
     let mut refreshed_oauth_accounts: HashSet<i64> = HashSet::new();
     let mut last_codex_gate_err: Option<AppError> = None;
     let mut working_val = parsed_val;
+    let mut body_modified = false;
     let mut compact_fallback_used = false;
     let mut stripped_encrypted_once = false;
+    let mut last_fail_account_id: Option<i64> = None;
+    let mut last_fail_proxy_id: Option<i64> = None;
+    let mut last_fail_status: Option<i32> = None;
+    let mut max_retry_after: Option<u64> = None;
 
     let is_codex_client = matches!(client_kind, InboundClientKind::CodexOfficial);
 
     for attempt in 0..4 {
-        // Release any previously acquired account concurrency slot before failover retry!
         guard.release_current_account().await;
 
         let sched_req = ScheduleRequest {
@@ -504,24 +918,41 @@ async fn handle_responses_inner(
             excluded_accounts: excluded.clone(),
         };
 
-        let scheduled = match state
+        let mut scheduled = match state
             .scheduler
             .select_and_acquire(&sched_req, &settings.scheduler, &settings.quota_auto_pause)
             .await
         {
             Ok(s) => s,
             Err(err) => {
+                // R2-239: Roll back RPM counters when zero upstream dispatch occurred
+                if attempt == 0 {
+                    guard.rollback_rpm_on_pre_dispatch_failure().await;
+                }
                 let final_err = last_codex_gate_err.unwrap_or(err);
-                record_gateway_error(&state, &req_id, &snap, None, None, Some(&meta.model), inbound_endpoint, &final_err, None, started, &client_ip, &headers);
+                record_gateway_error(
+                    &state,
+                    &req_id,
+                    &snap,
+                    last_fail_account_id,
+                    last_fail_proxy_id,
+                    Some(&meta.model),
+                    inbound_endpoint,
+                    &final_err,
+                    last_fail_status,
+                    started,
+                    &client_ip,
+                    &headers,
+                );
+                guard.settle_now(0).await;
                 return Err(final_err.into());
             }
         };
 
+        guard.set_account_from_scheduled(&mut scheduled);
         let acc = &scheduled.account;
-        guard.set_account(acc.id);
 
         if let Err(err) = check_codex_client_gate(client_kind, acc, &settings.codex_client) {
-            // In mixed pools (OAuth codex-only + API Key), skip this OAuth account and try others first.
             excluded.insert(acc.id);
             last_codex_gate_err = Some(err);
             continue;
@@ -536,12 +967,25 @@ async fn handle_responses_inner(
             None
         };
 
-        let (upstream_url, outbound_body, is_oauth, bearer, extra_headers) =
+        // R2-059: Native `/v1/chat/completions` passthrough for API Key accounts; Responses bridge for OAuth.
+        let use_native_chat_passthrough =
+            from_chat_completions && !acc.auth_type.is_codex_oauth_like();
+        let convert_response_to_chat = from_chat_completions && !use_native_chat_passthrough;
+
+        let prepared = if use_native_chat_passthrough {
+            prepare_upstream_chat_passthrough(
+                acc,
+                original_chat_val.as_ref().unwrap_or(&working_val),
+                &upstream_model,
+                force_tier,
+            )
+        } else {
             prepare_upstream_responses_request(
                 &state,
                 acc,
                 &working_val,
                 &raw_body,
+                body_modified,
                 &upstream_model,
                 is_compact,
                 force_tier,
@@ -549,38 +993,43 @@ async fn handle_responses_inner(
                 sticky_hash.as_deref(),
                 snap.api_key_id,
                 &settings.codex_client,
-            )?;
-
-        let client_guard = if is_oauth {
-            state
-                .http_pool
-                .acquire_oauth_client(acc.id, scheduled.proxy.as_deref())?
-        } else {
-            state
-                .http_pool
-                .acquire_apikey_client(acc.id, scheduled.proxy.as_deref())?
+            )
         };
 
-        let mut req_builder = client_guard
-            .client()
-            .post(&upstream_url)
-            .header("Authorization", format!("Bearer {bearer}"))
-            .header("Content-Type", "application/json");
+        let (upstream_url, outbound_body, is_oauth, bearer, extra_headers) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                // Missing credentials or config error -> skip account and failover instead of aborting pool (R2-149)
+                last_fail_account_id = Some(acc.id);
+                last_fail_proxy_id = acc.proxy_id;
+                record_gateway_error(
+                    &state,
+                    &req_id,
+                    &snap,
+                    Some(acc.id),
+                    acc.proxy_id,
+                    Some(&meta.model),
+                    inbound_endpoint,
+                    &e,
+                    None,
+                    started,
+                    &client_ip,
+                    &headers,
+                );
+                excluded.insert(acc.id);
+                continue;
+            }
+        };
 
-        for (hk, hv) in &extra_headers {
-            req_builder = req_builder.header(hk.as_str(), hv.as_str());
-        }
-
-        // Optional zstd body compression for Codex OAuth
-        let send_bytes = if is_oauth
+        // R2-216: Offload >= 64 KiB zstd compression to blocking thread pool.
+        let use_zstd = is_oauth
             && acc
                 .extra
                 .get("codex_request_compression")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        {
-            req_builder = req_builder.header("Content-Encoding", "zstd");
-            compress_zstd(&outbound_body)?
+                .unwrap_or(false);
+        let send_bytes = if use_zstd {
+            compress_zstd_async(outbound_body).await?
         } else {
             outbound_body
         };
@@ -594,7 +1043,9 @@ async fn handle_responses_inner(
                 || upstream_model.contains("o4")
                 || upstream_model.contains("pro");
             let secs = if high_reasoning {
-                settings.codex_client.high_reasoning_first_output_timeout_seconds
+                settings
+                    .codex_client
+                    .high_reasoning_first_output_timeout_seconds
             } else {
                 settings.codex_client.first_output_timeout_seconds
             }
@@ -612,64 +1063,111 @@ async fn handle_responses_inner(
             via_sticky = scheduled.via_sticky,
             is_oauth,
             upstream_model = %upstream_model,
-            upstream_url = %upstream_url,
+            upstream_url = %redact_url_for_log(&upstream_url),
             outbound_bytes = send_bytes.len(),
             timeout_secs = first_output_timeout.as_secs(),
             "Dispatching upstream HTTP request"
         );
 
-        let upstream_resp = match tokio::time::timeout(
+        let (upstream_resp, used_proxy_id) = match send_upstream_with_proxy_failover(
+            &state,
+            acc,
+            is_oauth,
+            scheduled.proxy.as_deref(),
+            scheduled.backup_proxy.as_deref(),
+            &upstream_url,
+            &bearer,
+            &extra_headers,
+            send_bytes,
+            use_zstd,
             first_output_timeout,
-            req_builder.body(send_bytes).send(),
         )
         .await
         {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                let err_str = e.to_string();
-                let is_proxy_auth = err_str.contains("authentication") || err_str.contains("407");
-                let cd_secs = if is_proxy_auth {
-                    settings.cooldowns.proxy_auth_cooldown_seconds
+            Ok(pair) => pair,
+            Err((err_str, is_timeout, failed_px_id)) => {
+                last_fail_account_id = Some(acc.id);
+                last_fail_proxy_id = failed_px_id;
+                if is_timeout {
+                    let _ = state.ewma.record_overload(acc.id);
+                    let cd = state.ewma.get(acc.id).overload_backoff_seconds(
+                        settings.cooldowns.overload_529_default_seconds,
+                        settings.cooldowns.retry_after_max_seconds,
+                    );
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd));
+                    let _ = set_account_overload(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(cd as i64),
+                    )
+                    .await;
+                    let hop_err = AppError::gateway_timeout(
+                        "UPSTREAM_FIRST_OUTPUT_TIMEOUT",
+                        "Upstream request timed out before response headers",
+                    );
+                    record_gateway_error(
+                        &state,
+                        &req_id,
+                        &snap,
+                        Some(acc.id),
+                        failed_px_id,
+                        Some(&meta.model),
+                        inbound_endpoint,
+                        &hop_err,
+                        None,
+                        started,
+                        &client_ip,
+                        &headers,
+                    );
                 } else {
-                    settings.cooldowns.reachability_cooldown_seconds
-                };
-                debug!(
-                    req_id = %req_id,
-                    attempt = attempt + 1,
-                    account_id = acc.id,
-                    proxy_id = ?acc.proxy_id,
-                    elapsed_ms = attempt_started.elapsed().as_millis() as i64,
-                    cooldown_secs = cd_secs,
-                    err = %err_str,
-                    "Upstream transport error; applying cooldown and failing over"
-                );
-                if let Some(pid) = acc.proxy_id
-                    && (err_str.contains("h2") || err_str.contains("HTTP/2") || err_str.contains("reset"))
-                {
-                    state.http_pool.record_proxy_h2_error(pid, &settings.cooldowns);
+                    let is_proxy_auth =
+                        err_str.contains("authentication") || err_str.contains("407");
+                    let cd_secs = if is_proxy_auth {
+                        settings.cooldowns.proxy_auth_cooldown_seconds
+                    } else {
+                        settings.cooldowns.reachability_cooldown_seconds
+                    };
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd_secs));
+                    if let Some(pid) = failed_px_id
+                        && (err_str.contains("h2")
+                            || err_str.contains("HTTP/2")
+                            || err_str.contains("reset"))
+                    {
+                        state
+                            .http_pool
+                            .record_proxy_h2_error(pid, &settings.cooldowns);
+                    }
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(cd_secs as i64),
+                        &format!("transport: {}", err_str.chars().take(160).collect::<String>()),
+                    )
+                    .await;
+                    state.ewma.record_error(acc.id);
+                    let hop_err = AppError::service_unavailable(
+                        ErrorPhase::Upstream,
+                        "UPSTREAM_TRANSPORT_ERROR",
+                        format!("Upstream transport error: {err_str}"),
+                        Some(cd_secs),
+                    );
+                    record_gateway_error(
+                        &state,
+                        &req_id,
+                        &snap,
+                        Some(acc.id),
+                        failed_px_id,
+                        Some(&meta.model),
+                        inbound_endpoint,
+                        &hop_err,
+                        None,
+                        started,
+                        &client_ip,
+                        &headers,
+                    );
                 }
-                let _ = set_account_temp_unschedulable(
-                    &state.db,
-                    acc.id,
-                    Utc::now() + Duration::seconds(cd_secs as i64),
-                    &format!("transport: {err_str}"),
-                )
-                .await;
-                state.ewma.record_error(acc.id);
                 excluded.insert(acc.id);
-                state.reload_scheduler_snapshot().await;
-                continue;
-            }
-            Err(_) => {
-                // First-byte/header timeout (#2738 / #4248): soft overload cooldown + failover
-                let _ = state.ewma.record_overload(acc.id);
-                let cd = state.ewma.get(acc.id).overload_backoff_seconds(
-                    settings.cooldowns.overload_529_default_seconds,
-                    settings.cooldowns.retry_after_max_seconds,
-                );
-                let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
-                excluded.insert(acc.id);
-                state.reload_scheduler_snapshot().await;
+                state.trigger_scheduler_reload_and_broadcast();
                 continue;
             }
         };
@@ -683,30 +1181,46 @@ async fn handle_responses_inner(
             account_id = acc.id,
             status = up_status.as_u16(),
             header_latency_ms = attempt_started.elapsed().as_millis() as i64,
-            content_type = up_headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or(""),
+            content_type = up_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
             has_turn_state = up_headers.contains_key("x-codex-turn-state"),
-            codex_5h = up_headers.get("x-codex-primary-used-percent").and_then(|v| v.to_str().ok()).unwrap_or(""),
-            codex_7d = up_headers.get("x-codex-secondary-used-percent").and_then(|v| v.to_str().ok()).unwrap_or(""),
             "Received upstream HTTP response headers"
         );
 
-        // Persist Codex 5h/7d rate-limit headers asynchronously when present
+        // R2-033: Persist Codex 5h/7d rate-limit headers AND trigger hot snapshot reload when updated.
         if let Some(patch) = parse_codex_ratelimit_headers(&up_headers) {
-            let db = state.db.clone();
+            let st_patch = state.clone();
             let aid = acc.id;
             tokio::spawn(async move {
-                let _ = update_account_codex_extra(&db, aid, patch, None).await;
+                if update_account_codex_extra(&st_patch.db, aid, patch, None)
+                    .await
+                    .is_ok()
+                {
+                    st_patch.trigger_scheduler_reload_and_broadcast();
+                }
             });
         }
 
         if !up_status.is_success() {
-            let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
-            let err_text = String::from_utf8_lossy(&err_bytes).to_string();
             let code_u16 = up_status.as_u16();
+            last_fail_account_id = Some(acc.id);
+            last_fail_proxy_id = used_proxy_id;
+            last_fail_status = Some(code_u16 as i32);
+
+            // R2-121 / R2-122: Bounded error body read (256 KiB, 10s).
+            let err_bytes = read_response_bytes_bounded(
+                upstream_resp,
+                MAX_ERROR_BODY_BYTES,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes).to_string();
             let err_lower = err_text.to_ascii_lowercase();
 
-            // F-014: Self-heal `/compact` fallback model ONLY on model-unsupported / 400-404 errors,
-            // and keep `meta.model` synchronized for accurate billing & logging.
+            // R2-049 / R2-119: `/compact` fallback checks `fb != meta.model && allowlist.allows(&fb)` and sets `body_modified=true`.
             if is_compact
                 && !compact_fallback_used
                 && matches!(code_u16, 400 | 404)
@@ -716,11 +1230,14 @@ async fn handle_responses_inner(
                     || err_lower.contains("compact"))
                 && let Some(obj) = working_val.as_object_mut()
             {
-                let fb = settings.codex_client.compact_fallback_model.clone();
-                obj.insert("model".into(), Value::String(fb.clone()));
-                meta.model = fb;
-                compact_fallback_used = true;
-                continue;
+                let fb = settings.codex_client.compact_fallback_model.trim().to_string();
+                if !fb.is_empty() && fb != meta.model && snap.group.model_allowlist.allows(&fb) {
+                    obj.insert("model".into(), Value::String(fb.clone()));
+                    meta.model = fb;
+                    compact_fallback_used = true;
+                    body_modified = true;
+                    continue;
+                }
             }
 
             let action = classify_upstream_error(code_u16, &up_headers, &err_text);
@@ -730,31 +1247,38 @@ async fn handle_responses_inner(
                 account_id = acc.id,
                 status = code_u16,
                 action = ?action,
-                safe_msg = %sanitize_upstream_error_message(&err_text, code_u16),
                 "Classified non-2xx upstream HTTP error"
             );
             match action {
                 UpstreamErrorAction::InvalidEncryptedContent => {
-                    if !stripped_encrypted_once
-                        && let Ok((stripped, removed)) = strip_invalid_encrypted_content(
-                            &serde_json::to_vec(&working_val).unwrap_or_default(),
-                        )
-                        && removed > 0
-                        && let Ok(next_v) = serde_json::from_slice(&stripped)
-                    {
-                        working_val = next_v;
-                        stripped_encrypted_once = true;
-                        continue;
+                    if !stripped_encrypted_once {
+                        let removed = strip_invalid_encrypted_content_in_value(&mut working_val);
+                        if removed > 0 {
+                            stripped_encrypted_once = true;
+                            body_modified = true;
+                            // R2-206: Clear response_account_id so retry doesn't pin back to conflicting account.
+                            resp_aid = None;
+                            continue;
+                        }
                     }
                 }
                 UpstreamErrorAction::AccountDeactivated { snippet } => {
-                    let _ = set_account_error(&state.db, acc.id, &format!("Account deactivated: {snippet}")).await;
+                    let _ = set_account_error(
+                        &state.db,
+                        acc.id,
+                        &format!("Account deactivated: {snippet}"),
+                    )
+                    .await;
                     state.ewma.record_error(acc.id);
                     excluded.insert(acc.id);
-                    state.reload_scheduler_snapshot().await;
+                    state.trigger_scheduler_reload_and_broadcast();
                     continue;
                 }
-                UpstreamErrorAction::IpNotAuthorized { cooldown_secs, snippet } => {
+                UpstreamErrorAction::IpNotAuthorized {
+                    cooldown_secs,
+                    snippet,
+                } => {
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
                         acc.id,
@@ -764,11 +1288,11 @@ async fn handle_responses_inner(
                     .await;
                     state.ewma.record_error(acc.id);
                     excluded.insert(acc.id);
-                    state.reload_scheduler_snapshot().await;
+                    state.trigger_scheduler_reload_and_broadcast();
                     continue;
                 }
                 UpstreamErrorAction::CloudflareHtml403 { cooldown_secs } => {
-                    // Brief cooldown only — never permanently ban accounts on edge HTML 403 (#4491)
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
                         acc.id,
@@ -777,17 +1301,60 @@ async fn handle_responses_inner(
                     )
                     .await;
                     excluded.insert(acc.id);
-                    state.reload_scheduler_snapshot().await;
+                    state.trigger_scheduler_reload_and_broadcast();
                     continue;
                 }
-                UpstreamErrorAction::OAuthTokenInvalid { missing_scope, snippet } => {
-                    if is_oauth
-                        && !missing_scope
-                        && refreshed_oauth_accounts.insert(acc.id)
-                        && let Ok(Some(_)) = state.refresh_and_persist_oauth_token(acc.id).await
-                    {
-                        // Retry same account immediately with freshly refreshed OAuth token (#5542)
-                        continue;
+                UpstreamErrorAction::ForbiddenAccount {
+                    cooldown_secs,
+                    snippet,
+                } => {
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cooldown_secs));
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(cooldown_secs as i64),
+                        &format!("forbidden_403: {snippet}"),
+                    )
+                    .await;
+                    state.ewma.record_error(acc.id);
+                    excluded.insert(acc.id);
+                    state.trigger_scheduler_reload_and_broadcast();
+                    continue;
+                }
+                UpstreamErrorAction::OAuthTokenInvalid {
+                    missing_scope,
+                    snippet,
+                } => {
+                    if is_oauth && !missing_scope && refreshed_oauth_accounts.insert(acc.id) {
+                        // R2-013 / R2-124 / R2-228: Detached refresh distinguishes permanent vs transient!
+                        match state.refresh_and_persist_oauth_token(acc.id).await {
+                            OAuthRefreshOutcome::Refreshed(_) => {
+                                continue;
+                            }
+                            OAuthRefreshOutcome::InProgressOrTransient(reason) => {
+                                let _ = set_account_temp_unschedulable(
+                                    &state.db,
+                                    acc.id,
+                                    Utc::now() + Duration::seconds(30),
+                                    &format!("oauth_refresh_transient: {reason}"),
+                                )
+                                .await;
+                                excluded.insert(acc.id);
+                                state.trigger_scheduler_reload_and_broadcast();
+                                continue;
+                            }
+                            OAuthRefreshOutcome::PermanentlyRejected(reason) => {
+                                let _ = set_account_error(
+                                    &state.db,
+                                    acc.id,
+                                    &format!("OAuth refresh rejected: {reason}"),
+                                )
+                                .await;
+                                excluded.insert(acc.id);
+                                state.trigger_scheduler_reload_and_broadcast();
+                                continue;
+                            }
+                        }
                     }
                     let msg = if missing_scope {
                         format!("OAuth missing scope (re-authorize required): {snippet}")
@@ -795,23 +1362,27 @@ async fn handle_responses_inner(
                         format!("Upstream 401: {snippet}")
                     };
                     let _ = set_account_error(&state.db, acc.id, &msg).await;
-                    state.reload_scheduler_snapshot().await;
+                    state.trigger_scheduler_reload_and_broadcast();
                     excluded.insert(acc.id);
                     continue;
                 }
                 UpstreamErrorAction::UsageLimitOrQuota { retry_after_secs } => {
-                    // Never shorten existing long cooldowns (PG uses GREATEST) + failover immediately
                     let ra = retry_after_secs
                         .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
                         .min(settings.cooldowns.retry_after_max_seconds);
-                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(ra));
+                    let _ = set_account_rate_limited(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(ra as i64),
+                    )
+                    .await;
                     state.ewma.record_error(acc.id);
                     excluded.insert(acc.id);
-                    state.reload_scheduler_snapshot().await;
+                    state.trigger_scheduler_reload_and_broadcast();
                     continue;
                 }
                 UpstreamErrorAction::ServerOverloaded { retry_after_secs } => {
-                    // Exponential overload backoff + Sticky Escape trigger (#8239 / #8645 / #9183)
                     let _ = state.ewma.record_overload(acc.id);
                     let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
                         settings.cooldowns.overload_529_default_seconds,
@@ -821,39 +1392,52 @@ async fn handle_responses_inner(
                         .unwrap_or(backoff)
                         .max(backoff)
                         .min(settings.cooldowns.retry_after_max_seconds);
-                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd));
+                    let _ = set_account_overload(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(cd as i64),
+                    )
+                    .await;
                     excluded.insert(acc.id);
-                    state.reload_scheduler_snapshot().await;
+                    state.trigger_scheduler_reload_and_broadcast();
                     continue;
                 }
-                UpstreamErrorAction::ClientOrPolicyError => {
-                    // Client 4xx, prompt usage policy, or response protection -> ZERO account penalty!
-                }
+                UpstreamErrorAction::ClientOrPolicyError => {}
             }
 
-            // F-027: sanitize upstream error message before returning to API callers
             let safe_msg = sanitize_upstream_error_message(&err_text, code_u16);
+            let category = classify_client_4xx_category(code_u16, &err_text);
             let app_err = AppError::Api {
                 status: code_u16,
                 code: "UPSTREAM_ERROR".into(),
                 error_type: "upstream_error".into(),
                 message: safe_msg,
                 phase: ErrorPhase::Upstream,
-                category: if code_u16 < 500 {
-                    ErrorCategory::InvalidRequest
-                } else {
-                    ErrorCategory::Upstream5xx
-                },
+                category,
                 retry_after: None,
             };
-            record_gateway_error(&state, &req_id, &snap, Some(acc.id), acc.proxy_id, Some(&meta.model), inbound_endpoint, &app_err, Some(code_u16 as i32), started, &client_ip, &headers);
+            record_gateway_error(
+                &state,
+                &req_id,
+                &snap,
+                Some(acc.id),
+                used_proxy_id,
+                Some(&meta.model),
+                inbound_endpoint,
+                &app_err,
+                Some(code_u16 as i32),
+                started,
+                &client_ip,
+                &headers,
+            );
+            guard.settle_now(0).await;
             return Err(app_err.into());
         }
 
-        // F-056: upstream accepted request (2xx), release inbound body memory budget before streaming!
+        // Release inbound body budget immediately once upstream accepted (2xx).
         drop(body_permit.take());
 
-        // Upstream returned 2xx! Check whether upstream response is SSE stream vs JSON
         let is_sse_upstream = up_headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -861,7 +1445,6 @@ async fn handle_responses_inner(
             .unwrap_or(is_oauth && !is_compact);
 
         if is_sse_upstream && meta.stream {
-            // Zero-copy SSE streaming with First-Output Staging, first-output timeout, and in-stream failover!
             let mut stream = upstream_resp.bytes_stream();
             let mut inspector = SseFrameInspector::new();
             let mut stage = FirstOutputStage::default();
@@ -870,6 +1453,7 @@ async fn handle_responses_inner(
             let mut need_ratelimit_failover = false;
             let mut need_strip_retry = false;
             let mut retry_after_hint = None;
+            let mut stage_eof = false;
 
             let stage_deadline = Instant::now() + first_output_timeout;
             loop {
@@ -882,23 +1466,36 @@ async fn handle_responses_inner(
                 match tokio::time::timeout(remaining, stream.next()).await {
                     Ok(Some(Ok(chunk))) => {
                         inspector.feed(&chunk);
-                        if inspector.telemetry.invalid_encrypted_content && !inspector.saw_semantic_output {
+                        if inspector.telemetry.invalid_encrypted_content
+                            && !inspector.saw_semantic_output
+                        {
                             need_strip_retry = true;
                             break;
                         }
-                        if inspector.telemetry.in_stream_rate_limit && !inspector.saw_semantic_output {
+                        if inspector.telemetry.in_stream_rate_limit
+                            && !inspector.saw_semantic_output
+                        {
                             need_ratelimit_failover = true;
                             retry_after_hint = inspector.telemetry.retry_after_seconds;
                             break;
                         }
-                        if inspector.telemetry.in_stream_overload && !inspector.saw_semantic_output {
+                        if inspector.telemetry.in_stream_overload
+                            && !inspector.saw_semantic_output
+                        {
                             need_overload_failover = true;
                             retry_after_hint = inspector.telemetry.retry_after_seconds;
                             break;
                         }
-                        stage.push(chunk);
-                        if inspector.saw_semantic_output || inspector.telemetry.completed {
-                            first_token_ms = Some(started.elapsed().as_millis() as i32);
+                        let within_stage_cap = stage.push(chunk);
+                        // R2-040: Break staging immediately on `telemetry.failed` or when 4 MiB stage cap is reached!
+                        if inspector.saw_semantic_output
+                            || inspector.telemetry.completed
+                            || inspector.telemetry.failed
+                            || !within_stage_cap
+                        {
+                            if inspector.saw_semantic_output || inspector.telemetry.completed {
+                                first_token_ms = Some(started.elapsed().as_millis() as i32);
+                            }
                             break;
                         }
                     }
@@ -907,7 +1504,10 @@ async fn handle_responses_inner(
                         need_overload_failover = true;
                         break;
                     }
-                    Ok(None) => break,
+                    Ok(None) => {
+                        stage_eof = true;
+                        break;
+                    }
                     Err(_) => {
                         warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
                         need_overload_failover = true;
@@ -916,27 +1516,54 @@ async fn handle_responses_inner(
                 }
             }
 
-            if need_strip_retry
-                && !stripped_encrypted_once
-                && let Ok((stripped, removed)) = strip_invalid_encrypted_content(
-                    &serde_json::to_vec(&working_val).unwrap_or_default(),
-                )
-                && removed > 0
-                && let Ok(next_v) = serde_json::from_slice(&stripped)
-            {
-                working_val = next_v;
-                stripped_encrypted_once = true;
-                continue;
+            // R2-040 / R2-123: Flush trailing unterminated SSE frame on early EOF before checking fault/empty stream!
+            if stage_eof {
+                inspector.finish();
+                if inspector.telemetry.invalid_encrypted_content && !inspector.saw_semantic_output {
+                    need_strip_retry = true;
+                } else if inspector.telemetry.in_stream_rate_limit && !inspector.saw_semantic_output
+                {
+                    need_ratelimit_failover = true;
+                    retry_after_hint = inspector.telemetry.retry_after_seconds;
+                } else if inspector.telemetry.in_stream_overload && !inspector.saw_semantic_output {
+                    need_overload_failover = true;
+                    retry_after_hint = inspector.telemetry.retry_after_seconds;
+                } else if !inspector.saw_semantic_output
+                    && !inspector.telemetry.completed
+                    && !inspector.telemetry.failed
+                {
+                    // Empty SSE stream without output or completion -> treat as transient failure and failover!
+                    warn!(account_id = acc.id, "Upstream SSE ended prematurely with empty output");
+                    need_overload_failover = true;
+                }
+            }
+
+            if need_strip_retry && !stripped_encrypted_once {
+                let removed = strip_invalid_encrypted_content_in_value(&mut working_val);
+                if removed > 0 {
+                    stripped_encrypted_once = true;
+                    body_modified = true;
+                    resp_aid = None;
+                    continue;
+                }
             }
 
             if need_ratelimit_failover {
                 let ra = retry_after_hint
                     .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
                     .min(settings.cooldowns.retry_after_max_seconds);
-                let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                max_retry_after = Some(max_retry_after.unwrap_or(0).max(ra));
+                last_fail_account_id = Some(acc.id);
+                last_fail_proxy_id = used_proxy_id;
+                let _ = set_account_rate_limited(
+                    &state.db,
+                    acc.id,
+                    Utc::now() + Duration::seconds(ra as i64),
+                )
+                .await;
                 state.ewma.record_error(acc.id);
                 excluded.insert(acc.id);
-                state.reload_scheduler_snapshot().await;
+                state.trigger_scheduler_reload_and_broadcast();
                 continue;
             }
 
@@ -950,22 +1577,29 @@ async fn handle_responses_inner(
                     .unwrap_or(backoff)
                     .max(backoff)
                     .min(settings.cooldowns.retry_after_max_seconds);
-                let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd));
+                last_fail_account_id = Some(acc.id);
+                last_fail_proxy_id = used_proxy_id;
+                let _ = set_account_overload(
+                    &state.db,
+                    acc.id,
+                    Utc::now() + Duration::seconds(cd as i64),
+                )
+                .await;
                 excluded.insert(acc.id);
-                state.reload_scheduler_snapshot().await;
+                state.trigger_scheduler_reload_and_broadcast();
                 continue;
             }
 
-            // Record turn-state provenance ONLY after headers are committed (post-staging!)
             if let Some(sid) = sticky_hash.as_deref()
-                && up_headers.contains_key("x-codex-turn-state") {
-                    state
-                        .caches
-                        .turn_state_provenance
-                        .insert((snap.api_key_id, sid.to_string()), acc.id);
-                }
+                && up_headers.contains_key("x-codex-turn-state")
+            {
+                state
+                    .caches
+                    .turn_state_provenance
+                    .insert((snap.api_key_id, sid.to_string()), acc.id);
+            }
 
-            // Stream staged + remaining chunks to client; keep draining upstream on client disconnect!
             let staged_chunks = stage.take_all();
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
@@ -978,15 +1612,19 @@ async fn handle_responses_inner(
             let inbound_ep_bg = inbound_endpoint.to_string();
             let up_url_bg = upstream_url.clone();
             let client_ip_bg = client_ip.clone();
+            let hdrs_bg = headers.clone();
             let ua_bg = headers
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .map(ToString::to_string);
             let sticky_bg = sticky_hash.clone();
+            let force_tier_bg = force_tier.map(ToString::to_string);
 
-            tokio::spawn(async move {
+            // R2-044: Track SSE streaming/drain task in `bg_tasks` for graceful shutdown.
+            state.bg_tasks.spawn(async move {
                 let mut client_alive = true;
-                let mut chat_translator = if convert_to_chat_completion {
+                let mut stream_aborted = false;
+                let mut chat_translator = if convert_response_to_chat {
                     Some(ResponsesToChatSseTranslator::new(meta_bg.model.clone()))
                 } else {
                     None
@@ -1003,79 +1641,107 @@ async fn handle_responses_inner(
                         client_alive = false;
                     }
                 }
-                // F-057 / CR-B-07: start 180s post-disconnect drain deadline immediately if client already dropped during staged_chunks
+
                 const MAX_DRAIN_BYTES_AFTER_DISCONNECT: usize = 64 * 1024 * 1024;
-                let mut disconnect_drain_deadline: Option<Instant> =
-                    (!client_alive).then(|| Instant::now() + std::time::Duration::from_secs(180));
+                let mut disconnect_drain_deadline: Option<Instant> = (!client_alive)
+                    .then(|| Instant::now() + std::time::Duration::from_secs(180));
                 let mut disconnect_drained_bytes: usize = 0;
+                // R2-028: Refresh Redis concurrency slots every 300s during long SSE streams (>900s).
+                let mut slot_refresh_ticker =
+                    tokio::time::interval(std::time::Duration::from_secs(300));
+                slot_refresh_ticker.tick().await;
 
-                loop {
-                    let next_chunk = if let Some(dl) = disconnect_drain_deadline {
-                        let rem = dl.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 180s timeout");
-                            break;
-                        }
-                        match tokio::time::timeout(rem, stream.next()).await {
-                            Ok(opt) => opt,
-                            Err(_) => {
-                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after timeout");
+                if !stage_eof {
+                    loop {
+                        let read_timeout = if let Some(dl) = disconnect_drain_deadline {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 180s timeout");
+                                stream_aborted = true;
                                 break;
                             }
-                        }
-                    } else {
-                        match tokio::time::timeout(std::time::Duration::from_secs(300), stream.next()).await {
-                            Ok(opt) => opt,
-                            Err(_) => {
-                                warn!(req_id = %req_id_bg, "Upstream SSE idle read timeout (300s)");
-                                break;
-                            }
-                        }
-                    };
+                            rem
+                        } else {
+                            std::time::Duration::from_secs(300)
+                        };
 
-                    let Some(next_chunk) = next_chunk else {
-                        break;
-                    };
-                    match next_chunk {
-                        Ok(c) => {
-                            if !client_alive {
-                                disconnect_drained_bytes = disconnect_drained_bytes.saturating_add(c.len());
-                                if disconnect_drained_bytes > MAX_DRAIN_BYTES_AFTER_DISCONNECT {
-                                    warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 64 MiB cap");
+                        tokio::select! {
+                            _ = slot_refresh_ticker.tick() => {
+                                guard.refresh_slots().await;
+                            }
+                            _ = state_bg.shutdown_token.cancelled() => {
+                                if !client_alive {
+                                    stream_aborted = true;
                                     break;
                                 }
                             }
-                            inspector.feed(&c);
-                            if let Some(tr) = chat_translator.as_mut() {
-                                for out_frame in tr.feed(&c) {
-                                    if client_alive && tx.send(Ok(out_frame)).await.is_err() {
-                                        client_alive = false;
-                                        disconnect_drain_deadline =
-                                            Some(Instant::now() + std::time::Duration::from_secs(180));
-                                        debug!(req_id = %req_id_bg, "Client disconnected mid-stream; draining upstream for accurate billing");
+                            res = tokio::time::timeout(read_timeout, stream.next()) => {
+                                match res {
+                                    Ok(Some(Ok(c))) => {
+                                        if !client_alive {
+                                            disconnect_drained_bytes =
+                                                disconnect_drained_bytes.saturating_add(c.len());
+                                            if disconnect_drained_bytes > MAX_DRAIN_BYTES_AFTER_DISCONNECT {
+                                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 64 MiB cap");
+                                                stream_aborted = true;
+                                                break;
+                                            }
+                                        }
+                                        inspector.feed(&c);
+                                        if let Some(tr) = chat_translator.as_mut() {
+                                            for out_frame in tr.feed(&c) {
+                                                if client_alive && tx.send(Ok(out_frame)).await.is_err() {
+                                                    client_alive = false;
+                                                    disconnect_drain_deadline = Some(
+                                                        Instant::now() + std::time::Duration::from_secs(180),
+                                                    );
+                                                }
+                                            }
+                                        } else if client_alive && tx.send(Ok(c)).await.is_err() {
+                                            client_alive = false;
+                                            disconnect_drain_deadline = Some(
+                                                Instant::now() + std::time::Duration::from_secs(180),
+                                            );
+                                        }
+                                    }
+                                    Ok(Some(Err(e))) => {
+                                        warn!(req_id = %req_id_bg, "Upstream SSE chunk error post-commit: {e}");
+                                        stream_aborted = true;
+                                        break;
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        warn!(req_id = %req_id_bg, "Upstream SSE read timeout");
+                                        stream_aborted = true;
+                                        break;
                                     }
                                 }
-                            } else if client_alive && tx.send(Ok(c)).await.is_err() {
-                                client_alive = false;
-                                disconnect_drain_deadline =
-                                    Some(Instant::now() + std::time::Duration::from_secs(180));
-                                debug!(req_id = %req_id_bg, "Client disconnected mid-stream; draining upstream for accurate billing");
                             }
-                        }
-                        Err(e) => {
-                            warn!(req_id = %req_id_bg, "Upstream SSE chunk error post-commit: {e}");
-                            break;
                         }
                     }
                 }
+
                 inspector.finish();
+                // R2-034: Apply fallback input-token estimate if stream ended without terminal usage.
+                inspector.apply_fallback_input_tokens(estimated_input_tokens);
+
                 if let Some(tr) = chat_translator.as_mut() {
-                    for out_frame in tr.finish() {
+                    let final_frames = if stream_aborted || inspector.telemetry.failed {
+                        tr.finish_aborted()
+                    } else {
+                        tr.finish()
+                    };
+                    for out_frame in final_frames {
                         if client_alive && tx.send(Ok(out_frame)).await.is_err() {
                             client_alive = false;
                         }
                     }
                 }
+
+                let stream_failed = inspector.telemetry.in_stream_rate_limit
+                    || inspector.telemetry.in_stream_overload
+                    || inspector.telemetry.failed
+                    || stream_aborted;
 
                 if inspector.telemetry.in_stream_rate_limit {
                     let settings_now = state_bg.settings.load();
@@ -1084,15 +1750,25 @@ async fn handle_responses_inner(
                         .retry_after_seconds
                         .unwrap_or(settings_now.cooldowns.rate_limit_429_default_seconds)
                         .min(settings_now.cooldowns.retry_after_max_seconds);
-                    let _ = set_account_rate_limited(&state_bg.db, acc_bg.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                    let _ = set_account_rate_limited(
+                        &state_bg.db,
+                        acc_bg.id,
+                        Utc::now() + Duration::seconds(ra as i64),
+                    )
+                    .await;
                     state_bg.ewma.record_error(acc_bg.id);
                     guard.skip_sticky_update();
                     if let Some(sh) = sticky_bg.as_deref() {
-                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh, Some(acc_bg.id)).await;
+                        let _ = clear_sticky_session(
+                            &state_bg.redis,
+                            snap_bg.group.id,
+                            sh,
+                            Some(acc_bg.id),
+                        )
+                        .await;
                     }
-                    state_bg.reload_scheduler_snapshot().await;
+                    state_bg.trigger_scheduler_reload_and_broadcast();
                 } else if inspector.telemetry.in_stream_overload {
-                    // Post-commit in-stream overload -> exponential cooldown + actively clear sticky binding (#9183)
                     let settings_now = state_bg.settings.load();
                     let _ = state_bg.ewma.record_overload(acc_bg.id);
                     let backoff = state_bg.ewma.get(acc_bg.id).overload_backoff_seconds(
@@ -1105,33 +1781,98 @@ async fn handle_responses_inner(
                         .unwrap_or(backoff)
                         .max(backoff)
                         .min(settings_now.cooldowns.retry_after_max_seconds);
-                    let _ = set_account_overload(&state_bg.db, acc_bg.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                    let _ = set_account_overload(
+                        &state_bg.db,
+                        acc_bg.id,
+                        Utc::now() + Duration::seconds(cd as i64),
+                    )
+                    .await;
                     guard.skip_sticky_update();
                     if let Some(sh) = sticky_bg.as_deref() {
-                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh, Some(acc_bg.id)).await;
+                        let _ = clear_sticky_session(
+                            &state_bg.redis,
+                            snap_bg.group.id,
+                            sh,
+                            Some(acc_bg.id),
+                        )
+                        .await;
                     }
-                    state_bg.reload_scheduler_snapshot().await;
-                } else if inspector.telemetry.failed {
-                    // Failed stream (`response.failed` / `error`) must NOT count as success or retain sticky pin (#6594)
+                    state_bg.trigger_scheduler_reload_and_broadcast();
+                } else if inspector.telemetry.failed || stream_aborted {
                     state_bg.ewma.record_error(acc_bg.id);
                     guard.skip_sticky_update();
                     if let Some(sh) = sticky_bg.as_deref() {
-                        let _ = clear_sticky_session(&state_bg.redis, snap_bg.group.id, sh, Some(acc_bg.id)).await;
+                        let _ = clear_sticky_session(
+                            &state_bg.redis,
+                            snap_bg.group.id,
+                            sh,
+                            Some(acc_bg.id),
+                        )
+                        .await;
                     }
+                } else if let Some(ft) = first_token_ms {
+                    state_bg.ewma.record_success(acc_bg.id, ft as f64);
                 } else {
-                    state_bg
-                        .ewma
-                        .record_success(acc_bg.id, first_token_ms.unwrap_or(100) as f64);
+                    state_bg.ewma.record_success_no_ttft(acc_bg.id);
                 }
 
-                if let Some(rid) = &inspector.telemetry.response_id {
-                    let ttl = state_bg.settings.load().scheduler.response_id_ttl_seconds;
-                    state_bg
-                        .caches
-                        .response_owner_l1
-                        .insert((snap_bg.group.id, rid.clone()), (acc_bg.id, snap_bg.user_id, snap_bg.api_key_id));
-                    let _ = set_response_owner(&state_bg.redis, snap_bg.group.id, rid, acc_bg.id, snap_bg.user_id, snap_bg.api_key_id, ttl).await;
+                // R2-234: Record ops_error_logs on post-commit SSE failures so SLA accurately reflects stream errors.
+                if stream_failed {
+                    let err_msg = inspector
+                        .telemetry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "Upstream SSE stream failed post-commit".to_string());
+                    let stream_err = AppError::bad_gateway("UPSTREAM_SSE_FAILED", err_msg);
+                    record_gateway_error(
+                        &state_bg,
+                        &req_id_bg,
+                        &snap_bg,
+                        Some(acc_bg.id),
+                        used_proxy_id,
+                        Some(&meta_bg.model),
+                        &inbound_ep_bg,
+                        &stream_err,
+                        Some(502),
+                        started,
+                        &client_ip_bg,
+                        &hdrs_bg,
+                    );
                 }
+
+                // R2-201: Never bind response_id to a failed/overloaded/rate-limited account!
+                if !stream_failed
+                    && let Some(rid) = &inspector.telemetry.response_id
+                {
+                    let ttl = state_bg.settings.load().scheduler.response_id_ttl_seconds;
+                    state_bg.caches.response_owner_l1.insert(
+                        (snap_bg.group.id, rid.clone()),
+                        (acc_bg.id, snap_bg.user_id, snap_bg.api_key_id),
+                    );
+                    let _ = set_response_owner(
+                        &state_bg.redis,
+                        snap_bg.group.id,
+                        rid,
+                        acc_bg.id,
+                        snap_bg.user_id,
+                        snap_bg.api_key_id,
+                        ttl,
+                    )
+                    .await;
+                }
+
+                // R2-029 / R2-227: Prefer upstream-reported model & service_tier for accurate billing.
+                let effective_tier = inspector
+                    .telemetry
+                    .upstream_service_tier
+                    .as_deref()
+                    .or(force_tier_bg.as_deref())
+                    .or(meta_bg.service_tier.as_deref());
+                let reported_model = inspector
+                    .telemetry
+                    .upstream_model
+                    .as_deref()
+                    .unwrap_or(&upstream_model_bg);
 
                 settle_and_record_usage(
                     &state_bg,
@@ -1141,12 +1882,12 @@ async fn handle_responses_inner(
                     &req_id_bg,
                     sticky_bg,
                     &meta_bg.model,
-                    &upstream_model_bg,
+                    reported_model,
                     &inbound_ep_bg,
                     &up_url_bg,
                     true,
                     None,
-                    meta_bg.service_tier.as_deref(),
+                    effective_tier,
                     meta_bg.reasoning_effort.as_deref(),
                     &inspector.telemetry.usage,
                     started.elapsed().as_millis() as i32,
@@ -1161,7 +1902,7 @@ async fn handle_responses_inner(
             let mut resp = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::CACHE_CONTROL, "private, no-store")
                 .header("X-Accel-Buffering", "no");
 
             if let Some(ts) = up_headers.get("x-codex-turn-state") {
@@ -1172,190 +1913,388 @@ async fn handle_responses_inner(
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
         }
 
-        // Non-streaming response (or OAuth SSE aggregated into non-streaming JSON!)
-        let resp_bytes = upstream_resp
-            .bytes()
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("Read upstream body failed: {e}")))?;
+        // R2-186 / R2-036 / R2-121: Non-streaming body read & billing decoupled inside a spawned task
+        // so client TCP disconnect CANNOT cancel billing ($0 bypass)!
+        let state_ns = state.clone();
+        let snap_ns = snap.clone();
+        let acc_ns = acc.clone();
+        let req_id_ns = req_id.clone();
+        let meta_ns = meta.clone();
+        let upstream_model_ns = upstream_model.clone();
+        let inbound_ep_ns = inbound_endpoint.to_string();
+        let up_url_ns = upstream_url.clone();
+        let client_ip_ns = client_ip.clone();
+        let hdrs_ns = headers.clone();
+        let up_hdrs_ns = up_headers.clone();
+        let sticky_ns = sticky_hash.clone();
+        let force_tier_ns = force_tier.map(ToString::to_string);
 
-        let (final_json, usage, resp_id_opt) = if is_sse_upstream {
-            let mut insp = SseFrameInspector::new();
-            insp.feed(&resp_bytes);
-            insp.finish();
-            if insp.telemetry.invalid_encrypted_content
-                && !stripped_encrypted_once
-                && let Ok((stripped, removed)) = strip_invalid_encrypted_content(
-                    &serde_json::to_vec(&working_val).unwrap_or_default(),
-                )
-                && removed > 0
-                && let Ok(next_v) = serde_json::from_slice(&stripped)
+        enum NonStreamResult {
+            Success(Response),
+            RetryStripEncrypted(Box<AdmissionGuard>),
+            RetryRateLimit(Box<AdmissionGuard>, Option<u64>),
+            RetryOverload(Box<AdmissionGuard>, Option<u64>),
+            Fatal(AppError),
+        }
+
+        let ns_handle = state.bg_tasks.spawn(async move {
+            let resp_bytes = match read_response_bytes_bounded(
+                upstream_resp,
+                MAX_NON_STREAM_RESPONSE_BYTES,
+                std::time::Duration::from_secs(300),
+            )
+            .await
             {
-                working_val = next_v;
-                stripped_encrypted_once = true;
-                continue;
+                Ok(b) => b,
+                Err(e) => {
+                    record_gateway_error(
+                        &state_ns,
+                        &req_id_ns,
+                        &snap_ns,
+                        Some(acc_ns.id),
+                        used_proxy_id,
+                        Some(&meta_ns.model),
+                        &inbound_ep_ns,
+                        &e,
+                        Some(502),
+                        started,
+                        &client_ip_ns,
+                        &hdrs_ns,
+                    );
+                    guard.settle_now(0).await;
+                    return NonStreamResult::Fatal(e);
+                }
+            };
+
+            let (final_json, usage, resp_id_opt, reported_model_opt, reported_tier_opt) =
+                if is_sse_upstream {
+                    let mut insp = SseFrameInspector::new();
+                    insp.feed(&resp_bytes);
+                    insp.finish();
+                    if insp.telemetry.invalid_encrypted_content && !stripped_encrypted_once {
+                        return NonStreamResult::RetryStripEncrypted(Box::new(guard));
+                    }
+                    if insp.telemetry.in_stream_rate_limit {
+                        return NonStreamResult::RetryRateLimit(
+                            Box::new(guard),
+                            insp.telemetry.retry_after_seconds,
+                        );
+                    }
+                    if insp.telemetry.in_stream_overload {
+                        return NonStreamResult::RetryOverload(
+                            Box::new(guard),
+                            insp.telemetry.retry_after_seconds,
+                        );
+                    }
+                    if insp.telemetry.failed || !insp.telemetry.completed || insp.telemetry.completed_payload.is_none() {
+                        state_ns.ewma.record_error(acc_ns.id);
+                        guard.skip_sticky_update();
+                        if let Some(sh) = sticky_ns.as_deref() {
+                            let _ = clear_sticky_session(
+                                &state_ns.redis,
+                                snap_ns.group.id,
+                                sh,
+                                Some(acc_ns.id),
+                            )
+                            .await;
+                        }
+                        let raw_msg = insp.telemetry.error_message.unwrap_or_else(|| {
+                            "Upstream SSE ended without a completed response payload".to_string()
+                        });
+                        let app_err = AppError::bad_gateway(
+                            "UPSTREAM_STREAM_FAILED",
+                            sanitize_upstream_error_message(&raw_msg, 502),
+                        );
+                        record_gateway_error(
+                            &state_ns,
+                            &req_id_ns,
+                            &snap_ns,
+                            Some(acc_ns.id),
+                            used_proxy_id,
+                            Some(&meta_ns.model),
+                            &inbound_ep_ns,
+                            &app_err,
+                            Some(502),
+                            started,
+                            &client_ip_ns,
+                            &hdrs_ns,
+                        );
+                        // R2-234: Do NOT write usage_logs on non-streaming failure (prevents 50% SLA double-counting);
+                        // settle any partial cost in Redis only.
+                        let partial_card = state_ns.pricing.resolve_with_group_overrides(
+                            &meta_ns.model,
+                            &snap_ns.group.model_pricing_overrides,
+                        );
+                        let partial_bd = calculate_token_cost(
+                            &partial_card,
+                            &insp.telemetry.usage,
+                            &snap_ns.group,
+                            acc_ns.rate_multiplier,
+                            acc_ns.long_context_billing_enabled(),
+                            meta_ns.service_tier.as_deref(),
+                            Utc::now(),
+                            state_ns.cfg.timezone,
+                        );
+                        let partial_micros =
+                            decimal_usd_to_micros(partial_bd.actual_cost).unwrap_or(0);
+                        guard.settle_now(partial_micros).await;
+                        return NonStreamResult::Fatal(app_err);
+                    }
+                    let payload = insp.telemetry.completed_payload.unwrap();
+                    (
+                        payload,
+                        insp.telemetry.usage,
+                        insp.telemetry.response_id,
+                        insp.telemetry.upstream_model,
+                        insp.telemetry.upstream_service_tier,
+                    )
+                } else {
+                    // R2-036: Reject malformed non-JSON upstream body with 502 instead of returning 200 `{}`!
+                    let v: Value = match serde_json::from_slice::<Value>(&resp_bytes) {
+                        Ok(v) if v.is_object() => v,
+                        _ => {
+                            let app_err = AppError::bad_gateway(
+                                "UPSTREAM_INVALID_JSON",
+                                "Upstream returned non-JSON or malformed response body",
+                            );
+                            state_ns.ewma.record_error(acc_ns.id);
+                            record_gateway_error(
+                                &state_ns,
+                                &req_id_ns,
+                                &snap_ns,
+                                Some(acc_ns.id),
+                                used_proxy_id,
+                                Some(&meta_ns.model),
+                                &inbound_ep_ns,
+                                &app_err,
+                                Some(502),
+                                started,
+                                &client_ip_ns,
+                                &hdrs_ns,
+                            );
+                            guard.settle_now(0).await;
+                            return NonStreamResult::Fatal(app_err);
+                        }
+                    };
+                    let mut u = TokenUsage::default();
+                    extract_usage_from_value(v.get("usage"), &mut u);
+                    let rid = v.get("id").and_then(|x| x.as_str()).map(ToString::to_string);
+                    let rm = v
+                        .get("model")
+                        .and_then(|x| x.as_str())
+                        .map(ToString::to_string);
+                    let rt = v
+                        .get("service_tier")
+                        .and_then(|x| x.as_str())
+                        .map(ToString::to_string);
+                    (v, u, rid, rm, rt)
+                };
+
+            let dur_ms = started.elapsed().as_millis() as i32;
+            // R2-239 / R2-261: Non-streaming requests do not produce TTFT; don't pollute EWMA TTFT or ttft_sum_ms.
+            state_ns.ewma.record_success_no_ttft(acc_ns.id);
+
+            // R2-201: Record x-codex-turn-state provenance on non-streaming / compact responses too.
+            if let Some(sid) = sticky_ns.as_deref()
+                && up_hdrs_ns.contains_key("x-codex-turn-state")
+            {
+                state_ns
+                    .caches
+                    .turn_state_provenance
+                    .insert((snap_ns.api_key_id, sid.to_string()), acc_ns.id);
             }
-            if insp.telemetry.in_stream_rate_limit {
-                let ra = insp
-                    .telemetry
-                    .retry_after_seconds
+
+            if let Some(rid) = &resp_id_opt {
+                let ttl = state_ns.settings.load().scheduler.response_id_ttl_seconds;
+                state_ns.caches.response_owner_l1.insert(
+                    (snap_ns.group.id, rid.clone()),
+                    (acc_ns.id, snap_ns.user_id, snap_ns.api_key_id),
+                );
+                let _ = set_response_owner(
+                    &state_ns.redis,
+                    snap_ns.group.id,
+                    rid,
+                    acc_ns.id,
+                    snap_ns.user_id,
+                    snap_ns.api_key_id,
+                    ttl,
+                )
+                .await;
+            }
+
+            let ua = hdrs_ns
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let effective_tier = reported_tier_opt
+                .as_deref()
+                .or(force_tier_ns.as_deref())
+                .or(meta_ns.service_tier.as_deref());
+            let reported_model = reported_model_opt
+                .as_deref()
+                .unwrap_or(&upstream_model_ns);
+
+            settle_and_record_usage(
+                &state_ns,
+                guard,
+                &snap_ns,
+                &acc_ns,
+                &req_id_ns,
+                sticky_ns,
+                &meta_ns.model,
+                reported_model,
+                &inbound_ep_ns,
+                &up_url_ns,
+                false,
+                None,
+                effective_tier,
+                meta_ns.reasoning_effort.as_deref(),
+                &usage,
+                dur_ms,
+                None, // R2-261: Never write total non-stream duration into first_token_ms!
+                ua,
+                Some(client_ip_ns),
+            )
+            .await;
+
+            let out_val = if convert_response_to_chat {
+                responses_json_to_chat_completion(&final_json, &meta_ns.model)
+            } else {
+                final_json
+            };
+            let mut resp = with_no_store_headers(Json(out_val).into_response());
+            if let Some(ts) = up_hdrs_ns.get("x-codex-turn-state") {
+                resp.headers_mut().insert("x-codex-turn-state", ts.clone());
+            }
+            NonStreamResult::Success(resp)
+        });
+
+        match ns_handle.await {
+            Ok(NonStreamResult::Success(resp)) => return Ok(resp),
+            Ok(NonStreamResult::Fatal(err)) => return Err(err.into()),
+            Ok(NonStreamResult::RetryStripEncrypted(returned_guard)) => {
+                // Reuse the already-admitted guard without double-counting RPM or racing async slot release
+                guard = *returned_guard;
+                let removed = strip_invalid_encrypted_content_in_value(&mut working_val);
+                if removed > 0 {
+                    stripped_encrypted_once = true;
+                    body_modified = true;
+                    resp_aid = None;
+                    continue;
+                }
+                guard.settle_now(0).await;
+                return Err(AppError::bad_gateway(
+                    "UPSTREAM_ENCRYPTED_CONTENT_FAILED",
+                    "Upstream rejected encrypted reasoning content",
+                )
+                .into());
+            }
+            Ok(NonStreamResult::RetryRateLimit(returned_guard, ra_hint)) => {
+                guard = *returned_guard;
+                let ra = ra_hint
                     .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
                     .min(settings.cooldowns.retry_after_max_seconds);
-                let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                max_retry_after = Some(max_retry_after.unwrap_or(0).max(ra));
+                let _ = set_account_rate_limited(
+                    &state.db,
+                    acc.id,
+                    Utc::now() + Duration::seconds(ra as i64),
+                )
+                .await;
                 state.ewma.record_error(acc.id);
                 excluded.insert(acc.id);
-                state.reload_scheduler_snapshot().await;
+                state.trigger_scheduler_reload_and_broadcast();
                 continue;
             }
-            if insp.telemetry.in_stream_overload {
+            Ok(NonStreamResult::RetryOverload(returned_guard, ra_hint)) => {
+                guard = *returned_guard;
                 let _ = state.ewma.record_overload(acc.id);
                 let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
                     settings.cooldowns.overload_529_default_seconds,
                     settings.cooldowns.retry_after_max_seconds,
                 );
-                let cd = insp
-                    .telemetry
-                    .retry_after_seconds
+                let cd = ra_hint
                     .unwrap_or(backoff)
                     .max(backoff)
                     .min(settings.cooldowns.retry_after_max_seconds);
-                let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
-                excluded.insert(acc.id);
-                state.reload_scheduler_snapshot().await;
-                continue;
-            }
-            // F-013: never mask a failed aggregated OAuth SSE response as HTTP 200 OK with empty output!
-            if insp.telemetry.failed {
-                state.ewma.record_error(acc.id);
-                guard.skip_sticky_update();
-                if let Some(sh) = sticky_hash.as_deref() {
-                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh, Some(acc.id)).await;
-                }
-                let raw_msg = insp
-                    .telemetry
-                    .error_message
-                    .unwrap_or_else(|| "Upstream response failed".to_string());
-                let app_err = AppError::Api {
-                    status: 502,
-                    code: "UPSTREAM_STREAM_FAILED".into(),
-                    error_type: "upstream_error".into(),
-                    message: sanitize_upstream_error_message(&raw_msg, 502),
-                    phase: ErrorPhase::Upstream,
-                    category: ErrorCategory::Upstream5xx,
-                    retry_after: None,
-                };
-                record_gateway_error(
-                    &state,
-                    &req_id,
-                    &snap,
-                    Some(acc.id),
-                    acc.proxy_id,
-                    Some(&meta.model),
-                    inbound_endpoint,
-                    &app_err,
-                    Some(502),
-                    started,
-                    &client_ip,
-                    &headers,
-                );
-                // Settle any partial usage reported on the failed stream before returning error
-                let dur_ms = started.elapsed().as_millis() as i32;
-                let ua = headers
-                    .get(header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok())
-                    .map(ToString::to_string);
-                settle_and_record_usage(
-                    &state,
-                    guard,
-                    &snap,
-                    acc,
-                    &req_id,
-                    None,
-                    &meta.model,
-                    &upstream_model,
-                    inbound_endpoint,
-                    &upstream_url,
-                    false,
-                    None,
-                    meta.service_tier.as_deref(),
-                    meta.reasoning_effort.as_deref(),
-                    &insp.telemetry.usage,
-                    dur_ms,
-                    None,
-                    ua,
-                    Some(client_ip),
+                max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd));
+                let _ = set_account_overload(
+                    &state.db,
+                    acc.id,
+                    Utc::now() + Duration::seconds(cd as i64),
                 )
                 .await;
-                return Err(app_err.into());
+                excluded.insert(acc.id);
+                state.trigger_scheduler_reload_and_broadcast();
+                continue;
             }
-            let payload = insp
-                .telemetry
-                .completed_payload
-                .unwrap_or_else(|| json!({ "status": "completed", "output": [] }));
-            (payload, insp.telemetry.usage, insp.telemetry.response_id)
-        } else {
-            let v: Value = serde_json::from_slice(&resp_bytes).unwrap_or_else(|_| json!({}));
-            let mut u = TokenUsage::default();
-            extract_usage_from_value(v.get("usage"), &mut u);
-            let rid = v.get("id").and_then(|x| x.as_str()).map(ToString::to_string);
-            (v, u, rid)
-        };
-
-        let dur_ms = started.elapsed().as_millis() as i32;
-        state.ewma.record_success(acc.id, dur_ms as f64);
-
-        if let Some(rid) = &resp_id_opt {
-            let ttl = settings.scheduler.response_id_ttl_seconds;
-            state
-                .caches
-                .response_owner_l1
-                .insert((snap.group.id, rid.clone()), (acc.id, snap.user_id, snap.api_key_id));
-            let _ = set_response_owner(&state.redis, snap.group.id, rid, acc.id, snap.user_id, snap.api_key_id, ttl).await;
+            Err(e) => {
+                return Err(AppError::Internal(anyhow::anyhow!(
+                    "Non-streaming worker task failed: {e}"
+                ))
+                .into());
+            }
         }
-
-        let ua = headers
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-
-        settle_and_record_usage(
-            &state,
-            guard,
-            &snap,
-            acc,
-            &req_id,
-            sticky_hash,
-            &meta.model,
-            &upstream_model,
-            inbound_endpoint,
-            &upstream_url,
-            false,
-            None,
-            meta.service_tier.as_deref(),
-            meta.reasoning_effort.as_deref(),
-            &usage,
-            dur_ms,
-            Some(dur_ms),
-            ua,
-            Some(client_ip),
-        )
-        .await;
-
-        let out_val = if convert_to_chat_completion {
-            responses_json_to_chat_completion(&final_json, &meta.model)
-        } else {
-            final_json
-        };
-        return Ok(Json(out_val).into_response());
     }
 
-    let err = AppError::service_unavailable(
-        ErrorPhase::Upstream,
-        "UPSTREAM_FAILOVER_EXHAUSTED",
-        "All candidate OpenAI accounts failed to complete the request",
-        Some(5),
+    let final_err = last_codex_gate_err.unwrap_or_else(|| {
+        AppError::service_unavailable(
+            ErrorPhase::Upstream,
+            "UPSTREAM_FAILOVER_EXHAUSTED",
+            "All candidate OpenAI accounts failed to complete the request",
+            Some(max_retry_after.unwrap_or(5).clamp(1, 300)),
+        )
+    });
+    record_gateway_error(
+        &state,
+        &req_id,
+        &snap,
+        last_fail_account_id,
+        last_fail_proxy_id,
+        Some(&meta.model),
+        inbound_endpoint,
+        &final_err,
+        last_fail_status,
+        started,
+        &client_ip,
+        &headers,
     );
-    record_gateway_error(&state, &req_id, &snap, None, None, Some(&meta.model), inbound_endpoint, &err, None, started, &client_ip, &headers);
-    Err(err.into())
+    guard.settle_now(0).await;
+    Err(final_err.into())
+}
+
+#[allow(clippy::type_complexity)]
+fn prepare_upstream_chat_passthrough(
+    acc: &AccountSnapshot,
+    chat_val: &Value,
+    upstream_model: &str,
+    force_tier: Option<&str>,
+) -> Result<(String, Bytes, bool, String, Vec<(String, String)>), AppError> {
+    let api_key = acc
+        .credentials
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::unauthorized("MISSING_UPSTREAM_KEY", "Upstream API key missing"))?
+        .to_string();
+    let base = acc.base_url();
+    let url = if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    };
+    let mut next = chat_val.clone();
+    if let Some(obj) = next.as_object_mut() {
+        obj.insert("model".into(), Value::String(upstream_model.to_string()));
+        if let Some(t) = force_tier {
+            obj.insert("service_tier".into(), Value::String(t.to_string()));
+        }
+    }
+    let body = Bytes::from(
+        serde_json::to_vec(&next).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?,
+    );
+    Ok((url, body, false, api_key, Vec::new()))
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1364,6 +2303,7 @@ fn prepare_upstream_responses_request(
     acc: &AccountSnapshot,
     val: &Value,
     raw_body: &Bytes,
+    body_modified: bool,
     upstream_model: &str,
     is_compact: bool,
     force_tier: Option<&str>,
@@ -1377,16 +2317,29 @@ fn prepare_upstream_responses_request(
             .credentials
             .get("access_token")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::unauthorized("MISSING_OAUTH_TOKEN", "OAuth access token missing"))?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::unauthorized("MISSING_OAUTH_TOKEN", "OAuth access token missing")
+            })?
             .to_string();
         let url = if is_compact {
-            CHATGPT_CODEX_COMPACT_URL.to_string()
+            state
+                .test_upstream_overrides
+                .codex_compact_url
+                .as_deref()
+                .unwrap_or(CHATGPT_CODEX_COMPACT_URL)
+                .to_string()
         } else {
-            CHATGPT_CODEX_RESPONSES_URL.to_string()
+            state
+                .test_upstream_overrides
+                .codex_responses_url
+                .as_deref()
+                .unwrap_or(CHATGPT_CODEX_RESPONSES_URL)
+                .to_string()
         };
         let responses_lite = inbound_headers.contains_key("x-openai-internal-codex-responses-lite")
             || inbound_headers.contains_key("x-responses-lite");
-        // Resolve converged Codex fingerprint IDs ONCE so headers & body share identical turn_id / installation_id
         let fp_ids = resolve_codex_fingerprint_ids(
             acc,
             inbound_headers,
@@ -1412,12 +2365,14 @@ fn prepare_upstream_responses_request(
                 ),
             ),
         ];
-        if let Some(cid) = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str())
+        if let Some(cid) = acc
+            .credentials
+            .get("chatgpt_account_id")
+            .and_then(|v| v.as_str())
             && !cid.is_empty()
         {
             hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
         }
-        // Safe allowlisted Codex headers + x-codex-turn-state provenance check (strip if switched accounts!)
         for name in [
             "conversation_id",
             "session_id",
@@ -1442,6 +2397,7 @@ fn prepare_upstream_responses_request(
             .get("x-codex-turn-state")
             .and_then(|h| h.to_str().ok())
         {
+            // R2-072: Fail-closed (`unwrap_or(false)`) when provenance cache misses so turn-state never leaks across accounts!
             let same_account = sticky_hash
                 .and_then(|sh| {
                     state
@@ -1450,19 +2406,22 @@ fn prepare_upstream_responses_request(
                         .get(&(api_key_id, sh.to_string()))
                 })
                 .map(|minted_aid| minted_aid == acc.id)
-                .unwrap_or(true);
+                .unwrap_or(false);
             if same_account {
                 hdrs.push(("x-codex-turn-state".into(), ts.to_string()));
             }
         }
         Ok((url, body, true, token, hdrs))
     } else {
-        // API Key upstream: ZERO Value re-serialization when model & tier unchanged!
         let api_key = acc
             .credentials
             .get("api_key")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::unauthorized("MISSING_UPSTREAM_KEY", "Upstream API key missing"))?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::unauthorized("MISSING_UPSTREAM_KEY", "Upstream API key missing")
+            })?
             .to_string();
         let base = acc.base_url();
         let suffix = if is_compact {
@@ -1475,7 +2434,9 @@ fn prepare_upstream_responses_request(
         } else {
             format!("{base}{suffix}")
         };
-        let needs_rewrite = val.get("model").and_then(|v| v.as_str()) != Some(upstream_model)
+        // R2-049: Always re-serialize `working_val` when `body_modified` is true (compact fallback / encrypted strip)!
+        let needs_rewrite = body_modified
+            || val.get("model").and_then(|v| v.as_str()) != Some(upstream_model)
             || force_tier.is_some();
         let body = if !needs_rewrite {
             raw_body.clone()
@@ -1499,45 +2460,50 @@ fn prepare_upstream_responses_request(
 
 pub async fn responses_ws(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
     let settings = state.settings.load();
     let client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
-    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, peer, true).await?;
 
-    // Fast-fail handshake with 426 Upgrade Required if this group has zero schedulable accounts,
-    // allowing Codex CLI to fall back immediately to HTTP SSE without 5x reconnect loops (#8647).
     {
         let pool_snap = state.snapshots.load();
         let now = Utc::now();
-        let has_ready_account = pool_snap
-            .by_group
-            .get(&snap.group.id)
-            .is_some_and(|accs| {
-                accs.iter().any(|a| {
-                    if snap.group.require_oauth_only && !a.auth_type.is_codex_oauth_like() {
-                        return false;
-                    }
-                    if check_codex_client_gate(client_kind, a, &settings.codex_client).is_err() {
-                        return false;
-                    }
-                    apicloud_scheduler::quota_pause::evaluate_account_runtime(
-                        a,
-                        &settings.quota_auto_pause,
-                        now,
-                    )
-                    .schedulable_now
-                })
-            });
+        let mut saw_codex_only_blocked = false;
+        let mut has_ready_account = false;
+        if let Some(accs) = pool_snap.by_group.get(&snap.group.id) {
+            for a in accs {
+                if snap.group.require_oauth_only && !a.auth_type.is_codex_oauth_like() {
+                    continue;
+                }
+                if !apicloud_scheduler::quota_pause::evaluate_account_runtime(
+                    a,
+                    &settings.quota_auto_pause,
+                    now,
+                )
+                .schedulable_now
+                {
+                    continue;
+                }
+                if check_codex_client_gate(client_kind, a, &settings.codex_client).is_err() {
+                    saw_codex_only_blocked = true;
+                    continue;
+                }
+                has_ready_account = true;
+                break;
+            }
+        }
         if !has_ready_account {
-            debug!(
-                user_id = snap.user_id,
-                api_key_id = snap.api_key_id,
-                group_id = snap.group.id,
-                client_kind = ?client_kind,
-                "WS handshake rejected with 426 Upgrade Required (no ready account in group)"
-            );
+            // R2-199 / R2-235: Propagate 403 CODEX_CLI_ONLY when all schedulable accounts are Codex-CLI-only OAuth!
+            if saw_codex_only_blocked {
+                return Err(AppError::forbidden(
+                    "CODEX_CLI_ONLY",
+                    "This account pool only accepts official Codex CLI requests",
+                )
+                .into());
+            }
             return Ok(Response::builder()
                 .status(StatusCode::UPGRADE_REQUIRED)
                 .header(header::UPGRADE, "HTTP/1.1")
@@ -1558,12 +2524,16 @@ pub async fn responses_ws(
 
     let conn_id = format!("ws_{}", Uuid::now_v7().simple());
     let now_sec = Utc::now().timestamp();
+    let max_conns = snap.user_concurrency_limit.max(1) as usize;
 
+    // R2-005: Dual-layer WS ingress lease (per User + per API Key).
     let leased = acquire_ws_ingress_lease(
         &state.redis,
+        snap.user_id,
         snap.api_key_id,
         &conn_id,
-        snap.user_concurrency_limit.max(1) as usize,
+        max_conns,
+        max_conns,
         now_sec,
         60,
     )
@@ -1571,39 +2541,45 @@ pub async fn responses_ws(
     if !leased {
         return Err(AppError::rate_limited(
             "WS_INGRESS_LIMIT",
-            "Too many concurrent WebSocket connections for this API key",
+            "Too many concurrent WebSocket connections for this account or API key",
             Some(5),
         )
         .into());
     }
 
-    let compat_key = compute_handshake_compat_key(snap.api_key_id, &headers);
-    let sticky_hash = derive_session_hash(&headers, None);
-    debug!(
-        conn_id = %conn_id,
-        user_id = snap.user_id,
-        api_key_id = snap.api_key_id,
-        group_id = snap.group.id,
-        client_kind = ?client_kind,
-        has_sticky = sticky_hash.is_some(),
-        client_ip = %client_ip,
-        "Upgrading client WebSocket connection"
-    );
+    // R2-204: RAII guard ensures lease is released even if upgrade future is dropped before callback runs.
+    let lease_guard = WsIngressLeaseGuard::new(state.clone(), snap.user_id, snap.api_key_id, conn_id.clone());
+    let base_sticky_hash = derive_session_hash(&headers, None);
     let state_clone = state.clone();
-    Ok(ws.on_upgrade(move |socket| async move {
-        run_ws_session(
-            state_clone,
-            socket,
-            snap,
-            conn_id,
-            compat_key,
-            sticky_hash,
-            client_ip,
-            headers,
-            client_kind,
-        )
-        .await;
-    }))
+
+    // R2-229: Enforce bounded inbound WS buffers/frame limits and allowlisted Sec-WebSocket-Protocol negotiation.
+    Ok(ws
+        .protocols(["openai-beta.responses.v1", "openai-realtime", "realtime"])
+        .max_frame_size(UPSTREAM_WS_MAX_FRAME_SIZE)
+        .max_message_size(UPSTREAM_WS_MAX_MESSAGE_SIZE)
+        .max_write_buffer_size(UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE)
+        .on_upgrade(move |socket| async move {
+            let state_bg = state_clone.clone();
+            let handle = state_bg.bg_tasks.spawn(async move {
+                run_ws_session(
+                    state_clone,
+                    socket,
+                    snap,
+                    peer,
+                    lease_guard,
+                    base_sticky_hash,
+                    client_ip,
+                    headers,
+                    client_kind,
+                )
+                .await;
+            });
+            let _ = handle.await;
+        }))
+}
+
+async fn send_client_ws_bounded(ws: &mut AxumWebSocket, msg: AxumWsMsg) -> bool {
+    matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, ws.send(msg)).await, Ok(Ok(())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1611,9 +2587,9 @@ async fn run_ws_session(
     state: AppState,
     mut client_ws: AxumWebSocket,
     mut snap: Arc<ApiKeyAuthSnapshot>,
-    conn_id: String,
-    compat_key: String,
-    sticky_hash: Option<String>,
+    peer: Option<SocketAddr>,
+    lease_guard: WsIngressLeaseGuard,
+    base_sticky_hash: Option<String>,
     client_ip: String,
     inbound_headers: HeaderMap,
     client_kind: InboundClientKind,
@@ -1621,23 +2597,65 @@ async fn run_ws_session(
     let mut lease_ticker = tokio::time::interval(std::time::Duration::from_secs(20));
     lease_ticker.tick().await;
 
-    loop {
+    'session: loop {
         tokio::select! {
+            _ = state.shutdown_token.cancelled() => {
+                // R2-044: Graceful shutdown sends Close frame cleanly.
+                let _ = send_client_ws_bounded(&mut client_ws, AxumWsMsg::Close(None)).await;
+                break 'session;
+            }
             _ = lease_ticker.tick() => {
-                let _ = refresh_ws_ingress_lease(&state.redis, snap.api_key_id, &conn_id, Utc::now().timestamp(), 60).await;
+                // R2-030 / R2-203: Drop session immediately if ingress lease expired or failed!
+                match refresh_ws_ingress_lease(
+                    &state.redis,
+                    snap.user_id,
+                    snap.api_key_id,
+                    &lease_guard.conn_id,
+                    Utc::now().timestamp(),
+                    60,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    _ => {
+                        let _ = send_client_ws_bounded(&mut client_ws, AxumWsMsg::Close(None)).await;
+                        break 'session;
+                    }
+                }
             }
             maybe_msg = client_ws.recv() => {
                 let Some(Ok(msg)) = maybe_msg else {
-                    break;
+                    break 'session;
                 };
                 match msg {
                     AxumWsMsg::Text(text) => {
                         let turn_started = Instant::now();
                         let turn_req_id = format!("wst_{}", Uuid::now_v7().simple());
-                        let val: Value = match serde_json::from_str(&text) {
+
+                        // R2-061: Enforce BodyMemoryBudget on inbound WS frames.
+                        let mut frame_budget_permit = match state.body_budget.try_acquire(text.len()) {
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                if !send_client_ws_bounded(
+                                    &mut client_ws,
+                                    AxumWsMsg::Text(json!({"type":"error","error":{"code":"BODY_BUDGET_EXCEEDED","message": e.user_safe_message()}}).to_string().into()),
+                                ).await {
+                                    break 'session;
+                                }
+                                continue;
+                            }
+                        };
+
+                        // R2-243: Reject duplicate top-level keys via UniqueTopLevelObject.
+                        let mut val = match parse_unique_json_object(text.as_bytes()) {
                             Ok(v) => v,
-                            Err(_) => {
-                                let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"INVALID_JSON","message":"Invalid JSON frame"}}).to_string().into())).await;
+                            Err(e) => {
+                                if !send_client_ws_bounded(
+                                    &mut client_ws,
+                                    AxumWsMsg::Text(json!({"type":"error","error":{"code":"INVALID_JSON","message": e.user_safe_message()}}).to_string().into()),
+                                ).await {
+                                    break 'session;
+                                }
                                 continue;
                             }
                         };
@@ -1646,15 +2664,15 @@ async fn run_ws_session(
                             continue;
                         }
 
-                        // Per-turn re-authentication (zero-DB L1 cache hit when unchanged;
-                        // immediately enforces key revocation, user ban, team switch, or pool revocation).
-                        match authenticate_gateway_key(&state, &inbound_headers, true).await {
+                        // Per-turn re-authentication (Moka L1 zero-DB hit).
+                        match authenticate_gateway_key(&state, &inbound_headers, peer, true).await {
                             Ok((fresh_snap, _)) => {
                                 snap = fresh_snap;
                             }
                             Err(e) => {
-                                let _ = client_ws
-                                    .send(AxumWsMsg::Text(
+                                let _ = send_client_ws_bounded(
+                                    &mut client_ws,
+                                    AxumWsMsg::Text(
                                         json!({
                                             "type": "error",
                                             "error": {
@@ -1664,40 +2682,119 @@ async fn run_ws_session(
                                         })
                                         .to_string()
                                         .into(),
-                                    ))
-                                    .await;
-                                let _ = client_ws.send(AxumWsMsg::Close(None)).await;
-                                break;
+                                    ),
+                                )
+                                .await;
+                                let _ = send_client_ws_bounded(&mut client_ws, AxumWsMsg::Close(None)).await;
+                                break 'session;
                             }
                         }
 
-                        let model = val.get("model")
-                            .or_else(|| val.pointer("/response/model"))
+                        // R2-227 / R2-243: Validate top-level `model` and nested `response.model` consistency
+                        // and UNCONDITIONALLY reject empty `model`!
+                        let top_model = val
+                            .get("model")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-
-                        // Per-turn model allowlist check (respects `enabled` flag; empty model cannot bypass!)
-                        if snap.group.model_allowlist.enabled
-                            && (model.is_empty() || !snap.group.model_allowlist.allows(&model))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let nested_model = val
+                            .pointer("/response/model")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let (Some(tm), Some(nm)) = (top_model, nested_model)
+                            && tm != nm
                         {
-                            let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"MODEL_NOT_ALLOWED","message":"Model is not allowed in this group"}}).to_string().into())).await;
+                            if !send_client_ws_bounded(
+                                &mut client_ws,
+                                AxumWsMsg::Text(json!({"type":"error","error":{"code":"CONFLICTING_MODEL","message":"Conflicting top-level model and response.model"}}).to_string().into()),
+                            ).await {
+                                break 'session;
+                            }
+                            continue;
+                        }
+                        let model = match top_model.or(nested_model) {
+                            Some(m) => m.to_string(),
+                            None => {
+                                if !send_client_ws_bounded(
+                                    &mut client_ws,
+                                    AxumWsMsg::Text(json!({"type":"error","error":{"code":"MODEL_REQUIRED","message":"Field 'model' is required"}}).to_string().into()),
+                                ).await {
+                                    break 'session;
+                                }
+                                continue;
+                            }
+                        };
+                        if reject_nul_bytes("model", &model).is_err() {
+                            if !send_client_ws_bounded(
+                                &mut client_ws,
+                                AxumWsMsg::Text(json!({"type":"error","error":{"code":"INVALID_MODEL","message":"Field 'model' contains invalid characters"}}).to_string().into()),
+                            ).await {
+                                break 'session;
+                            }
+                            continue;
+                        }
+                        if !snap.group.model_allowlist.allows(&model) {
+                            if !send_client_ws_bounded(
+                                &mut client_ws,
+                                AxumWsMsg::Text(json!({"type":"error","error":{"code":"MODEL_NOT_ALLOWED","message":"Model is not allowed in this group"}}).to_string().into()),
+                            ).await {
+                                break 'session;
+                            }
                             continue;
                         }
 
-                        // Per-turn quota & concurrency admission!
-                        let prev_rid = val.get("previous_response_id").and_then(|v| v.as_str()).map(ToString::to_string);
-                        let (mut guard, sticky_aid, resp_aid) = match admit_with_rehydration(
+                        // R2-201: Extract per-turn prompt_cache_key & nested previous_response_id.
+                        let turn_pck = val
+                            .get("prompt_cache_key")
+                            .or_else(|| val.pointer("/response/prompt_cache_key"))
+                            .and_then(|v| v.as_str());
+                        let turn_sticky_hash =
+                            derive_session_hash(&inbound_headers, turn_pck).or_else(|| base_sticky_hash.clone());
+                        let prev_rid = val
+                            .get("previous_response_id")
+                            .or_else(|| val.pointer("/response/previous_response_id"))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        let turn_reasoning_effort = val
+                            .pointer("/reasoning/effort")
+                            .or_else(|| val.pointer("/response/reasoning/effort"))
+                            .or_else(|| val.get("reasoning_effort"))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        let turn_requested_tier = val
+                            .get("service_tier")
+                            .or_else(|| val.pointer("/response/service_tier"))
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+
+                        let est_input_tokens = estimate_input_tokens_safe(&val);
+                        let est_cost_micros = estimate_admission_cost_micros(
+                            &state,
+                            &snap,
+                            &model,
+                            est_input_tokens,
+                            turn_requested_tier.as_deref(),
+                        );
+
+                        let (mut guard, sticky_aid, mut resp_aid) = match admit_with_rehydration(
                             &state,
                             &snap,
                             &turn_req_id,
-                            10_000,
-                            sticky_hash.clone(),
+                            est_cost_micros,
+                            turn_sticky_hash.clone(),
                             prev_rid,
-                        ).await {
+                        )
+                        .await
+                        {
                             Ok(x) => x,
                             Err(e) => {
-                                let _ = client_ws.send(AxumWsMsg::Text(json!({"type":"error","error":{"code":"ADMISSION_REJECTED","message": e.user_safe_message()}}).to_string().into())).await;
+                                if !send_client_ws_bounded(
+                                    &mut client_ws,
+                                    AxumWsMsg::Text(json!({"type":"error","error":{"code":"ADMISSION_REJECTED","message": e.user_safe_message()}}).to_string().into()),
+                                ).await {
+                                    break 'session;
+                                }
                                 continue;
                             }
                         };
@@ -1705,12 +2802,17 @@ async fn run_ws_session(
                         let settings = state.settings.load();
                         let mut ws_excluded: HashSet<i64> = HashSet::new();
                         let mut ws_refreshed: HashSet<i64> = HashSet::new();
+                        let mut ws_stripped_encrypted = false;
                         let mut turn_completed_or_sent = false;
-                        let mut last_ws_err: Option<String> = None;
+                        let mut last_ws_err: Option<AppError> = None;
+                        let mut last_ws_acc_id: Option<i64> = None;
+                        let mut last_ws_px_id: Option<i64> = None;
+                        let mut last_ws_status: Option<i32> = None;
+                        let mut client_disconnected = false;
 
                         let is_codex_client = matches!(client_kind, InboundClientKind::CodexOfficial);
 
-                        for _ws_attempt in 0..3 {
+                        for ws_attempt in 0..3 {
                             guard.release_current_account().await;
                             let sched_req = ScheduleRequest {
                                 req_id: turn_req_id.clone(),
@@ -1725,55 +2827,78 @@ async fn run_ws_session(
                                 response_account_id: resp_aid,
                                 excluded_accounts: ws_excluded.clone(),
                             };
-                            let scheduled = match state
+                            let mut scheduled = match state
                                 .scheduler
-                                .select_and_acquire(&sched_req, &settings.scheduler, &settings.quota_auto_pause)
+                                .select_and_acquire(
+                                    &sched_req,
+                                    &settings.scheduler,
+                                    &settings.quota_auto_pause,
+                                )
                                 .await
                             {
                                 Ok(s) => s,
                                 Err(e) => {
-                                    last_ws_err = Some(e.user_safe_message());
+                                    if ws_attempt == 0 {
+                                        guard.rollback_rpm_on_pre_dispatch_failure().await;
+                                    }
+                                    last_ws_err = Some(e);
                                     break;
                                 }
                             };
+                            guard.set_account_from_scheduled(&mut scheduled);
                             let acc = scheduled.account.clone();
-                            guard.set_account(acc.id);
-                            if let Err(err) = check_codex_client_gate(client_kind, &acc, &settings.codex_client) {
+                            if let Err(err) =
+                                check_codex_client_gate(client_kind, &acc, &settings.codex_client)
+                            {
                                 ws_excluded.insert(acc.id);
-                                last_ws_err = Some(err.user_safe_message());
+                                last_ws_err = Some(err);
                                 continue;
                             }
 
                             let is_oauth = acc.auth_type.is_codex_oauth_like();
                             let (ws_url, bearer) = if is_oauth {
-                                (
-                                    CHATGPT_CODEX_WS_URL.to_string(),
-                                    acc.credentials
-                                        .get("access_token")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                )
-                            } else {
-                                let base = acc
-                                    .base_url()
-                                    .replace("https://", "wss://")
-                                    .replace("http://", "ws://");
-                                let endpoint = if base.ends_with("/v1") {
-                                    format!("{base}/responses")
-                                } else {
-                                    format!("{base}/v1/responses")
+                                let tok = acc
+                                    .credentials
+                                    .get("access_token")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let Some(t) = tok else {
+                                    // R2-149: Never send empty `Authorization: Bearer `.
+                                    ws_excluded.insert(acc.id);
+                                    continue;
                                 };
-                                (
-                                    endpoint,
-                                    acc.credentials
-                                        .get("api_key")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                )
+                                let ws_base = state
+                                    .test_upstream_overrides
+                                    .codex_ws_url
+                                    .as_deref()
+                                    .unwrap_or(CHATGPT_CODEX_WS_URL);
+                                (ws_base.to_string(), t.to_string())
+                            } else {
+                                let key = acc
+                                    .credentials
+                                    .get("api_key")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let Some(k) = key else {
+                                    ws_excluded.insert(acc.id);
+                                    continue;
+                                };
+                                match build_apikey_ws_url(&acc.base_url()) {
+                                    Ok(u) => (u, k.to_string()),
+                                    Err(e) => {
+                                        ws_excluded.insert(acc.id);
+                                        last_ws_err = Some(e);
+                                        continue;
+                                    }
+                                }
                             };
 
+                            let fp_mode = effective_fingerprint_mode(
+                                &acc,
+                                &settings.codex_client.default_fingerprint_mode,
+                            );
                             let fp_ids = if is_oauth {
                                 resolve_codex_fingerprint_ids(
                                     &acc,
@@ -1784,190 +2909,560 @@ async fn run_ws_session(
                                 None
                             };
 
-                            let mut extra_hdrs = vec![
-                                ("OpenAI-Beta".into(), "responses=experimental".into()),
-                                ("originator".into(), settings.codex_client.canonical_originator.clone()),
-                            ];
-                            if let Some(cid) = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str())
-                                && !cid.is_empty()
-                            {
-                                extra_hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
-                            }
-                            for hname in [
-                                "session-id",
-                                "session_id",
-                                "thread-id",
-                                "x-codex-beta-features",
-                                "x-codex-installation-id",
-                                "x-codex-turn-metadata",
-                                "x-codex-window-id",
-                                "x-openai-internal-codex-responses-lite",
-                            ] {
-                                if let Some(hv) = inbound_headers.get(hname).and_then(|v| v.to_str().ok()) {
-                                    extra_hdrs.push((hname.to_string(), hv.to_string()));
+                            // R2-062 / R2-200: Attach Codex/ChatGPT private headers ONLY for OAuth accounts!
+                            let mut extra_hdrs: Vec<(String, String)> = Vec::new();
+                            if is_oauth {
+                                extra_hdrs.push((
+                                    "OpenAI-Beta".into(),
+                                    "responses=experimental".into(),
+                                ));
+                                extra_hdrs.push((
+                                    "originator".into(),
+                                    settings.codex_client.canonical_originator.clone(),
+                                ));
+                                extra_hdrs.push((
+                                    "User-Agent".into(),
+                                    format!(
+                                        "{}/{} (Ubuntu 22.04; x86_64) xterm-256color",
+                                        settings.codex_client.canonical_originator,
+                                        settings.codex_client.canonical_client_version
+                                    ),
+                                ));
+                                if let Some(cid) = acc
+                                    .credentials
+                                    .get("chatgpt_account_id")
+                                    .and_then(|v| v.as_str())
+                                    && !cid.is_empty()
+                                {
+                                    extra_hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
                                 }
-                            }
-                            if let Some(fp) = fp_ids.as_ref() {
-                                apply_fingerprint_headers(&mut extra_hdrs, fp);
+                                for hname in [
+                                    "conversation_id",
+                                    "session-id",
+                                    "session_id",
+                                    "thread-id",
+                                    "x-codex-beta-features",
+                                    "x-codex-installation-id",
+                                    "x-codex-turn-metadata",
+                                    "x-codex-window-id",
+                                    "x-responses-lite",
+                                    "x-openai-internal-codex-responses-lite",
+                                ] {
+                                    if let Some(hv) =
+                                        inbound_headers.get(hname).and_then(|v| v.to_str().ok())
+                                    {
+                                        extra_hdrs.push((hname.to_string(), hv.to_string()));
+                                    }
+                                }
+                                if let Some(fp) = fp_ids.as_ref() {
+                                    apply_fingerprint_headers(&mut extra_hdrs, fp);
+                                }
+                                if let Some(ts) = inbound_headers
+                                    .get("x-codex-turn-state")
+                                    .and_then(|v| v.to_str().ok())
+                                {
+                                    let same_acc = turn_sticky_hash
+                                        .as_deref()
+                                        .and_then(|sh| {
+                                            state
+                                                .caches
+                                                .turn_state_provenance
+                                                .get(&(snap.api_key_id, sh.to_string()))
+                                        })
+                                        .map(|m| m == acc.id)
+                                        .unwrap_or(false);
+                                    if same_acc {
+                                        extra_hdrs.push(("x-codex-turn-state".into(), ts.to_string()));
+                                    }
+                                }
+                            } else {
+                                extra_hdrs.push((
+                                    "OpenAI-Beta".into(),
+                                    "responses=experimental".into(),
+                                ));
                             }
 
-                            let ws_key = WsPoolKey {
-                                account_id: acc.id,
-                                proxy_id: acc.proxy_id,
-                                handshake_compat_key: compat_key.clone(),
-                            };
+                            let compat_key = compute_handshake_compat_key(
+                                snap.api_key_id,
+                                &inbound_headers,
+                                &ws_url,
+                                fp_mode.as_str(),
+                                &bearer,
+                            );
+                            let ws_key = UpstreamWsPool::make_key(
+                                acc.id,
+                                scheduled.proxy.as_deref(),
+                                compat_key,
+                            );
 
                             let mut up_conn = match state
                                 .ws_pool
                                 .checkout_or_dial(
                                     &state.http_pool,
-                                    ws_key,
+                                    ws_key.clone(),
                                     is_oauth,
                                     scheduled.proxy.as_deref(),
                                     &ws_url,
                                     &bearer,
                                     &extra_hdrs,
+                                    false,
                                 )
                                 .await
                             {
                                 Ok(c) => c,
-                                Err(e) => {
-                                    let es = e.to_string();
-                                    if is_oauth
-                                        && (es.contains("401") || es.contains("Unauthorized"))
-                                        && ws_refreshed.insert(acc.id)
-                                        && let Ok(Some(_)) = state.refresh_and_persist_oauth_token(acc.id).await
-                                    {
-                                        continue;
+                                Err(fail) => {
+                                    last_ws_acc_id = Some(acc.id);
+                                    last_ws_px_id = acc.proxy_id;
+                                    last_ws_status = fail.status.map(|s| s as i32);
+                                    // R2-061: Classify WS handshake HTTP failure via `classify_upstream_error`!
+                                    if let Some(st_code) = fail.status {
+                                        let act = classify_upstream_error(
+                                            st_code,
+                                            &fail.headers,
+                                            &fail.body,
+                                        );
+                                        match act {
+                                            UpstreamErrorAction::OAuthTokenInvalid {
+                                                missing_scope,
+                                                snippet,
+                                            } => {
+                                                if is_oauth
+                                                    && !missing_scope
+                                                    && ws_refreshed.insert(acc.id)
+                                                {
+                                                    match state
+                                                        .refresh_and_persist_oauth_token(acc.id)
+                                                        .await
+                                                    {
+                                                        OAuthRefreshOutcome::Refreshed(_) => {
+                                                            continue;
+                                                        }
+                                                        OAuthRefreshOutcome::PermanentlyRejected(
+                                                            reason,
+                                                        ) => {
+                                                            let _ = set_account_error(
+                                                                &state.db,
+                                                                acc.id,
+                                                                &format!(
+                                                                    "WS OAuth refresh rejected: {reason}"
+                                                                ),
+                                                            )
+                                                            .await;
+                                                        }
+                                                        OAuthRefreshOutcome::InProgressOrTransient(
+                                                            reason,
+                                                        ) => {
+                                                            let _ = set_account_temp_unschedulable(
+                                                                &state.db,
+                                                                acc.id,
+                                                                Utc::now() + Duration::seconds(30),
+                                                                &format!("ws_oauth_transient: {reason}"),
+                                                            )
+                                                            .await;
+                                                        }
+                                                    }
+                                                } else {
+                                                    let _ = set_account_error(
+                                                        &state.db,
+                                                        acc.id,
+                                                        &format!("WS 401: {snippet}"),
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                            UpstreamErrorAction::AccountDeactivated { snippet } => {
+                                                let _ = set_account_error(
+                                                    &state.db,
+                                                    acc.id,
+                                                    &format!("WS deactivated: {snippet}"),
+                                                )
+                                                .await;
+                                            }
+                                            UpstreamErrorAction::CloudflareHtml403 {
+                                                cooldown_secs,
+                                            }
+                                            | UpstreamErrorAction::ForbiddenAccount {
+                                                cooldown_secs,
+                                                ..
+                                            }
+                                            | UpstreamErrorAction::IpNotAuthorized {
+                                                cooldown_secs,
+                                                ..
+                                            } => {
+                                                let _ = set_account_temp_unschedulable(
+                                                    &state.db,
+                                                    acc.id,
+                                                    Utc::now()
+                                                        + Duration::seconds(cooldown_secs as i64),
+                                                    "ws_handshake_403",
+                                                )
+                                                .await;
+                                            }
+                                            UpstreamErrorAction::UsageLimitOrQuota {
+                                                retry_after_secs,
+                                            } => {
+                                                let ra = retry_after_secs
+                                                    .unwrap_or(
+                                                        settings
+                                                            .cooldowns
+                                                            .rate_limit_429_default_seconds,
+                                                    )
+                                                    .min(settings.cooldowns.retry_after_max_seconds);
+                                                let _ = set_account_rate_limited(
+                                                    &state.db,
+                                                    acc.id,
+                                                    Utc::now() + Duration::seconds(ra as i64),
+                                                )
+                                                .await;
+                                            }
+                                            UpstreamErrorAction::ClientOrPolicyError => {
+                                                // Do NOT penalize healthy account on 400 handshake error
+                                                record_gateway_error(
+                                                    &state,
+                                                    &turn_req_id,
+                                                    &snap,
+                                                    Some(acc.id),
+                                                    acc.proxy_id,
+                                                    Some(&model),
+                                                    "/v1/responses",
+                                                    &fail.error,
+                                                    Some(st_code as i32),
+                                                    turn_started,
+                                                    &client_ip,
+                                                    &inbound_headers,
+                                                );
+                                                last_ws_err = Some(fail.error);
+                                                break;
+                                            }
+                                            _ => {
+                                                let _ = state.ewma.record_overload(acc.id);
+                                                let cd = state
+                                                    .ewma
+                                                    .get(acc.id)
+                                                    .overload_backoff_seconds(
+                                                        settings
+                                                            .cooldowns
+                                                            .reachability_cooldown_seconds,
+                                                        settings.cooldowns.retry_after_max_seconds,
+                                                    );
+                                                let _ = set_account_overload(
+                                                    &state.db,
+                                                    acc.id,
+                                                    Utc::now() + Duration::seconds(cd as i64),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    } else {
+                                        let _ = state.ewma.record_overload(acc.id);
+                                        let cd = state.ewma.get(acc.id).overload_backoff_seconds(
+                                            settings.cooldowns.reachability_cooldown_seconds,
+                                            settings.cooldowns.retry_after_max_seconds,
+                                        );
+                                        let _ = set_account_overload(
+                                            &state.db,
+                                            acc.id,
+                                            Utc::now() + Duration::seconds(cd as i64),
+                                        )
+                                        .await;
                                     }
-                                    let _ = state.ewma.record_overload(acc.id);
-                                    let cd = state.ewma.get(acc.id).overload_backoff_seconds(
-                                        settings.cooldowns.reachability_cooldown_seconds,
-                                        settings.cooldowns.retry_after_max_seconds,
+                                    record_gateway_error(
+                                        &state,
+                                        &turn_req_id,
+                                        &snap,
+                                        Some(acc.id),
+                                        acc.proxy_id,
+                                        Some(&model),
+                                        "/v1/responses",
+                                        &fail.error,
+                                        fail.status.map(|s| s as i32),
+                                        turn_started,
+                                        &client_ip,
+                                        &inbound_headers,
                                     );
-                                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
                                     ws_excluded.insert(acc.id);
-                                    state.reload_scheduler_snapshot().await;
-                                    last_ws_err = Some(e.user_safe_message());
+                                    state.trigger_scheduler_reload_and_broadcast();
+                                    last_ws_err = Some(fail.error);
                                     continue;
                                 }
                             };
 
-                            // F-011: apply account model mapping to outbound WS turn payload + fingerprint body
+                            // R2-029 / R2-236: Apply model mapping, force_tier, responses_lite, and fingerprint
+                            // to BOTH top-level and nested `response` object!
                             let upstream_ws_model = acc.map_model(&model);
+                            let force_tier = if snap.group.force_openai_ultrafast {
+                                Some("ultrafast")
+                            } else if snap.group.force_openai_fast {
+                                Some("priority")
+                            } else {
+                                None
+                            };
                             let mut outbound_val = val.clone();
-                            if !upstream_ws_model.is_empty()
-                                && upstream_ws_model != model
-                                && let Some(obj) = outbound_val.as_object_mut()
-                            {
+                            let ws_lite = inbound_headers
+                                .contains_key("x-openai-internal-codex-responses-lite")
+                                || inbound_headers.contains_key("x-responses-lite");
+                            if let Some(obj) = outbound_val.as_object_mut() {
                                 if obj.contains_key("model") {
                                     obj.insert(
                                         "model".into(),
                                         Value::String(upstream_ws_model.clone()),
                                     );
                                 }
-                                if let Some(resp_obj) =
-                                    obj.get_mut("response").and_then(|v| v.as_object_mut())
-                                    && resp_obj.contains_key("model")
-                                {
-                                    resp_obj.insert(
-                                        "model".into(),
-                                        Value::String(upstream_ws_model.clone()),
-                                    );
+                                if let Some(ft) = force_tier {
+                                    obj.insert("service_tier".into(), Value::String(ft.to_string()));
                                 }
-                            }
-                            if is_oauth {
-                                let ws_lite = inbound_headers.contains_key("x-openai-internal-codex-responses-lite")
-                                    || inbound_headers.contains_key("x-responses-lite");
-                                if ws_lite
-                                    && let Some(obj) = outbound_val.as_object_mut()
-                                {
+                                if is_oauth && ws_lite {
                                     obj.insert("parallel_tool_calls".into(), Value::Bool(false));
                                 }
-                                if let Some(fp) = fp_ids.as_ref() {
+                                if let Some(resp_obj) =
+                                    obj.get_mut("response").and_then(|v| v.as_object_mut())
+                                {
+                                    if resp_obj.contains_key("model") {
+                                        resp_obj.insert(
+                                            "model".into(),
+                                            Value::String(upstream_ws_model.clone()),
+                                        );
+                                    }
+                                    if let Some(ft) = force_tier {
+                                        resp_obj.insert(
+                                            "service_tier".into(),
+                                            Value::String(ft.to_string()),
+                                        );
+                                    }
+                                    if is_oauth && ws_lite {
+                                        resp_obj.insert(
+                                            "parallel_tool_calls".into(),
+                                            Value::Bool(false),
+                                        );
+                                    }
+                                }
+                            }
+                            if is_oauth
+                                && let Some(fp) = fp_ids.as_ref()
+                            {
+                                if outbound_val.get("response").is_some_and(Value::is_object) {
+                                    if let Some(r) = outbound_val.get_mut("response") {
+                                        apply_fingerprint_body(r, fp);
+                                    }
+                                } else {
                                     apply_fingerprint_body(&mut outbound_val, fp);
                                 }
                             }
                             let outbound_text = serde_json::to_string(&outbound_val)
                                 .unwrap_or_else(|_| text.to_string());
 
-                            if up_conn.ws.send(WreqWsMsg::text(outbound_text)).await.is_err() {
+                            // R2-038: If writing to a reused pooled connection fails, redial once fresh before excluding account!
+                            let mut first_send_ok = matches!(
+                                tokio::time::timeout(
+                                    WS_WRITE_TIMEOUT,
+                                    up_conn.ws.send(WreqWsMsg::text(outbound_text.clone())),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            );
+                            if !first_send_ok && up_conn.reused {
+                                ws_close_with_timeout(up_conn.ws);
+                                if let Ok(fresh_conn) = state
+                                    .ws_pool
+                                    .checkout_or_dial(
+                                        &state.http_pool,
+                                        ws_key,
+                                        is_oauth,
+                                        scheduled.proxy.as_deref(),
+                                        &ws_url,
+                                        &bearer,
+                                        &extra_hdrs,
+                                        true,
+                                    )
+                                    .await
+                                {
+                                    up_conn = fresh_conn;
+                                    first_send_ok = matches!(
+                                        tokio::time::timeout(
+                                            WS_WRITE_TIMEOUT,
+                                            up_conn.ws.send(WreqWsMsg::text(outbound_text)),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    );
+                                } else {
+                                    ws_excluded.insert(acc.id);
+                                    continue;
+                                }
+                            }
+                            if !first_send_ok {
+                                ws_close_with_timeout(up_conn.ws);
                                 ws_excluded.insert(acc.id);
                                 continue;
                             }
 
+                            // Release inbound frame budget once dispatched upstream.
+                            drop(frame_budget_permit.take());
+
                             let mut turn_usage = TokenUsage::default();
                             let mut turn_resp_id: Option<String> = None;
+                            let mut turn_upstream_model: Option<String> = None;
+                            let mut turn_upstream_tier: Option<String> = None;
                             let mut turn_healthy = true;
                             let mut turn_failed = false;
+                            let mut turn_error_msg: Option<String> = None;
                             let mut first_ms: Option<i32> = None;
                             let mut staged_frames: Vec<String> = Vec::new();
+                            let mut staged_bytes: usize = 0;
                             let mut emitted_semantic = false;
                             let mut ws_need_overload_failover = false;
                             let mut ws_need_ratelimit_failover = false;
+                            let mut ws_need_strip_retry = false;
                             let mut ws_retry_after: Option<u64> = None;
                             let mut ws_streamed_bytes = 0usize;
                             let mut turn_completed = false;
+                            let mut client_closed_during_turn = false;
+                            let mut client_drain_deadline: Option<Instant> = None;
 
-                            // F-012: enforce first-output timeout before first semantic frame & 120s idle read timeout thereafter
+                            // R2-061: Apply high-reasoning first-output timeout on WS turns too!
+                            let high_reasoning = turn_reasoning_effort
+                                .as_deref()
+                                .is_some_and(|e| matches!(e, "high" | "xhigh" | "max"))
+                                || upstream_ws_model.contains("o3")
+                                || upstream_ws_model.contains("o4")
+                                || upstream_ws_model.contains("pro");
                             let ws_first_timeout = std::time::Duration::from_secs(
-                                settings
-                                    .codex_client
-                                    .first_output_timeout_seconds
-                                    .max(10),
+                                if high_reasoning {
+                                    settings
+                                        .codex_client
+                                        .high_reasoning_first_output_timeout_seconds
+                                } else {
+                                    settings.codex_client.first_output_timeout_seconds
+                                }
+                                .max(10),
                             );
                             let ws_first_deadline = Instant::now() + ws_first_timeout;
                             let ws_idle_timeout = std::time::Duration::from_secs(120);
+                            let mut slot_refresh_ticker =
+                                tokio::time::interval(std::time::Duration::from_secs(300));
+                            slot_refresh_ticker.tick().await;
 
                             loop {
-                                let read_budget = if !emitted_semantic {
+                                let read_budget = if let Some(dl) = client_drain_deadline {
+                                    dl.saturating_duration_since(Instant::now())
+                                } else if !emitted_semantic {
                                     ws_first_deadline.saturating_duration_since(Instant::now())
                                 } else {
                                     ws_idle_timeout
                                 };
                                 if read_budget.is_zero() {
-                                    warn!(account_id = acc.id, "Upstream WS first-output timeout");
                                     turn_healthy = false;
-                                    ws_need_overload_failover = true;
+                                    if client_closed_during_turn {
+                                        break;
+                                    }
+                                    if !emitted_semantic {
+                                        ws_need_overload_failover = true;
+                                    } else {
+                                        turn_failed = true;
+                                        turn_error_msg = Some("Upstream WS read timeout".into());
+                                    }
                                     break;
                                 }
                                 tokio::select! {
-                                    _ = tokio::time::sleep(read_budget) => {
-                                        warn!(account_id = acc.id, emitted_semantic, "Upstream WS read timeout");
+                                    _ = state.shutdown_token.cancelled() => {
                                         turn_healthy = false;
-                                        if !emitted_semantic {
-                                            ws_need_overload_failover = true;
-                                        } else {
-                                            turn_failed = true;
+                                        let _ = send_client_ws_bounded(&mut client_ws, AxumWsMsg::Close(None)).await;
+                                        client_disconnected = true;
+                                        break;
+                                    }
+                                    // R2-030: Keep WS ingress lease alive even during multi-minute active turns!
+                                    _ = lease_ticker.tick() => {
+                                        if !matches!(
+                                            refresh_ws_ingress_lease(
+                                                &state.redis,
+                                                snap.user_id,
+                                                snap.api_key_id,
+                                                &lease_guard.conn_id,
+                                                Utc::now().timestamp(),
+                                                60,
+                                            )
+                                            .await,
+                                            Ok(true)
+                                        ) {
+                                            turn_healthy = false;
+                                            client_disconnected = true;
+                                            let _ = send_client_ws_bounded(&mut client_ws, AxumWsMsg::Close(None)).await;
+                                            break;
+                                        }
+                                    }
+                                    // R2-028: Refresh concurrency slot TTL during long WS turns (>900s)
+                                    _ = slot_refresh_ticker.tick() => {
+                                        guard.refresh_slots().await;
+                                    }
+                                    _ = tokio::time::sleep(read_budget) => {
+                                        turn_healthy = false;
+                                        if !client_closed_during_turn {
+                                            if !emitted_semantic {
+                                                ws_need_overload_failover = true;
+                                            } else {
+                                                turn_failed = true;
+                                                turn_error_msg = Some("Upstream WS read timeout".into());
+                                            }
                                         }
                                         break;
                                     }
-                                    // Forward mid-turn client control frames (`response.cancel` / `response.interrupt` #8180)
-                                    client_ctrl = client_ws.recv() => {
+                                    client_ctrl = client_ws.recv(), if !client_closed_during_turn => {
                                         match client_ctrl {
                                             Some(Ok(AxumWsMsg::Text(ctrl_txt))) => {
                                                 let ctrl_str = ctrl_txt.to_string();
-                                                if let Ok(cv) = serde_json::from_str::<Value>(&ctrl_str)
-                                                    && matches!(
-                                                        cv.get("type").and_then(|v| v.as_str()),
-                                                        Some("response.cancel" | "response.interrupt")
-                                                    )
-                                                {
-                                                    let _ = up_conn.ws.send(WreqWsMsg::text(ctrl_str)).await;
+                                                if let Ok(cv) = serde_json::from_str::<Value>(&ctrl_str) {
+                                                    match cv.get("type").and_then(|v| v.as_str()) {
+                                                        Some("response.cancel" | "response.interrupt") => {
+                                                            let _ = tokio::time::timeout(
+                                                                WS_WRITE_TIMEOUT,
+                                                                up_conn.ws.send(WreqWsMsg::text(ctrl_str)),
+                                                            )
+                                                            .await;
+                                                        }
+                                                        Some("response.create") => {
+                                                            // R2-132: Explicitly report unsupported pipelined response.create mid-turn
+                                                            if !send_client_ws_bounded(
+                                                                &mut client_ws,
+                                                                AxumWsMsg::Text(json!({"type":"error","error":{"code":"CONCURRENT_TURN_NOT_SUPPORTED","message":"Wait for current response turn to finish before sending another response.create"}}).to_string().into()),
+                                                            ).await {
+                                                                client_closed_during_turn = true;
+                                                                client_disconnected = true;
+                                                                client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
                                                 }
                                             }
                                             Some(Ok(AxumWsMsg::Ping(p))) => {
-                                                let _ = client_ws.send(AxumWsMsg::Pong(p)).await;
+                                                if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Pong(p)).await {
+                                                    client_closed_during_turn = true;
+                                                    client_disconnected = true;
+                                                    client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                }
                                             }
                                             Some(Ok(AxumWsMsg::Close(_))) | None => {
+                                                // R2-034: Drain upstream briefly (up to 15s) on client close to capture terminal usage!
                                                 turn_healthy = false;
-                                                break;
+                                                client_closed_during_turn = true;
+                                                client_disconnected = true;
+                                                client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
                                             }
                                             _ => {}
                                         }
                                     }
                                     up_opt = up_conn.ws.next() => {
                                         let Some(up_frame) = up_opt else {
+                                            // R2-038: Upstream silent EOF MUST mark unhealthy & trigger failover/error!
+                                            turn_healthy = false;
+                                            if !turn_completed && !turn_failed {
+                                                if !emitted_semantic && !client_closed_during_turn {
+                                                    ws_need_overload_failover = true;
+                                                } else {
+                                                    turn_failed = true;
+                                                    turn_error_msg = Some("Upstream WebSocket closed prematurely".into());
+                                                }
+                                            }
                                             break;
                                         };
                                         match up_frame {
@@ -1975,6 +3470,7 @@ async fn run_ws_session(
                                                 let t_str = t.to_string();
                                                 let mut is_overload_err = false;
                                                 let mut is_ratelimit_err = false;
+                                                let mut is_invalid_enc = false;
                                                 let mut is_terminal = false;
                                                 let mut is_semantic_frame = false;
 
@@ -1986,8 +3482,20 @@ async fn run_ws_session(
                                                                 .pointer("/response/id")
                                                                 .and_then(|x| x.as_str())
                                                                 .map(ToString::to_string);
+                                                            turn_upstream_model = ev
+                                                                .pointer("/response/model")
+                                                                .and_then(|x| x.as_str())
+                                                                .map(ToString::to_string);
+                                                            turn_upstream_tier = ev
+                                                                .pointer("/response/service_tier")
+                                                                .and_then(|x| x.as_str())
+                                                                .map(ToString::to_string);
                                                         }
-                                                        "response.completed" | "response.done" | "response.incomplete" | "response.cancelled" | "response.canceled" => {
+                                                        "response.completed"
+                                                        | "response.done"
+                                                        | "response.incomplete"
+                                                        | "response.cancelled"
+                                                        | "response.canceled" => {
                                                             is_semantic_frame = true;
                                                             is_terminal = true;
                                                             if matches!(ev_t, "response.completed" | "response.done") {
@@ -1998,6 +3506,12 @@ async fn run_ws_session(
                                                                     .pointer("/response/id")
                                                                     .and_then(|x| x.as_str())
                                                                     .map(ToString::to_string);
+                                                            }
+                                                            if let Some(m) = ev.pointer("/response/model").and_then(|x| x.as_str()) {
+                                                                turn_upstream_model = Some(m.to_string());
+                                                            }
+                                                            if let Some(st) = ev.pointer("/response/service_tier").and_then(|x| x.as_str()) {
+                                                                turn_upstream_tier = Some(st.to_string());
                                                             }
                                                             extract_usage_from_value(
                                                                 ev.pointer("/response/usage"),
@@ -2015,13 +3529,18 @@ async fn run_ws_session(
                                                                 .or_else(|| ev.get("error"))
                                                                 .unwrap_or(&ev);
                                                             let code = err_obj.get("code").and_then(|x| x.as_str()).unwrap_or("");
-                                                            let msg = err_obj
+                                                            let msg_raw = err_obj
                                                                 .get("message")
                                                                 .and_then(|x| x.as_str())
-                                                                .unwrap_or("")
-                                                                .to_ascii_lowercase();
+                                                                .unwrap_or("Upstream WebSocket error");
+                                                            turn_error_msg = Some(msg_raw.to_string());
+                                                            let msg = msg_raw.to_ascii_lowercase();
                                                             ws_retry_after = extract_retry_after_from_json(&ev);
-                                                            if code == "usage_limit_reached"
+                                                            if code == "invalid_encrypted_content"
+                                                                || msg.contains("invalid_encrypted_content")
+                                                            {
+                                                                is_invalid_enc = true;
+                                                            } else if code == "usage_limit_reached"
                                                                 || code == "insufficient_quota"
                                                                 || code == "rate_limit_exceeded"
                                                                 || msg.contains("usage_limit_reached")
@@ -2036,15 +3555,16 @@ async fn run_ws_session(
                                                                 is_overload_err = true;
                                                             }
                                                         }
-                                                        t if t.contains(".delta") => {
+                                                        t if t.ends_with(".delta") => {
                                                             is_semantic_frame = true;
                                                             let delta_len = ev
                                                                 .get("delta")
                                                                 .and_then(|d| d.as_str())
                                                                 .map(|s| s.len())
                                                                 .unwrap_or_else(|| t_str.len().saturating_sub(80))
-                                                                .min(4096);
-                                                            ws_streamed_bytes = ws_streamed_bytes.saturating_add(delta_len);
+                                                                .min(16 * 1024);
+                                                            ws_streamed_bytes =
+                                                                ws_streamed_bytes.saturating_add(delta_len);
                                                         }
                                                         t if t.contains("content_part.added") => {
                                                             is_semantic_frame = true;
@@ -2053,6 +3573,11 @@ async fn run_ws_session(
                                                     }
                                                 }
 
+                                                if !emitted_semantic && is_invalid_enc && !ws_stripped_encrypted {
+                                                    turn_healthy = false;
+                                                    ws_need_strip_retry = true;
+                                                    break;
+                                                }
                                                 if !emitted_semantic && (is_overload_err || is_ratelimit_err) {
                                                     turn_healthy = false;
                                                     ws_need_overload_failover = is_overload_err;
@@ -2060,17 +3585,33 @@ async fn run_ws_session(
                                                     break;
                                                 }
 
-                                                if !emitted_semantic {
-                                                    staged_frames.push(t_str);
-                                                    if is_semantic_frame || is_terminal {
-                                                        emitted_semantic = true;
-                                                        first_ms = Some(turn_started.elapsed().as_millis() as i32);
-                                                        for sf in staged_frames.drain(..) {
-                                                            let _ = client_ws.send(AxumWsMsg::Text(sf.into())).await;
+                                                if !client_closed_during_turn {
+                                                    if !emitted_semantic {
+                                                        staged_bytes = staged_bytes.saturating_add(t_str.len());
+                                                        staged_frames.push(t_str);
+                                                        // R2-040 / R2-132: Flush staged frames if semantic/terminal OR > 4 MiB cap
+                                                        if is_semantic_frame
+                                                            || is_terminal
+                                                            || staged_bytes >= MAX_FIRST_OUTPUT_STAGE_BYTES
+                                                        {
+                                                            emitted_semantic = true;
+                                                            if is_semantic_frame {
+                                                                first_ms = Some(turn_started.elapsed().as_millis() as i32);
+                                                            }
+                                                            for sf in staged_frames.drain(..) {
+                                                                if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Text(sf.into())).await {
+                                                                    client_closed_during_turn = true;
+                                                                    client_disconnected = true;
+                                                                    client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                                    break;
+                                                                }
+                                                            }
                                                         }
+                                                    } else if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Text(t_str.into())).await {
+                                                        client_closed_during_turn = true;
+                                                        client_disconnected = true;
+                                                        client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
                                                     }
-                                                } else {
-                                                    let _ = client_ws.send(AxumWsMsg::Text(t_str.into())).await;
                                                 }
 
                                                 if is_terminal {
@@ -2083,11 +3624,32 @@ async fn run_ws_session(
                                                 }
                                             }
                                             Ok(WreqWsMsg::Ping(p)) => {
-                                                let _ = up_conn.ws.send(WreqWsMsg::Pong(p)).await;
+                                                if tokio::time::timeout(
+                                                    WS_WRITE_TIMEOUT,
+                                                    up_conn.ws.send(WreqWsMsg::Pong(p)),
+                                                )
+                                                .await
+                                                .is_err()
+                                                {
+                                                    turn_healthy = false;
+                                                    turn_failed = true;
+                                                    break;
+                                                }
                                             }
                                             Ok(WreqWsMsg::Pong(_)) => {}
+                                            Ok(WreqWsMsg::Binary(_)) => {
+                                                // Ignore unexpected binary frames without corrupting text stream (R2-132)
+                                            }
                                             _ => {
                                                 turn_healthy = false;
+                                                if !turn_completed && !turn_failed {
+                                                    if !emitted_semantic && !client_closed_during_turn {
+                                                        ws_need_overload_failover = true;
+                                                    } else {
+                                                        turn_failed = true;
+                                                        turn_error_msg = Some("Upstream WebSocket error or close".into());
+                                                    }
+                                                }
                                                 break;
                                             }
                                         }
@@ -2095,17 +3657,47 @@ async fn run_ws_session(
                                 }
                             }
 
-                            if !turn_completed && turn_usage.output_tokens == 0 && ws_streamed_bytes > 0 {
-                                turn_usage.output_tokens = ((ws_streamed_bytes as f64) / 4.0).ceil() as i64;
+                            // R2-034: Fallback both output AND input token billing if WS terminated before terminal usage!
+                            if !turn_completed {
+                                if turn_usage.output_tokens == 0 && ws_streamed_bytes > 0 {
+                                    turn_usage.output_tokens =
+                                        ((ws_streamed_bytes as f64) / 4.0).ceil() as i64;
+                                }
+                                if turn_usage.input_tokens == 0
+                                    && turn_usage.cache_read_tokens == 0
+                                    && (emitted_semantic || client_closed_during_turn)
+                                    && est_input_tokens > 0
+                                {
+                                    turn_usage.input_tokens = est_input_tokens;
+                                }
                             }
 
-                            // Pre-output failover: discard staged frames, cool down account, try next!
-                            if !emitted_semantic && (ws_need_overload_failover || ws_need_ratelimit_failover) {
+                            // R2-206: Self-heal invalid_encrypted_content on WS pre-output
+                            if !emitted_semantic
+                                && ws_need_strip_retry
+                                && !ws_stripped_encrypted
+                                && strip_invalid_encrypted_content_in_value(&mut val) > 0
+                            {
+                                ws_close_with_timeout(up_conn.ws);
+                                ws_stripped_encrypted = true;
+                                resp_aid = None;
+                                continue;
+                            }
+
+                            if !emitted_semantic
+                                && (ws_need_overload_failover || ws_need_ratelimit_failover)
+                            {
+                                ws_close_with_timeout(up_conn.ws);
                                 if ws_need_ratelimit_failover {
                                     let ra = ws_retry_after
                                         .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
                                         .min(settings.cooldowns.retry_after_max_seconds);
-                                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                                    let _ = set_account_rate_limited(
+                                        &state.db,
+                                        acc.id,
+                                        Utc::now() + Duration::seconds(ra as i64),
+                                    )
+                                    .await;
                                     state.ewma.record_error(acc.id);
                                 } else {
                                     let _ = state.ewma.record_overload(acc.id);
@@ -2117,21 +3709,54 @@ async fn run_ws_session(
                                         .unwrap_or(backoff)
                                         .max(backoff)
                                         .min(settings.cooldowns.retry_after_max_seconds);
-                                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                                    let _ = set_account_overload(
+                                        &state.db,
+                                        acc.id,
+                                        Utc::now() + Duration::seconds(cd as i64),
+                                    )
+                                    .await;
                                 }
                                 ws_excluded.insert(acc.id);
-                                state.reload_scheduler_snapshot().await;
+                                state.trigger_scheduler_reload_and_broadcast();
                                 continue;
                             }
 
-                            // Flush any remaining pre-semantic frames if stream ended cleanly
-                            for sf in staged_frames.drain(..) {
-                                let _ = client_ws.send(AxumWsMsg::Text(sf.into())).await;
+                            if !client_closed_during_turn {
+                                for sf in staged_frames.drain(..) {
+                                    if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Text(sf.into())).await {
+                                        client_disconnected = true;
+                                        break;
+                                    }
+                                }
+                                // R2-038: Notify client if upstream died post-commit before terminal frame.
+                                if turn_failed && !turn_completed && !client_disconnected {
+                                    let _ = send_client_ws_bounded(
+                                        &mut client_ws,
+                                        AxumWsMsg::Text(
+                                            json!({
+                                                "type": "error",
+                                                "error": {
+                                                    "code": "UPSTREAM_WS_INTERRUPTED",
+                                                    "message": "Upstream WebSocket stream terminated unexpectedly"
+                                                }
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ),
+                                    )
+                                    .await;
+                                }
                             }
 
                             if turn_healthy {
                                 state.ws_pool.checkin(up_conn).await;
+                            } else {
+                                ws_close_with_timeout(up_conn.ws);
                             }
+
+                            let any_failure = ws_need_overload_failover
+                                || ws_need_ratelimit_failover
+                                || turn_failed;
 
                             if ws_need_overload_failover {
                                 let _ = state.ewma.record_overload(acc.id);
@@ -2139,41 +3764,95 @@ async fn run_ws_session(
                                     settings.cooldowns.overload_529_default_seconds,
                                     settings.cooldowns.retry_after_max_seconds,
                                 );
-                                // F-045: honor max(backoff, ws_retry_after) on post-commit WS overload
                                 let cd = ws_retry_after
                                     .unwrap_or(backoff)
                                     .max(backoff)
                                     .min(settings.cooldowns.retry_after_max_seconds);
-                                let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                                let _ = set_account_overload(
+                                    &state.db,
+                                    acc.id,
+                                    Utc::now() + Duration::seconds(cd as i64),
+                                )
+                                .await;
                                 guard.skip_sticky_update();
-                                if let Some(sh) = sticky_hash.as_deref() {
-                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh, Some(acc.id)).await;
+                                if let Some(sh) = turn_sticky_hash.as_deref() {
+                                    let _ = clear_sticky_session(
+                                        &state.redis,
+                                        snap.group.id,
+                                        sh,
+                                        Some(acc.id),
+                                    )
+                                    .await;
                                 }
-                                state.reload_scheduler_snapshot().await;
+                                state.trigger_scheduler_reload_and_broadcast();
                             } else if ws_need_ratelimit_failover {
                                 let ra = ws_retry_after
                                     .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
                                     .min(settings.cooldowns.retry_after_max_seconds);
-                                let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                                let _ = set_account_rate_limited(
+                                    &state.db,
+                                    acc.id,
+                                    Utc::now() + Duration::seconds(ra as i64),
+                                )
+                                .await;
                                 state.ewma.record_error(acc.id);
                                 guard.skip_sticky_update();
-                                if let Some(sh) = sticky_hash.as_deref() {
-                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh, Some(acc.id)).await;
+                                if let Some(sh) = turn_sticky_hash.as_deref() {
+                                    let _ = clear_sticky_session(
+                                        &state.redis,
+                                        snap.group.id,
+                                        sh,
+                                        Some(acc.id),
+                                    )
+                                    .await;
                                 }
-                                state.reload_scheduler_snapshot().await;
+                                state.trigger_scheduler_reload_and_broadcast();
                             } else if turn_failed {
                                 state.ewma.record_error(acc.id);
                                 guard.skip_sticky_update();
-                                if let Some(sh) = sticky_hash.as_deref() {
-                                    let _ = clear_sticky_session(&state.redis, snap.group.id, sh, Some(acc.id)).await;
+                                if let Some(sh) = turn_sticky_hash.as_deref() {
+                                    let _ = clear_sticky_session(
+                                        &state.redis,
+                                        snap.group.id,
+                                        sh,
+                                        Some(acc.id),
+                                    )
+                                    .await;
                                 }
+                            } else if let Some(ft) = first_ms {
+                                state.ewma.record_success(acc.id, ft as f64);
                             } else {
-                                state.ewma.record_success(acc.id, first_ms.unwrap_or(100) as f64);
+                                state.ewma.record_success_no_ttft(acc.id);
                             }
 
-                            if let Some(rid) = &turn_resp_id {
+                            // R2-061 / R2-234: Record ops_error_logs for WS turn failures.
+                            if any_failure {
+                                let ws_err = AppError::bad_gateway(
+                                    "UPSTREAM_WS_TURN_FAILED",
+                                    turn_error_msg
+                                        .unwrap_or_else(|| "Upstream WebSocket turn failed".into()),
+                                );
+                                record_gateway_error(
+                                    &state,
+                                    &turn_req_id,
+                                    &snap,
+                                    Some(acc.id),
+                                    acc.proxy_id,
+                                    Some(&model),
+                                    "/v1/responses",
+                                    &ws_err,
+                                    Some(502),
+                                    turn_started,
+                                    &client_ip,
+                                    &inbound_headers,
+                                );
+                            }
+
+                            // R2-201: Do NOT bind response_id on failed turns!
+                            if !any_failure
+                                && let Some(rid) = &turn_resp_id
+                            {
                                 let ttl = settings.scheduler.response_id_ttl_seconds;
-                                // F-045: keep response_owner_l1 synchronized with Redis on WS turns too
                                 state.caches.response_owner_l1.insert(
                                     (snap.group.id, rid.clone()),
                                     (acc.id, snap.user_id, snap.api_key_id),
@@ -2194,21 +3873,29 @@ async fn run_ws_session(
                                 .get(header::USER_AGENT)
                                 .and_then(|v| v.to_str().ok())
                                 .map(ToString::to_string);
+                            let effective_tier = turn_upstream_tier
+                                .as_deref()
+                                .or(force_tier)
+                                .or(turn_requested_tier.as_deref());
+                            let reported_model = turn_upstream_model
+                                .as_deref()
+                                .unwrap_or(&upstream_ws_model);
+
                             settle_and_record_usage(
                                 &state,
                                 guard,
                                 &snap,
                                 &acc,
                                 &turn_req_id,
-                                sticky_hash.clone(),
+                                turn_sticky_hash.clone(),
                                 &model,
-                                &acc.map_model(&model),
+                                reported_model,
                                 "/v1/responses",
                                 &ws_url,
                                 true,
                                 Some("ctx_pool"),
-                                None,
-                                None,
+                                effective_tier,
+                                turn_reasoning_effort.as_deref(),
                                 &turn_usage,
                                 turn_started.elapsed().as_millis() as i32,
                                 first_ms,
@@ -2221,51 +3908,88 @@ async fn run_ws_session(
                         }
 
                         if !turn_completed_or_sent {
-                            let _ = client_ws
-                                .send(AxumWsMsg::Text(
+                            let final_err = last_ws_err.unwrap_or_else(|| {
+                                AppError::service_unavailable(
+                                    ErrorPhase::Upstream,
+                                    "UPSTREAM_WS_ERROR",
+                                    "All candidate OpenAI accounts failed for WebSocket turn",
+                                    Some(5),
+                                )
+                            });
+                            record_gateway_error(
+                                &state,
+                                &turn_req_id,
+                                &snap,
+                                last_ws_acc_id,
+                                last_ws_px_id,
+                                Some(&model),
+                                "/v1/responses",
+                                &final_err,
+                                last_ws_status,
+                                turn_started,
+                                &client_ip,
+                                &inbound_headers,
+                            );
+                            if !send_client_ws_bounded(
+                                &mut client_ws,
+                                AxumWsMsg::Text(
                                     json!({
                                         "type": "error",
                                         "error": {
                                             "code": "UPSTREAM_WS_ERROR",
-                                            "message": last_ws_err.unwrap_or_else(|| "All candidate OpenAI accounts failed for WebSocket turn".into())
+                                            "message": final_err.user_safe_message()
                                         }
                                     })
                                     .to_string()
                                     .into(),
-                                ))
-                                .await;
+                                ),
+                            )
+                            .await
+                            {
+                                break 'session;
+                            }
+                        }
+
+                        if client_disconnected {
+                            break 'session;
                         }
                     }
                     AxumWsMsg::Ping(p) => {
-                        let _ = client_ws.send(AxumWsMsg::Pong(p)).await;
+                        if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Pong(p)).await {
+                            break 'session;
+                        }
                     }
-                    AxumWsMsg::Close(_) => break,
+                    AxumWsMsg::Close(_) => break 'session,
                     _ => {}
                 }
             }
         }
     }
 
-    let _ = release_ws_ingress_lease(&state.redis, snap.api_key_id, &conn_id).await;
+    lease_guard.release().await;
 }
 
 // =============================================================================
-// 3. POST /v1/chat/completions (OAuth -> Responses Auto-Bridge + API Key Passthrough)
+// 3. POST /v1/chat/completions (OAuth -> Responses Auto-Bridge + API Key Native Passthrough)
 // =============================================================================
 
 pub async fn chat_completions(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
-    let val: Value = serde_json::from_slice(&raw_body)
-        .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
-    let converted = chat_completions_to_responses(&val)?;
-    let bytes = Bytes::from(
-        serde_json::to_vec(&converted)
-            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?,
-    );
-    handle_responses_inner(state, headers, bytes, "/v1/chat/completions", false, true).await
+    // R2-004: Auth, client gate, budget, and UniqueTopLevelObject parsing all happen inside `handle_responses_inner`!
+    handle_responses_inner(
+        state,
+        peer,
+        headers,
+        raw_body,
+        "/v1/chat/completions",
+        false,
+        true,
+    )
+    .await
 }
 
 // =============================================================================
@@ -2278,20 +4002,33 @@ pub struct ModelsQuery {
     pub format: Option<String>,
 }
 
-fn sanitize_codex_client_version(raw: Option<&str>) -> String {
-    let s = raw.unwrap_or("0.177.3").trim();
-    if !s.is_empty()
-        && s.len() <= 32
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
+/// R2-035: Strictly normalize `client_version` to canonical semver (`X.Y.Z` with optional short prerelease)
+/// so arbitrary query strings cannot explode L1/Redis caches or amplify upstream OAuth fetches.
+fn sanitize_codex_client_version(raw: Option<&str>, default_ver: &str) -> String {
+    let s = raw.unwrap_or("").trim();
+    let is_semver = !s.is_empty()
+        && s.len() <= 24
+        && {
+            let main_part = s.split('-').next().unwrap_or("");
+            let parts: Vec<&str> = main_part.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        };
+    if is_semver {
         s.to_string()
     } else {
-        "0.177.3".to_string()
+        default_ver.to_string()
     }
 }
 
-fn filter_codex_manifest_by_allowlist(raw_json: &str, group: &apicloud_core::domain::GroupSnapshot) -> String {
+fn filter_codex_manifest_by_allowlist(
+    raw_json: &str,
+    group: &apicloud_core::domain::GroupSnapshot,
+) -> String {
     if !group.model_allowlist.enabled {
         return raw_json.to_string();
     }
@@ -2313,44 +4050,65 @@ fn filter_codex_manifest_by_allowlist(raw_json: &str, group: &apicloud_core::dom
 
 pub async fn list_models(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    OriginalUri(orig_uri): OriginalUri,
     headers: HeaderMap,
-    Query(q): Query<ModelsQuery>,
+    AppQuery(q): AppQuery<ModelsQuery>,
 ) -> ApiResult<Response> {
     let settings = state.settings.load();
-    let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
-    let (snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
-    let is_codex = q.client_version.is_some()
+    let client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
+    let (snap, _ip) = authenticate_gateway_key(&state, &headers, peer, true).await?;
+
+    // R2-035: Per-API-key rate limit on /v1/models (60/min) to prevent cache/upstream amplification.
+    if !check_ip_rate_limit(
+        &state.redis,
+        "v1_models",
+        &snap.api_key_id.to_string(),
+        60,
+        60,
+    )
+    .await?
+    {
+        return Err(
+            AppError::rate_limited("MODELS_RATE_LIMITED", "Too many /v1/models requests", Some(10))
+                .into(),
+        );
+    }
+
+    // R2-130: `/backend-api/codex/models` defaults to Codex manifest format even without query params.
+    let is_codex_path = orig_uri.path().starts_with("/backend-api/codex/models");
+    let want_standard = q
+        .format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("standard"));
+    let is_codex_fetch = (is_codex_path && !want_standard)
+        || q.client_version.is_some()
         || q.format
             .as_deref()
-            .map(|f| f.eq_ignore_ascii_case("codex"))
-            .unwrap_or(false);
+            .is_some_and(|f| f.eq_ignore_ascii_case("codex"));
 
-    if !is_codex {
+    if !is_codex_fetch {
         let body = serde_json::to_string(&build_standard_models_list(&snap.group))
             .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
         let etag = compute_etag(body.as_bytes());
         return build_cached_json_response(&headers, &etag, body, "HIT");
     }
 
-    // F-032: strictly validate client_version & format to prevent URL injection and cache key explosion
-    let client_ver = sanitize_codex_client_version(q.client_version.as_deref());
-    let fmt = match q.format.as_deref() {
-        Some(f) if f.eq_ignore_ascii_case("standard") => "standard",
-        _ => "codex",
-    };
+    let client_ver = sanitize_codex_client_version(
+        q.client_version.as_deref(),
+        &settings.codex_client.canonical_client_version,
+    );
+    let fmt = if want_standard { "standard" } else { "codex" };
     let cache_key = codex_manifest_cache_key(&snap.group, &client_ver, fmt);
 
-    // L1 cache fast path
     if let Some((etag, body)) = state.models_l1.get(&cache_key) {
         return build_cached_json_response(&headers, &etag, body, "HIT-L1");
     }
 
-    // GW-17: bound models_sf DashMap by pruning idle locks before inserting
     if state.models_sf.len() > 256 {
         state.models_sf.retain(|_, v| Arc::strong_count(v) > 1);
     }
 
-    // Singleflight lock per cache_key
     let sf_lock = state
         .models_sf
         .entry(cache_key.clone())
@@ -2362,12 +4120,32 @@ pub async fn list_models(
         return build_cached_json_response(&headers, &etag, body, "HIT-L1");
     }
 
-    // L2 Redis check
+    // R2-130: Validate JSON structure on HIT-L2 for ALL groups (including allowlist-enabled groups).
     if let Ok(Some(body)) = get_models_manifest_cache(&state.redis, &cache_key).await {
         let settings = state.settings.load();
-        if snap.group.model_allowlist.enabled
-            || validate_codex_manifest_health(body.as_bytes(), &settings.models_cache).is_ok()
-        {
+        let valid_l2 = if want_standard {
+            serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| !a.is_empty()))
+                .unwrap_or(false)
+        } else if snap.group.model_allowlist.enabled {
+            serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("models").and_then(|m| m.as_array()).map(|a| {
+                    a.iter().all(|item| {
+                        item.as_object().is_some_and(|o| {
+                            o.get("slug")
+                                .or_else(|| o.get("id"))
+                                .and_then(|x| x.as_str())
+                                .is_some_and(|s| !s.trim().is_empty())
+                        })
+                    })
+                }))
+                .unwrap_or(false)
+        } else {
+            validate_codex_manifest_health(body.as_bytes(), &settings.models_cache).is_ok()
+        };
+        if valid_l2 {
             let etag = compute_etag(body.as_bytes());
             state
                 .models_l1
@@ -2376,8 +4154,6 @@ pub async fn list_models(
         }
     }
 
-    // Fetch upstream from a non-free, non-expired OAuth account with shrunk-manifest health gate!
-    // F-028: honor group `codex_models_manifest_config` pinned `account_ids` & `fallback_to_scheduler`.
     let settings = state.settings.load();
     let snap_pool = state.snapshots.load();
     let mut fetched_body: Option<String> = None;
@@ -2403,8 +4179,13 @@ pub async fn list_models(
         candidate_accs.extend(group_accs.iter().cloned());
     }
 
-    for acc in &candidate_accs {
+    // Limit probes to at most 3 accounts under singleflight lock (R2-035)
+    for acc in candidate_accs.iter().take(3) {
         if !acc.auth_type.is_codex_oauth_like() || acc.is_free_plan() {
+            continue;
+        }
+        // R2-035: Respect codex_cli_only gate on manifest probes as well.
+        if check_codex_client_gate(client_kind, acc, &settings.codex_client).is_err() {
             continue;
         }
         let eval = apicloud_scheduler::quota_pause::evaluate_account_runtime(
@@ -2415,32 +4196,101 @@ pub async fn list_models(
         if !eval.schedulable_now {
             continue;
         }
-        let Some(token) = acc.credentials.get("access_token").and_then(|v| v.as_str()) else {
+        // R2-241: Skip empty access_token
+        let Some(token) = acc
+            .credentials
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        let proxy = acc.proxy_id.and_then(|pid| snap_pool.proxies.get(&pid).cloned());
-        if let Ok(cg) = state.http_pool.acquire_oauth_client(acc.id, proxy.as_deref()) {
-            let url = format!("{CHATGPT_CODEX_MODELS_URL}?client_version={client_ver}");
+        // R2-222: Fail-closed proxy lookup — NEVER silently bypass a configured missing/disabled proxy!
+        let Some(resolved_px) = resolve_active_proxy_fail_closed(acc, &snap_pool.proxies) else {
+            continue;
+        };
+        if let Ok(cg) = state
+            .http_pool
+            .acquire_oauth_client(acc.id, resolved_px.primary.as_deref())
+        {
+            let models_base = state
+                .test_upstream_overrides
+                .codex_models_url
+                .as_deref()
+                .unwrap_or(CHATGPT_CODEX_MODELS_URL);
+            let url = format!("{models_base}?client_version={client_ver}");
+            let mut hdrs = vec![
+                (
+                    "originator".into(),
+                    settings.codex_client.canonical_originator.clone(),
+                ),
+                (
+                    "User-Agent".into(),
+                    format!(
+                        "{}/{} (Ubuntu 22.04; x86_64) xterm-256color",
+                        settings.codex_client.canonical_originator,
+                        settings.codex_client.canonical_client_version
+                    ),
+                ),
+            ];
+            if let Some(fp) = resolve_codex_fingerprint_ids(
+                acc,
+                &headers,
+                &settings.codex_client.default_fingerprint_mode,
+            ) {
+                apply_fingerprint_headers(&mut hdrs, &fp);
+            }
             let mut req = cg
                 .client()
                 .get(&url)
                 .header("Authorization", format!("Bearer {token}"))
                 .header("Accept", "application/json");
-            if let Some(cid) = acc.credentials.get("chatgpt_account_id").and_then(|v| v.as_str()) {
+            for (k, v) in &hdrs {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if let Some(cid) = acc
+                .credentials
+                .get("chatgpt_account_id")
+                .and_then(|v| v.as_str())
+                && !cid.is_empty()
+            {
                 req = req.header("chatgpt-account-id", cid);
             }
-            if let Ok(resp) = req.send().await
+            // R2-035 / R2-121: 15s request timeout + 2 MiB bounded body read.
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(std::time::Duration::from_secs(15), req.send()).await
                 && resp.status().is_success()
-                && let Ok(text) = resp.text().await
+                && let Ok(bytes) = read_response_bytes_bounded(
+                    resp,
+                    MAX_MODELS_MANIFEST_BYTES,
+                    std::time::Duration::from_secs(15),
+                )
+                .await
+                && let Ok(text) = std::str::from_utf8(&bytes)
             {
-                match validate_codex_manifest_health(text.as_bytes(), &settings.models_cache) {
+                match validate_codex_manifest_health(bytes.as_ref(), &settings.models_cache) {
                     Ok(_) => {
-                        // F-028: enforce group model_allowlist before caching & returning!
-                        fetched_body = Some(filter_codex_manifest_by_allowlist(&text, &snap.group));
+                        let filtered = filter_codex_manifest_by_allowlist(text, &snap.group);
+                        // R2-035: Convert to standard OpenAI list if `?format=standard` was requested!
+                        let final_body = if want_standard {
+                            if let Ok(mv) = serde_json::from_str::<Value>(&filtered) {
+                                serde_json::to_string(&codex_manifest_to_standard_list(
+                                    &mv,
+                                    &snap.group,
+                                ))
+                                .unwrap_or(filtered)
+                            } else {
+                                filtered
+                            }
+                        } else {
+                            filtered
+                        };
+                        fetched_body = Some(final_body);
                         break;
                     }
                     Err(reason) => {
-                        warn!(account_id = acc.id, %reason, "Rejected shrunk Codex manifest (prevented cache poisoning!)");
+                        warn!(account_id = acc.id, %reason, "Rejected shrunk or malformed Codex manifest");
                     }
                 }
             }
@@ -2461,8 +4311,12 @@ pub async fn list_models(
             (b, "MISS")
         }
         None => {
-            // Local clean-room fallback catalog (not cached in Redis so next healthy probe recovers)
-            let fallback = serde_json::to_string(&build_local_codex_fallback_manifest(&snap.group))
+            let fallback_val = if want_standard {
+                build_standard_models_list(&snap.group)
+            } else {
+                build_local_codex_fallback_manifest(&snap.group)
+            };
+            let fallback = serde_json::to_string(&fallback_val)
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
             (fallback, "FALLBACK")
         }
@@ -2472,19 +4326,37 @@ pub async fn list_models(
     build_cached_json_response(&headers, &etag, body, cache_status)
 }
 
-/// `GET /v1/models/{model}` and `GET /models/{model}` (required by official OpenAI SDKs).
+/// `GET /v1/models/{model}` and `GET /models/{model}` (R2-130: also falls back to PricingCatalog).
 pub async fn get_single_model(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
-    Path(model_id): Path<String>,
-) -> ApiResult<Json<Value>> {
+    AppPath(model_id): AppPath<String>,
+) -> ApiResult<Response> {
     let settings = state.settings.load();
     let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
-    let (snap, _ip) = authenticate_gateway_key(&state, &headers, true).await?;
-    let model = find_standard_model(&snap.group, &model_id).ok_or_else(|| {
-        AppError::not_found("MODEL_NOT_FOUND", format!("Model '{model_id}' not found"))
-    })?;
-    Ok(Json(model))
+    let (snap, _ip) = authenticate_gateway_key(&state, &headers, peer, true).await?;
+    if !snap.group.model_allowlist.allows(&model_id) {
+        return Err(
+            AppError::not_found("MODEL_NOT_FOUND", format!("Model '{model_id}' not found")).into(),
+        );
+    }
+    let model = find_standard_model(&snap.group, &model_id)
+        .or_else(|| {
+            state.pricing.list_cards().into_iter().find(|c| c.model == model_id).map(|c| {
+                json!({
+                    "id": c.model,
+                    "object": "model",
+                    "created": 1735689600,
+                    "owned_by": "openai",
+                    "display_name": c.model,
+                })
+            })
+        })
+        .ok_or_else(|| {
+            AppError::not_found("MODEL_NOT_FOUND", format!("Model '{model_id}' not found"))
+        })?;
+    Ok(with_no_store_headers(Json(model).into_response()))
 }
 
 fn build_cached_json_response(
@@ -2493,21 +4365,27 @@ fn build_cached_json_response(
     body: String,
     cache_status: &str,
 ) -> ApiResult<Response> {
+    // R2-130 / R2-200: Weak/multi ETag matching + `Cache-Control: private, no-store` + `Vary: Authorization, x-api-key`.
     if let Some(inm) = req_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        && inm.trim() == etag {
-            return Ok(Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, etag)
-                .header("X-Cache-Status", cache_status)
-                .body(Body::empty())
-                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
-        }
+        && etag_matches_if_none_match(inm, etag)
+    {
+        return Ok(Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, "private, no-store")
+            .header(header::VARY, "Authorization, x-api-key")
+            .header("X-Cache-Status", cache_status)
+            .body(Body::empty())
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
+    }
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::VARY, "Authorization, x-api-key")
         .header("X-Cache-Status", cache_status)
         .body(Body::from(body))
         .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?)
@@ -2519,37 +4397,70 @@ fn build_cached_json_response(
 
 pub async fn embeddings(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
-    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/embeddings", "/v1/embeddings", true, false).await
+    proxy_apikey_json_endpoint(
+        state,
+        peer,
+        headers,
+        raw_body,
+        "/v1/embeddings",
+        "/v1/embeddings",
+        true,
+        false,
+    )
+    .await
 }
 
 pub async fn images_generations(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
-    // F-042: /v1/images/* requires an OpenAI API Key upstream (ChatGPT OAuth tokens are rejected by api.openai.com)
-    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/images/generations", "/v1/images/generations", true, true).await
+    proxy_apikey_json_endpoint(
+        state,
+        peer,
+        headers,
+        raw_body,
+        "/v1/images/generations",
+        "/v1/images/generations",
+        true,
+        true,
+    )
+    .await
 }
 
 pub async fn images_edits(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
-    proxy_apikey_json_endpoint(state, headers, raw_body, "/v1/images/edits", "/v1/images/edits", true, true).await
+    proxy_apikey_json_endpoint(
+        state,
+        peer,
+        headers,
+        raw_body,
+        "/v1/images/edits",
+        "/v1/images/edits",
+        true,
+        true,
+    )
+    .await
 }
 
 pub async fn alpha_search(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Response> {
     let settings = state.settings.load();
     let client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
-    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, peer, true).await?;
     if !snap.group.allow_alpha_search {
         return Err(AppError::forbidden(
             "ALPHA_SEARCH_DISABLED",
@@ -2557,18 +4468,34 @@ pub async fn alpha_search(
         )
         .into());
     }
-    // F-041 / F-056: enforce global large-body memory budget
     let mut body_permit = Some(state.body_budget.try_acquire(raw_body.len())?);
+    // R2-240: Validate inbound JSON strictly before scheduling/dispatching.
+    let parsed_search = parse_unique_json_object(&raw_body)?;
+    let canonical_body = Bytes::from(
+        serde_json::to_vec(&parsed_search)
+            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?,
+    );
+
     let started = Instant::now();
     let req_id = format!("src_{}", Uuid::now_v7().simple());
+    let est_micros = decimal_usd_to_micros(snap.group.web_search_price_per_call)
+        .unwrap_or(10_000)
+        .max(10_000);
     let (mut guard, sticky_aid, _) =
-        admit_with_rehydration(&state, &snap, &req_id, 10_000, None, None).await?;
+        admit_with_rehydration(&state, &snap, &req_id, est_micros, None, None).await?;
     let is_codex_client = matches!(client_kind, InboundClientKind::CodexOfficial);
 
     let mut excluded: HashSet<i64> = HashSet::new();
-    for _attempt in 0..2 {
+    let mut refreshed: HashSet<i64> = HashSet::new();
+    let mut last_codex_gate_err: Option<AppError> = None;
+    let mut last_fail_acc: Option<i64> = None;
+    let mut last_fail_px: Option<i64> = None;
+    let mut last_fail_status: Option<i32> = None;
+    let mut max_retry_after: Option<u64> = None;
+
+    for attempt in 0..2 {
         guard.release_current_account().await;
-        let sched = match state
+        let mut sched = match state
             .scheduler
             .select_and_acquire(
                 &ScheduleRequest {
@@ -2590,87 +4517,165 @@ pub async fn alpha_search(
         {
             Ok(s) => s,
             Err(e) => {
+                if attempt == 0 {
+                    guard.rollback_rpm_on_pre_dispatch_failure().await;
+                }
+                let final_err = last_codex_gate_err.unwrap_or(e);
                 record_gateway_error(
                     &state,
                     &req_id,
                     &snap,
-                    None,
-                    None,
+                    last_fail_acc,
+                    last_fail_px,
                     Some("codex-alpha-search"),
                     "/v1/alpha/search",
-                    &e,
-                    None,
+                    &final_err,
+                    last_fail_status,
                     started,
                     &client_ip,
                     &headers,
                 );
-                return Err(e.into());
+                // R2-240: Explicit synchronous settlement on scheduling failure.
+                guard.settle_now(0).await;
+                return Err(final_err.into());
             }
         };
+        guard.set_account_from_scheduled(&mut sched);
         let acc = &sched.account;
-        guard.set_account(acc.id);
-        if check_codex_client_gate(client_kind, acc, &settings.codex_client).is_err() {
+        if let Err(err) = check_codex_client_gate(client_kind, acc, &settings.codex_client) {
             excluded.insert(acc.id);
+            last_codex_gate_err = Some(err);
             continue;
         }
-        let token = acc
+        // R2-149: Verify non-empty OAuth access_token before sending.
+        let Some(token) = acc
             .credentials
             .get("access_token")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let cg = state
-            .http_pool
-            .acquire_oauth_client(acc.id, sched.proxy.as_deref())?;
-        let resp = match cg
-            .client()
-            .post(CHATGPT_ALPHA_SEARCH_URL)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Content-Type", "application/json")
-            .body(raw_body.clone())
-            .send()
-            .await
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            excluded.insert(acc.id);
+            continue;
+        };
+
+        // R2-062: Attach standard Codex headers + chatgpt-account-id + fingerprint headers.
+        let mut extra_hdrs = vec![
+            ("originator".into(), settings.codex_client.canonical_originator.clone()),
+            (
+                "User-Agent".into(),
+                format!(
+                    "{}/{} (Ubuntu 22.04; x86_64) xterm-256color",
+                    settings.codex_client.canonical_originator,
+                    settings.codex_client.canonical_client_version
+                ),
+            ),
+        ];
+        if let Some(cid) = acc
+            .credentials
+            .get("chatgpt_account_id")
+            .and_then(|v| v.as_str())
+            && !cid.is_empty()
         {
-            Ok(r) => r,
-            Err(e) => {
+            extra_hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
+        }
+        if let Some(fp) = resolve_codex_fingerprint_ids(
+            acc,
+            &headers,
+            &settings.codex_client.default_fingerprint_mode,
+        ) {
+            apply_fingerprint_headers(&mut extra_hdrs, &fp);
+        }
+
+        let alpha_search_url = state
+            .test_upstream_overrides
+            .codex_alpha_search_url
+            .as_deref()
+            .unwrap_or(CHATGPT_ALPHA_SEARCH_URL)
+            .to_string();
+
+        let (resp, used_px_id) = match send_upstream_with_proxy_failover(
+            &state,
+            acc,
+            true,
+            sched.proxy.as_deref(),
+            sched.backup_proxy.as_deref(),
+            &alpha_search_url,
+            token,
+            &extra_hdrs,
+            canonical_body.clone(),
+            false,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err((e, _, px_id)) => {
+                last_fail_acc = Some(acc.id);
+                last_fail_px = px_id;
                 state.ewma.record_error(acc.id);
                 let _ = set_account_temp_unschedulable(
                     &state.db,
                     acc.id,
                     Utc::now()
                         + Duration::seconds(settings.cooldowns.reachability_cooldown_seconds as i64),
-                    &format!("alpha_search transport: {e}"),
+                    &format!("alpha_search transport: {}", e.chars().take(120).collect::<String>()),
                 )
                 .await;
                 excluded.insert(acc.id);
-                state.reload_scheduler_snapshot().await;
+                state.trigger_scheduler_reload_and_broadcast();
                 continue;
             }
         };
+
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let up_headers = resp.headers().clone();
-        let bytes = resp.bytes().await.unwrap_or_default();
         if !status.is_success() {
             let code_u16 = status.as_u16();
+            last_fail_acc = Some(acc.id);
+            last_fail_px = used_px_id;
+            last_fail_status = Some(code_u16 as i32);
+            let bytes = read_response_bytes_bounded(
+                resp,
+                MAX_ERROR_BODY_BYTES,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap_or_default();
             let err_text = String::from_utf8_lossy(&bytes);
             let action = classify_upstream_error(code_u16, &up_headers, &err_text);
             let should_failover = match &action {
                 UpstreamErrorAction::AccountDeactivated { snippet } => {
-                    let _ = set_account_error(&state.db, acc.id, &format!("Account deactivated: {snippet}")).await;
+                    let _ = set_account_error(
+                        &state.db,
+                        acc.id,
+                        &format!("Account deactivated: {snippet}"),
+                    )
+                    .await;
                     state.ewma.record_error(acc.id);
                     true
                 }
-                UpstreamErrorAction::IpNotAuthorized { cooldown_secs, snippet } => {
+                UpstreamErrorAction::IpNotAuthorized {
+                    cooldown_secs,
+                    snippet,
+                }
+                | UpstreamErrorAction::ForbiddenAccount {
+                    cooldown_secs,
+                    snippet,
+                } => {
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
                         acc.id,
                         Utc::now() + Duration::seconds(*cooldown_secs as i64),
-                        &format!("proxy_ip_rejected: {snippet}"),
+                        &format!("alpha_search 403: {snippet}"),
                     )
                     .await;
                     state.ewma.record_error(acc.id);
                     true
                 }
                 UpstreamErrorAction::CloudflareHtml403 { cooldown_secs } => {
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
                         acc.id,
@@ -2684,7 +4689,13 @@ pub async fn alpha_search(
                     let ra = retry_after_secs
                         .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
                         .min(settings.cooldowns.retry_after_max_seconds);
-                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(ra));
+                    let _ = set_account_rate_limited(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(ra as i64),
+                    )
+                    .await;
                     state.ewma.record_error(acc.id);
                     true
                 }
@@ -2698,19 +4709,48 @@ pub async fn alpha_search(
                         .unwrap_or(backoff)
                         .max(backoff)
                         .min(settings.cooldowns.retry_after_max_seconds);
-                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd));
+                    let _ = set_account_overload(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(cd as i64),
+                    )
+                    .await;
                     true
                 }
-                UpstreamErrorAction::OAuthTokenInvalid { .. } => {
+                UpstreamErrorAction::OAuthTokenInvalid { missing_scope, .. } => {
+                    // R2-062: Trigger detached OAuth refresh on 401!
+                    if !missing_scope && refreshed.insert(acc.id) {
+                        match state.refresh_and_persist_oauth_token(acc.id).await {
+                            OAuthRefreshOutcome::Refreshed(_) => {
+                                continue;
+                            }
+                            OAuthRefreshOutcome::PermanentlyRejected(reason) => {
+                                let _ = set_account_error(
+                                    &state.db,
+                                    acc.id,
+                                    &format!("OAuth refresh rejected: {reason}"),
+                                )
+                                .await;
+                            }
+                            OAuthRefreshOutcome::InProgressOrTransient(reason) => {
+                                let _ = set_account_temp_unschedulable(
+                                    &state.db,
+                                    acc.id,
+                                    Utc::now() + Duration::seconds(30),
+                                    &format!("oauth_transient: {reason}"),
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     state.ewma.record_error(acc.id);
                     true
                 }
                 _ => false,
             };
-            // Always failover & return unified sanitized 503 if exhausted so sensitive upstream
-            // 401/403/IP messages never leak to callers (CR-B2-02).
             if should_failover {
-                state.reload_scheduler_snapshot().await;
+                state.trigger_scheduler_reload_and_broadcast();
                 excluded.insert(acc.id);
                 continue;
             }
@@ -2720,11 +4760,7 @@ pub async fn alpha_search(
                 error_type: "upstream_error".into(),
                 message: sanitize_upstream_error_message(&err_text, code_u16),
                 phase: ErrorPhase::Upstream,
-                category: if code_u16 < 500 {
-                    ErrorCategory::InvalidRequest
-                } else {
-                    ErrorCategory::Upstream5xx
-                },
+                category: classify_client_4xx_category(code_u16, &err_text),
                 retry_after: None,
             };
             record_gateway_error(
@@ -2732,7 +4768,7 @@ pub async fn alpha_search(
                 &req_id,
                 &snap,
                 Some(acc.id),
-                acc.proxy_id,
+                used_px_id,
                 Some("codex-alpha-search"),
                 "/v1/alpha/search",
                 &app_err,
@@ -2744,87 +4780,159 @@ pub async fn alpha_search(
             guard.settle_now(0).await;
             return Err(app_err.into());
         }
-        body_permit.take();
+        drop(body_permit.take());
 
-        // F-041: apply group & peak rate multipliers consistently to web_search_price_per_call
-        let now = Utc::now();
-        let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone)
-            .max(rust_decimal::Decimal::ZERO);
-        let eff_mult = (snap.group.rate_multiplier.max(rust_decimal::Decimal::ZERO) * peak)
-            .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
-        let base_cost = snap.group.web_search_price_per_call.max(rust_decimal::Decimal::ZERO);
-        let actual_cost = (base_cost * eff_mult)
-            .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
-        let account_cost = (base_cost * acc.rate_multiplier.max(rust_decimal::Decimal::ZERO))
-            .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
-        let call_cost_micros = decimal_usd_to_micros(actual_cost).unwrap_or(0);
-        state
-            .ewma
-            .record_success(acc.id, started.elapsed().as_millis() as f64);
+        // R2-186 / R2-122: Decouple response body reading & billing in bg_tasks, and reject empty/corrupt JSON!
+        let state_bg = state.clone();
+        let snap_bg = snap.clone();
+        let acc_bg = acc.clone();
+        let req_id_bg = req_id.clone();
+        let client_ip_bg = client_ip.clone();
+        let hdrs_bg = headers.clone();
+        let handle = state.bg_tasks.spawn(async move {
+            let bytes = match read_response_bytes_bounded(
+                resp,
+                MAX_NON_STREAM_RESPONSE_BYTES,
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            {
+                Ok(b) if !b.is_empty() && serde_json::from_slice::<Value>(&b).is_ok() => b,
+                Ok(_) => {
+                    let err = AppError::bad_gateway(
+                        "UPSTREAM_INVALID_JSON",
+                        "Upstream alpha search returned empty or invalid JSON",
+                    );
+                    state_bg.ewma.record_error(acc_bg.id);
+                    record_gateway_error(
+                        &state_bg,
+                        &req_id_bg,
+                        &snap_bg,
+                        Some(acc_bg.id),
+                        used_px_id,
+                        Some("codex-alpha-search"),
+                        "/v1/alpha/search",
+                        &err,
+                        Some(502),
+                        started,
+                        &client_ip_bg,
+                        &hdrs_bg,
+                    );
+                    guard.settle_now(0).await;
+                    return Err(err);
+                }
+                Err(err) => {
+                    state_bg.ewma.record_error(acc_bg.id);
+                    record_gateway_error(
+                        &state_bg,
+                        &req_id_bg,
+                        &snap_bg,
+                        Some(acc_bg.id),
+                        used_px_id,
+                        Some("codex-alpha-search"),
+                        "/v1/alpha/search",
+                        &err,
+                        Some(502),
+                        started,
+                        &client_ip_bg,
+                        &hdrs_bg,
+                    );
+                    guard.settle_now(0).await;
+                    return Err(err);
+                }
+            };
 
-        let ev = UsageSettlementEvent {
-            id: Uuid::now_v7(),
-            request_id: req_id,
-            upstream_request_id: None,
-            session_id: None,
-            user_id: snap.user_id,
-            team_id: snap.team_id,
-            api_key_id: snap.api_key_id,
-            account_id: acc.id,
-            group_id: snap.group.id,
-            model: "codex-alpha-search".into(),
-            requested_model: "codex-alpha-search".into(),
-            upstream_model: "codex-alpha-search".into(),
-            inbound_endpoint: "/v1/alpha/search".into(),
-            upstream_endpoint: CHATGPT_ALPHA_SEARCH_URL.into(),
-            stream: false,
-            openai_ws_mode: None,
-            service_tier: None,
-            reasoning_effort: None,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            input_cost: rust_decimal::Decimal::ZERO,
-            output_cost: base_cost,
-            cache_read_cost: rust_decimal::Decimal::ZERO,
-            cache_creation_cost: rust_decimal::Decimal::ZERO,
-            total_cost: base_cost,
-            actual_cost,
-            account_cost,
-            rate_multiplier: eff_mult,
-            long_context_applied: false,
-            duration_ms: started.elapsed().as_millis() as i32,
-            first_token_ms: Some(started.elapsed().as_millis() as i32),
-            user_agent: headers
-                .get(header::USER_AGENT)
-                .and_then(|v| v.to_str().ok())
-                .map(ToString::to_string),
-            ip_address: Some(client_ip),
-            settled_at: now,
-            today_midnight_epoch: 0,
-            week_monday_midnight_epoch: 0,
+            let now = Utc::now();
+            let peak = evaluate_peak_multiplier(&snap_bg.group, now, state_bg.cfg.timezone)
+                .max(rust_decimal::Decimal::ZERO);
+            let eff_mult = (snap_bg.group.rate_multiplier.max(rust_decimal::Decimal::ZERO) * peak)
+                .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+            let base_cost = snap_bg
+                .group
+                .web_search_price_per_call
+                .max(rust_decimal::Decimal::ZERO);
+            let actual_cost = (base_cost * eff_mult)
+                .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+            let account_cost = (base_cost * acc_bg.rate_multiplier.max(rust_decimal::Decimal::ZERO))
+                .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+            let call_cost_micros = decimal_usd_to_micros(actual_cost).unwrap_or(0);
+            state_bg.ewma.record_success_no_ttft(acc_bg.id);
+
+            let ev = UsageSettlementEvent {
+                id: Uuid::now_v7(),
+                request_id: req_id_bg,
+                upstream_request_id: None,
+                session_id: None,
+                user_id: snap_bg.user_id,
+                team_id: snap_bg.team_id,
+                api_key_id: snap_bg.api_key_id,
+                account_id: acc_bg.id,
+                group_id: snap_bg.group.id,
+                model: "codex-alpha-search".into(),
+                requested_model: "codex-alpha-search".into(),
+                upstream_model: "codex-alpha-search".into(),
+                inbound_endpoint: "/v1/alpha/search".into(),
+                upstream_endpoint: alpha_search_url,
+                stream: false,
+                openai_ws_mode: None,
+                service_tier: None,
+                reasoning_effort: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                input_cost: rust_decimal::Decimal::ZERO,
+                output_cost: base_cost,
+                cache_read_cost: rust_decimal::Decimal::ZERO,
+                cache_creation_cost: rust_decimal::Decimal::ZERO,
+                total_cost: base_cost,
+                actual_cost,
+                account_cost,
+                rate_multiplier: eff_mult,
+                long_context_applied: false,
+                duration_ms: started.elapsed().as_millis() as i32,
+                first_token_ms: None, // R2-261: Non-streaming endpoint has no TTFT
+                user_agent: hdrs_bg
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string),
+                ip_address: Some(client_ip_bg),
+                admitted_at: Some(now),
+                settled_at: now,
+                today_midnight_epoch: 0,
+                week_monday_midnight_epoch: 0,
+            };
+            guard.settle_now_with_usage(call_cost_micros, Some(ev)).await;
+            Ok(with_no_store_headers(
+                (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+            ))
+        });
+
+        return match handle.await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(e)) => Err(e.into()),
+            Err(e) => Err(AppError::Internal(anyhow::anyhow!("alpha_search task join: {e}")).into()),
         };
-        guard.settle_now_with_usage(call_cost_micros, Some(ev)).await;
-        return Ok((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response());
     }
 
-    let err = AppError::service_unavailable(
-        ErrorPhase::Upstream,
-        "ALPHA_SEARCH_UNAVAILABLE",
-        "All candidate accounts failed for alpha search",
-        Some(5),
-    );
+    let err = last_codex_gate_err.unwrap_or_else(|| {
+        AppError::service_unavailable(
+            ErrorPhase::Upstream,
+            "ALPHA_SEARCH_UNAVAILABLE",
+            "All candidate accounts failed for alpha search",
+            Some(max_retry_after.unwrap_or(5).clamp(1, 300)),
+        )
+    });
     record_gateway_error(
         &state,
         &req_id,
         &snap,
-        None,
-        None,
+        last_fail_acc,
+        last_fail_px,
         Some("codex-alpha-search"),
         "/v1/alpha/search",
         &err,
-        None,
+        last_fail_status,
         started,
         &client_ip,
         &headers,
@@ -2833,8 +4941,6 @@ pub async fn alpha_search(
     Err(err.into())
 }
 
-/// Claude Code / Anthropic Messages endpoints are intentionally rejected:
-/// APICloud allows ONLY Codex CLI and OpenAI SDK clients.
 pub async fn anthropic_messages() -> ApiResult<Response> {
     Err(AppError::forbidden(
         "CLIENT_NOT_ALLOWED",
@@ -2851,65 +4957,21 @@ pub async fn anthropic_count_tokens() -> ApiResult<Json<Value>> {
     .into())
 }
 
-fn extract_multipart_text_field(body: &[u8], boundary: &str, field_name: &str) -> Option<String> {
-    let delim = format!("--{boundary}");
-    let delim_bytes = delim.as_bytes();
-    let needle = format!("name=\"{field_name}\"");
-    let mut pos = 0;
-    while pos < body.len() {
-        let Some(rel) = body[pos..].windows(delim_bytes.len()).position(|w| w == delim_bytes) else {
-            break;
-        };
-        // GW-26: boundary must occur at offset 0 or immediately after LF
-        let abs = pos + rel;
-        if abs > 0 && body[abs - 1] != b'\n' {
-            pos = abs + 1;
-            continue;
-        }
-        let part_start = abs + delim_bytes.len();
-        if part_start + 2 <= body.len() && &body[part_start..part_start + 2] == b"--" {
-            break;
-        }
-        let next_start = body[part_start..]
-            .windows(delim_bytes.len())
-            .position(|w| w == delim_bytes)
-            .map(|r| part_start + r)
-            .unwrap_or(body.len());
-        let part = &body[part_start..next_start];
-        if let Some(hdr_end) = part.windows(4).position(|w| w == b"\r\n\r\n") {
-            let hdr_str = std::str::from_utf8(&part[..hdr_end]).unwrap_or("");
-            // Match exact Content-Disposition parameter token (avoid matching filename="model" etc.)
-            let matched = hdr_str.lines().any(|line| {
-                let lower = line.to_ascii_lowercase();
-                lower.starts_with("content-disposition:")
-                    && line
-                        .split(';')
-                        .map(str::trim)
-                        .any(|tok| tok == needle)
-            });
-            if matched {
-                let val_bytes = &part[hdr_end + 4..];
-                let trimmed = val_bytes
-                    .strip_suffix(b"\r\n")
-                    .or_else(|| val_bytes.strip_suffix(b"\n"))
-                    .unwrap_or(val_bytes);
-                if trimmed.len() <= 256
-                    && let Ok(s) = std::str::from_utf8(trimmed)
-                {
-                    let t = s.trim();
-                    if !t.is_empty() {
-                        return Some(t.to_string());
-                    }
-                }
-            }
-        }
-        pos = next_start;
-    }
-    None
-}
+/// RFC 7578 multipart/form-data parser using `multer` handling case-insensitive `BOUNDARY=`
+/// and LF/CRLF variants; fails closed with 400 on malformed Content-Type or body (R2-031, R2-131).
+async fn extract_image_request_params(
+    headers: &HeaderMap,
+    raw_body: Bytes,
+) -> Result<(String, Option<String>, usize, Option<Value>), AppError> {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let ct_lower = ct.to_ascii_lowercase();
 
-fn extract_image_request_params(headers: &HeaderMap, raw_body: &[u8]) -> (String, Option<String>, usize) {
-    if let Ok(v) = serde_json::from_slice::<Value>(raw_body) {
+    if ct_lower.is_empty() || ct_lower.starts_with("application/json") {
+        let v = parse_unique_json_object(&raw_body)?;
         let model = v
             .get("model")
             .and_then(|m| m.as_str())
@@ -2917,6 +4979,7 @@ fn extract_image_request_params(headers: &HeaderMap, raw_body: &[u8]) -> (String
             .filter(|s| !s.is_empty())
             .unwrap_or("gpt-image-1")
             .to_string();
+        reject_nul_bytes("model", &model)?;
         let size = v
             .get("size")
             .and_then(|s| s.as_str())
@@ -2926,49 +4989,108 @@ fn extract_image_request_params(headers: &HeaderMap, raw_body: &[u8]) -> (String
             .and_then(|n| n.as_u64())
             .unwrap_or(1)
             .clamp(1, 10) as usize;
-        return (model, size, n);
+        return Ok((model, size, n, Some(v)));
     }
 
-    if let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
-        && let Some(boundary) = ct
-            .split(';')
-            .map(str::trim)
-            .find_map(|p| p.strip_prefix("boundary="))
-            .map(|b| b.trim_matches('"'))
-            .filter(|b| !b.is_empty())
-    {
-        let model = extract_multipart_text_field(raw_body, boundary, "model")
-            .unwrap_or_else(|| "gpt-image-1".into());
-        let size = extract_multipart_text_field(raw_body, boundary, "size");
-        let n = extract_multipart_text_field(raw_body, boundary, "n")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1)
-            .clamp(1, 10);
-        return (model, size, n);
+    if ct_lower.starts_with("multipart/form-data") {
+        let boundary = multer::parse_boundary(ct).map_err(|_| {
+            AppError::bad_request(
+                "INVALID_MULTIPART",
+                "Invalid or missing multipart/form-data boundary",
+            )
+        })?;
+        let stream = futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(raw_body) });
+        let mut mp = multer::Multipart::new(stream, boundary);
+        let mut model: Option<String> = None;
+        let mut size: Option<String> = None;
+        let mut n: usize = 1;
+        while let Some(field) = mp.next_field().await.map_err(|_| {
+            AppError::bad_request("INVALID_MULTIPART", "Malformed multipart/form-data payload")
+        })? {
+            let name = field.name().unwrap_or("").to_ascii_lowercase();
+            match name.as_str() {
+                "model" => {
+                    if let Ok(txt) = field.text().await {
+                        let t = txt.trim();
+                        if !t.is_empty() && t.len() <= 128 {
+                            reject_nul_bytes("model", t)?;
+                            model = Some(t.to_string());
+                        }
+                    }
+                }
+                "size" => {
+                    if let Ok(txt) = field.text().await {
+                        let t = txt.trim();
+                        if !t.is_empty() && t.len() <= 64 {
+                            size = Some(t.to_string());
+                        }
+                    }
+                }
+                "n" => {
+                    if let Ok(txt) = field.text().await
+                        && let Ok(parsed_n) = txt.trim().parse::<usize>()
+                    {
+                        n = parsed_n.clamp(1, 10);
+                    }
+                }
+                _ => {
+                    // Drain binary/other parts cleanly to ensure structural validity
+                    let _ = field.bytes().await;
+                }
+            }
+        }
+        return Ok((model.unwrap_or_else(|| "gpt-image-1".into()), size, n, None));
     }
 
-    ("gpt-image-1".into(), None, 1)
+    Err(AppError::bad_request(
+        "UNSUPPORTED_CONTENT_TYPE",
+        "Image endpoints require application/json or multipart/form-data",
+    ))
 }
 
-fn select_image_unit_price(group: &apicloud_core::domain::GroupSnapshot, size: Option<&str>) -> rust_decimal::Decimal {
-    let max_dim = size
-        .and_then(|s| {
-            s.split(['x', 'X'])
-                .filter_map(|p| p.trim().parse::<u32>().ok())
-                .max()
-        })
-        .unwrap_or(1024);
-    if max_dim > 2048 {
-        group.image_price_4k
-    } else if max_dim > 1024 {
-        group.image_price_2k
+fn select_image_unit_price(
+    group: &apicloud_core::domain::GroupSnapshot,
+    size: Option<&str>,
+) -> rust_decimal::Decimal {
+    let raw_price = match size.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        // R2-131: Explicit policy for `size: "auto"` (uses 2K tier when configured, else 1K)
+        Some("auto") => {
+            if group.image_price_2k > rust_decimal::Decimal::ZERO {
+                group.image_price_2k
+            } else {
+                group.image_price_1k
+            }
+        }
+        _ => {
+            let max_dim = size
+                .and_then(|s| {
+                    s.split(['x', 'X'])
+                        .filter_map(|p| p.trim().parse::<u32>().ok())
+                        .max()
+                })
+                .unwrap_or(1024);
+            if max_dim > 2048 {
+                group.image_price_4k
+            } else if max_dim > 1024 {
+                group.image_price_2k
+            } else {
+                group.image_price_1k
+            }
+        }
+    };
+    // R2-131: Fallback to sensible non-zero default ($0.04/image) when group price tier is 0
+    // so image models without output token pricing never silently bill $0!
+    if raw_price > rust_decimal::Decimal::ZERO {
+        raw_price
     } else {
-        group.image_price_1k
+        rust_decimal::Decimal::new(4, 2)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_apikey_json_endpoint(
     state: AppState,
+    peer: Option<SocketAddr>,
     headers: HeaderMap,
     raw_body: Bytes,
     inbound_ep: &str,
@@ -2980,7 +5102,7 @@ async fn proxy_apikey_json_endpoint(
     let req_id = format!("req_{}", Uuid::now_v7().simple());
     let settings = state.settings.load();
     let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
-    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, true).await?;
+    let (snap, client_ip) = authenticate_gateway_key(&state, &headers, peer, true).await?;
     if require_image_gen && !snap.group.allow_image_generation {
         return Err(AppError::forbidden(
             "IMAGE_GENERATION_DISABLED",
@@ -2988,29 +5110,40 @@ async fn proxy_apikey_json_endpoint(
         )
         .into());
     }
-    let _permit = state.body_budget.try_acquire(raw_body.len())?;
+    let mut body_permit = Some(state.body_budget.try_acquire(raw_body.len())?);
 
-    let (model, req_image_size, req_image_n) = if require_image_gen {
-        extract_image_request_params(&headers, &raw_body)
+    // R2-031 / R2-240 / R2-243: Strict JSON duplicate-key check & fail-closed multipart parsing.
+    let (model, req_image_size, req_image_n, parsed_json_opt) = if require_image_gen {
+        extract_image_request_params(&headers, raw_body.clone()).await?
     } else {
-        let m = serde_json::from_slice::<Value>(&raw_body)
-            .ok()
-            .and_then(|v| {
-                v.get("model")
-                    .and_then(|m| m.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            })
-            .ok_or_else(|| AppError::bad_request("MODEL_REQUIRED", "Missing required 'model' field"))?;
-        (m, None, 1)
+        let v = parse_unique_json_object(&raw_body)?;
+        let m = v
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                AppError::bad_request("MODEL_REQUIRED", "Missing required 'model' field")
+            })?;
+        reject_nul_bytes("model", &m)?;
+        (m, None, 1, Some(v))
     };
     if !snap.group.model_allowlist.allows(&model) {
         return Err(AppError::not_found("MODEL_NOT_ALLOWED", "Model not allowed in group").into());
     }
 
+    let est_cost_micros = if require_image_gen {
+        let up = select_image_unit_price(&snap.group, req_image_size.as_deref());
+        decimal_usd_to_micros(up * rust_decimal::Decimal::from(req_image_n as u64))
+            .unwrap_or(4_000_000)
+            .clamp(10_000, 50_000_000)
+    } else {
+        10_000
+    };
+
     let (mut guard, sticky_aid, _) =
-        admit_with_rehydration(&state, &snap, &req_id, 10_000, None, None).await?;
+        admit_with_rehydration(&state, &snap, &req_id, est_cost_micros, None, None).await?;
     let settings = state.settings.load();
     let mut excluded: HashSet<i64> = HashSet::new();
     let ct = headers
@@ -3018,10 +5151,14 @@ async fn proxy_apikey_json_endpoint(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
+    let mut last_fail_acc: Option<i64> = None;
+    let mut last_fail_px: Option<i64> = None;
+    let mut last_fail_status: Option<i32> = None;
+    let mut max_retry_after: Option<u64> = None;
 
     for attempt in 0..2 {
         guard.release_current_account().await;
-        let sched = match state
+        let mut sched = match state
             .scheduler
             .select_and_acquire(
                 &ScheduleRequest {
@@ -3043,72 +5180,71 @@ async fn proxy_apikey_json_endpoint(
         {
             Ok(s) => s,
             Err(e) => {
+                if attempt == 0 {
+                    guard.rollback_rpm_on_pre_dispatch_failure().await;
+                }
                 record_gateway_error(
                     &state,
                     &req_id,
                     &snap,
-                    None,
-                    None,
+                    last_fail_acc,
+                    last_fail_px,
                     Some(&model),
                     inbound_ep,
                     &e,
-                    None,
+                    last_fail_status,
                     started,
                     &client_ip,
                     &headers,
                 );
+                guard.settle_now(0).await;
                 return Err(e.into());
             }
         };
 
+        guard.set_account_from_scheduled(&mut sched);
         let acc = &sched.account;
-        guard.set_account(acc.id);
-        let bearer = acc
+        let Some(bearer) = acc
             .credentials
             .get("api_key")
             .or_else(|| acc.credentials.get("access_token"))
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            excluded.insert(acc.id);
+            continue;
+        };
+
+        // R2-227 / R2-243: Apply `acc.map_model(&model)` and forward canonical re-serialized JSON!
+        let upstream_model = acc.map_model(&model);
+        let outbound_body = if let Some(ref parsed_v) = parsed_json_opt {
+            let mut next = parsed_v.clone();
+            if let Some(obj) = next.as_object_mut() {
+                obj.insert("model".into(), Value::String(upstream_model.clone()));
+            }
+            Bytes::from(
+                serde_json::to_vec(&next).map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?,
+            )
+        } else {
+            raw_body.clone()
+        };
+
         let base = acc.base_url();
         let url = if base.ends_with("/v1") {
             format!("{}{}", base, upstream_suffix.trim_start_matches("/v1"))
         } else {
             format!("{base}{upstream_suffix}")
         };
-        let cg = state
+
+        let cg = match state
             .http_pool
-            .acquire_apikey_client(acc.id, sched.proxy.as_deref())?;
-        let resp = match cg
-            .client()
-            .post(&url)
-            .header("Authorization", format!("Bearer {bearer}"))
-            .header("Content-Type", &ct)
-            .body(raw_body.clone())
-            .send()
-            .await
+            .acquire_apikey_client(acc.id, sched.proxy.as_deref())
         {
-            Ok(r) => r,
+            Ok(g) => g,
             Err(e) => {
-                state.ewma.record_error(acc.id);
-                let _ = set_account_temp_unschedulable(
-                    &state.db,
-                    acc.id,
-                    Utc::now()
-                        + Duration::seconds(settings.cooldowns.reachability_cooldown_seconds as i64),
-                    &format!("transport: {e}"),
-                )
-                .await;
-                excluded.insert(acc.id);
-                state.reload_scheduler_snapshot().await;
-                if attempt == 0 {
-                    continue;
-                }
-                let err = AppError::service_unavailable(
-                    ErrorPhase::Upstream,
-                    "UPSTREAM_TRANSPORT",
-                    "Upstream AI service is temporarily unreachable",
-                    Some(5),
-                );
+                last_fail_acc = Some(acc.id);
+                last_fail_px = acc.proxy_id;
                 record_gateway_error(
                     &state,
                     &req_id,
@@ -3117,42 +5253,105 @@ async fn proxy_apikey_json_endpoint(
                     acc.proxy_id,
                     Some(&model),
                     inbound_ep,
-                    &err,
+                    &e,
                     None,
                     started,
                     &client_ip,
                     &headers,
                 );
-                guard.settle_now(0).await;
-                return Err(err.into());
+                excluded.insert(acc.id);
+                continue;
             }
         };
 
+        let resp = match tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            cg.client()
+                .post(&url)
+                .header("Authorization", format!("Bearer {bearer}"))
+                .header("Content-Type", &ct)
+                .body(outbound_body)
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                last_fail_acc = Some(acc.id);
+                last_fail_px = acc.proxy_id;
+                state.ewma.record_error(acc.id);
+                let _ = set_account_temp_unschedulable(
+                    &state.db,
+                    acc.id,
+                    Utc::now()
+                        + Duration::seconds(settings.cooldowns.reachability_cooldown_seconds as i64),
+                    &format!("transport: {}", e.to_string().chars().take(120).collect::<String>()),
+                )
+                .await;
+                excluded.insert(acc.id);
+                state.trigger_scheduler_reload_and_broadcast();
+                continue;
+            }
+            Err(_) => {
+                last_fail_acc = Some(acc.id);
+                last_fail_px = acc.proxy_id;
+                state.ewma.record_error(acc.id);
+                excluded.insert(acc.id);
+                continue;
+            }
+        };
+
+        // R2-004: Release inbound body memory budget immediately after upstream accepted request.
+        drop(body_permit.take());
+
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let up_headers = resp.headers().clone();
-        let resp_bytes = resp.bytes().await.unwrap_or_default();
         if !status.is_success() {
             let code_u16 = status.as_u16();
+            last_fail_acc = Some(acc.id);
+            last_fail_px = acc.proxy_id;
+            last_fail_status = Some(code_u16 as i32);
+            let resp_bytes = read_response_bytes_bounded(
+                resp,
+                MAX_ERROR_BODY_BYTES,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap_or_default();
             let err_msg = String::from_utf8_lossy(&resp_bytes);
             let action = classify_upstream_error(code_u16, &up_headers, &err_msg);
             let should_failover = match &action {
                 UpstreamErrorAction::AccountDeactivated { snippet } => {
-                    let _ = set_account_error(&state.db, acc.id, &format!("Account deactivated: {snippet}")).await;
+                    let _ = set_account_error(
+                        &state.db,
+                        acc.id,
+                        &format!("Account deactivated: {snippet}"),
+                    )
+                    .await;
                     state.ewma.record_error(acc.id);
                     true
                 }
-                UpstreamErrorAction::IpNotAuthorized { cooldown_secs, snippet } => {
+                UpstreamErrorAction::IpNotAuthorized {
+                    cooldown_secs,
+                    snippet,
+                }
+                | UpstreamErrorAction::ForbiddenAccount {
+                    cooldown_secs,
+                    snippet,
+                } => {
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
                         acc.id,
                         Utc::now() + Duration::seconds(*cooldown_secs as i64),
-                        &format!("proxy_ip_rejected: {snippet}"),
+                        &format!("upstream 403: {snippet}"),
                     )
                     .await;
                     state.ewma.record_error(acc.id);
                     true
                 }
                 UpstreamErrorAction::CloudflareHtml403 { cooldown_secs } => {
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
                         acc.id,
@@ -3166,7 +5365,13 @@ async fn proxy_apikey_json_endpoint(
                     let ra = retry_after_secs
                         .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
                         .min(settings.cooldowns.retry_after_max_seconds);
-                    let _ = set_account_rate_limited(&state.db, acc.id, Utc::now() + Duration::seconds(ra as i64)).await;
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(ra));
+                    let _ = set_account_rate_limited(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(ra as i64),
+                    )
+                    .await;
                     state.ewma.record_error(acc.id);
                     true
                 }
@@ -3180,22 +5385,31 @@ async fn proxy_apikey_json_endpoint(
                         .unwrap_or(backoff)
                         .max(backoff)
                         .min(settings.cooldowns.retry_after_max_seconds);
-                    let _ = set_account_overload(&state.db, acc.id, Utc::now() + Duration::seconds(cd as i64)).await;
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd));
+                    let _ = set_account_overload(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(cd as i64),
+                    )
+                    .await;
                     true
                 }
                 UpstreamErrorAction::OAuthTokenInvalid { snippet, .. } => {
                     if !acc.auth_type.is_codex_oauth_like() {
-                        let _ = set_account_error(&state.db, acc.id, &format!("Upstream 401: {snippet}")).await;
+                        let _ = set_account_error(
+                            &state.db,
+                            acc.id,
+                            &format!("Upstream 401: {snippet}"),
+                        )
+                        .await;
                     }
                     state.ewma.record_error(acc.id);
                     true
                 }
                 _ => false,
             };
-            // Always failover & return unified sanitized 503 if exhausted so sensitive upstream
-            // 401/403/API-key/IP messages never leak to callers (CR-B2-02).
             if should_failover {
-                state.reload_scheduler_snapshot().await;
+                state.trigger_scheduler_reload_and_broadcast();
                 excluded.insert(acc.id);
                 continue;
             }
@@ -3205,11 +5419,7 @@ async fn proxy_apikey_json_endpoint(
                 error_type: "upstream_error".into(),
                 message: sanitize_upstream_error_message(&err_msg, code_u16),
                 phase: ErrorPhase::Upstream,
-                category: if code_u16 < 500 {
-                    ErrorCategory::InvalidRequest
-                } else {
-                    ErrorCategory::Upstream5xx
-                },
+                category: classify_client_4xx_category(code_u16, &err_msg),
                 retry_after: None,
             };
             record_gateway_error(
@@ -3230,50 +5440,126 @@ async fn proxy_apikey_json_endpoint(
             return Err(app_err.into());
         }
 
-        let mut usage = TokenUsage::default();
-        let resp_json = serde_json::from_slice::<Value>(&resp_bytes).ok();
-        if let Some(ref v) = resp_json {
-            extract_usage_from_value(v.get("usage"), &mut usage);
-        }
-        let ua = headers
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-        if require_image_gen {
-            let image_count = resp_json
-                .as_ref()
-                .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| a.len()))
-                .filter(|&n| n > 0)
-                .unwrap_or(req_image_n);
-            let unit_price = select_image_unit_price(&snap.group, req_image_size.as_deref());
-            let base_image_cost = unit_price * rust_decimal::Decimal::from(image_count as u64);
-            if base_image_cost > rust_decimal::Decimal::ZERO {
+        // R2-186 / R2-121 / R2-122: Spawn detached body read & settlement so disconnect cannot bypass billing!
+        let state_bg = state.clone();
+        let snap_bg = snap.clone();
+        let acc_bg = acc.clone();
+        let req_id_bg = req_id.clone();
+        let model_bg = model.clone();
+        let upstream_model_bg = upstream_model.clone();
+        let inbound_ep_bg = inbound_ep.to_string();
+        let url_bg = url.clone();
+        let client_ip_bg = client_ip.clone();
+        let hdrs_bg = headers.clone();
+        let req_image_size_bg = req_image_size.clone();
+
+        let handle = state.bg_tasks.spawn(async move {
+            let resp_bytes = match read_response_bytes_bounded(
+                resp,
+                MAX_NON_STREAM_RESPONSE_BYTES,
+                std::time::Duration::from_secs(120),
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    state_bg.ewma.record_error(acc_bg.id);
+                    record_gateway_error(
+                        &state_bg,
+                        &req_id_bg,
+                        &snap_bg,
+                        Some(acc_bg.id),
+                        acc_bg.proxy_id,
+                        Some(&model_bg),
+                        &inbound_ep_bg,
+                        &err,
+                        Some(502),
+                        started,
+                        &client_ip_bg,
+                        &hdrs_bg,
+                    );
+                    guard.settle_now(0).await;
+                    return Err(err);
+                }
+            };
+
+            let resp_json: Value = match serde_json::from_slice::<Value>(&resp_bytes) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    let err = AppError::bad_gateway(
+                        "UPSTREAM_INVALID_JSON",
+                        "Upstream returned malformed or empty JSON body",
+                    );
+                    state_bg.ewma.record_error(acc_bg.id);
+                    record_gateway_error(
+                        &state_bg,
+                        &req_id_bg,
+                        &snap_bg,
+                        Some(acc_bg.id),
+                        acc_bg.proxy_id,
+                        Some(&model_bg),
+                        &inbound_ep_bg,
+                        &err,
+                        Some(502),
+                        started,
+                        &client_ip_bg,
+                        &hdrs_bg,
+                    );
+                    guard.settle_now(0).await;
+                    return Err(err);
+                }
+            };
+
+            let mut usage = TokenUsage::default();
+            extract_usage_from_value(resp_json.get("usage"), &mut usage);
+            let ua = hdrs_bg
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            state_bg.ewma.record_success_no_ttft(acc_bg.id);
+
+            if require_image_gen {
+                // R2-227: Bill strictly by actual produced images in `data[]` (0 if `data: []`)!
+                let image_count = resp_json
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let unit_price =
+                    select_image_unit_price(&snap_bg.group, req_image_size_bg.as_deref());
+                let base_image_cost = unit_price * rust_decimal::Decimal::from(image_count as u64);
                 let now = Utc::now();
-                let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone)
+                let peak = evaluate_peak_multiplier(&snap_bg.group, now, state_bg.cfg.timezone)
                     .max(rust_decimal::Decimal::ZERO);
-                // QUOTA-24: align rounding strategy & precision with billing.rs round8
-                let eff_mult = (snap.group.rate_multiplier.max(rust_decimal::Decimal::ZERO) * peak)
-                    .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
-                let actual_cost = (base_image_cost * eff_mult)
-                    .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
-                let account_cost = (base_image_cost * acc.rate_multiplier.max(rust_decimal::Decimal::ZERO))
-                    .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+                let eff_mult =
+                    (snap_bg.group.rate_multiplier.max(rust_decimal::Decimal::ZERO) * peak)
+                        .round_dp_with_strategy(
+                            8,
+                            rust_decimal::RoundingStrategy::MidpointAwayFromZero,
+                        );
+                let actual_cost = (base_image_cost * eff_mult).round_dp_with_strategy(
+                    8,
+                    rust_decimal::RoundingStrategy::MidpointAwayFromZero,
+                );
+                let account_cost = (base_image_cost
+                    * acc_bg.rate_multiplier.max(rust_decimal::Decimal::ZERO))
+                .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
                 let actual_micros = decimal_usd_to_micros(actual_cost).unwrap_or(0);
                 let ev = UsageSettlementEvent {
                     id: Uuid::now_v7(),
-                    request_id: req_id,
+                    request_id: req_id_bg,
                     upstream_request_id: None,
                     session_id: None,
-                    user_id: snap.user_id,
-                    team_id: snap.team_id,
-                    api_key_id: snap.api_key_id,
-                    account_id: acc.id,
-                    group_id: snap.group.id,
-                    model: model.clone(),
-                    requested_model: model.clone(),
-                    upstream_model: model,
-                    inbound_endpoint: inbound_ep.to_string(),
-                    upstream_endpoint: url,
+                    user_id: snap_bg.user_id,
+                    team_id: snap_bg.team_id,
+                    api_key_id: snap_bg.api_key_id,
+                    account_id: acc_bg.id,
+                    group_id: snap_bg.group.id,
+                    model: model_bg.clone(),
+                    requested_model: model_bg,
+                    upstream_model: upstream_model_bg,
+                    inbound_endpoint: inbound_ep_bg,
+                    upstream_endpoint: url_bg,
                     stream: false,
                     openai_ws_mode: None,
                     service_tier: None,
@@ -3292,59 +5578,72 @@ async fn proxy_apikey_json_endpoint(
                     rate_multiplier: eff_mult,
                     long_context_applied: false,
                     duration_ms: started.elapsed().as_millis() as i32,
-                    first_token_ms: Some(started.elapsed().as_millis() as i32),
+                    first_token_ms: None, // R2-261: Non-streaming endpoint has no TTFT
                     user_agent: ua,
-                    ip_address: Some(client_ip),
+                    ip_address: Some(client_ip_bg),
+                    admitted_at: Some(now),
                     settled_at: now,
                     today_midnight_epoch: 0,
                     week_monday_midnight_epoch: 0,
                 };
                 guard.settle_now_with_usage(actual_micros, Some(ev)).await;
-                return Ok((status, [(header::CONTENT_TYPE, "application/json")], resp_bytes).into_response());
+                return Ok(with_no_store_headers(
+                    (status, [(header::CONTENT_TYPE, "application/json")], resp_bytes)
+                        .into_response(),
+                ));
             }
-        }
-        settle_and_record_usage(
-            &state,
-            guard,
-            &snap,
-            acc,
-            &req_id,
-            None,
-            &model,
-            &model,
-            inbound_ep,
-            &url,
-            false,
-            None,
-            None,
-            None,
-            &usage,
-            started.elapsed().as_millis() as i32,
-            Some(started.elapsed().as_millis() as i32),
-            ua,
-            Some(client_ip),
-        )
-        .await;
 
-        return Ok((status, [(header::CONTENT_TYPE, "application/json")], resp_bytes).into_response());
+            settle_and_record_usage(
+                &state_bg,
+                guard,
+                &snap_bg,
+                &acc_bg,
+                &req_id_bg,
+                None,
+                &model_bg,
+                &upstream_model_bg,
+                &inbound_ep_bg,
+                &url_bg,
+                false,
+                None,
+                None,
+                None,
+                &usage,
+                started.elapsed().as_millis() as i32,
+                None, // R2-261: Non-streaming endpoint has no TTFT
+                ua,
+                Some(client_ip_bg),
+            )
+            .await;
+
+            Ok(with_no_store_headers(
+                (status, [(header::CONTENT_TYPE, "application/json")], resp_bytes).into_response(),
+            ))
+        });
+
+        return match handle.await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(e)) => Err(e.into()),
+            Err(e) => Err(AppError::Internal(anyhow::anyhow!("proxy_apikey task join: {e}")).into()),
+        };
     }
 
     let err = AppError::service_unavailable(
         ErrorPhase::Upstream,
         "UPSTREAM_FAILOVER_EXHAUSTED",
         "All candidate OpenAI accounts failed to complete the request",
-        Some(5),
+        Some(max_retry_after.unwrap_or(5).clamp(1, 300)),
     );
     record_gateway_error(
         &state,
         &req_id,
         &snap,
-        None,
-        None,
+        last_fail_acc,
+        last_fail_px,
         Some(&model),
         inbound_ep,
         &err,
-        None,
+        last_fail_status,
         started,
         &client_ip,
         &headers,
@@ -3364,23 +5663,33 @@ pub struct V1UsageQuery {
 
 pub async fn v1_usage(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
-    Query(q): Query<V1UsageQuery>,
+    AppQuery(q): AppQuery<V1UsageQuery>,
 ) -> ApiResult<Response> {
-    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    let settings = state.settings.load();
+    let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     if !check_ip_rate_limit(&state.redis, "v1_usage", &client_ip, 30, 60).await? {
-        return Err(AppError::rate_limited("USAGE_RATE_LIMITED", "Too many requests", Some(30)).into());
+        return Err(
+            AppError::rate_limited("USAGE_RATE_LIMITED", "Too many requests", Some(30)).into(),
+        );
     }
-    let (snap, _) = authenticate_gateway_key(&state, &headers, false).await?;
+    // R2-012: Enforce active key/expiry/team/group check and strip cross-key `user_quota`!
+    let (snap, _) = authenticate_gateway_key(&state, &headers, peer, true).await?;
     let days = q.days.unwrap_or(30);
     if !(1..=90).contains(&days) {
-        return Err(AppError::bad_request("invalid_request_error", "Invalid days, allowed range is 1-90").into());
+        return Err(AppError::bad_request(
+            "invalid_request_error",
+            "Invalid days, allowed range is 1-90",
+        )
+        .into());
     }
-    let payload = build_key_usage_payload(&state, &snap, days).await?;
-    let mut resp = Json(payload).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
+    let mut payload = build_key_usage_payload(&state, &snap, days).await?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("user_quota");
+    }
+    Ok(with_no_store_headers(Json(payload).into_response()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3391,20 +5700,29 @@ pub struct V1UsageErrorsQuery {
     #[serde(default = "default_ps10")]
     pub page_size: i64,
 }
-fn default_p1() -> i64 { 1 }
-fn default_ps10() -> i64 { 10 }
+fn default_p1() -> i64 {
+    1
+}
+fn default_ps10() -> i64 {
+    10
+}
 
-/// Native indexed AK-authenticated sanitized error diagnostics (eliminates status-work's 4000-row full scan!).
 pub async fn v1_usage_errors(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
-    Query(q): Query<V1UsageErrorsQuery>,
-) -> ApiResult<Json<Value>> {
-    let client_ip = extract_real_ip(&headers, state.cfg.trust_proxy_headers);
+    AppQuery(q): AppQuery<V1UsageErrorsQuery>,
+) -> ApiResult<Response> {
+    let settings = state.settings.load();
+    let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     if !check_ip_rate_limit(&state.redis, "v1_usage_err", &client_ip, 30, 60).await? {
-        return Err(AppError::rate_limited("USAGE_RATE_LIMITED", "Too many requests", Some(30)).into());
+        return Err(
+            AppError::rate_limited("USAGE_RATE_LIMITED", "Too many requests", Some(30)).into(),
+        );
     }
-    let (snap, _) = authenticate_gateway_key(&state, &headers, false).await?;
+    // R2-012: Enforce active key/expiry/team/group check.
+    let (snap, _) = authenticate_gateway_key(&state, &headers, peer, true).await?;
     let days = match q.range.as_deref() {
         Some("24h") => 1i64,
         Some("30d") => 30,
@@ -3413,13 +5731,14 @@ pub async fn v1_usage_errors(
     let since_ts = Utc::now() - Duration::days(days);
     let (page, limit, offset) = safe_pagination(q.page, q.page_size, 50);
 
+    // R2-260: Deterministic `, id DESC` tie-breaker on pagination.
     let rows = sqlx::query(
         r#"
         SELECT id, request_id, model, endpoint, status_code,
                user_safe_category, user_safe_message, duration_ms, created_at
         FROM ops_error_logs
         WHERE api_key_id = $1 AND created_at >= $2
-        ORDER BY created_at DESC LIMIT $3 OFFSET $4
+        ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4
         "#,
     )
     .bind(snap.api_key_id)
@@ -3448,35 +5767,53 @@ pub async fn v1_usage_errors(
         })
         .collect();
 
-    Ok(Json(json!({ "items": items, "page": page, "page_size": limit })))
+    Ok(with_no_store_headers(
+        Json(json!({ "items": items, "page": page, "page_size": limit })).into_response(),
+    ))
 }
 
 pub async fn v1_sub2api_billing(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
-) -> ApiResult<Json<Value>> {
-    let (snap, _) = authenticate_gateway_key(&state, &headers, false).await?;
+) -> ApiResult<Response> {
+    let settings = state.settings.load();
+    let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+    // R2-012: Add IP rate limit and enforce active key/expiry/team/group checks.
+    if !check_ip_rate_limit(&state.redis, "v1_billing", &client_ip, 30, 60).await? {
+        return Err(
+            AppError::rate_limited("BILLING_RATE_LIMITED", "Too many requests", Some(30)).into(),
+        );
+    }
+    let (snap, _) = authenticate_gateway_key(&state, &headers, peer, true).await?;
     let now = Utc::now();
-    let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone);
-    let eff = (snap.group.rate_multiplier * peak).round_dp(4);
-    Ok(Json(json!({
-        "object": "apicloud.key_billing",
-        "schema_version": 1,
-        "billing_scope": "token",
-        "group_rate_multiplier": snap.group.rate_multiplier,
-        "resolved_rate_multiplier": snap.group.rate_multiplier,
-        "peak_rate_enabled": snap.group.peak_rate_enabled,
-        "peak_start": snap.group.peak_start,
-        "peak_end": snap.group.peak_end,
-        "peak_rate_multiplier": snap.group.peak_rate_multiplier,
-        "applied_peak_multiplier": peak,
-        "effective_rate_multiplier": eff,
-        "timezone": state.cfg.timezone.name(),
-        "observed_at": now.to_rfc3339(),
-    })))
+    // R2-238: Align 8dp MidpointAwayFromZero rounding and non-negative clamp with billing.rs.
+    let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone)
+        .max(rust_decimal::Decimal::ZERO);
+    let base_mult = snap.group.rate_multiplier.max(rust_decimal::Decimal::ZERO);
+    let eff = (base_mult * peak)
+        .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+    Ok(with_no_store_headers(
+        Json(json!({
+            "object": "apicloud.key_billing",
+            "schema_version": 1,
+            "billing_scope": "token",
+            "group_rate_multiplier": base_mult,
+            "resolved_rate_multiplier": base_mult,
+            "peak_rate_enabled": snap.group.peak_rate_enabled,
+            "peak_start": snap.group.peak_start,
+            "peak_end": snap.group.peak_end,
+            "peak_rate_multiplier": snap.group.peak_rate_multiplier,
+            "applied_peak_multiplier": peak,
+            "effective_rate_multiplier": eff,
+            "timezone": state.cfg.timezone.name(),
+            "observed_at": now.to_rfc3339(),
+        }))
+        .into_response(),
+    ))
 }
 
-/// Silent handler for Codex CLI's noisy `/v1/analytics/codex/turn-costs` probe (zero error log pollution).
 pub async fn codex_turn_costs_silent() -> StatusCode {
     StatusCode::NO_CONTENT
 }
@@ -3508,7 +5845,15 @@ async fn settle_and_record_usage(
     ip_address: Option<String>,
 ) {
     let now = Utc::now();
-    let card = state.pricing.resolve(requested_model);
+    // R2-065 / R2-227: Resolve pricing with group-level overrides and upstream model fallback.
+    let billing_model = if requested_model.trim().is_empty() {
+        upstream_model
+    } else {
+        requested_model
+    };
+    let card = state
+        .pricing
+        .resolve_with_group_overrides(billing_model, &snap.group.model_pricing_overrides);
     let breakdown = calculate_token_cost(
         &card,
         usage,
@@ -3525,7 +5870,7 @@ async fn settle_and_record_usage(
         user_id = snap.user_id,
         api_key_id = snap.api_key_id,
         account_id = acc.id,
-        model = %requested_model,
+        model = %billing_model,
         upstream_model = %upstream_model,
         endpoint = inbound_ep,
         stream,
@@ -3549,11 +5894,11 @@ async fn settle_and_record_usage(
         api_key_id: snap.api_key_id,
         account_id: acc.id,
         group_id: snap.group.id,
-        model: requested_model.to_string(),
+        model: billing_model.to_string(),
         requested_model: requested_model.to_string(),
         upstream_model: upstream_model.to_string(),
         inbound_endpoint: inbound_ep.to_string(),
-        upstream_endpoint: upstream_ep.to_string(),
+        upstream_endpoint: redact_url_for_log(upstream_ep),
         stream,
         openai_ws_mode: ws_mode.map(ToString::to_string),
         service_tier: service_tier.map(ToString::to_string),
@@ -3575,11 +5920,11 @@ async fn settle_and_record_usage(
         first_token_ms,
         user_agent,
         ip_address,
+        admitted_at: Some(now),
         settled_at: now,
         today_midnight_epoch: 0,
         week_monday_midnight_epoch: 0,
     };
-    // F-054: settle Redis and enqueue PG micro-batch while holding quota read locks!
     guard.settle_now_with_usage(cost_micros, Some(ev)).await;
 }
 
@@ -3617,7 +5962,6 @@ fn record_gateway_error(
         phase = phase.as_str(),
         category = cat.as_str(),
         duration_ms = started.elapsed().as_millis() as i64,
-        detail = %err.to_string().chars().take(240).collect::<String>(),
         "Recorded gateway error"
     );
     let ev = OpsErrorLogEvent {
@@ -3655,3 +5999,667 @@ fn record_gateway_error(
 
 #[allow(dead_code)]
 fn _unused_types(_: HashMap<i64, ProxySnapshot>, _: ScheduledAccount) {}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use apicloud_core::config::CodexClientPolicy;
+    use apicloud_core::domain::{
+        AccountAuthType, CodexModelsManifestConfig, GroupSnapshot, ModelAllowlist,
+    };
+    use rust_decimal::Decimal;
+
+    fn sample_group() -> GroupSnapshot {
+        GroupSnapshot {
+            id: 1,
+            name: "test-group".into(),
+            status: "active".into(),
+            rate_multiplier: Decimal::ONE,
+            peak_rate_enabled: false,
+            peak_start: None,
+            peak_end: None,
+            peak_rate_multiplier: Decimal::ONE,
+            rpm_limit: None,
+            long_context_pricing_enabled: true,
+            model_allowlist: ModelAllowlist::default(),
+            codex_models_manifest_config: CodexModelsManifestConfig::default(),
+            model_pricing_overrides: json!({}),
+            allow_image_generation: true,
+            image_price_1k: Decimal::new(4, 2),
+            image_price_2k: Decimal::new(8, 2),
+            image_price_4k: Decimal::new(16, 2),
+            allow_alpha_search: true,
+            web_search_price_per_call: Decimal::new(1, 2),
+            allow_messages_dispatch: false,
+            messages_dispatch_model_config: json!({}),
+            force_openai_fast: false,
+            force_openai_ultrafast: false,
+            free_openai_fast: false,
+            max_reasoning_effort: None,
+            max_reasoning_effort_over_limit: "downgrade".into(),
+            reasoning_effort_mappings: json!({}),
+            require_oauth_only: false,
+            policy_rev: 1,
+        }
+    }
+
+    fn sample_account(auth_type: AccountAuthType, creds: Value, extra: Value) -> AccountSnapshot {
+        AccountSnapshot {
+            id: 42,
+            name: "acc-unit".into(),
+            auth_type,
+            status: "active".into(),
+            error_message: None,
+            credentials: creds,
+            extra,
+            proxy_id: None,
+            priority: 1,
+            concurrency: 5,
+            load_factor: Decimal::ONE,
+            rate_multiplier: Decimal::ONE,
+            schedulable: true,
+            expires_at: None,
+            auto_pause_on_expired: true,
+            rate_limit_reset_at: None,
+            overload_until: None,
+            temp_unschedulable_until: None,
+            temp_unschedulable_reason: None,
+            parent_account_id: None,
+            quota_dimension: "global".into(),
+            group_ids: vec![1],
+            credential_error: None,
+        }
+    }
+
+    #[test]
+    fn test_redact_url_for_log_strips_secrets_and_query() {
+        assert_eq!(
+            redact_url_for_log("https://user:secret@api.openai.com/v1/responses?api_key=abc#frag"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            redact_url_for_log("http://127.0.0.1:8080/v1/models?token=123"),
+            "http://127.0.0.1:8080/v1/models"
+        );
+        assert_eq!(redact_url_for_log("not a valid url"), "<invalid-url>");
+    }
+
+    #[test]
+    fn test_build_apikey_ws_url_all_schemes_and_errors() {
+        assert_eq!(
+            build_apikey_ws_url("https://api.openai.com").unwrap(),
+            "wss://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            build_apikey_ws_url("https://api.openai.com/v1/").unwrap(),
+            "wss://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            build_apikey_ws_url("http://127.0.0.1:9000?foo=bar#baz").unwrap(),
+            "ws://127.0.0.1:9000/v1/responses"
+        );
+        assert_eq!(
+            build_apikey_ws_url("ws://127.0.0.1:9000/v1").unwrap(),
+            "ws://127.0.0.1:9000/v1/responses"
+        );
+        assert_eq!(
+            build_apikey_ws_url("wss://relay.example.com/custom").unwrap(),
+            "wss://relay.example.com/custom/v1/responses"
+        );
+        assert!(build_apikey_ws_url("ftp://example.com").is_err());
+        assert!(build_apikey_ws_url(":::invalid:::").is_err());
+    }
+
+    #[test]
+    fn test_classify_client_4xx_category_exhaustive() {
+        assert_eq!(classify_client_4xx_category(500, "err"), ErrorCategory::Upstream5xx);
+        assert_eq!(classify_client_4xx_category(503, "err"), ErrorCategory::Upstream5xx);
+        assert_eq!(classify_client_4xx_category(404, "not found"), ErrorCategory::NotFound);
+        assert_eq!(
+            classify_client_4xx_category(400, "context_length_exceeded"),
+            ErrorCategory::ContextLimit
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "Exceeds maximum context length"),
+            ErrorCategory::ContextLimit
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "exceeds context window"),
+            ErrorCategory::ContextLimit
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "content_policy violation"),
+            ErrorCategory::ContentPolicy
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "violates usage policy"),
+            ErrorCategory::ContentPolicy
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "rejected by safety system"),
+            ErrorCategory::ContentPolicy
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "prompt was flagged"),
+            ErrorCategory::ContentPolicy
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "model_not_found"),
+            ErrorCategory::ModelUnsupported
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "The model does not exist"),
+            ErrorCategory::ModelUnsupported
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "unsupported model requested"),
+            ErrorCategory::ModelUnsupported
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "invalid temperature value"),
+            ErrorCategory::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn test_sanitize_upstream_error_message_utf8_and_pointers() {
+        assert_eq!(
+            sanitize_upstream_error_message("raw stack trace", 502),
+            "Upstream AI service is temporarily unavailable. Please retry shortly."
+        );
+        assert_eq!(
+            sanitize_upstream_error_message(r#"{"error":{"message":"bad param"}}"#, 400),
+            "bad param"
+        );
+        assert_eq!(
+            sanitize_upstream_error_message(
+                r#"{"response":{"error":{"message":"nested msg"}}}"#,
+                400
+            ),
+            "nested msg"
+        );
+        assert_eq!(
+            sanitize_upstream_error_message(r#"{"message":"top level msg"}"#, 400),
+            "top level msg"
+        );
+        // UTF-8 multi-byte > 300 chars must truncate safely at char boundary without panicking
+        let long_cjk = "错".repeat(400);
+        let raw_cjk = json!({"error": {"message": long_cjk}}).to_string();
+        let sanitized = sanitize_upstream_error_message(&raw_cjk, 400);
+        assert_eq!(sanitized.chars().count(), 300);
+        // Blank or non-JSON falls back cleanly
+        assert_eq!(
+            sanitize_upstream_error_message(r#"{"error":{"message":"   "}}"#, 400),
+            "Upstream rejected the request parameters."
+        );
+        assert_eq!(
+            sanitize_upstream_error_message("plain text error", 400),
+            "Upstream rejected the request parameters."
+        );
+    }
+
+    #[test]
+    fn test_sanitize_codex_client_version_semver_boundaries() {
+        assert_eq!(sanitize_codex_client_version(Some("0.177.3"), "0.100.0"), "0.177.3");
+        assert_eq!(
+            sanitize_codex_client_version(Some("1.2.3-beta.1"), "0.100.0"),
+            "1.2.3-beta.1"
+        );
+        assert_eq!(sanitize_codex_client_version(None, "0.100.0"), "0.100.0");
+        assert_eq!(sanitize_codex_client_version(Some(""), "0.100.0"), "0.100.0");
+        assert_eq!(sanitize_codex_client_version(Some("1.2"), "0.100.0"), "0.100.0");
+        assert_eq!(sanitize_codex_client_version(Some("1.2.3.4"), "0.100.0"), "0.100.0");
+        assert_eq!(
+            sanitize_codex_client_version(Some("1.2.3?inject=1"), "0.100.0"),
+            "0.100.0"
+        );
+        assert_eq!(
+            sanitize_codex_client_version(Some("12345.0.0"), "0.100.0"),
+            "0.100.0"
+        );
+        assert_eq!(
+            sanitize_codex_client_version(Some("1.2.3-very-long-prerelease-tag-overflow"), "0.100.0"),
+            "0.100.0"
+        );
+    }
+
+    #[test]
+    fn test_filter_codex_manifest_by_allowlist() {
+        let mut g = sample_group();
+        let raw = r#"{"models":[{"slug":"gpt-5.4"},{"id":"gpt-4o"},{"slug":"o3"},{"slug":""}]}"#;
+        // Disabled allowlist returns raw unchanged
+        assert_eq!(filter_codex_manifest_by_allowlist(raw, &g), raw);
+
+        // Enabled allowlist retains only matching non-empty slug/id entries
+        g.model_allowlist = ModelAllowlist {
+            enabled: true,
+            models: vec!["gpt-5.*".into(), "gpt-4o".into()],
+        };
+        let filtered: Value =
+            serde_json::from_str(&filter_codex_manifest_by_allowlist(raw, &g)).unwrap();
+        let models = filtered["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["slug"], "gpt-5.4");
+        assert_eq!(models[1]["id"], "gpt-4o");
+
+        // Malformed JSON passes through untouched
+        assert_eq!(filter_codex_manifest_by_allowlist("not-json", &g), "not-json");
+    }
+
+    #[test]
+    fn test_select_image_unit_price_all_tiers_and_zero_fallback() {
+        let mut g = sample_group();
+        assert_eq!(select_image_unit_price(&g, Some("1024x1024")), Decimal::new(4, 2));
+        assert_eq!(select_image_unit_price(&g, Some("2048x1024")), Decimal::new(8, 2));
+        assert_eq!(select_image_unit_price(&g, Some("4096X4096")), Decimal::new(16, 2));
+        assert_eq!(select_image_unit_price(&g, Some("auto")), Decimal::new(8, 2));
+        assert_eq!(select_image_unit_price(&g, None), Decimal::new(4, 2));
+
+        // When 2k is 0, `auto` falls back to 1k; when 1k is also 0, falls back to $0.04
+        g.image_price_2k = Decimal::ZERO;
+        assert_eq!(select_image_unit_price(&g, Some("auto")), Decimal::new(4, 2));
+        g.image_price_1k = Decimal::ZERO;
+        assert_eq!(select_image_unit_price(&g, Some("auto")), Decimal::new(4, 2));
+        assert_eq!(select_image_unit_price(&g, Some("1024x1024")), Decimal::new(4, 2));
+    }
+
+    #[tokio::test]
+    async fn test_extract_image_request_params_json_multipart_and_errors() {
+        // 1. JSON with explicit fields + clamping n to 10
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let (m, sz, n, parsed) = extract_image_request_params(
+            &h,
+            Bytes::from_static(br#"{"model":"gpt-image-1","size":"2048x2048","n":99}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(m, "gpt-image-1");
+        assert_eq!(sz.as_deref(), Some("2048x2048"));
+        assert_eq!(n, 10);
+        assert!(parsed.is_some());
+
+        // Default model when omitted
+        let (m_def, _, n_def, _) =
+            extract_image_request_params(&HeaderMap::new(), Bytes::from_static(br#"{"prompt":"hi"}"#))
+                .await
+                .unwrap();
+        assert_eq!(m_def, "gpt-image-1");
+        assert_eq!(n_def, 1);
+
+        // NUL byte rejected
+        assert!(
+            extract_image_request_params(
+                &h,
+                Bytes::from_static(br#"{"model":"gpt-image-1\u0000x"}"#),
+            )
+            .await
+            .is_err()
+        );
+
+        // 2. Multipart valid with uppercase BOUNDARY and extra binary field
+        let mut mp_h = HeaderMap::new();
+        mp_h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; BOUNDARY=TESTB"),
+        );
+        let mp_body = "--TESTB\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-1\r\n--TESTB\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\n4096x4096\r\n--TESTB\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n3\r\n--TESTB\r\nContent-Disposition: form-data; name=\"image\"; filename=\"i.png\"\r\n\r\nBIN\r\n--TESTB--\r\n";
+        let (mp_m, mp_sz, mp_n, mp_json) =
+            extract_image_request_params(&mp_h, Bytes::from(mp_body))
+                .await
+                .unwrap();
+        assert_eq!(mp_m, "gpt-image-1");
+        assert_eq!(mp_sz.as_deref(), Some("4096x4096"));
+        assert_eq!(mp_n, 3);
+        assert!(mp_json.is_none());
+
+        // Multipart missing boundary -> 400
+        let mut bad_mp_h = HeaderMap::new();
+        bad_mp_h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data"),
+        );
+        assert!(
+            extract_image_request_params(&bad_mp_h, Bytes::from_static(b"x"))
+                .await
+                .is_err()
+        );
+
+        // Unsupported Content-Type -> 400
+        let mut txt_h = HeaderMap::new();
+        txt_h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(
+            extract_image_request_params(&txt_h, Bytes::from_static(b"hello"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_prepare_upstream_chat_passthrough_and_errors() {
+        let acc = sample_account(
+            AccountAuthType::Apikey,
+            json!({"api_key": "sk-up", "base_url": "https://relay.example.com/v1"}),
+            json!({}),
+        );
+        let (url, body, is_oauth, bearer, hdrs) = prepare_upstream_chat_passthrough(
+            &acc,
+            &json!({"model": "gpt-4o", "messages": []}),
+            "gpt-4o-mapped",
+            Some("priority"),
+        )
+        .unwrap();
+        assert_eq!(url, "https://relay.example.com/v1/chat/completions");
+        assert!(!is_oauth);
+        assert_eq!(bearer, "sk-up");
+        assert!(hdrs.is_empty());
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["model"], "gpt-4o-mapped");
+        assert_eq!(parsed["service_tier"], "priority");
+
+        let no_key_acc = sample_account(AccountAuthType::Apikey, json!({}), json!({}));
+        assert!(
+            prepare_upstream_chat_passthrough(&no_key_acc, &json!({}), "gpt-4o", None).is_err()
+        );
+    }
+
+    #[test]
+    fn test_build_cached_json_response_etag_matching() {
+        let etag = "\"abc123\"";
+        let resp_ok =
+            build_cached_json_response(&HeaderMap::new(), etag, "{}".into(), "MISS")
+                .ok()
+                .expect("200 cached response");
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ok.headers().get("x-cache-status").unwrap(),
+            "MISS"
+        );
+
+        let mut h_inm = HeaderMap::new();
+        h_inm.insert(header::IF_NONE_MATCH, HeaderValue::from_static("W/\"abc123\""));
+        let resp_304 = build_cached_json_response(&h_inm, etag, "{}".into(), "HIT-L1")
+            .ok()
+            .expect("304 cached response");
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_304.headers().get("x-cache-status").unwrap(),
+            "HIT-L1"
+        );
+    }
+
+    #[test]
+    fn test_check_inbound_and_codex_client_gates() {
+        let policy = CodexClientPolicy::default();
+        let mut h_codex = HeaderMap::new();
+        h_codex.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.177.3 (macOS; arm64)"),
+        );
+        let kind = check_inbound_client_gate(&h_codex, &policy).unwrap();
+        assert_eq!(kind, InboundClientKind::CodexOfficial);
+
+        let mut h_curl = HeaderMap::new();
+        h_curl.insert(header::USER_AGENT, HeaderValue::from_static("curl/8.7.1"));
+        assert!(check_inbound_client_gate(&h_curl, &policy).is_err());
+
+        let oauth_codex_only = sample_account(
+            AccountAuthType::Oauth,
+            json!({"access_token": "tok"}),
+            json!({"codex_cli_only": true}),
+        );
+        assert!(check_codex_client_gate(InboundClientKind::CodexOfficial, &oauth_codex_only, &policy).is_ok());
+        assert!(check_codex_client_gate(InboundClientKind::OpenAiSdk, &oauth_codex_only, &policy).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_prepare_upstream_responses_request_oauth_and_turn_state_provenance() {
+        let Ok(test_db_url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let Ok(test_redis_url) = std::env::var("TEST_REDIS_URL") else {
+            return;
+        };
+        let allow_destructive = std::env::var("APICLOUD_ALLOW_DESTRUCTIVE_TESTS")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+        if !allow_destructive {
+            let db_name = test_db_url
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("");
+            let redis_db = test_redis_url
+                .rsplit('/')
+                .next()
+                .unwrap_or("0")
+                .split('?')
+                .next()
+                .unwrap_or("0");
+            assert!(
+                !db_name.is_empty() && db_name != "apicloud" && !redis_db.is_empty() && redis_db != "0",
+                "Refusing to run gateway_routes unit test against default DB/Redis 0"
+            );
+        }
+        let cfg = Arc::new(apicloud_core::config::BootstrapConfig {
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            database_url: test_db_url,
+            database_max_connections: 4,
+            redis_url: test_redis_url,
+            jwt_secret: "unit-jwt-secret-0123456789abcdef0123456789".into(),
+            jwt_expire_hours: 24,
+            encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            admin_email: "admin@test.local".into(),
+            admin_password: "AdminPassword123!".into(),
+            api_key_prefix: "sk-".into(),
+            timezone: chrono_tz::Asia::Shanghai,
+            static_dir: "/nonexistent-static".into(),
+            trust_proxy_headers: false,
+            email_verification_mode: apicloud_core::config::EmailVerificationMode::DevLog,
+            smtp: Default::default(),
+            max_body_size_bytes: 8 * 1024 * 1024,
+            body_memory_budget_mb: 16,
+            cors_allowed_origins: Vec::new(),
+            public_base_url: None,
+        });
+        let state = crate::init_app_state(cfg, Arc::new(|_| {}), false)
+            .await
+            .unwrap();
+        let codex_cfg = CodexClientPolicy::default();
+
+        let oauth_acc = sample_account(
+            AccountAuthType::Oauth,
+            json!({
+                "access_token": "oauth-tok-xyz",
+                "chatgpt_account_id": "acct_123"
+            }),
+            json!({
+                "codex_fingerprint_mode": "converged",
+                "codex_fingerprint_seed": "11111111-2222-4333-8444-555555555555"
+            }),
+        );
+        let mut inbound = HeaderMap::new();
+        inbound.insert("conversation_id", HeaderValue::from_static("conv_1"));
+        inbound.insert("x-responses-lite", HeaderValue::from_static("1"));
+        inbound.insert("x-codex-turn-state", HeaderValue::from_static("ts_secret"));
+
+        let req_val = json!({"model": "gpt-5.4", "input": "hello"});
+        let raw_bytes = Bytes::from(req_val.to_string());
+
+        // 1. R2-072 fail-closed: when provenance cache has NO entry, `x-codex-turn-state` MUST NOT be forwarded!
+        let (url, body, is_oauth, bearer, hdrs) = prepare_upstream_responses_request(
+            &state,
+            &oauth_acc,
+            &req_val,
+            &raw_bytes,
+            false,
+            "gpt-5.4",
+            false,
+            Some("priority"),
+            &inbound,
+            Some("sticky_abc"),
+            77,
+            &codex_cfg,
+        )
+        .unwrap();
+        assert_eq!(url, CHATGPT_CODEX_RESPONSES_URL);
+        assert!(is_oauth);
+        assert_eq!(bearer, "oauth-tok-xyz");
+        assert!(hdrs.iter().any(|(k, v)| k == "chatgpt-account-id" && v == "acct_123"));
+        assert!(hdrs.iter().any(|(k, v)| k == "conversation_id" && v == "conv_1"));
+        assert!(
+            !hdrs.iter().any(|(k, _)| k == "x-codex-turn-state"),
+            "R2-072: missing provenance must NOT forward x-codex-turn-state"
+        );
+        let body_v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body_v["parallel_tool_calls"], json!(false));
+
+        // 2. Provenance owned by DIFFERENT account -> STILL blocked
+        state
+            .caches
+            .turn_state_provenance
+            .insert((77, "sticky_abc".into()), 999);
+        let (_, _, _, _, hdrs_diff) = prepare_upstream_responses_request(
+            &state,
+            &oauth_acc,
+            &req_val,
+            &raw_bytes,
+            false,
+            "gpt-5.4",
+            true, // compact URL
+            None,
+            &inbound,
+            Some("sticky_abc"),
+            77,
+            &codex_cfg,
+        )
+        .unwrap();
+        assert!(!hdrs_diff.iter().any(|(k, _)| k == "x-codex-turn-state"));
+
+        // 3. Provenance owned by SAME account (42) -> forwarded!
+        state
+            .caches
+            .turn_state_provenance
+            .insert((77, "sticky_abc".into()), 42);
+        let (url_cmp, _, _, _, hdrs_same) = prepare_upstream_responses_request(
+            &state,
+            &oauth_acc,
+            &req_val,
+            &raw_bytes,
+            false,
+            "gpt-5.4",
+            true,
+            None,
+            &inbound,
+            Some("sticky_abc"),
+            77,
+            &codex_cfg,
+        )
+        .unwrap();
+        assert_eq!(url_cmp, CHATGPT_CODEX_COMPACT_URL);
+        assert!(hdrs_same.iter().any(|(k, v)| k == "x-codex-turn-state" && v == "ts_secret"));
+
+        // 4. API Key zero-copy vs rewrite & missing credentials error
+        let apikey_acc = sample_account(
+            AccountAuthType::Apikey,
+            json!({"api_key": "sk-k", "base_url": "http://127.0.0.1:9999/v1"}),
+            json!({}),
+        );
+        let (ak_url, ak_body, ak_oauth, _, _) = prepare_upstream_responses_request(
+            &state,
+            &apikey_acc,
+            &req_val,
+            &raw_bytes,
+            false,
+            "gpt-5.4",
+            true,
+            None,
+            &HeaderMap::new(),
+            None,
+            77,
+            &codex_cfg,
+        )
+        .unwrap();
+        assert_eq!(ak_url, "http://127.0.0.1:9999/v1/responses/compact");
+        assert!(!ak_oauth);
+        assert_eq!(ak_body, raw_bytes);
+
+        let missing_ak = sample_account(AccountAuthType::Apikey, json!({}), json!({}));
+        assert!(
+            prepare_upstream_responses_request(
+                &state,
+                &missing_ak,
+                &req_val,
+                &raw_bytes,
+                false,
+                "gpt-5.4",
+                false,
+                None,
+                &HeaderMap::new(),
+                None,
+                77,
+                &codex_cfg,
+            )
+            .is_err()
+        );
+
+        let missing_oauth = sample_account(AccountAuthType::Oauth, json!({}), json!({}));
+        assert!(
+            prepare_upstream_responses_request(
+                &state,
+                &missing_oauth,
+                &req_val,
+                &raw_bytes,
+                false,
+                "gpt-5.4",
+                false,
+                None,
+                &HeaderMap::new(),
+                None,
+                77,
+                &codex_cfg,
+            )
+            .is_err()
+        );
+
+        // 5. AdmissionGuard::refresh_slots & Drop settlement path (RAII safety on cancel/drop)
+        let now = Utc::now();
+        let guard = AdmissionGuard::new(
+            state.clone(),
+            SettleParams {
+                user_id: 9001,
+                api_key_id: 9002,
+                group_id: 1,
+                req_id: "req_unit_drop".into(),
+                actual_cost_micros: 0,
+                now_sec: now.timestamp(),
+                admitted_at_sec: now.timestamp(),
+                today_midnight_tz_sec: now.timestamp() - 60,
+                week_monday_midnight_tz_sec: now.timestamp() - 60,
+                account_id: Some(42),
+                sticky_session_hash: Some("sh".into()),
+                sticky_ttl_sec: 60,
+                expected_prev_sticky_account: None,
+            },
+            now,
+            10,
+            10,
+        );
+        guard.refresh_slots().await;
+        drop(guard); // Exercises AdmissionGuard::drop detached settle_request!
+
+        let ws_guard = WsIngressLeaseGuard::new(state.clone(), 9001, 9002, "ws_unit_drop".into());
+        drop(ws_guard); // Exercises WsIngressLeaseGuard::drop detached release!
+
+        state.bg_tasks.close();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.bg_tasks.wait(),
+        )
+        .await;
+        state.batcher.shutdown().await;
+    }
+}

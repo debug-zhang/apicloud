@@ -22,3 +22,6 @@ aes-gcm.workspace = true
 rand.workspace = true
 tokio.workspace = true
 arc-swap.workspace = true
+url.workspace = true
+zeroize.workspace = true
+subtle.workspace = true

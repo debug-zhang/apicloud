@@ -32,9 +32,11 @@ services:
       SMTP_FROM: ${SMTP_FROM:-}
       TZ: ${TZ:-Asia/Shanghai}
       BODY_MEMORY_BUDGET_MB: 48
-      MALLOC_CONF: dirty_decay_ms:1000,muzzy_decay_ms:1000
+      _RJEM_MALLOC_CONF: dirty_decay_ms:1000,muzzy_decay_ms:1000
       RUST_LOG: ${RUST_LOG:-info}
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+      PROXY_IP_HEADER: ${PROXY_IP_HEADER:-}
     depends_on:
       postgres:
         condition: service_healthy

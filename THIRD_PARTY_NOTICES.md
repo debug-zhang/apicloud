@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-APICloud is an independent clean-room implementation licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (see [LICENSE](LICENSE)).
+APICloud is an independent clean-room implementation licensed under the **MIT + No Capture License (MITNC-1.1)** (see [LICENSE](LICENSE)).
 
 This project incorporates or derives reference data from the following permissively licensed open-source projects:
 
@@ -50,4 +50,4 @@ Copyright OpenAI. Licensed under the Apache License, Version 2.0. You may obtain
 
 ## 3. Rust & TypeScript Open-Source Dependencies
 
-All Rust crates (Cargo) and TypeScript/JavaScript packages (pnpm) are used under their respective open-source licenses (MIT, Apache-2.0, BSD-3-Clause, ISC, Zlib, BoringSSL ISC/OpenSSL).
+All Rust crates (Cargo) and TypeScript/JavaScript packages (pnpm) are used under their respective open-source licenses (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, CDLA-Permissive-2.0, Unicode-3.0, BoringSSL ISC/OpenSSL).

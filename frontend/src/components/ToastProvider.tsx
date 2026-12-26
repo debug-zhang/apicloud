@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
 
 type ToastKind = 'success' | 'error' | 'info';
@@ -25,16 +25,47 @@ let nextToastId = 1;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
 
   const dismiss = useCallback((id: number) => {
+    const timer = timersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      timersRef.current.delete(id);
+    }
     setItems((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
   }, []);
 
   const toast = useCallback(
     (message: string, kind: ToastKind = 'info') => {
       const id = nextToastId++;
-      setItems((prev) => [...prev.slice(-3), { id, kind, message }]);
-      window.setTimeout(() => dismiss(id), kind === 'error' ? 5000 : 3200);
+      setItems((prev) => {
+        const next = [...prev.slice(-3), { id, kind, message }];
+        // Clean timers for any evicted oldest toasts
+        if (prev.length >= 4) {
+          const keptIds = new Set(next.map((t) => t.id));
+          prev.forEach((old) => {
+            if (!keptIds.has(old.id)) {
+              const oldTimer = timersRef.current.get(old.id);
+              if (oldTimer) {
+                clearTimeout(oldTimer);
+                timersRef.current.delete(old.id);
+              }
+            }
+          });
+        }
+        return next;
+      });
+      const timer = setTimeout(() => dismiss(id), kind === 'error' ? 5000 : 3200);
+      timersRef.current.set(id, timer);
     },
     [dismiss],
   );
@@ -73,7 +104,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           return (
             <div
               key={item.id}
-              role="status"
+              role={item.kind === 'error' ? 'alert' : 'status'}
               className={`pointer-events-auto flex items-start gap-2.5 px-4 py-3 rounded-2xl border text-[13px] ${styles}`}
               style={{ boxShadow: 'var(--shadow-popover)' }}
             >

@@ -1,38 +1,69 @@
 import { useEffect, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight, RefreshCw, RotateCcw } from 'lucide-react';
-import { apiFetch } from '../api/client';
-import type { ApiKeyItem } from '../types';
-import { formatCompactNumber, formatDurationMs, formatRelativeTime, formatUsd } from '../utils/format';
+import { apiFetch, getStoredToken } from '../api/client';
+import { RelativeTime } from '../components/RelativeTime';
+import type { ApiKeyItem, ErrorLogItem, UsageLogItem } from '../types';
+import { formatCompactNumber, formatDurationMs, formatUsd } from '../utils/format';
 
 const PAGE_SIZE = 30;
+const ERR_PAGE_SIZE = 30;
+
+function readInitialQuery() {
+  if (typeof window === 'undefined') {
+    return { tab: 'usage' as const, range: '7d' as const, page: 1 };
+  }
+  const p = new URLSearchParams(window.location.search);
+  const tab = p.get('tab') === 'errors' ? ('errors' as const) : ('usage' as const);
+  const rawRange = p.get('range');
+  const range =
+    rawRange === 'all' || rawRange === '24h' || rawRange === '7d' || rawRange === '30d'
+      ? rawRange
+      : ('7d' as const);
+  const rawPage = Number(p.get('page'));
+  const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+  return { tab, range, page };
+}
 
 export function MemberUsageErrorsPage() {
-  const [tab, setTab] = useState<'usage' | 'errors'>('usage');
+  const init = readInitialQuery();
+  const [tab, setTab] = useState<'usage' | 'errors'>(init.tab);
 
   // Filter states for usage tab
   const [apiKeyId, setApiKeyId] = useState('');
   const [model, setModel] = useState('');
   const [endpoint, setEndpoint] = useState('');
   const [stream, setStream] = useState<'all' | 'true' | 'false'>('all');
-  const [range, setRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
-  const [page, setPage] = useState(1);
+  const [range, setRange] = useState<'all' | '24h' | '7d' | '30d'>(init.range);
+  const [page, setPage] = useState(init.page);
   const [errPage, setErrPage] = useState(1);
-  const ERR_PAGE_SIZE = 30;
   const [cachedModels, setCachedModels] = useState<string[]>([]);
   const [cachedEndpoints, setCachedEndpoints] = useState<string[]>([]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const p = new URLSearchParams();
+    if (tab !== 'usage') p.set('tab', tab);
+    if (range !== '7d') p.set('range', range);
+    if (tab === 'usage' && page > 1) p.set('page', String(page));
+    const qs = p.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
+  }, [tab, range, page]);
+
+  const hasToken = Boolean(getStoredToken());
+
   const { data: myKeys = [] } = useQuery<ApiKeyItem[]>({
     queryKey: ['member-keys'],
-    queryFn: async () => (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys')).keys ?? [],
-    enabled: tab === 'usage',
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys', { signal })).keys ?? [],
+    enabled: hasToken && tab === 'usage',
   });
 
   const buildUsageParams = () => {
     const p = new URLSearchParams();
     p.set('page', String(page));
     p.set('page_size', String(PAGE_SIZE));
-    if (range !== 'all') p.set('range', range);
+    p.set('range', range);
     if (apiKeyId) p.set('api_key_id', apiKeyId);
     if (model.trim()) p.set('model', model.trim());
     if (endpoint.trim()) p.set('endpoint', endpoint.trim());
@@ -44,17 +75,18 @@ export function MemberUsageErrorsPage() {
     data: usageData,
     isLoading: loadingUsage,
     isFetching: fetchingUsage,
+    isPlaceholderData: usagePlaceholder,
     isError: usageError,
     error: usageErrObj,
     refetch: refetchUsage,
   } = useQuery<{
-    items: Array<Record<string, unknown>>;
+    items: UsageLogItem[];
     total?: number;
     filter_options?: { models?: string[]; endpoints?: string[] };
   }>({
     queryKey: ['member-usage', page, range, apiKeyId, model, endpoint, stream],
-    queryFn: () => apiFetch(`/api/v1/me/usage?${buildUsageParams()}`),
-    enabled: tab === 'usage',
+    queryFn: ({ signal }) => apiFetch(`/api/v1/me/usage?${buildUsageParams()}`, { signal }),
+    enabled: hasToken && tab === 'usage',
     placeholderData: keepPreviousData,
   });
 
@@ -66,19 +98,46 @@ export function MemberUsageErrorsPage() {
   const rawModelOptions = usageData?.filter_options?.models ?? cachedModels;
   const rawEndpointOptions = usageData?.filter_options?.endpoints ?? cachedEndpoints;
   const modelOptions = model && !rawModelOptions.includes(model) ? [model, ...rawModelOptions] : rawModelOptions;
-  const endpointOptions = endpoint && !rawEndpointOptions.includes(endpoint) ? [endpoint, ...rawEndpointOptions] : rawEndpointOptions;
+  const endpointOptions =
+    endpoint && !rawEndpointOptions.includes(endpoint) ? [endpoint, ...rawEndpointOptions] : rawEndpointOptions;
+  const hasGhostApiKey = Boolean(apiKeyId) && !myKeys.some((k) => String(k.id) === apiKeyId);
 
-  const { data: errData, isLoading: loadingErr, isError: errListError, error: errListErrObj, refetch: refetchErrs } = useQuery<{
-    items: Array<Record<string, unknown>>;
+  const {
+    data: errData,
+    isLoading: loadingErr,
+    isFetching: fetchingErr,
+    isPlaceholderData: errPlaceholder,
+    isError: errListError,
+    error: errListErrObj,
+    refetch: refetchErrs,
+  } = useQuery<{
+    items: ErrorLogItem[];
     total?: number;
   }>({
     queryKey: ['member-errors', errPage],
-    queryFn: () => apiFetch(`/api/v1/me/errors?page=${errPage}&page_size=${ERR_PAGE_SIZE}`),
-    enabled: tab === 'errors',
+    queryFn: ({ signal }) =>
+      apiFetch(`/api/v1/me/errors?page=${errPage}&page_size=${ERR_PAGE_SIZE}`, { signal }),
+    enabled: hasToken && tab === 'errors',
     placeholderData: keepPreviousData,
   });
+
+  const total = usageData?.total ?? (usageData?.items?.length ?? 0);
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const errTotal = errData?.total ?? (errData?.items?.length ?? 0);
   const errTotalPages = Math.max(1, Math.ceil(errTotal / ERR_PAGE_SIZE));
+
+  // Auto-clamp page when filtered total shrinks below current page (R2-091)
+  useEffect(() => {
+    if (!usagePlaceholder && usageData && page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages, usageData, usagePlaceholder]);
+
+  useEffect(() => {
+    if (!errPlaceholder && errData && errPage > errTotalPages) {
+      setErrPage(errTotalPages);
+    }
+  }, [errData, errPage, errPlaceholder, errTotalPages]);
 
   const resetFilters = () => {
     setApiKeyId('');
@@ -88,9 +147,6 @@ export function MemberUsageErrorsPage() {
     setRange('7d');
     setPage(1);
   };
-
-  const total = usageData?.total ?? (usageData?.items?.length ?? 0);
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   return (
     <div className="flex flex-col gap-5">
@@ -138,6 +194,9 @@ export function MemberUsageErrorsPage() {
                   className="g-input text-[13px]"
                 >
                   <option value="">全部 API 密钥</option>
+                  {hasGhostApiKey && (
+                    <option value={apiKeyId}>已删除或不在列表中的密钥 (#{apiKeyId})</option>
+                  )}
                   {myKeys.map((k) => (
                     <option key={k.id} value={k.id}>
                       {k.name} ({k.masked_key})
@@ -213,14 +272,14 @@ export function MemberUsageErrorsPage() {
                 </select>
               </label>
             </div>
-            <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <span className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
                 共 {total} 条记录
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => refetchUsage()}
+                  onClick={() => void refetchUsage()}
                   className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${fetchingUsage ? 'animate-spin' : ''}`} />
@@ -239,16 +298,16 @@ export function MemberUsageErrorsPage() {
           </div>
 
           <div className="g-card overflow-x-auto">
-            <table className="w-full text-left border-collapse text-[13px]">
+            <table aria-label="个人调用明细" className="w-full text-left border-collapse text-[13px]">
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                  <th className="py-2.5 px-4 font-medium">时间</th>
-                  <th className="py-2.5 px-4 font-medium">API 密钥</th>
-                  <th className="py-2.5 px-4 font-medium">模型</th>
-                  <th className="py-2.5 px-4 font-medium">端点 / 类型</th>
-                  <th className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
-                  <th className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
-                  <th className="py-2.5 px-4 font-medium text-right">实扣额度</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">API 密钥</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">模型</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">端点 / 类型</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">实扣额度</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -256,63 +315,70 @@ export function MemberUsageErrorsPage() {
                   <tr>
                     <td colSpan={7} className="py-8 text-center text-[var(--sem-red)]">
                       加载调用明细失败：{usageErrObj instanceof Error ? usageErrObj.message : '请重试'}{' '}
-                      <button type="button" onClick={() => refetchUsage()} className="underline ml-2 cursor-pointer">
+                      <button type="button" onClick={() => void refetchUsage()} className="underline ml-2 cursor-pointer">
                         重试
                       </button>
                     </td>
                   </tr>
                 ) : loadingUsage ? (
-                  <tr><td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">加载中…</td></tr>
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">
+                      加载中…
+                    </td>
+                  </tr>
                 ) : (usageData?.items ?? []).length === 0 ? (
-                  <tr><td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">未找到匹配的调用记录</td></tr>
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">
+                      未找到匹配的调用记录
+                    </td>
+                  </tr>
                 ) : (
                   (usageData?.items ?? []).map((item) => (
-                    <tr key={String(item.id)} className="hover:bg-[var(--bg-surface-hover)]">
+                    <tr key={item.id} className="hover:bg-[var(--bg-surface-hover)]">
                       <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                        {formatRelativeTime(String(item.created_at ?? ''))}
+                        <RelativeTime iso={item.created_at} />
                       </td>
                       <td className="py-2.5 px-4 text-[12px] font-medium whitespace-nowrap">
-                        {String(item.api_key_name ?? `#${item.api_key_id ?? ''}`)}
+                        {item.api_key_name ?? (item.api_key_id != null ? `#${item.api_key_id}` : '—')}
                       </td>
                       <td className="py-2.5 px-4 font-mono-num font-medium whitespace-nowrap">
-                        {String(item.model ?? '')}
+                        {item.model || '—'}
                       </td>
                       <td className="py-2.5 px-4 font-mono-num text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
-                          <span>{String(item.endpoint ?? '')}</span>
+                          <span>{item.endpoint || '—'}</span>
                           <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
                             {item.stream ? '流式' : '非流式'}
                           </span>
                         </div>
                       </td>
                       <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
-                        {formatCompactNumber(Number(item.input_tokens ?? 0))} /{' '}
+                        {formatCompactNumber(item.input_tokens ?? 0)} /{' '}
                         <span className="text-[var(--sem-green)]">
-                          {formatCompactNumber(Number(item.cache_read_tokens ?? 0))}
+                          {formatCompactNumber(item.cache_read_tokens ?? 0)}
                         </span>{' '}
-                        / {formatCompactNumber(Number(item.output_tokens ?? 0))}
+                        / {formatCompactNumber(item.output_tokens ?? 0)}
                       </td>
                       <td className="py-2.5 px-4 font-mono-num text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                        {formatDurationMs(item.first_token_ms != null ? Number(item.first_token_ms) : null)} /{' '}
-                        {formatDurationMs(Number(item.duration_ms ?? 0))}
+                        {formatDurationMs(item.first_token_ms)} / {formatDurationMs(item.duration_ms)}
                       </td>
                       <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">
-                        {formatUsd(String(item.actual_cost ?? '0'), 4)}
+                        {formatUsd(item.actual_cost ?? '0', 4)}
                       </td>
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
-            {totalPages > 1 && (
-              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+            {(totalPages > 1 || page > 1) && (
+              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
                 <span className="font-mono-num">
                   第 {page} / {totalPages} 页（共 {total} 条）
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={page <= 1}
+                    disabled={page <= 1 || usagePlaceholder}
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
                     className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                   >
@@ -320,7 +386,7 @@ export function MemberUsageErrorsPage() {
                   </button>
                   <button
                     type="button"
-                    disabled={page >= totalPages}
+                    disabled={page >= totalPages || usagePlaceholder}
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                     className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                   >
@@ -333,13 +399,26 @@ export function MemberUsageErrorsPage() {
         </div>
       ) : (
         <div className="g-card overflow-x-auto">
-          <table className="w-full text-left border-collapse text-[13px]">
+          <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
+            <span className="text-[12px] font-mono-num text-[var(--text-secondary)]">
+              共 {errTotal} 条错误记录
+            </span>
+            <button
+              type="button"
+              onClick={() => void refetchErrs()}
+              className="g-btn-outline px-3 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${fetchingErr ? 'animate-spin' : ''}`} />
+              刷新
+            </button>
+          </div>
+          <table aria-label="个人错误诊断记录" className="w-full text-left border-collapse text-[13px]">
             <thead>
               <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th className="py-2.5 px-4 font-medium">时间</th>
-                <th className="py-2.5 px-4 font-medium">状态码 / 分类</th>
-                <th className="py-2.5 px-4 font-medium">模型 / 端点</th>
-                <th className="py-2.5 px-4 font-medium">安全诊断信息</th>
+                <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                <th scope="col" className="py-2.5 px-4 font-medium">状态码 / 分类</th>
+                <th scope="col" className="py-2.5 px-4 font-medium">模型 / 端点</th>
+                <th scope="col" className="py-2.5 px-4 font-medium">安全诊断信息</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -347,42 +426,52 @@ export function MemberUsageErrorsPage() {
                 <tr>
                   <td colSpan={4} className="py-8 text-center text-[var(--sem-red)]">
                     加载错误记录失败：{errListErrObj instanceof Error ? errListErrObj.message : '请重试'}{' '}
-                    <button type="button" onClick={() => refetchErrs()} className="underline ml-2 cursor-pointer">
+                    <button type="button" onClick={() => void refetchErrs()} className="underline ml-2 cursor-pointer">
                       重试
                     </button>
                   </td>
                 </tr>
               ) : loadingErr ? (
-                <tr><td colSpan={4} className="py-8 text-center text-[var(--text-secondary)]">加载中…</td></tr>
+                <tr>
+                  <td colSpan={4} className="py-8 text-center text-[var(--text-secondary)]">
+                    加载中…
+                  </td>
+                </tr>
               ) : (errData?.items ?? []).length === 0 ? (
-                <tr><td colSpan={4} className="py-8 text-center text-[var(--text-secondary)]">近期无错误记录</td></tr>
+                <tr>
+                  <td colSpan={4} className="py-8 text-center text-[var(--text-secondary)]">
+                    近期无错误记录
+                  </td>
+                </tr>
               ) : (
                 (errData?.items ?? []).map((item) => (
-                  <tr key={String(item.id)} className="hover:bg-[var(--bg-surface-hover)]">
+                  <tr key={item.id} className="hover:bg-[var(--bg-surface-hover)]">
                     <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                      {formatRelativeTime(String(item.created_at ?? ''))}
+                      <RelativeTime iso={item.created_at} />
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
                       <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
-                        {String(item.status_code ?? '')} · {String(item.category ?? '')}
+                        {item.status_code} · {item.category || 'error'}
                       </span>
                     </td>
                     <td className="py-2.5 px-4 font-mono-num text-[12px] text-[var(--text-secondary)]">
-                      {String(item.model ?? '—')} · {String(item.endpoint ?? '')}
+                      {item.model || '—'} · {item.endpoint || '—'}
                     </td>
-                    <td className="py-2.5 px-4 text-[var(--text-primary)]">{String(item.message ?? '')}</td>
+                    <td className="py-2.5 px-4 text-[var(--text-primary)]">{item.message || '—'}</td>
                   </tr>
                 ))
               )}
             </tbody>
           </table>
-          {errTotalPages > 1 && (
-            <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
-              <span className="font-mono-num">第 {errPage} / {errTotalPages} 页（共 {errTotal} 条）</span>
+          {(errTotalPages > 1 || errPage > 1) && (
+            <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+              <span className="font-mono-num">
+                第 {errPage} / {errTotalPages} 页（共 {errTotal} 条）
+              </span>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={errPage <= 1}
+                  disabled={errPage <= 1 || errPlaceholder}
                   onClick={() => setErrPage((p) => Math.max(1, p - 1))}
                   className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                 >
@@ -390,7 +479,7 @@ export function MemberUsageErrorsPage() {
                 </button>
                 <button
                   type="button"
-                  disabled={errPage >= errTotalPages}
+                  disabled={errPage >= errTotalPages || errPlaceholder}
                   onClick={() => setErrPage((p) => Math.min(errTotalPages, p + 1))}
                   className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                 >

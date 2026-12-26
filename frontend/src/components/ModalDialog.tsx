@@ -1,8 +1,76 @@
 import { useEffect, useRef, type FormEvent, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
-// Stack of currently open dialogs (ModalDialog & ConfirmDialog) so Escape only dismisses the topmost one.
+// Stack of currently open dialogs (ModalDialog, ConfirmDialog, CommandPalette, MobileDrawer)
+// so Escape and Focus Trap only operate on the topmost one.
 export const modalStack: symbol[] = [];
+
+export function hasOpenModals(): boolean {
+  return modalStack.length > 0;
+}
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+export function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true',
+  );
+}
+
+export function trapFocusOnTab(e: KeyboardEvent, container: HTMLElement | null): void {
+  if (e.key !== 'Tab' || !container) return;
+  const focusables = getFocusableElements(container);
+  if (focusables.length === 0) {
+    e.preventDefault();
+    container.focus();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement as HTMLElement | null;
+  if (e.shiftKey) {
+    if (!active || active === first || !container.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (!active || active === last || !container.contains(active)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
+let bodyLockCount = 0;
+let savedBodyOverflow = '';
+
+export function lockBodyScroll(): () => void {
+  if (typeof document === 'undefined') return () => {};
+  if (bodyLockCount === 0) {
+    savedBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+  }
+  bodyLockCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    bodyLockCount = Math.max(0, bodyLockCount - 1);
+    if (bodyLockCount === 0) {
+      document.body.style.overflow = savedBodyOverflow;
+    }
+  };
+}
+
+export function isImeComposing(e: { isComposing?: boolean; keyCode?: number }): boolean {
+  return Boolean(e.isComposing) || e.keyCode === 229;
+}
 
 interface ModalDialogProps {
   open: boolean;
@@ -19,7 +87,8 @@ interface ModalDialogProps {
 
 /**
  * Unified Material 3 three-part Dialog: sticky header, scrollable body, sticky footer,
- * with topmost-only Escape-key dismissal and stable focus restoration.
+ * with topmost-only Escape-key dismissal, IME guard, Focus Trap, body scroll lock,
+ * mousedown backdrop check, and safe focus restoration.
  */
 export function ModalDialog({
   open,
@@ -34,6 +103,7 @@ export function ModalDialog({
   children,
 }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const backdropMouseDownRef = useRef(false);
   const onCloseRef = useRef(onClose);
   const busyRef = useRef(busy);
 
@@ -46,22 +116,39 @@ export function ModalDialog({
     if (!open) return;
     const token = Symbol('modal');
     modalStack.push(token);
+    const unlockScroll = lockBodyScroll();
     const prevActive = document.activeElement as HTMLElement | null;
-    dialogRef.current?.focus();
+
+    // Focus the first focusable field/control inside the dialog if available, otherwise container.
+    const focusables = getFocusableElements(dialogRef.current);
+    const firstPreferred =
+      focusables.find((el) => el.matches('input, select, textarea')) ?? focusables[0];
+    if (firstPreferred) {
+      firstPreferred.focus();
+    } else {
+      dialogRef.current?.focus();
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busyRef.current && modalStack[modalStack.length - 1] === token) {
+      if (isImeComposing(e)) return;
+      if (modalStack[modalStack.length - 1] !== token) return;
+      if (e.key === 'Escape' && !busyRef.current) {
         e.preventDefault();
         e.stopPropagation();
         onCloseRef.current();
+      } else if (e.key === 'Tab') {
+        trapFocusOnTab(e, dialogRef.current);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
+      unlockScroll();
       const idx = modalStack.lastIndexOf(token);
       if (idx !== -1) modalStack.splice(idx, 1);
-      prevActive?.focus?.();
+      if (prevActive && prevActive.isConnected) {
+        prevActive.focus();
+      }
     };
   }, [open]);
 
@@ -69,7 +156,7 @@ export function ModalDialog({
 
   const inner = (
     <>
-      <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
+      <div className="px-5 sm:px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2 text-[17px] font-semibold min-w-0">
           {icon}
           <span className="truncate">{title}</span>
@@ -85,12 +172,12 @@ export function ModalDialog({
         </button>
       </div>
 
-      <div className="px-6 py-5 overflow-y-auto flex-1 flex flex-col gap-4">
+      <div className="px-5 sm:px-6 py-4 sm:py-5 overflow-y-auto flex-1 flex flex-col gap-4">
         {children}
       </div>
 
       {footer && (
-        <div className="px-6 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-end gap-2 shrink-0">
+        <div className="px-5 sm:px-6 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-end gap-2 shrink-0">
           {footer}
         </div>
       )}
@@ -102,13 +189,21 @@ export function ModalDialog({
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-      onClick={() => !busy && onClose()}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4"
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget && !busy) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       {onSubmit ? (
         <form
           onSubmit={onSubmit}
-          className={`g-card w-full ${maxWidth} flex flex-col max-h-[85vh] overflow-hidden outline-none`}
+          className={`g-card w-full ${maxWidth} flex flex-col max-h-[90dvh] sm:max-h-[85vh] overflow-hidden outline-none`}
           style={{ boxShadow: 'var(--shadow-popover)' }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -120,7 +215,7 @@ export function ModalDialog({
         <div
           ref={dialogRef}
           tabIndex={-1}
-          className={`g-card w-full ${maxWidth} flex flex-col max-h-[85vh] overflow-hidden outline-none`}
+          className={`g-card w-full ${maxWidth} flex flex-col max-h-[90dvh] sm:max-h-[85vh] overflow-hidden outline-none`}
           style={{ boxShadow: 'var(--shadow-popover)' }}
           onClick={(e) => e.stopPropagation()}
         >

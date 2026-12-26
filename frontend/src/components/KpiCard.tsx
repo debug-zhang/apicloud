@@ -18,10 +18,16 @@ const ACCENT_MAP: Record<NonNullable<KpiCardProps['accent']>, string> = {
 };
 
 export function KpiCard({ label, value, unit, subtext, icon, accent = 'blue' }: KpiCardProps) {
+  const valueStr = String(value);
+  const compactValueSize = valueStr.length >= 14 ? 'text-[18px] xl:text-[20px]' : 'text-[22px] xl:text-[24px]';
+
   return (
-    <div className="g-card p-4 flex flex-col gap-2 transition-colors hover:border-[var(--border-strong)]">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[12px] font-medium tracking-wide text-[var(--text-secondary)] truncate">
+    <div className="g-card p-4 flex flex-col gap-2 min-w-0 transition-colors hover:border-[var(--border-strong)]">
+      <div className="flex items-center justify-between gap-2 min-w-0">
+        <span
+          title={label}
+          className="text-[12px] font-medium tracking-wide text-[var(--text-secondary)] truncate"
+        >
           {label}
         </span>
         {icon && (
@@ -32,15 +38,21 @@ export function KpiCard({ label, value, unit, subtext, icon, accent = 'blue' }: 
           </span>
         )}
       </div>
-      <div className="flex items-baseline gap-1.5">
-        <span className="font-mono-num text-[24px] font-semibold leading-tight text-[var(--text-primary)]">
+      <div className="flex items-baseline gap-1.5 min-w-0 flex-wrap">
+        <span
+          title={valueStr}
+          className={`font-mono-num ${compactValueSize} font-semibold leading-tight text-[var(--text-primary)] break-all`}
+        >
           {value}
         </span>
         {unit && (
-          <span className="text-[12px] font-normal text-[var(--text-secondary)]">{unit}</span>
+          <span className="text-[12px] font-normal text-[var(--text-secondary)] shrink-0">{unit}</span>
         )}
       </div>
-      <div className="text-[12px] text-[var(--text-tertiary)] truncate min-h-[18px]">
+      <div
+        title={subtext}
+        className="text-[12px] text-[var(--text-tertiary)] truncate min-h-[18px]"
+      >
         {subtext ?? ''}
       </div>
     </div>

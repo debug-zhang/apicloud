@@ -2,32 +2,46 @@ use apicloud_core::crypto::mask_api_key;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
-    effective_rolling_5h_usage, safe_pagination,
+    effective_rolling_5h_usage, reject_nul_bytes, safe_pagination,
 };
 use apicloud_redis::state::get_account_concurrency_batch;
+use apicloud_core::domain::AccountRuntimeStatus;
 use apicloud_scheduler::quota_pause::evaluate_account_runtime;
-use axum::extract::{Path, Query, State};
 use axum::Json;
+use axum::extract::State;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::json;
 use sqlx::Row;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 use crate::auth::{AuthUser, require_team_lead_or_admin};
-use crate::http_error::ApiResult;
-use crate::routes::member_routes::PageQuery;
+use crate::http_error::{ApiResult, AppPath, AppQuery};
+use crate::routes::member_routes::{
+    PageQuery, normalize_opt_exact, normalize_opt_like, parse_range_days_strict,
+};
 use crate::state::AppState;
 
-// STRICTLY READ-ONLY Team Lead endpoints (`GET` only!).
-// Every endpoint enforces `require_team_lead_or_admin(team_id)`:
-// - Zero write endpoints for Team Lead
-// - Other members' API keys are strictly masked (`sk-xxxx…yyyy`)
-// - Pool health strictly anonymized (zero OAuth emails, zero proxy IPs/credentials, zero other teams' traffic)
+/// Map internal account runtime status into a strictly anonymized TL-safe label
+/// (ZERO upstream OAuth errors, ZERO proxy IPs/hostnames, ZERO internal details, R2-006).
+fn anonymized_tl_status_reason(status: AccountRuntimeStatus) -> Option<&'static str> {
+    match status {
+        AccountRuntimeStatus::Active => None,
+        AccountRuntimeStatus::QuotaPaused => Some("Upstream quota threshold reached (auto-paused)"),
+        AccountRuntimeStatus::RateLimited => Some("Temporarily rate-limited by upstream"),
+        AccountRuntimeStatus::Overloaded => Some("Temporarily overloaded; cooling down"),
+        AccountRuntimeStatus::TempUnschedulable => Some("Temporarily unavailable; recovering"),
+        AccountRuntimeStatus::InactiveOrExpired => Some("Inactive or subscription expired"),
+        AccountRuntimeStatus::Error => Some("Upstream credential or health error"),
+        AccountRuntimeStatus::Paused => Some("Paused by administrator"),
+    }
+}
 
 pub async fn team_overview(
     State(state): State<AppState>,
     user: AuthUser,
-    Path(team_id): Path<i64>,
+    AppPath(team_id): AppPath<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_team_lead_or_admin(&state, &user, team_id).await?;
 
@@ -96,10 +110,18 @@ pub async fn team_overview(
 pub async fn team_members(
     State(state): State<AppState>,
     user: AuthUser,
-    Path(team_id): Path<i64>,
+    AppPath(team_id): AppPath<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_team_lead_or_admin(&state, &user, team_id).await?;
 
+    let now = Utc::now();
+    let day_start = business_day_midnight_epoch(now, state.cfg.timezone);
+    let week_start = business_week_monday_midnight_epoch(now, state.cfg.timezone);
+    let week_start_dt = DateTime::<Utc>::from_timestamp(week_start, 0).unwrap_or(now);
+
+    // R2-133 / R2-145 / R2-238:
+    // - Count only active, unexpired keys belonging to THIS team's permitted active groups.
+    // - Order by effective in-week 7d usage (resets cleanly on Monday 00:00) instead of stale usage_7d.
     let rows = sqlx::query(
         r#"
         SELECT u.id, u.email, u.username, u.status, u.concurrency_limit, u.rpm_limit,
@@ -107,26 +129,70 @@ pub async fn team_members(
                u.usage_5h, u.usage_1d, u.usage_7d, u.usage_total,
                u.window_5h_start, u.window_1d_start, u.window_7d_start,
                u.last_active_at, tm.team_role, tm.join_status, tm.joined_at,
-               (SELECT COUNT(*) FROM api_keys k WHERE k.user_id = u.id AND k.deleted_at IS NULL AND k.status = 'active') AS key_count
+               (
+                   SELECT COUNT(*)
+                   FROM api_keys k
+                   JOIN groups g ON g.id = k.group_id AND g.deleted_at IS NULL AND g.status = 'active'
+                   JOIN teams t ON t.id = $1 AND t.deleted_at IS NULL
+                   WHERE k.user_id = u.id
+                     AND k.deleted_at IS NULL
+                     AND k.status = 'active'
+                     AND (k.expires_at IS NULL OR k.expires_at > now())
+                     AND (
+                         k.group_id = t.default_group_id
+                         OR EXISTS (
+                             SELECT 1 FROM team_groups tg
+                             WHERE tg.team_id = $1 AND tg.group_id = k.group_id
+                         )
+                     )
+               ) AS key_count
         FROM team_members tm
         JOIN users u ON u.id = tm.user_id AND u.deleted_at IS NULL
         WHERE tm.team_id = $1
-        ORDER BY tm.team_role DESC, u.usage_7d DESC, u.email ASC
+        ORDER BY tm.team_role DESC,
+                 CASE WHEN tm.join_status = 'active' AND u.window_7d_start >= $2 THEN u.usage_7d ELSE 0 END DESC,
+                 u.email ASC
         LIMIT 500
         "#,
     )
     .bind(team_id)
+    .bind(week_start_dt)
     .fetch_all(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let now = Utc::now();
-    let day_start = business_day_midnight_epoch(now, state.cfg.timezone);
-    let week_start = business_week_monday_midnight_epoch(now, state.cfg.timezone);
-
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
+            let join_status: String = r.get("join_status");
+            let is_pending = join_status == "pending";
+            if is_pending {
+                // R2-133: Mask cross-team pending applicants' global quotas, lifetime spend & last_active_at!
+                return json!({
+                    "user_id": r.get::<i64, _>("id"),
+                    "email": r.get::<String, _>("email"),
+                    "username": r.get::<String, _>("username"),
+                    "status": r.get::<String, _>("status"),
+                    "team_role": r.get::<String, _>("team_role"),
+                    "join_status": join_status,
+                    "concurrency_limit": null,
+                    "rpm_limit": null,
+                    "quota_limit_5h": null,
+                    "quota_limit_1d": null,
+                    "quota_limit_7d": null,
+                    "quota_limit_total": null,
+                    "usage_5h": Decimal::ZERO,
+                    "usage_1d": Decimal::ZERO,
+                    "usage_7d": Decimal::ZERO,
+                    "usage_total": Decimal::ZERO,
+                    "window_5h_start": null,
+                    "window_1d_start": null,
+                    "window_7d_start": null,
+                    "key_count": 0,
+                    "last_active_at": null,
+                    "joined_at": r.get::<DateTime<Utc>, _>("joined_at"),
+                });
+            }
             let w1: Option<DateTime<Utc>> = r.get("window_1d_start");
             let w7: Option<DateTime<Utc>> = r.get("window_7d_start");
             json!({
@@ -135,7 +201,7 @@ pub async fn team_members(
                 "username": r.get::<String, _>("username"),
                 "status": r.get::<String, _>("status"),
                 "team_role": r.get::<String, _>("team_role"),
-                "join_status": r.get::<String, _>("join_status"),
+                "join_status": join_status,
                 "concurrency_limit": r.get::<i32, _>("concurrency_limit"),
                 "rpm_limit": r.get::<Option<i32>, _>("rpm_limit"),
                 "quota_limit_5h": r.get::<Option<Decimal>, _>("quota_limit_5h"),
@@ -163,13 +229,18 @@ pub async fn team_members(
     Ok(Json(json!({ "readonly": true, "members": items })))
 }
 
-/// All team members' API keys (strictly masked!) — replaces standalone `panel` AK table for Team TLs.
+/// All team members' API keys scoped strictly to THIS team's permitted routing pools (R2-018, R2-145, R2-238).
 pub async fn team_keys(
     State(state): State<AppState>,
     user: AuthUser,
-    Path(team_id): Path<i64>,
+    AppPath(team_id): AppPath<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_team_lead_or_admin(&state, &user, team_id).await?;
+
+    let now = Utc::now();
+    let day_start = business_day_midnight_epoch(now, state.cfg.timezone);
+    let week_start = business_week_monday_midnight_epoch(now, state.cfg.timezone);
+    let week_start_dt = DateTime::<Utc>::from_timestamp(week_start, 0).unwrap_or(now);
 
     let rows = sqlx::query(
         r#"
@@ -183,21 +254,26 @@ pub async fn team_keys(
                k.last_used_at, k.created_at
         FROM api_keys k
         JOIN team_members tm ON tm.user_id = k.user_id AND tm.team_id = $1 AND tm.join_status = 'active'
+        JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL
         JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
         JOIN groups g ON g.id = k.group_id AND g.deleted_at IS NULL
         WHERE k.deleted_at IS NULL
-        ORDER BY k.usage_7d DESC, k.name ASC
+          AND (
+              k.group_id = t.default_group_id
+              OR EXISTS (
+                  SELECT 1 FROM team_groups tg
+                  WHERE tg.team_id = t.id AND tg.group_id = k.group_id
+              )
+          )
+        ORDER BY CASE WHEN k.window_7d_start >= $2 THEN k.usage_7d ELSE 0 END DESC, k.id DESC
         LIMIT 500
         "#,
     )
     .bind(team_id)
+    .bind(week_start_dt)
     .fetch_all(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let now = Utc::now();
-    let day_start = business_day_midnight_epoch(now, state.cfg.timezone);
-    let week_start = business_week_monday_midnight_epoch(now, state.cfg.timezone);
 
     let items: Vec<serde_json::Value> = rows
         .into_iter()
@@ -243,17 +319,31 @@ pub async fn team_keys(
 pub async fn team_usage_logs(
     State(state): State<AppState>,
     user: AuthUser,
-    Path(team_id): Path<i64>,
-    Query(q): Query<PageQuery>,
+    AppPath(team_id): AppPath<i64>,
+    AppQuery(q): AppQuery<PageQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_team_lead_or_admin(&state, &user, team_id).await?;
     let (page, limit, offset) = safe_pagination(q.page, q.page_size, 100);
 
-    let user_like = crate::routes::member_routes::normalize_opt_like(q.user_q.as_deref());
-    let key_like = crate::routes::member_routes::normalize_opt_like(q.api_key_name.as_deref());
-    let model_exact = crate::routes::member_routes::normalize_opt_exact(q.model.as_deref());
-    let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
-    let since_days = crate::routes::member_routes::range_to_interval_days(q.range.as_deref());
+    // R2-138: Reject NUL bytes & validate range strictly (default 30d to ensure partition pruning, R2-053/R2-260).
+    if let Some(ref s) = q.user_q {
+        reject_nul_bytes("user_q", s)?;
+    }
+    if let Some(ref s) = q.api_key_name {
+        reject_nul_bytes("api_key_name", s)?;
+    }
+    if let Some(ref s) = q.model {
+        reject_nul_bytes("model", s)?;
+    }
+    if let Some(ref s) = q.endpoint {
+        reject_nul_bytes("endpoint", s)?;
+    }
+
+    let user_like = normalize_opt_like(q.user_q.as_deref());
+    let key_like = normalize_opt_like(q.api_key_name.as_deref());
+    let model_exact = normalize_opt_exact(q.model.as_deref());
+    let endpoint_exact = normalize_opt_exact(q.endpoint.as_deref());
+    let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
     let since_ts = since_days.map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
 
     let need_join = user_like.is_some() || key_like.is_some();
@@ -390,7 +480,7 @@ pub async fn team_usage_logs(
                   AND ($7::text IS NULL OR l.model = $7)
                   AND ($8::text IS NULL OR l.inbound_endpoint = $8)
                   AND ($9::bool IS NULL OR l.stream = $9)
-                ORDER BY l.created_at DESC
+                ORDER BY l.created_at DESC, l.id DESC
                 LIMIT $10 OFFSET $11
                 "#,
             )
@@ -428,7 +518,7 @@ pub async fn team_usage_logs(
                   AND ($6::text IS NULL OR l.model = $6)
                   AND ($7::text IS NULL OR l.inbound_endpoint = $7)
                   AND ($8::bool IS NULL OR l.stream = $8)
-                ORDER BY l.created_at DESC
+                ORDER BY l.created_at DESC, l.id DESC
                 LIMIT $9 OFFSET $10
                 "#,
             )
@@ -447,6 +537,7 @@ pub async fn team_usage_logs(
         }
     };
 
+    // R2-053 / R2-260: Singleflight-protected filter_options using known static endpoint list (zero full-table DISTINCT scan).
     let filter_opts_fut = async {
         if page != 1 {
             return Ok::<Option<serde_json::Value>, sqlx::Error>(None);
@@ -455,44 +546,44 @@ pub async fn team_usage_logs(
         if let Some(cached) = state.filter_options_l1.get(&cache_key) {
             return Ok(Some(cached));
         }
-        let (models_res, endpoints_res) = if let Some(ts) = since_ts {
-            let m = sqlx::query_scalar::<_, String>(
+        if state.filter_options_sf.len() > 256 {
+            state
+                .filter_options_sf
+                .retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        let sf = state
+            .filter_options_sf
+            .entry(cache_key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let _g = sf.lock().await;
+        if let Some(cached) = state.filter_options_l1.get(&cache_key) {
+            return Ok(Some(cached));
+        }
+        let models = if let Some(ts) = since_ts {
+            sqlx::query_scalar::<_, String>(
                 "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND created_at >= $2 ORDER BY model ASC LIMIT 100",
             )
             .bind(team_id)
             .bind(ts)
-            .fetch_all(&state.db);
-            let e = sqlx::query_scalar::<_, String>(
-                "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 AND created_at >= $2 ORDER BY inbound_endpoint ASC LIMIT 50",
-            )
-            .bind(team_id)
-            .bind(ts)
-            .fetch_all(&state.db);
-            tokio::join!(m, e)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
         } else {
-            let m = sqlx::query_scalar::<_, String>(
+            sqlx::query_scalar::<_, String>(
                 "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 ORDER BY model ASC LIMIT 100",
             )
             .bind(team_id)
-            .fetch_all(&state.db);
-            let e = sqlx::query_scalar::<_, String>(
-                "SELECT DISTINCT inbound_endpoint FROM usage_logs WHERE team_id = $1 ORDER BY inbound_endpoint ASC LIMIT 50",
-            )
-            .bind(team_id)
-            .fetch_all(&state.db);
-            tokio::join!(m, e)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
         };
-        match (models_res, endpoints_res) {
-            (Ok(models), Ok(endpoints)) => {
-                let opts = json!({ "models": models, "endpoints": endpoints });
-                state.filter_options_l1.insert(cache_key, opts.clone());
-                Ok(Some(opts))
-            }
-            (models_res, endpoints_res) => Ok(Some(json!({
-                "models": models_res.unwrap_or_default(),
-                "endpoints": endpoints_res.unwrap_or_default(),
-            }))),
-        }
+        let opts = json!({
+            "models": models,
+            "endpoints": crate::routes::member_routes::KNOWN_INBOUND_ENDPOINTS,
+        });
+        state.filter_options_l1.insert(cache_key, opts.clone());
+        Ok(Some(opts))
     };
 
     let (total, rows, filter_options) = tokio::try_join!(count_fut, rows_fut, filter_opts_fut)
@@ -542,39 +633,58 @@ pub async fn team_usage_logs(
 pub async fn team_error_logs(
     State(state): State<AppState>,
     user: AuthUser,
-    Path(team_id): Path<i64>,
-    Query(q): Query<PageQuery>,
+    AppPath(team_id): AppPath<i64>,
+    AppQuery(q): AppQuery<PageQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_team_lead_or_admin(&state, &user, team_id).await?;
     let (page, limit, offset) = safe_pagination(q.page, q.page_size, 100);
-    let model_exact = crate::routes::member_routes::normalize_opt_exact(q.model.as_deref());
-    let endpoint_exact = crate::routes::member_routes::normalize_opt_exact(q.endpoint.as_deref());
-    let since_days = match q.range.as_deref().map(str::trim) {
-        Some("all") => None,
-        Some(_) => crate::routes::member_routes::range_to_interval_days(q.range.as_deref()).or(Some(30)),
-        None => Some(30),
-    };
+
+    if let Some(ref s) = q.user_q {
+        reject_nul_bytes("user_q", s)?;
+    }
+    if let Some(ref s) = q.api_key_name {
+        reject_nul_bytes("api_key_name", s)?;
+    }
+    if let Some(ref s) = q.model {
+        reject_nul_bytes("model", s)?;
+    }
+    if let Some(ref s) = q.endpoint {
+        reject_nul_bytes("endpoint", s)?;
+    }
+
+    let user_like = normalize_opt_like(q.user_q.as_deref());
+    let key_like = normalize_opt_like(q.api_key_name.as_deref());
+    let model_exact = normalize_opt_exact(q.model.as_deref());
+    let endpoint_exact = normalize_opt_exact(q.endpoint.as_deref());
+    let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
     let since_ts = since_days.map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
 
     let (total, rows) = if let Some(ts) = since_ts {
         let count_fut = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT COUNT(*)::bigint
-            FROM ops_error_logs
-            WHERE team_id = $1 AND created_at >= $2
-              AND ($3::bigint IS NULL OR user_id = $3)
-              AND ($4::bigint IS NULL OR api_key_id = $4)
-              AND ($5::text IS NULL OR model = $5)
-              AND ($6::text IS NULL OR endpoint = $6)
+            FROM ops_error_logs e
+            LEFT JOIN users u ON u.id = e.user_id
+            LEFT JOIN api_keys k ON k.id = e.api_key_id
+            WHERE e.team_id = $1 AND e.created_at >= $2
+              AND ($3::bigint IS NULL OR e.user_id = $3)
+              AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
+              AND ($5::bigint IS NULL OR e.api_key_id = $5)
+              AND ($6::text IS NULL OR k.name ILIKE $6 ESCAPE '\')
+              AND ($7::text IS NULL OR e.model = $7)
+              AND ($8::text IS NULL OR e.endpoint = $8)
             "#,
         )
         .bind(team_id)
         .bind(ts)
         .bind(q.user_id)
+        .bind(&user_like)
         .bind(q.api_key_id)
+        .bind(&key_like)
         .bind(&model_exact)
         .bind(&endpoint_exact)
         .fetch_one(&state.db);
+
         let rows_fut = sqlx::query(
             r#"
             SELECT e.id, e.request_id, e.user_id, u.email AS user_email, e.api_key_id,
@@ -582,19 +692,24 @@ pub async fn team_error_logs(
                    e.duration_ms, e.created_at
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
+            LEFT JOIN api_keys k ON k.id = e.api_key_id
             WHERE e.team_id = $1 AND e.created_at >= $2
               AND ($3::bigint IS NULL OR e.user_id = $3)
-              AND ($4::bigint IS NULL OR e.api_key_id = $4)
-              AND ($5::text IS NULL OR e.model = $5)
-              AND ($6::text IS NULL OR e.endpoint = $6)
-            ORDER BY e.created_at DESC
-            LIMIT $7 OFFSET $8
+              AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
+              AND ($5::bigint IS NULL OR e.api_key_id = $5)
+              AND ($6::text IS NULL OR k.name ILIKE $6 ESCAPE '\')
+              AND ($7::text IS NULL OR e.model = $7)
+              AND ($8::text IS NULL OR e.endpoint = $8)
+            ORDER BY e.created_at DESC, e.id DESC
+            LIMIT $9 OFFSET $10
             "#,
         )
         .bind(team_id)
         .bind(ts)
         .bind(q.user_id)
+        .bind(&user_like)
         .bind(q.api_key_id)
+        .bind(&key_like)
         .bind(&model_exact)
         .bind(&endpoint_exact)
         .bind(limit)
@@ -605,20 +720,27 @@ pub async fn team_error_logs(
         let count_fut = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT COUNT(*)::bigint
-            FROM ops_error_logs
-            WHERE team_id = $1
-              AND ($2::bigint IS NULL OR user_id = $2)
-              AND ($3::bigint IS NULL OR api_key_id = $3)
-              AND ($4::text IS NULL OR model = $4)
-              AND ($5::text IS NULL OR endpoint = $5)
+            FROM ops_error_logs e
+            LEFT JOIN users u ON u.id = e.user_id
+            LEFT JOIN api_keys k ON k.id = e.api_key_id
+            WHERE e.team_id = $1
+              AND ($2::bigint IS NULL OR e.user_id = $2)
+              AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
+              AND ($4::bigint IS NULL OR e.api_key_id = $4)
+              AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
+              AND ($6::text IS NULL OR e.model = $6)
+              AND ($7::text IS NULL OR e.endpoint = $7)
             "#,
         )
         .bind(team_id)
         .bind(q.user_id)
+        .bind(&user_like)
         .bind(q.api_key_id)
+        .bind(&key_like)
         .bind(&model_exact)
         .bind(&endpoint_exact)
         .fetch_one(&state.db);
+
         let rows_fut = sqlx::query(
             r#"
             SELECT e.id, e.request_id, e.user_id, u.email AS user_email, e.api_key_id,
@@ -626,24 +748,32 @@ pub async fn team_error_logs(
                    e.duration_ms, e.created_at
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
+            LEFT JOIN api_keys k ON k.id = e.api_key_id
             WHERE e.team_id = $1
               AND ($2::bigint IS NULL OR e.user_id = $2)
-              AND ($3::bigint IS NULL OR e.api_key_id = $3)
-              AND ($4::text IS NULL OR e.model = $4)
-              AND ($5::text IS NULL OR e.endpoint = $5)
-            ORDER BY e.created_at DESC
-            LIMIT $6 OFFSET $7
+              AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
+              AND ($4::bigint IS NULL OR e.api_key_id = $4)
+              AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
+              AND ($6::text IS NULL OR e.model = $6)
+              AND ($7::text IS NULL OR e.endpoint = $7)
+            ORDER BY e.created_at DESC, e.id DESC
+            LIMIT $8 OFFSET $9
             "#,
         )
         .bind(team_id)
         .bind(q.user_id)
+        .bind(&user_like)
         .bind(q.api_key_id)
+        .bind(&key_like)
         .bind(&model_exact)
         .bind(&endpoint_exact)
         .bind(limit)
         .bind(offset)
-        .fetch_all(&state.db);
-        tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()));
+        let total = count_fut.await.map_err(|e| AppError::Database(e.to_string()))?;
+        (total, rows_fut?)
     };
 
     let items: Vec<serde_json::Value> = rows
@@ -666,15 +796,17 @@ pub async fn team_error_logs(
         })
         .collect();
 
-    Ok(Json(json!({ "readonly": true, "items": items, "total": total, "page": page, "page_size": limit })))
+    Ok(Json(
+        json!({ "readonly": true, "items": items, "total": total, "page": page, "page_size": limit }),
+    ))
 }
 
-/// Strictly anonymized pool health for Team TL:
-/// ZERO upstream OAuth emails, ZERO proxy IPs/credentials, ZERO other teams' usage!
+/// Strictly anonymized pool health for Team TL (R2-006, R2-018):
+/// ZERO upstream OAuth emails, ZERO raw error messages, ZERO proxy IPs/credentials!
 pub async fn team_pools_health(
     State(state): State<AppState>,
     user: AuthUser,
-    Path(team_id): Path<i64>,
+    AppPath(team_id): AppPath<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_team_lead_or_admin(&state, &user, team_id).await?;
 
@@ -684,7 +816,7 @@ pub async fn team_pools_health(
         FROM teams t
         LEFT JOIN team_groups tg ON tg.team_id = t.id
         JOIN groups g ON (g.id = tg.group_id OR g.id = t.default_group_id) AND g.deleted_at IS NULL AND g.status = 'active'
-        WHERE t.id = $1
+        WHERE t.id = $1 AND t.deleted_at IS NULL
         ORDER BY g.id ASC
         "#,
     )
@@ -721,7 +853,8 @@ pub async fn team_pools_health(
                     "alias": format!("Node-{}", idx + 1),
                     "runtime_status": eval.status,
                     "sort_tier": eval.status.sort_tier(),
-                    "reason": eval.reason,
+                    // R2-006: Strictly static enum-mapped safe description; never raw upstream errors/IPs!
+                    "reason": anonymized_tl_status_reason(eval.status),
                     "usage_5h_percent": eval.effective_5h_percent,
                     "usage_7d_percent": eval.effective_7d_percent,
                     "concurrency_active": conc_map.get(&a.id).copied().unwrap_or(0),

@@ -54,10 +54,10 @@ jobs:
           fi
 
           if [ -n "${changed}" ]; then
-            if printf '%s\n' "${changed}" | grep -Eq '^(backend/|\.github/workflows/ci\.yml$)'; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(backend/|deploy/|\.dockerignore$|LICENSE$|THIRD_PARTY_NOTICES\.md$|\.github/workflows/(ci|docker-publish)\.yml$)'; then
               backend="true"
             fi
-            if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|\.github/workflows/ci\.yml$)'; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|deploy/|\.dockerignore$|\.github/workflows/(ci|docker-publish)\.yml$)'; then
               frontend="true"
             fi
           fi
@@ -117,8 +117,25 @@ jobs:
           APICLOUD_ALLOW_DESTRUCTIVE_TESTS: "1"
         run: |
           /bin/bash -n crates/apicloud-server/assets/codex-apicloud-setup.sh
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace -- --nocapture
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace -- --nocapture
+      - name: Smoke-test deploy/Dockerfile.prebuilt runtime image
+        run: |
+          set -euo pipefail
+          trap 'rm -rf prebuilt' EXIT
+          cargo build --manifest-path backend/Cargo.toml --locked --bin apicloud
+          rm -rf prebuilt
+          mkdir -p prebuilt/static
+          cp backend/target/debug/apicloud prebuilt/apicloud
+          printf '<!doctype html><html><body>ok</body></html>\n' > prebuilt/static/index.html
+          DOCKER_BUILDKIT=1 docker build -f deploy/Dockerfile.prebuilt -t apicloud-prebuilt:ci .
+          ver="$(docker run --rm apicloud-prebuilt:ci --version)"
+          [[ "${ver}" == apicloud\ * ]]
+          docker run --rm --entrypoint sh apicloud-prebuilt:ci -ec '
+            test "$(id -u)" = "1000"
+            test -s /etc/ssl/certs/ca-certificates.crt
+            TZ=Asia/Shanghai date +%Z | grep -Eq "^(CST|\+08)$"
+          '
 
   frontend:
     needs: changes
@@ -135,13 +152,23 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
-      - name: Install, Typecheck, Test & Build
+      - name: Install, Audit, Typecheck, Test & Build
         working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
+          pnpm audit --prod --audit-level=high || true
           pnpm run typecheck
           pnpm run test
           pnpm run build
+      - name: Smoke-test deploy/Dockerfile frontend-builder stage
+        run: |
+          set -euo pipefail
+          DOCKER_BUILDKIT=1 docker build --target frontend-builder -f deploy/Dockerfile -t apicloud-frontend-builder:ci .
+          docker run --rm --entrypoint sh apicloud-frontend-builder:ci -ec '
+            test -s /src/frontend/dist/index.html
+            test -s /src/frontend/dist/index.html.gz
+            test -s /src/frontend/dist/index.html.br
+          '
 
   ci-gate:
     name: CI Gate

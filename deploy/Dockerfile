@@ -5,7 +5,7 @@
 # =============================================================================
 FROM node:24-alpine AS frontend-builder
 WORKDIR /src/frontend
-RUN corepack enable && corepack prepare pnpm@10 --activate
+RUN npm install -g pnpm@10
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=apicloud-pnpm-store,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile
@@ -47,14 +47,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=backend-builder --chown=root:root /out/apicloud /app/apicloud
 COPY --from=frontend-builder --chown=root:root /src/frontend/dist /app/static
-RUN chmod 0555 /app/apicloud && chmod -R a+rX,go-w,u-w /app/static
+COPY --chown=root:root LICENSE THIRD_PARTY_NOTICES.md /app/
+RUN chmod 0555 /app/apicloud && chmod 0444 /app/LICENSE /app/THIRD_PARTY_NOTICES.md && chmod -R a+rX,go-w,u-w /app/static
+
+LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.1"
 
 USER 1000:1000
 ENV SERVER_HOST=0.0.0.0 \
     SERVER_PORT=8080 \
     STATIC_DIR=/app/static \
     RUST_LOG=info \
-    MALLOC_CONF=dirty_decay_ms:5000,muzzy_decay_ms:5000
+    _RJEM_MALLOC_CONF=dirty_decay_ms:5000,muzzy_decay_ms:5000
 
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \

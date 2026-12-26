@@ -1,6 +1,8 @@
 -- hydrate_quota_cache.lua
 -- Atomically populates a missing quota hash from authoritative PostgreSQL state.
 -- Only writes if EXISTS == 0 (never overwrites an already-hydrated live hash).
+-- R2-017: Stores `reset_at` (epoch sec) for ABA reset fencing in settle_request.lua.
+-- R2-252: Clamps TTL >= 60s so `ttl_sec = 0` can never delete the freshly written hash.
 --
 -- KEYS[1]: quota:{user|key}:{id}
 -- ARGV:
@@ -16,11 +18,15 @@
 --  10: win_1d_str
 --  11: win_7d_str
 --  12: ttl_sec
+--  13: reset_at_sec_str  ("0" if NULL)
 
 local key = KEYS[1]
 if redis.call('EXISTS', key) == 1 then
     return 0
 end
+
+local ttl = math.max(60, tonumber(ARGV[12]) or 604800)
+local reset_at = ARGV[13] or '0'
 
 redis.call('HSET', key,
     'limit_5h', ARGV[1],
@@ -33,7 +39,8 @@ redis.call('HSET', key,
     'usage_total', ARGV[8],
     'win_5h', ARGV[9],
     'win_1d', ARGV[10],
-    'win_7d', ARGV[11]
+    'win_7d', ARGV[11],
+    'reset_at', reset_at
 )
-redis.call('EXPIRE', key, tonumber(ARGV[12]))
+redis.call('EXPIRE', key, ttl)
 return 1

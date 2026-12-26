@@ -6,13 +6,14 @@ use apicloud_core::domain::SystemRole;
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
-    effective_rolling_5h_usage, validate_registration_email,
+    effective_rolling_5h_usage, reject_nul_bytes, validate_registration_email,
 };
-use apicloud_redis::cache::{InvalidationEvent, publish_invalidation};
+use apicloud_db::repos::record_audit_log;
+use apicloud_redis::cache::InvalidationEvent;
 use apicloud_redis::state::check_ip_rate_limit;
+use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use axum::Json;
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -20,20 +21,33 @@ use sqlx::Row;
 use tracing::{info, warn};
 
 use crate::auth::{
-    AuthUser, OptionalPeerAddr, extract_real_ip_with_peer, hash_password, issue_jwt,
-    verify_password,
+    AuthUser, OptionalPeerAddr, dummy_verify_password_async, extract_real_ip_with_peer,
+    hash_password_async, issue_jwt, verify_password_async,
 };
-use crate::http_error::ApiResult;
+use crate::http_error::{ApiResult, AppJson};
 use crate::state::AppState;
 
-pub async fn get_public_settings(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+pub async fn get_public_settings(
+    State(state): State<AppState>,
+) -> ApiResult<Json<serde_json::Value>> {
     let s = state.settings.load();
+    // R2-148: Do not expose allowlisted email domains or monitor models when those features are disabled.
+    let allowed_domains = if s.registration.enabled {
+        s.registration.allowed_email_domains.clone()
+    } else {
+        Vec::new()
+    };
+    let monitor_models = if s.public_status_enabled {
+        s.curated_monitor_models.clone()
+    } else {
+        Vec::new()
+    };
     Ok(Json(json!({
         "site_name": s.site_name,
         "public_status_enabled": s.public_status_enabled,
         "registration_enabled": s.registration.enabled,
-        "allowed_email_domains": s.registration.allowed_email_domains,
-        "curated_monitor_models": s.curated_monitor_models,
+        "allowed_email_domains": allowed_domains,
+        "curated_monitor_models": monitor_models,
     })))
 }
 
@@ -52,7 +66,7 @@ pub async fn send_verify_code(
     State(state): State<AppState>,
     OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
-    Json(req): Json<SendVerifyCodeReq>,
+    AppJson(req): AppJson<SendVerifyCodeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     if !check_ip_rate_limit(&state.redis, "otp_send", &client_ip, 5, 600).await? {
@@ -81,23 +95,20 @@ pub async fn send_verify_code(
         .into());
     }
 
-    // Always-enforced DB domain allowlist for registration (fail-closed if empty!)
-    let email = validate_registration_email(&req.email, &settings.registration.allowed_email_domains)?;
+    let email =
+        validate_registration_email(&req.email, &settings.registration.allowed_email_domains)?;
 
-    if req.purpose == "register" {
-        // Unconditional full-table check: one account per email permanently!
-        let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE email = $1")
-            .bind(&email)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        if exists.is_some() {
-            return Err(AppError::conflict(
-                "EMAIL_ALREADY_REGISTERED",
-                "This email address has already been registered",
-            )
-            .into());
-        }
+    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE email = $1")
+        .bind(&email)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    if exists.is_some() {
+        return Err(AppError::conflict(
+            "EMAIL_ALREADY_REGISTERED",
+            "This email address has already been registered",
+        )
+        .into());
     }
 
     if state.cfg.email_verification_mode == EmailVerificationMode::Smtp
@@ -112,59 +123,107 @@ pub async fn send_verify_code(
         .into());
     }
 
-    // Deliver first (before consuming cooldown or inserting DB row) so SMTP failure does not trap user in 60s cooldown (F-093)
+    // R2-248: Enforce per-email daily cap (10/day) in addition to 60s cooldown.
+    if !check_ip_rate_limit(&state.redis, "otp_email_daily", &email, 10, 86_400).await? {
+        return Err(AppError::rate_limited(
+            "OTP_DAILY_LIMIT",
+            "Daily verification code limit reached for this email address",
+            Some(3600),
+        )
+        .into());
+    }
+
+    // R2-148: Tokenized 60s cooldown key using SET NX EX so failure rollback uses CAS (never deletes another request's key).
+    let cd_key = format!("ratelimit:otp_email_cd:{email}");
+    let cd_token = uuid::Uuid::new_v4().to_string();
+    let cd_set: Option<String> = {
+        let mut conn = state.redis.manager();
+        redis::cmd("SET")
+            .arg(&cd_key)
+            .arg(&cd_token)
+            .arg("NX")
+            .arg("EX")
+            .arg(60)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| AppError::Redis(format!("OTP cooldown error: {e}")))?
+    };
+    if cd_set.is_none() {
+        return Err(AppError::rate_limited(
+            "OTP_COOLDOWN",
+            "Please wait 60 seconds before requesting another code",
+            Some(60),
+        )
+        .into());
+    }
+
     let code = generate_otp_6digits();
+    let otp_key = derive_hmac_subkey(state.aes_key_ref(), "otp");
+    let code_hash = hmac_sha256(&otp_key, &format!("{}:{}:{}", email, req.purpose, code));
+    let expires_at = Utc::now() + Duration::minutes(10);
+
+    // R2-148 / R2-257: Persist OTP in PG FIRST (invalidating previous unconsumed OTPs for this email),
+    // then deliver via SMTP; if SMTP fails, mark the newly created row consumed and CAS-release cooldown!
+    let inserted_id: i64 = {
+        let mut tx = state
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        sqlx::query(
+            "UPDATE email_verifications SET consumed_at = now() WHERE email = $1 AND purpose = $2 AND consumed_at IS NULL",
+        )
+        .bind(&email)
+        .bind(&req.purpose)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        let id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO email_verifications (email, purpose, code_hash, expires_at, request_ip)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id
+            "#,
+        )
+        .bind(&email)
+        .bind(&req.purpose)
+        .bind(&code_hash)
+        .bind(expires_at)
+        .bind(&client_ip)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        id
+    };
+
     match state.cfg.email_verification_mode {
         EmailVerificationMode::DevLog => {
-            if !check_ip_rate_limit(&state.redis, "otp_email_cd", &email, 1, 60).await? {
-                return Err(AppError::rate_limited(
-                    "OTP_COOLDOWN",
-                    "Please wait 60 seconds before requesting another code",
-                    Some(60),
-                )
-                .into());
-            }
             info!(email = %email, code = %code, purpose = %req.purpose, "DEV_LOG OTP verification code (non-production mode)");
         }
         EmailVerificationMode::Smtp => {
-            if !check_ip_rate_limit(&state.redis, "otp_email_cd", &email, 1, 60).await? {
-                return Err(AppError::rate_limited(
-                    "OTP_COOLDOWN",
-                    "Please wait 60 seconds before requesting another code",
-                    Some(60),
-                )
-                .into());
-            }
             if let Err(e) = send_smtp_otp(&state, &email, &code).await {
-                // Release cooldown key on SMTP failure so user can retry immediately
+                let _ = sqlx::query(
+                    "UPDATE email_verifications SET consumed_at = now() WHERE id = $1",
+                )
+                .bind(inserted_id)
+                .execute(&state.db)
+                .await;
+                // CAS delete cooldown key only if our token still owns it
                 let mut conn = state.redis.manager();
-                let _: Result<i64, _> = redis::cmd("DEL")
-                    .arg(format!("ratelimit:otp_email_cd:{email}"))
-                    .query_async(&mut conn)
-                    .await;
+                let _: Result<i64, _> = redis::Script::new(
+                    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+                )
+                .key(&cd_key)
+                .arg(&cd_token)
+                .invoke_async(&mut conn)
+                .await;
                 return Err(e.into());
             }
         }
     }
-
-    let otp_key = derive_hmac_subkey(&state.aes_key, "otp");
-    let code_hash = hmac_sha256(&otp_key, &format!("{}:{}:{}", email, req.purpose, code));
-    let expires_at = Utc::now() + Duration::minutes(10);
-
-    sqlx::query(
-        r#"
-        INSERT INTO email_verifications (email, purpose, code_hash, expires_at, request_ip)
-        VALUES ($1, $2, $3, $4, $5)
-        "#,
-    )
-    .bind(&email)
-    .bind(&req.purpose)
-    .bind(&code_hash)
-    .bind(expires_at)
-    .bind(&client_ip)
-    .execute(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
 
     Ok(Json(json!({
         "sent": true,
@@ -191,9 +250,15 @@ async fn send_smtp_otp(state: &AppState, to_email: &str, code: &str) -> Result<(
         ))
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Build email failed: {e}")))?;
 
-    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&state.cfg.smtp.host)
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("SMTP relay init failed: {e}")))?
-        .port(state.cfg.smtp.port);
+    // R2-056 / R2-265: Support implicit TLS (SMTPS port 465) via `relay()` as well as STARTTLS (`starttls_relay()`).
+    let mut builder = if state.cfg.smtp.port == 465 {
+        AsyncSmtpTransport::<Tokio1Executor>::relay(&state.cfg.smtp.host)
+    } else {
+        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&state.cfg.smtp.host)
+    }
+    .map_err(|e| AppError::Internal(anyhow::anyhow!("SMTP relay init failed: {e}")))?
+    .port(state.cfg.smtp.port)
+    .timeout(Some(std::time::Duration::from_secs(10)));
 
     if !state.cfg.smtp.username.is_empty() {
         builder = builder.credentials(Credentials::new(
@@ -203,9 +268,12 @@ async fn send_smtp_otp(state: &AppState, to_email: &str, code: &str) -> Result<(
     }
 
     let mailer = builder.build();
-    mailer
-        .send(email_msg)
+    // R2-248: Enforce hard 15s outer timeout around SMTP delivery.
+    tokio::time::timeout(std::time::Duration::from_secs(15), mailer.send(email_msg))
         .await
+        .map_err(|_| {
+            AppError::gateway_timeout("SMTP_TIMEOUT", "Verification email delivery timed out")
+        })?
         .map_err(|e| AppError::Internal(anyhow::anyhow!("SMTP send failed: {e}")))?;
     Ok(())
 }
@@ -222,7 +290,7 @@ pub async fn register(
     State(state): State<AppState>,
     OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
-    Json(req): Json<RegisterReq>,
+    AppJson(req): AppJson<RegisterReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     if !check_ip_rate_limit(&state.redis, "register", &client_ip, 5, 600).await? {
@@ -236,11 +304,23 @@ pub async fn register(
 
     let settings = state.settings.load();
     if !settings.registration.enabled {
-        return Err(AppError::forbidden("REGISTRATION_DISABLED", "Registration is disabled").into());
+        return Err(
+            AppError::forbidden("REGISTRATION_DISABLED", "Registration is disabled").into(),
+        );
     }
 
-    // Strict always-on DB domain allowlist check + ASCII validation
-    let email = validate_registration_email(&req.email, &settings.registration.allowed_email_domains)?;
+    let email =
+        validate_registration_email(&req.email, &settings.registration.allowed_email_domains)?;
+
+    // R2-248: Per-email rate limit on registration attempts.
+    if !check_ip_rate_limit(&state.redis, "register_email", &email, 8, 600).await? {
+        return Err(AppError::rate_limited(
+            "REGISTER_RATE_LIMITED",
+            "Too many registration attempts for this email",
+            Some(60),
+        )
+        .into());
+    }
 
     let pw_chars = req.password.chars().count();
     if !(8..=128).contains(&pw_chars) {
@@ -250,6 +330,7 @@ pub async fn register(
         )
         .into());
     }
+    reject_nul_bytes("verification_code", &req.verification_code)?;
 
     let username = match req.username {
         Some(raw) => {
@@ -271,7 +352,9 @@ pub async fn register(
         None => email.split('@').next().unwrap_or("user").to_string(),
     };
 
-    // Serialize OTP verification attempts with row lock (F-004)
+    // R2-011 / R2-248: Pre-compute Argon2id hash OFF the async worker and OUTSIDE the FOR UPDATE transaction!
+    let pw_hash = hash_password_async(req.password.clone()).await?;
+
     let mut tx = state
         .db
         .begin()
@@ -293,7 +376,11 @@ pub async fn register(
     .map_err(|e| AppError::Database(e.to_string()))?;
 
     let Some(r) = row else {
-        return Err(AppError::bad_request("OTP_REQUIRED", "Please request a verification code first").into());
+        return Err(AppError::bad_request(
+            "OTP_REQUIRED",
+            "Please request a verification code first",
+        )
+        .into());
     };
     let vid: i64 = r.get("id");
     let stored_hash: Vec<u8> = r.get("code_hash");
@@ -303,36 +390,40 @@ pub async fn register(
     let consumed_at: Option<chrono::DateTime<Utc>> = r.get("consumed_at");
 
     if consumed_at.is_some() || expires_at <= Utc::now() {
-        return Err(AppError::bad_request("OTP_EXPIRED", "Verification code has expired or been used").into());
+        return Err(AppError::bad_request(
+            "OTP_EXPIRED",
+            "Verification code has expired or been used",
+        )
+        .into());
     }
     if attempts >= max_attempts {
-        return Err(AppError::bad_request("OTP_MAX_ATTEMPTS", "Too many failed verification attempts").into());
+        return Err(AppError::bad_request(
+            "OTP_MAX_ATTEMPTS",
+            "Too many failed verification attempts",
+        )
+        .into());
     }
 
-    let otp_key = derive_hmac_subkey(&state.aes_key, "otp");
+    // R2-148: Strictly verify domain-separated OTP HMAC subkey (legacy fallback removed).
+    let otp_key = derive_hmac_subkey(state.aes_key_ref(), "otp");
     let expected_hash = hmac_sha256(
         &otp_key,
         &format!("{email}:register:{}", req.verification_code.trim()),
     );
-    // Legacy compatibility for in-flight OTPs issued right before upgrade
-    let legacy_hash = hmac_sha256(
-        &state.aes_key,
-        &format!("{email}:register:{}", req.verification_code.trim()),
-    );
-    let hashes_match =
-        constant_time_eq(&stored_hash, &expected_hash) || constant_time_eq(&stored_hash, &legacy_hash);
-    if !hashes_match {
-        let _ = sqlx::query(
+    if !constant_time_eq(&stored_hash, &expected_hash) {
+        // R2-257: Propagate attempt-increment & commit failures explicitly instead of silently ignoring.
+        sqlx::query(
             "UPDATE email_verifications SET attempts = attempts + 1 WHERE id = $1 AND attempts < max_attempts",
         )
         .bind(vid)
         .execute(&mut *tx)
-        .await;
-        let _ = tx.commit().await;
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         return Err(AppError::bad_request("OTP_INVALID", "Invalid verification code").into());
     }
-
-    let pw_hash = hash_password(&req.password)?;
 
     let consumed = sqlx::query(
         "UPDATE email_verifications SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL",
@@ -345,12 +436,11 @@ pub async fn register(
         return Err(AppError::bad_request("OTP_USED", "Verification code already used").into());
     }
 
-    // Permanent single-account-per-email enforced by DB UNIQUE(email)
-    // New user starts as `pending_team` with `quota_limit_7d = 0` (fail-closed!) and `quota_customized = FALSE`
+    // New user starts as `pending_team` with `quota_limit_7d = 0`, `quota_customized = FALSE`, `initial_zero_lifted = FALSE` (R2-001).
     let inserted = sqlx::query(
         r#"
-        INSERT INTO users (email, username, password_hash, role, status, quota_limit_7d, concurrency_limit, quota_customized)
-        VALUES ($1, $2, $3, 'member', 'pending_team', 0, 5, FALSE)
+        INSERT INTO users (email, username, password_hash, role, status, quota_limit_7d, concurrency_limit, quota_customized, initial_zero_lifted)
+        VALUES ($1, $2, $3, 'member', 'pending_team', 0, 5, FALSE, FALSE)
         RETURNING id, token_version
         "#,
     )
@@ -376,8 +466,24 @@ pub async fn register(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    // R2-129: Audit log user registration.
+    if let Err(e) = record_audit_log(
+        &state.db,
+        Some(user_id),
+        &email,
+        "user.register",
+        "user",
+        Some(&user_id.to_string()),
+        json!({ "email": email }),
+        Some(&client_ip),
+    )
+    .await
+    {
+        warn!(user_id, error = %e, "Failed to record user.register audit log");
+    }
+
     let token = issue_jwt(
-        &state.jwt_secret,
+        state.jwt_secret.as_str(),
         user_id,
         &email,
         SystemRole::Member,
@@ -385,16 +491,11 @@ pub async fn register(
         state.cfg.jwt_expire_hours,
     )?;
 
+    // R2-088: Return complete `UserProfile` matching `/api/v1/auth/me`!
+    let profile = load_user_profile_json(&state, user_id).await?;
     Ok(Json(json!({
         "token": token,
-        "user": {
-            "id": user_id,
-            "email": email,
-            "username": username,
-            "role": "member",
-            "status": "pending_team",
-            "team": null
-        }
+        "user": profile,
     })))
 }
 
@@ -408,17 +509,46 @@ pub async fn login(
     State(state): State<AppState>,
     OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
-    Json(req): Json<LoginReq>,
+    AppJson(req): AppJson<LoginReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     let email = req.email.trim().to_ascii_lowercase();
 
-    if !check_ip_rate_limit(&state.redis, "login_ip", &client_ip, 20, 300).await?
-        || !check_ip_rate_limit(&state.redis, "login_email", &email, 10, 300).await?
+    // R2-011 / R2-248: Guard against NUL bytes, control chars, and unbounded password/email sizes.
+    if email.is_empty()
+        || email.len() > 254
+        || email.chars().any(|c| c.is_control())
+        || req.password.is_empty()
+        || req.password.len() > 256
     {
+        return Err(
+            AppError::unauthorized("INVALID_CREDENTIALS", "Invalid email or password").into(),
+        );
+    }
+
+    // R2-011: Rate-limit by IP and by failed `(email, ip)` pairs so attackers cannot lock out a victim's email globally.
+    if !check_ip_rate_limit(&state.redis, "login_ip", &client_ip, 30, 300).await? {
         return Err(AppError::rate_limited(
             "LOGIN_RATE_LIMITED",
             "Too many login attempts, please try again shortly",
+            Some(60),
+        )
+        .into());
+    }
+    let fail_key = format!("ratelimit:login_fail:{client_ip}:{email}");
+    let fail_count: i64 = {
+        let mut conn = state.redis.manager();
+        redis::cmd("GET")
+            .arg(&fail_key)
+            .query_async::<Option<i64>>(&mut conn)
+            .await
+            .unwrap_or(None)
+            .unwrap_or(0)
+    };
+    if fail_count >= 10 {
+        return Err(AppError::rate_limited(
+            "LOGIN_RATE_LIMITED",
+            "Too many failed login attempts, please try again in 5 minutes",
             Some(60),
         )
         .into());
@@ -436,12 +566,20 @@ pub async fn login(
     .map_err(|e| AppError::Database(e.to_string()))?;
 
     let Some(r) = row else {
-        return Err(AppError::unauthorized("INVALID_CREDENTIALS", "Invalid email or password").into());
+        // R2-011: Execute timing-equalized dummy Argon2 check for unknown emails.
+        dummy_verify_password_async(req.password).await;
+        increment_login_fail(&state, &fail_key).await;
+        return Err(
+            AppError::unauthorized("INVALID_CREDENTIALS", "Invalid email or password").into(),
+        );
     };
 
     let pw_hash: String = r.get("password_hash");
-    if !verify_password(&req.password, &pw_hash) {
-        return Err(AppError::unauthorized("INVALID_CREDENTIALS", "Invalid email or password").into());
+    if !verify_password_async(req.password.clone(), pw_hash).await? {
+        increment_login_fail(&state, &fail_key).await;
+        return Err(
+            AppError::unauthorized("INVALID_CREDENTIALS", "Invalid email or password").into(),
+        );
     }
 
     let status: String = r.get("status");
@@ -454,13 +592,35 @@ pub async fn login(
     let role = SystemRole::from_db(&role_str);
     let token_version: i32 = r.get("token_version");
 
+    // Clear per-(ip, email) failure counter on successful login
+    {
+        let mut conn = state.redis.manager();
+        let _: Result<i64, _> = redis::cmd("DEL").arg(&fail_key).query_async(&mut conn).await;
+    }
+
     let _ = sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1")
         .bind(user_id)
         .execute(&state.db)
         .await;
 
+    // R2-129: Audit log successful login.
+    if let Err(e) = record_audit_log(
+        &state.db,
+        Some(user_id),
+        &email,
+        "user.login",
+        "user",
+        Some(&user_id.to_string()),
+        json!({ "role": role.as_str() }),
+        Some(&client_ip),
+    )
+    .await
+    {
+        warn!(user_id, error = %e, "Failed to record user.login audit log");
+    }
+
     let token = issue_jwt(
-        &state.jwt_secret,
+        state.jwt_secret.as_str(),
         user_id,
         &email,
         role,
@@ -468,11 +628,70 @@ pub async fn login(
         state.cfg.jwt_expire_hours,
     )?;
 
-    let profile = load_user_profile_json(&state, user_id).await?;
+    // R2-167: Flag default bootstrap administrator password so frontend displays a change-password banner.
+    let must_change_password = role == SystemRole::Admin && req.password == "Admin123456!";
+
+    let mut profile = load_user_profile_json(&state, user_id).await?;
+    if let Some(obj) = profile.as_object_mut() {
+        obj.insert(
+            "must_change_password".into(),
+            serde_json::Value::Bool(must_change_password),
+        );
+    }
     Ok(Json(json!({
         "token": token,
+        "must_change_password": must_change_password,
         "user": profile,
     })))
+}
+
+async fn increment_login_fail(state: &AppState, fail_key: &str) {
+    let mut conn = state.redis.manager();
+    let _: Result<i64, _> = redis::Script::new(
+        "local c = redis.call('INCR', KEYS[1]); if c == 1 then redis.call('EXPIRE', KEYS[1], 300) end; return c",
+    )
+    .key(fail_key)
+    .invoke_async(&mut conn)
+    .await;
+}
+
+/// Server-side session revocation incrementing `token_version` and broadcasting `AuthAll` (R2-015).
+pub async fn logout(
+    State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    user: AuthUser,
+) -> ApiResult<Json<serde_json::Value>> {
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+    sqlx::query(
+        "UPDATE users SET token_version = token_version + 1, updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(user.user_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    state.caches.invalidate_all_auth();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::AuthAll)
+        .await;
+
+    if let Err(e) = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "user.logout",
+        "user",
+        Some(&user.user_id.to_string()),
+        json!({}),
+        Some(&client_ip),
+    )
+    .await
+    {
+        warn!(user_id = user.user_id, error = %e, "Failed to record user.logout audit log");
+    }
+
+    Ok(Json(json!({ "logged_out": true })))
 }
 
 pub async fn me(
@@ -490,9 +709,12 @@ pub struct UpdateProfileReq {
 
 pub async fn update_profile(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
     user: AuthUser,
-    Json(req): Json<UpdateProfileReq>,
+    AppJson(req): AppJson<UpdateProfileReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     let username = req.username.trim();
     let char_len = username.chars().count();
     if char_len == 0 || char_len > 64 || username.chars().any(|c| c.is_control()) {
@@ -511,6 +733,21 @@ pub async fn update_profile(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
+    if let Err(e) = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "user.update_profile",
+        "user",
+        Some(&user.user_id.to_string()),
+        json!({ "username": username }),
+        Some(&client_ip),
+    )
+    .await
+    {
+        warn!(user_id = user.user_id, error = %e, "Failed to record user.update_profile audit log");
+    }
+
     let profile = load_user_profile_json(&state, user.user_id).await?;
     Ok(Json(profile))
 }
@@ -523,9 +760,36 @@ pub struct ChangePasswordReq {
 
 pub async fn change_password(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
     user: AuthUser,
-    Json(req): Json<ChangePasswordReq>,
+    AppJson(req): AppJson<ChangePasswordReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+
+    // R2-011: Per-user rate limit on password change and upper bound on current_password length.
+    if !check_ip_rate_limit(
+        &state.redis,
+        "change_password",
+        &user.user_id.to_string(),
+        10,
+        600,
+    )
+    .await?
+    {
+        return Err(AppError::rate_limited(
+            "PASSWORD_CHANGE_RATE_LIMITED",
+            "Too many password change attempts, please try again later",
+            Some(60),
+        )
+        .into());
+    }
+    if req.current_password.len() > 256 {
+        return Err(
+            AppError::unauthorized("WRONG_PASSWORD", "Current password is incorrect").into(),
+        );
+    }
+
     let pw_chars = req.new_password.chars().count();
     if !(8..=128).contains(&pw_chars) {
         return Err(AppError::bad_request(
@@ -534,41 +798,78 @@ pub async fn change_password(
         )
         .into());
     }
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1 AND deleted_at IS NULL")
-            .bind(user.user_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-    let Some((pw_hash,)) = row else {
-        return Err(AppError::unauthorized("USER_NOT_FOUND", "User account no longer exists").into());
-    };
-    if !verify_password(&req.current_password, &pw_hash) {
-        return Err(AppError::unauthorized("WRONG_PASSWORD", "Current password is incorrect").into());
-    }
-    let next_hash = hash_password(&req.new_password)?;
-    let updated: Option<(i32,)> = sqlx::query_as(
-        "UPDATE users SET password_hash = $2, token_version = token_version + 1, updated_at = now() WHERE id = $1 AND deleted_at IS NULL RETURNING token_version",
+
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT password_hash, status FROM users WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(user.user_id)
-    .bind(&next_hash)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
-    let Some((next_tv,)) = updated else {
-        return Err(AppError::unauthorized("USER_NOT_FOUND", "User account no longer exists").into());
+    let Some((pw_hash, cur_status)) = row else {
+        return Err(
+            AppError::unauthorized("USER_NOT_FOUND", "User account no longer exists").into(),
+        );
+    };
+    if cur_status == "disabled" {
+        return Err(AppError::forbidden("USER_DISABLED", "Account has been disabled").into());
+    }
+    if !verify_password_async(req.current_password, pw_hash.clone()).await? {
+        return Err(
+            AppError::unauthorized("WRONG_PASSWORD", "Current password is incorrect").into(),
+        );
+    }
+
+    let next_hash = hash_password_async(req.new_password).await?;
+
+    // R2-257: Atomic CAS on `password_hash` + `status != 'disabled'` returning fresh DB `role` & `token_version`!
+    let updated: Option<(String, i32)> = sqlx::query_as(
+        r#"
+        UPDATE users
+        SET password_hash = $2, token_version = token_version + 1, updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL AND status != 'disabled' AND password_hash = $3
+        RETURNING role, token_version
+        "#,
+    )
+    .bind(user.user_id)
+    .bind(&next_hash)
+    .bind(&pw_hash)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some((fresh_role_str, next_tv)) = updated else {
+        return Err(AppError::conflict(
+            "PASSWORD_CHANGED_CONCURRENTLY",
+            "Password or account status changed concurrently; please retry",
+        )
+        .into());
     };
 
     state.caches.invalidate_all_auth();
-    if let Err(e) = publish_invalidation(&state.redis, &InvalidationEvent::AuthAll).await {
-        warn!(user_id = user.user_id, error = %e, "Failed to broadcast AuthAll after password change");
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::AuthAll)
+        .await;
+
+    if let Err(e) = record_audit_log(
+        &state.db,
+        Some(user.user_id),
+        &user.email,
+        "user.change_password",
+        "user",
+        Some(&user.user_id.to_string()),
+        json!({}),
+        Some(&client_ip),
+    )
+    .await
+    {
+        warn!(user_id = user.user_id, error = %e, "Failed to record user.change_password audit log");
     }
 
     let next_token = issue_jwt(
-        &state.jwt_secret,
+        state.jwt_secret.as_str(),
         user.user_id,
         &user.email,
-        user.role,
+        SystemRole::from_db(&fresh_role_str),
         next_tv,
         state.cfg.jwt_expire_hours,
     )?;
@@ -589,7 +890,8 @@ pub async fn load_user_profile_json(
     state: &AppState,
     user_id: i64,
 ) -> Result<serde_json::Value, AppError> {
-    let r = sqlx::query(
+    // R2-143: Use `fetch_optional` so concurrent soft-delete returns clean 401 instead of 500 RowNotFound.
+    let r_opt = sqlx::query(
         r#"
         SELECT u.id, u.email, u.username, u.role, u.status,
                u.quota_limit_5h, u.quota_limit_1d, u.quota_limit_7d, u.quota_limit_total,
@@ -605,18 +907,31 @@ pub async fn load_user_profile_json(
         "#,
     )
     .bind(user_id)
-    .fetch_one(&state.db)
+    .fetch_optional(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let team = r.get::<Option<i64>, _>("active_team_id").map(|tid| TeamMembershipDto {
-        team_id: tid,
-        team_name: r.get::<Option<String>, _>("team_name").unwrap_or_default(),
-        team_slug: r.get::<Option<String>, _>("team_slug").unwrap_or_default(),
-        team_role: r.get::<Option<String>, _>("team_role").unwrap_or_else(|| "member".into()),
-        join_status: r.get::<Option<String>, _>("join_status").unwrap_or_else(|| "pending".into()),
-        default_group_id: r.get("default_group_id"),
-    });
+    let Some(r) = r_opt else {
+        return Err(AppError::unauthorized(
+            "USER_NOT_FOUND",
+            "User account no longer exists",
+        ));
+    };
+
+    let team = r
+        .get::<Option<i64>, _>("active_team_id")
+        .map(|tid| TeamMembershipDto {
+            team_id: tid,
+            team_name: r.get::<Option<String>, _>("team_name").unwrap_or_default(),
+            team_slug: r.get::<Option<String>, _>("team_slug").unwrap_or_default(),
+            team_role: r
+                .get::<Option<String>, _>("team_role")
+                .unwrap_or_else(|| "member".into()),
+            join_status: r
+                .get::<Option<String>, _>("join_status")
+                .unwrap_or_else(|| "pending".into()),
+            default_group_id: r.get("default_group_id"),
+        });
 
     let now = Utc::now();
     let day_start = business_day_midnight_epoch(now, state.cfg.timezone);

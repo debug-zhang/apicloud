@@ -1,4 +1,15 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
+import {
+  Component,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ErrorInfo,
+  type ReactNode,
+} from 'react';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   apiFetch,
@@ -6,15 +17,17 @@ import {
   getStoredToken,
   isSessionInvalidError,
   loadMatchingAuthSnapshot,
+  registerPermissionChangedHandler,
   registerUnauthorizedHandler,
   saveMatchingAuthSnapshot,
   setStoredToken,
   shouldRetryQuery,
+  TOKEN_STORAGE_KEY,
 } from './api/client';
 import { CodexConfigModal } from './components/CodexConfigModal';
-import { PageSkeleton } from './components/PageSkeleton';
+import { PageSkeleton, type SkeletonVariant } from './components/PageSkeleton';
 import { ToastProvider } from './components/ToastProvider';
-import { I18nContext, translate, type Locale } from './i18n';
+import { I18nContext, loadStoredLocale, persistLocale, translate, type Locale } from './i18n';
 import { AppShell } from './layouts/AppShell';
 import type { UserProfile } from './types';
 import { pageLoaders, prefetchRouteData } from './utils/prefetch';
@@ -54,8 +67,19 @@ const AdminSettingsLogsPage = lazy(() =>
   pageLoaders.adminSettingsLogs().then((m) => ({ default: m.AdminSettingsLogsPage })),
 );
 
+function isChunkLoadError(err: Error | null): boolean {
+  if (!err) return false;
+  const msg = `${err.name} ${err.message}`.toLowerCase();
+  return (
+    msg.includes('chunkloaderror') ||
+    msg.includes('failed to fetch dynamically imported module') ||
+    msg.includes('importing a module script failed') ||
+    msg.includes('loading chunk')
+  );
+}
+
 class PageErrorBoundary extends Component<
-  { children: ReactNode; resetKey?: string },
+  { children: ReactNode; resetKey?: string; fullScreen?: boolean },
   { error: Error | null }
 > {
   state: { error: Error | null } = { error: null };
@@ -76,22 +100,29 @@ class PageErrorBoundary extends Component<
 
   render() {
     if (this.state.error) {
+      const chunkErr = isChunkLoadError(this.state.error);
       return (
-        <div className="g-card p-8 max-w-lg mx-auto mt-10 flex flex-col items-center text-center gap-3">
+        <div
+          className={`g-card p-8 max-w-lg mx-auto ${this.props.fullScreen ? 'mt-20' : 'mt-10'} flex flex-col items-center text-center gap-3`}
+        >
           <div className="text-[16px] font-semibold text-[var(--text-primary)]">
-            页面渲染遇到意外错误
+            {chunkErr ? '检测到应用已发布新版本' : '页面渲染遇到意外错误'}
           </div>
           <div className="text-[13px] text-[var(--text-secondary)]">
-            {this.state.error.message || '请尝试重试或刷新页面。'}
+            {chunkErr
+              ? '当前页面资源已更新，请刷新浏览器以加载最新前端资源。'
+              : this.state.error.message || '请尝试重试或刷新页面。'}
           </div>
           <div className="flex items-center gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => this.setState({ error: null })}
-              className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
-            >
-              重试当前页
-            </button>
+            {!chunkErr && (
+              <button
+                type="button"
+                onClick={() => this.setState({ error: null })}
+                className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
+              >
+                重试当前页
+              </button>
+            )}
             <button
               type="button"
               onClick={() => window.location.reload()}
@@ -146,17 +177,71 @@ const PATH_TO_ROUTE: Record<string, string> = Object.fromEntries(
   Object.entries(ROUTE_TO_PATH).map(([r, p]) => [p, r]),
 );
 
-const PUBLIC_ROUTES = new Set(['status', 'login', 'register']);
+const PUBLIC_ROUTES = new Set(['status', 'login', 'register', 'not-found']);
 
 function resolveRouteFromLocation(): string {
-  const hash = window.location.hash.replace(/^#\/?/, '');
-  if (hash && ROUTE_TO_PATH[hash]) {
-    window.history.replaceState(null, '', ROUTE_TO_PATH[hash]);
-    return hash;
+  const hash = window.location.hash.replace(/^#\/?/, '').replace(/\/+$/, '');
+  if (hash) {
+    if (ROUTE_TO_PATH[hash]) {
+      window.history.replaceState(null, '', ROUTE_TO_PATH[hash]);
+      return hash;
+    }
+    const hashAsPath = `/${hash}`;
+    if (PATH_TO_ROUTE[hashAsPath]) {
+      window.history.replaceState(null, '', hashAsPath);
+      return PATH_TO_ROUTE[hashAsPath];
+    }
   }
   const cleanPath = window.location.pathname.replace(/\/+$/, '') || '/';
   if (cleanPath === '/status') return 'status';
-  return PATH_TO_ROUTE[cleanPath] || 'status';
+  return PATH_TO_ROUTE[cleanPath] || 'not-found';
+}
+
+function readSafeRedirectParam(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('redirect');
+    if (!raw || !raw.startsWith('/') || raw.startsWith('//')) return null;
+    const clean = raw.split('?')[0].replace(/\/+$/, '') || '/';
+    if (clean === '/login' || clean === '/register') return null;
+    return PATH_TO_ROUTE[clean] ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function getSkeletonVariant(route: string): SkeletonVariant {
+  if (route === 'login' || route === 'register' || route === 'onboarding') return 'auth';
+  if (route === 'me-profile' || route === 'admin-settings') return 'form';
+  if (
+    route === 'me-keys' ||
+    route === 'me-usage' ||
+    route === 'team-members' ||
+    route === 'team-keys' ||
+    route === 'team-logs' ||
+    route === 'team-pools' ||
+    route === 'admin-teams' ||
+    route === 'admin-users' ||
+    route === 'admin-keys' ||
+    route === 'admin-accounts' ||
+    route === 'admin-groups' ||
+    route === 'admin-proxies' ||
+    route === 'admin-logs'
+  ) {
+    return 'table';
+  }
+  return 'dashboard';
+}
+
+function resolveInitialDark(): boolean {
+  try {
+    const stored = localStorage.getItem('apicloud_theme_v1');
+    if (stored === 'dark') return true;
+    if (stored === 'light') return false;
+    return typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+  } catch {
+    return false;
+  }
 }
 
 function AppContent() {
@@ -165,22 +250,12 @@ function AppContent() {
   const routeRef = useRef(route);
   routeRef.current = route;
 
-  const [locale, setLocale] = useState<Locale>('zh-CN');
-  const [dark, setDark] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('apicloud_theme_v1') === 'dark';
-    } catch {
-      return false;
-    }
-  });
+  const [locale, setLocale] = useState<Locale>(() => loadStoredLocale());
+  const [dark, setDark] = useState<boolean>(() => resolveInitialDark());
   const [codexModal, setCodexModal] = useState<{ open: boolean; keyHint?: string }>({ open: false });
 
   useEffect(() => {
-    try {
-      localStorage.setItem('apicloud_locale_v1', locale);
-    } catch {
-      // ignore
-    }
+    persistLocale(locale);
   }, [locale]);
 
   useEffect(() => {
@@ -198,55 +273,115 @@ function AppContent() {
     }
   }, [dark]);
 
-  const navigate = useCallback((next: string) => {
+  const navigate = useCallback((next: string, options?: { replace?: boolean }) => {
     const targetPath = ROUTE_TO_PATH[next] ?? '/';
     setRoute(next);
-    if (window.location.pathname !== targetPath || window.location.hash) {
-      window.history.pushState(null, '', targetPath);
+    if (window.location.pathname !== targetPath || window.location.hash || window.location.search) {
+      if (options?.replace) {
+        window.history.replaceState(null, '', targetPath);
+      } else {
+        window.history.pushState(null, '', targetPath);
+      }
     }
+  }, []);
+
+  const clearPrivateSessionCache = useCallback(() => {
+    setCodexModal({ open: false });
+    clearPrivateSnapshots();
+    void qc.cancelQueries({
+      predicate: (q) => q.queryKey[0] !== 'channel-monitor' && q.queryKey[0] !== 'public-settings',
+    });
+    qc.setQueryData(['auth-me'], null);
+    qc.removeQueries({
+      predicate: (q) =>
+        q.queryKey[0] !== 'channel-monitor' &&
+        q.queryKey[0] !== 'public-settings' &&
+        q.queryKey[0] !== 'auth-me',
+    });
+  }, [qc]);
+
+  const redirectToLoginPreservingTarget = useCallback(() => {
+    const curPath = window.location.pathname + window.location.search;
+    const isSafeTarget =
+      curPath.startsWith('/') &&
+      !curPath.startsWith('//') &&
+      curPath !== '/login' &&
+      curPath !== '/register' &&
+      curPath !== '/';
+    const loginUrl = isSafeTarget ? `/login?redirect=${encodeURIComponent(curPath)}` : '/login';
+    window.history.replaceState(null, '', loginUrl);
+    setRoute('login');
   }, []);
 
   const hasToken = Boolean(getStoredToken());
 
-  // Global 401 handler: immediately clears auth cache & stops polling storms
+  // Global 401 handler: immediately clears auth cache, closes plaintext modal & stops polling storms
   useEffect(() => {
     registerUnauthorizedHandler(() => {
-      clearPrivateSnapshots();
-      void qc.cancelQueries({
-        predicate: (q) => q.queryKey[0] !== 'channel-monitor',
-      });
-      qc.setQueryData(['auth-me'], null);
-      qc.removeQueries({
-        predicate: (q) => q.queryKey[0] !== 'channel-monitor' && q.queryKey[0] !== 'auth-me',
-      });
+      clearPrivateSessionCache();
       if (!PUBLIC_ROUTES.has(routeRef.current)) {
-        window.history.replaceState(null, '', '/login');
-        setRoute('login');
+        redirectToLoginPreservingTarget();
       }
     });
     return () => registerUnauthorizedHandler(null);
+  }, [clearPrivateSessionCache, redirectToLoginPreservingTarget]);
+
+  // Global 403 permission-changed handler: re-validate auth-me so demoted/removed users stop polling 403
+  useEffect(() => {
+    registerPermissionChangedHandler(() => {
+      if (getStoredToken()) {
+        void qc.invalidateQueries({ queryKey: ['auth-me'] });
+      }
+    });
+    return () => registerPermissionChangedHandler(null);
   }, [qc]);
+
+  // Cross-tab auth synchronization via storage event (R2-077)
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== null && e.key !== TOKEN_STORAGE_KEY) return;
+      const nextToken = getStoredToken();
+      clearPrivateSessionCache();
+      if (!nextToken) {
+        if (!PUBLIC_ROUTES.has(routeRef.current)) {
+          redirectToLoginPreservingTarget();
+        }
+      } else {
+        void qc.invalidateQueries({ queryKey: ['auth-me'] });
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [clearPrivateSessionCache, qc, redirectToLoginPreservingTarget]);
 
   const {
     data: user = null,
     isLoading: authLoading,
+    isFetching: authFetching,
     isError: authError,
     error: authErrObj,
     refetch: refetchMe,
   } = useQuery<UserProfile | null>({
     queryKey: ['auth-me'],
-    queryFn: async () => {
-      if (!getStoredToken()) return null;
+    queryFn: async ({ signal }) => {
+      const reqToken = getStoredToken();
+      if (!reqToken) return null;
       try {
-        const profile = await apiFetch<UserProfile>('/api/v1/auth/me');
-        saveMatchingAuthSnapshot(profile);
+        const profile = await apiFetch<UserProfile>('/api/v1/auth/me', { signal });
+        // Guard against race where another login/logout replaced the token while this request was in-flight (R2-075)
+        if (getStoredToken() !== reqToken) {
+          return qc.getQueryData<UserProfile | null>(['auth-me']) ?? null;
+        }
+        saveMatchingAuthSnapshot(profile, reqToken);
         return profile;
       } catch (err) {
-        // Only invalidate session on explicit auth 401 codes; transient 5xx/network errors must NOT log the user out (F-020).
+        if (getStoredToken() !== reqToken) {
+          return qc.getQueryData<UserProfile | null>(['auth-me']) ?? null;
+        }
+        // Only invalidate session on explicit auth 401 codes; transient 5xx/network errors must NOT log the user out.
         if (isSessionInvalidError(err)) {
           setStoredToken(null);
-          clearPrivateSnapshots();
-          qc.setQueryData(['auth-me'], null);
+          clearPrivateSessionCache();
           return null;
         }
         throw err;
@@ -268,6 +403,19 @@ function AppContent() {
     prefetchRouteData(qc, route, loadMatchingAuthSnapshot()?.data ?? null);
   }, [qc, route]);
 
+  // Post-auth cold-start prefetch when initial snapshot was absent (R2-171)
+  const postAuthPrefetchedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!user) {
+      postAuthPrefetchedRef.current = null;
+      return;
+    }
+    const key = `${user.id}:${route}`;
+    if (postAuthPrefetchedRef.current === key) return;
+    postAuthPrefetchedRef.current = key;
+    prefetchRouteData(qc, route, user);
+  }, [qc, route, user]);
+
   const handlePrefetch = useCallback(
     (targetRoute: string) => {
       prefetchRouteData(qc, targetRoute, user);
@@ -276,7 +424,8 @@ function AppContent() {
   );
 
   const handleAuthSuccess = (profile: UserProfile) => {
-    // Clear any previous user's private snapshots & query cache before switching account (F-021).
+    const activeToken = getStoredToken();
+    setCodexModal({ open: false });
     clearPrivateSnapshots();
     void qc.cancelQueries({
       predicate: (q) => q.queryKey[0] !== 'channel-monitor' && q.queryKey[0] !== 'public-settings',
@@ -287,30 +436,50 @@ function AppContent() {
         q.queryKey[0] !== 'public-settings' &&
         q.queryKey[0] !== 'auth-me',
     });
-    saveMatchingAuthSnapshot(profile);
+    saveMatchingAuthSnapshot(profile, activeToken);
     qc.setQueryData(['auth-me'], profile);
+
+    const pendingRedirect = readSafeRedirectParam();
+    if (profile.role !== 'admin' && (!profile.team || profile.team.join_status !== 'active')) {
+      navigate('onboarding', { replace: true });
+      return;
+    }
+    if (pendingRedirect) {
+      const cleanPath = pendingRedirect.split('?')[0].replace(/\/+$/, '') || '/';
+      const targetRoute = PATH_TO_ROUTE[cleanPath];
+      const allowed =
+        targetRoute &&
+        (!targetRoute.startsWith('admin-') || profile.role === 'admin') &&
+        (!targetRoute.startsWith('team-') ||
+          Boolean(
+            profile.team &&
+              profile.team.join_status === 'active' &&
+              (profile.team.team_role === 'tl' || profile.role === 'admin'),
+          ));
+      if (allowed) {
+        window.history.replaceState(null, '', pendingRedirect);
+        setRoute(targetRoute);
+        prefetchRouteData(qc, targetRoute, profile);
+        return;
+      }
+    }
+
     if (profile.role === 'admin') {
       prefetchRouteData(qc, 'admin-overview', profile);
-      navigate('admin-overview');
-    } else if (!profile.team || profile.team.join_status !== 'active') {
-      navigate('onboarding');
+      navigate('admin-overview', { replace: true });
     } else {
-      prefetchRouteData(qc, 'me-dashboard', profile);
-      navigate('me-dashboard');
+      navigate('me-dashboard', { replace: true });
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = (targetRoute: 'status' | 'login' = 'status') => {
+    // Best-effort server-side session revocation (bumps token_version, R2-015)
+    if (getStoredToken()) {
+      void apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
+    }
     setStoredToken(null);
-    clearPrivateSnapshots();
-    void qc.cancelQueries({
-      predicate: (q) => q.queryKey[0] !== 'channel-monitor',
-    });
-    qc.setQueryData(['auth-me'], null);
-    qc.removeQueries({
-      predicate: (q) => q.queryKey[0] !== 'channel-monitor' && q.queryKey[0] !== 'auth-me',
-    });
-    navigate('status');
+    clearPrivateSessionCache();
+    navigate(targetRoute, { replace: true });
   };
 
   const i18nValue = useMemo(
@@ -323,7 +492,71 @@ function AppContent() {
     user!.role !== 'admin' &&
     (!user!.team || user!.team.join_status !== 'active');
 
+  const canAccessTeamPortal = Boolean(
+    user?.team &&
+      user.team.join_status === 'active' &&
+      (user.team.team_role === 'tl' || user.role === 'admin'),
+  );
+
+  // Synchronize URL and prevent stale route/URL mismatch (R2-096, R2-163)
+  useEffect(() => {
+    if (!user) {
+      if (!hasToken && !PUBLIC_ROUTES.has(route)) {
+        redirectToLoginPreservingTarget();
+      }
+      return;
+    }
+
+    // Redirect already-authenticated users away from login/register
+    if (route === 'login' || route === 'register') {
+      const dest =
+        user.role === 'admin'
+          ? 'admin-overview'
+          : needsTeamOnboarding
+            ? 'onboarding'
+            : 'me-dashboard';
+      navigate(dest, { replace: true });
+      return;
+    }
+
+    // Keep onboarding & me-keys URLs synchronized
+    if (needsTeamOnboarding && route === 'me-keys') {
+      navigate('onboarding', { replace: true });
+      return;
+    }
+    if (!needsTeamOnboarding && route === 'onboarding') {
+      navigate(user.role === 'admin' ? 'admin-overview' : 'me-dashboard', { replace: true });
+      return;
+    }
+
+    const isAdminRoute = route.startsWith('admin-');
+    const isTeamRoute = route.startsWith('team-');
+    if ((isAdminRoute && user.role !== 'admin') || (isTeamRoute && !canAccessTeamPortal)) {
+      navigate('status', { replace: true });
+    }
+  }, [canAccessTeamPortal, hasToken, navigate, needsTeamOnboarding, redirectToLoginPreservingTarget, route, user]);
+
   const renderPage = () => {
+    if (route === 'not-found') {
+      return (
+        <div className="g-card p-8 max-w-lg mx-auto mt-10 flex flex-col items-center text-center gap-3">
+          <div className="font-mono-num text-[32px] font-semibold text-[var(--text-tertiary)]">404</div>
+          <div className="text-[16px] font-semibold text-[var(--text-primary)]">未找到请求的页面</div>
+          <div className="text-[13px] text-[var(--text-secondary)]">
+            路径 <code className="font-mono-num">{window.location.pathname}</code> 不存在或已迁移。
+          </div>
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={() => navigate('status', { replace: true })}
+              className="g-btn-primary px-4 py-1.5 text-[13px] cursor-pointer"
+            >
+              返回首页
+            </button>
+          </div>
+        </div>
+      );
+    }
     if (route === 'status') return <StatusPage />;
     if (route === 'login') {
       return <LoginPage onSuccess={handleAuthSuccess} onGoRegister={() => navigate('register')} />;
@@ -333,8 +566,8 @@ function AppContent() {
     }
 
     if (!user) {
-      if (hasToken && authLoading) {
-        return <PageSkeleton cards={4} rows={4} />;
+      if (hasToken && (authLoading || authFetching)) {
+        return <PageSkeleton variant={getSkeletonVariant(route)} />;
       }
       if (hasToken && authError) {
         return (
@@ -355,10 +588,7 @@ function AppContent() {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  handleLogout();
-                  navigate('login');
-                }}
+                onClick={() => handleLogout('login')}
                 className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
               >
                 退出重新登录
@@ -375,17 +605,28 @@ function AppContent() {
         <OnboardingTeamPage
           user={user}
           onJoined={async (updatedProfile) => {
+            await Promise.all([
+              qc.invalidateQueries({ queryKey: ['member-groups'] }),
+              qc.invalidateQueries({ queryKey: ['member-dashboard'] }),
+              qc.invalidateQueries({ queryKey: ['member-keys'] }),
+              qc.invalidateQueries({ queryKey: ['joinable-teams'] }),
+            ]);
             if (updatedProfile) {
-              saveMatchingAuthSnapshot(updatedProfile);
+              saveMatchingAuthSnapshot(updatedProfile, getStoredToken());
               qc.setQueryData(['auth-me'], updatedProfile);
               if (updatedProfile.team?.join_status === 'active') {
-                navigate('me-dashboard');
+                if (routeRef.current === 'onboarding' || routeRef.current === 'me-keys') {
+                  navigate('me-dashboard', { replace: true });
+                }
                 return;
               }
             }
             const refreshed = await refetchMe();
-            if (refreshed.data?.team?.join_status === 'active') {
-              navigate('me-dashboard');
+            if (
+              refreshed.data?.team?.join_status === 'active' &&
+              (routeRef.current === 'onboarding' || routeRef.current === 'me-keys')
+            ) {
+              navigate('me-dashboard', { replace: true });
             }
           }}
         />
@@ -398,10 +639,11 @@ function AppContent() {
         <MemberDashboardPage
           onOpenCodexGuide={() => setCodexModal({ open: true })}
           onGoKeys={() => navigate(needsTeamOnboarding ? 'onboarding' : 'me-keys')}
+          onGoOnboarding={() => navigate('onboarding')}
         />
       );
     }
-    if (route === 'me-keys' || route === 'key-lookup') {
+    if (route === 'me-keys') {
       return (
         <MemberKeysPage
           user={user}
@@ -410,62 +652,51 @@ function AppContent() {
       );
     }
     if (route === 'me-usage') return <MemberUsageErrorsPage />;
-    if (route === 'me-profile') return <ProfilePage user={user} />;
-
-    // Team TL Read-Only views
-    if (route.startsWith('team-') && user.team && (user.team.team_role === 'tl' || user.role === 'admin')) {
-      const tab = route.replace('team-', '') as 'overview' | 'members' | 'keys' | 'logs' | 'pools';
-      return <TeamPortalPage teamId={user.team.team_id} tab={tab} />;
+    if (route === 'me-profile') {
+      return <ProfilePage user={user} onGoOnboarding={() => navigate('onboarding', { replace: true })} />;
     }
 
-    // Admin views
+    // Team TL Read-Only views (requires active join_status, R2-092)
+    if (route.startsWith('team-') && canAccessTeamPortal && user.team) {
+      const tab = route.replace('team-', '') as 'overview' | 'members' | 'keys' | 'logs' | 'pools';
+      return <TeamPortalPage key={user.team.team_id} teamId={user.team.team_id} tab={tab} />;
+    }
+
+    // Admin views (key={mode} resets modal/dialog state on cross-mode navigation, R2-163/R2-172)
     if (user.role === 'admin') {
-      if (route === 'admin-overview') return <AdminOverviewPage onGoSettings={() => navigate('admin-settings')} />;
-      if (route === 'admin-teams') return <AdminTeamsUsersPage mode="teams" />;
-      if (route === 'admin-users') return <AdminTeamsUsersPage mode="users" />;
-      if (route === 'admin-keys') return <AdminKeysGroupsProxiesPage mode="keys" />;
-      if (route === 'admin-groups') return <AdminKeysGroupsProxiesPage mode="groups" />;
-      if (route === 'admin-proxies') return <AdminKeysGroupsProxiesPage mode="proxies" />;
-      if (route === 'admin-accounts') return <AdminAccountsPage />;
-      if (route === 'admin-settings') return <AdminSettingsLogsPage mode="settings" />;
-      if (route === 'admin-logs') return <AdminSettingsLogsPage mode="logs" />;
+      if (route === 'admin-overview') {
+        return <AdminOverviewPage onNavigate={(r) => navigate(r)} />;
+      }
+      if (route === 'admin-teams') return <AdminTeamsUsersPage key="teams" mode="teams" />;
+      if (route === 'admin-users') return <AdminTeamsUsersPage key="users" mode="users" />;
+      if (route === 'admin-keys') return <AdminKeysGroupsProxiesPage key="keys" mode="keys" />;
+      if (route === 'admin-groups') return <AdminKeysGroupsProxiesPage key="groups" mode="groups" />;
+      if (route === 'admin-proxies') return <AdminKeysGroupsProxiesPage key="proxies" mode="proxies" />;
+      if (route === 'admin-accounts') {
+        return <AdminAccountsPage onGoSettings={() => navigate('admin-settings')} />;
+      }
+      if (route === 'admin-settings') return <AdminSettingsLogsPage key="settings" mode="settings" />;
+      if (route === 'admin-logs') return <AdminSettingsLogsPage key="logs" mode="logs" />;
     }
 
     return <StatusPage />;
   };
-
-  // Sync address bar URL when an unauthenticated or unauthorized user visits protected routes
-  useEffect(() => {
-    if (!user) {
-      if (!hasToken && !PUBLIC_ROUTES.has(route)) {
-        window.history.replaceState(null, '', '/login');
-        setRoute('login');
-      }
-      return;
-    }
-    const isAdminRoute = route.startsWith('admin-');
-    const isTeamRoute = route.startsWith('team-');
-    const canAdmin = user.role === 'admin';
-    const canTeam = Boolean(user.team && (user.team.team_role === 'tl' || user.role === 'admin'));
-    if ((isAdminRoute && !canAdmin) || (isTeamRoute && !canTeam)) {
-      window.history.replaceState(null, '', '/');
-      setRoute('status');
-    }
-  }, [hasToken, route, user]);
 
   return (
     <I18nContext.Provider value={i18nValue}>
       <AppShell
         user={user}
         route={route}
-        onNavigate={navigate}
+        onNavigate={(r) => navigate(r)}
         onPrefetch={handlePrefetch}
-        onLogout={handleLogout}
+        onLogout={() => handleLogout('status')}
         dark={dark}
         onToggleDark={() => setDark((d) => !d)}
       >
         <PageErrorBoundary resetKey={route}>
-          <Suspense fallback={<PageSkeleton cards={4} rows={4} />}>{renderPage()}</Suspense>
+          <Suspense fallback={<PageSkeleton variant={getSkeletonVariant(route)} />}>
+            {renderPage()}
+          </Suspense>
         </PageErrorBoundary>
       </AppShell>
       <CodexConfigModal
@@ -479,11 +710,13 @@ function AppContent() {
 
 export function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <ToastProvider>
-        <AppContent />
-      </ToastProvider>
-    </QueryClientProvider>
+    <PageErrorBoundary fullScreen>
+      <QueryClientProvider client={queryClient}>
+        <ToastProvider>
+          <AppContent />
+        </ToastProvider>
+      </QueryClientProvider>
+    </PageErrorBoundary>
   );
 }
 

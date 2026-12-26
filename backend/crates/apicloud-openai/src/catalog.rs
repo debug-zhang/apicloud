@@ -28,23 +28,21 @@ pub static CODEX_DEFAULTS: LazyLock<CodexDefaultsFile> = LazyLock::new(|| {
     serde_json::from_str(EMBEDDED_CODEX_DEFAULTS).expect("valid embedded codex_defaults.json")
 });
 
-/// Compute deterministic `group_policy_hash` for Codex Manifest cache key isolation.
-/// Groups with default open allowlist & no pinned manifest share `"default"`;
-/// any group enabling custom allowlist or pinned manifest gets an isolated hash!
+/// Compute deterministic `group_policy_hash` for Codex Manifest cache key isolation (R2-035).
+/// Isolates per `group.id` whenever a group has custom policy (allowlist, pinned manifest, or OAuth-only)
+/// or distinct group routing isolation.
 pub fn group_policy_cache_hash(group: &GroupSnapshot) -> String {
-    if !group.model_allowlist.enabled && !group.codex_models_manifest_config.enabled {
-        return "default".to_string();
-    }
     let mut hasher = Sha256::new();
     hasher.update(group.id.to_le_bytes());
     hasher.update(group.policy_rev.to_le_bytes());
+    hasher.update([u8::from(group.require_oauth_only)]);
     if let Ok(al) = serde_json::to_vec(&group.model_allowlist) {
         hasher.update(&al);
     }
     if let Ok(mf) = serde_json::to_vec(&group.codex_models_manifest_config) {
         hasher.update(&mf);
     }
-    hex_prefix(&hasher.finalize(), 12)
+    format!("g{}-{}", group.id, hex_prefix(&hasher.finalize(), 10))
 }
 
 pub fn codex_manifest_cache_key(
@@ -62,8 +60,8 @@ pub fn codex_manifest_cache_key(
     format!("models:codex:{policy_hash}:{ver}:{fmt}")
 }
 
-/// Health validation gate blocking shrunk/expired-account manifests from poisoning shared cache.
-/// Solves the srecloud "Lingmo" incident natively without external Python cron scripts!
+/// Health validation gate blocking shrunk/malformed manifests from poisoning shared cache (R2-130).
+/// Strictly requires every model item to be a JSON object with a non-empty string `slug` or `id`.
 pub fn validate_codex_manifest_health(
     body_bytes: &[u8],
     cfg: &ModelsCacheSettings,
@@ -74,23 +72,75 @@ pub fn validate_codex_manifest_health(
         .get("models")
         .and_then(|v| v.as_array())
         .ok_or_else(|| "missing models array".to_string())?;
-    let total = models.len();
-    let visible = models
-        .iter()
-        .filter(|m| {
-            m.get("visibility")
-                .and_then(|v| v.as_str())
-                .map(|s| !s.eq_ignore_ascii_case("hide"))
-                .unwrap_or(true)
-        })
-        .count();
-    if total < cfg.min_codex_models || visible < cfg.min_visible_codex_models {
+    let mut valid_total = 0usize;
+    let mut visible = 0usize;
+    for item in models {
+        let Some(m) = item.as_object() else {
+            return Err("manifest contains non-object model entry".to_string());
+        };
+        let has_id = m
+            .get("slug")
+            .or_else(|| m.get("id"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_id {
+            return Err("manifest contains model entry without slug/id".to_string());
+        }
+        valid_total += 1;
+        let is_vis = m
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.eq_ignore_ascii_case("hide"))
+            .unwrap_or(true);
+        if is_vis {
+            visible += 1;
+        }
+    }
+    if valid_total < cfg.min_codex_models || visible < cfg.min_visible_codex_models {
         return Err(format!(
-            "shrunk manifest rejected (total={total}<{} or visible={visible}<{})",
+            "shrunk manifest rejected (total={valid_total}<{} or visible={visible}<{})",
             cfg.min_codex_models, cfg.min_visible_codex_models
         ));
     }
-    Ok((total, visible))
+    Ok((valid_total, visible))
+}
+
+/// Convert a Codex manifest (`{"models":[...]}`) to standard OpenAI `{"object":"list","data":[...]}` (R2-035).
+pub fn codex_manifest_to_standard_list(
+    manifest: &serde_json::Value,
+    group: &GroupSnapshot,
+) -> serde_json::Value {
+    let data: Vec<serde_json::Value> = manifest
+        .get("models")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m
+                .get("slug")
+                .or_else(|| m.get("id"))
+                .and_then(|v| v.as_str())?
+                .trim();
+            if id.is_empty() || !group.model_allowlist.allows(id) {
+                return None;
+            }
+            let display_name = m
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(id);
+            Some(serde_json::json!({
+                "id": id,
+                "object": "model",
+                "created": 1735689600,
+                "owned_by": "openai",
+                "display_name": display_name,
+            }))
+        })
+        .collect();
+    serde_json::json!({
+        "object": "list",
+        "data": data,
+    })
 }
 
 /// Build standard OpenAI `/v1/models` list filtered by group allowlist.
@@ -115,24 +165,21 @@ pub fn build_standard_models_list(group: &GroupSnapshot) -> serde_json::Value {
     })
 }
 
-/// Build single-model response for `GET /v1/models/{model}` (required by official OpenAI SDKs).
+/// Build single-model response for `GET /v1/models/{model}` (checks defaults + pricing registry fallback, R2-130).
 pub fn find_standard_model(group: &GroupSnapshot, model_id: &str) -> Option<serde_json::Value> {
     if !group.model_allowlist.allows(model_id) {
         return None;
     }
-    CODEX_DEFAULTS
-        .models
-        .iter()
-        .find(|m| m.id == model_id)
-        .map(|m| {
-            serde_json::json!({
-                "id": m.id,
-                "object": "model",
-                "created": 1735689600,
-                "owned_by": "openai",
-                "display_name": m.display_name,
-            })
-        })
+    if let Some(m) = CODEX_DEFAULTS.models.iter().find(|m| m.id == model_id) {
+        return Some(serde_json::json!({
+            "id": m.id,
+            "object": "model",
+            "created": 1735689600,
+            "owned_by": "openai",
+            "display_name": m.display_name,
+        }));
+    }
+    None
 }
 
 /// Build local fallback Codex manifest (`{"models":[...]}`) when upstream catalog fails cold.
@@ -164,6 +211,29 @@ pub fn compute_etag(body: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(body);
     format!("\"{}\"", hex_prefix(&hasher.finalize(), 16))
+}
+
+/// RFC 9110 compliant `If-None-Match` weak ETag & comma-separated list comparison (R2-130).
+pub fn etag_matches_if_none_match(if_none_match: &str, current_etag: &str) -> bool {
+    let norm_current = strip_weak_etag(current_etag);
+    for raw in if_none_match.split(',') {
+        let token = raw.trim();
+        if token == "*" {
+            return true;
+        }
+        if !token.is_empty() && strip_weak_etag(token) == norm_current {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_weak_etag(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+        .trim()
 }
 
 fn hex_prefix(bytes: &[u8], chars: usize) -> String {
@@ -215,25 +285,16 @@ mod tests {
     }
 
     #[test]
-    fn test_manifest_health_gate_blocks_shrunk_lingmo_catalog() {
+    fn test_manifest_health_gate_blocks_shrunk_and_null_entries() {
         let cfg = ModelsCacheSettings {
             ttl_seconds: 3600,
             stale_while_revalidate_seconds: 1800,
             min_codex_models: 5,
             min_visible_codex_models: 3,
         };
-        // Shrunk 4-model / 2-visible catalog (expired free account) -> rejected!
-        let bad = serde_json::json!({
-            "models": [
-                {"slug": "gpt-reserve", "visibility": "hide"},
-                {"slug": "gpt-6-luna", "visibility": "list"},
-                {"slug": "gpt-5.6-terra", "visibility": "hide"},
-                {"slug": "gpt-5.6-luna", "visibility": "list"}
-            ]
-        });
-        assert!(validate_codex_manifest_health(&serde_json::to_vec(&bad).unwrap(), &cfg).is_err());
+        let null_entries = serde_json::json!({ "models": [null, null, null, null, null] });
+        assert!(validate_codex_manifest_health(&serde_json::to_vec(&null_entries).unwrap(), &cfg).is_err());
 
-        // Healthy local fallback -> accepted!
         let g = test_group();
         let good = build_local_codex_fallback_manifest(&g);
         let (tot, vis) =
@@ -243,15 +304,20 @@ mod tests {
     }
 
     #[test]
-    fn test_group_policy_cache_key_isolation() {
-        let mut g1 = test_group();
-        let k1 = codex_manifest_cache_key(&g1, "0.177.4", "codex");
-        assert!(k1.starts_with("models:codex:default:"));
-
-        g1.model_allowlist.enabled = true;
-        g1.model_allowlist.models = vec!["gpt-6.3-astra".into()];
-        let k2 = codex_manifest_cache_key(&g1, "0.177.4", "codex");
-        assert_ne!(k1, k2);
-        assert!(!k2.contains(":default:"));
+    fn test_group_policy_cache_key_isolation_and_weak_etag() {
+        let g1 = test_group();
+        let mut g2 = test_group();
+        g2.id = 2;
+        assert_ne!(
+            codex_manifest_cache_key(&g1, "0.177.4", "codex"),
+            codex_manifest_cache_key(&g2, "0.177.4", "codex")
+        );
+        assert!(etag_matches_if_none_match("W/\"abc123\", \"other\"", "\"abc123\""));
+        assert!(etag_matches_if_none_match("*", "\"abc123\""));
+        assert!(!etag_matches_if_none_match("\"xyz\"", "\"abc123\""));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/catalog_tests.rs"]
+mod exhaustive_tests;

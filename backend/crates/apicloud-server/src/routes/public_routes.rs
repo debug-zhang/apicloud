@@ -6,22 +6,22 @@ use apicloud_core::validation::{
     effective_rolling_5h_usage,
 };
 use apicloud_redis::state::check_ip_rate_limit;
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::IntoResponse;
 use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 
 use crate::auth::{OptionalPeerAddr, authenticate_api_key, extract_real_ip_with_peer};
-use crate::http_error::ApiResult;
+use crate::http_error::{ApiResult, AppJson, AppQuery};
 use crate::state::AppState;
-use std::sync::atomic::Ordering;
 
 #[derive(Debug, Deserialize)]
 pub struct ChannelMonitorQuery {
@@ -37,11 +37,13 @@ fn default_range() -> String {
 /// Strictly allowlisted DTO: ZERO account emails, ZERO user info, ZERO proxy credentials!
 pub async fn get_channel_monitor(
     State(state): State<AppState>,
-    Query(q): Query<ChannelMonitorQuery>,
+    AppQuery(q): AppQuery<ChannelMonitorQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let settings = state.settings.load();
     if !settings.public_status_enabled {
-        return Err(AppError::forbidden("PUBLIC_STATUS_DISABLED", "Public status page is disabled").into());
+        return Err(
+            AppError::forbidden("PUBLIC_STATUS_DISABLED", "Public status page is disabled").into(),
+        );
     }
     let (resolved_range, window_secs, bucket_secs, bucket_count): (&str, i64, i64, usize) =
         match q.range.as_str() {
@@ -51,7 +53,15 @@ pub async fn get_channel_monitor(
             _ => ("3h", 3 * 3600, 5 * 60, 36),
         };
 
-    let curated = &settings.curated_monitor_models;
+    // R2-259: Deduplicate curated_monitor_models preserving order so duplicate entries never double-count KPIs!
+    let mut seen_models = HashSet::new();
+    let curated: Vec<String> = settings
+        .curated_monitor_models
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_models.insert(s.clone()))
+        .collect();
+
     let pricing_rev = state.pricing_rev.load(Ordering::Relaxed);
     let cache_key = format!("{resolved_range}:v{pricing_rev}:{}", curated.join(","));
 
@@ -88,35 +98,35 @@ pub async fn get_channel_monitor(
     }
 
     let now = Utc::now();
-    let since = now - Duration::seconds(window_secs);
     let now_bucket = now.timestamp() / bucket_secs;
     let start_bucket = now_bucket - (bucket_count as i64) + 1;
+    // R2-261: Align ALL queries (timeline, rollups, error breakdown, percentiles) to exact `start_bucket * bucket_secs`!
+    let aligned_since = DateTime::from_timestamp(start_bucket * bucket_secs, 0)
+        .unwrap_or_else(|| now - Duration::seconds(window_secs));
 
-    type BucketStats = (i64, i64, i64, i64, f64, Option<f64>, Option<f64>);
+    // (reqs, total_tokens, cache_read_tokens, total_in_tokens, ttft_sum_ms, ttft_count, p50_opt, p90_opt)
+    type BucketStats = (i64, i64, i64, i64, f64, i64, Option<f64>, Option<f64>);
     let mut succ_map: HashMap<(String, i64), BucketStats> = HashMap::new();
     let mut err_map: HashMap<(String, i64), i64> = HashMap::new();
+    let mut model_exact_percentiles: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
+    let mut grand_exact_p50: Option<f64> = None;
 
     let is_3d_rollup = resolved_range == "3d";
-    let err_since = if is_3d_rollup {
-        let since_hour_ts = since.timestamp() - since.timestamp().rem_euclid(3600);
-        DateTime::from_timestamp(since_hour_ts, 0).unwrap_or(since)
-    } else {
-        since
-    };
 
+    // R2-261: Match `model = ANY($2)` strictly so `errors[]` matches KPI `error_count` with zero drift.
     let err_cat_fut = sqlx::query(
         r#"
-        SELECT COALESCE(model, 'unknown') AS model, error_category, status_code,
+        SELECT model, error_category, status_code,
                COUNT(*) AS cnt, MAX(user_safe_message) AS sample_msg
         FROM ops_error_logs
-        WHERE created_at >= $1 AND (model = ANY($2) OR model IS NULL)
+        WHERE created_at >= $1 AND model = ANY($2)
         GROUP BY 1, 2, 3
         ORDER BY cnt DESC
         LIMIT 100
         "#,
     )
-    .bind(err_since)
-    .bind(curated)
+    .bind(aligned_since)
+    .bind(&curated)
     .fetch_all(&state.db);
 
     let err_cat_rows = if is_3d_rollup {
@@ -129,15 +139,16 @@ pub async fn get_channel_monitor(
                    COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0)::bigint AS total_tokens,
                    COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
                    COALESCE(SUM(input_tokens + cache_read_tokens), 0)::bigint AS total_in_tokens,
-                   COALESCE(SUM(ttft_sum_ms)::float8 / NULLIF(SUM(ttft_count), 0), 0)::float8 AS avg_ttft_ms
+                   COALESCE(SUM(ttft_sum_ms), 0)::float8 AS ttft_sum_ms,
+                   COALESCE(SUM(ttft_count), 0)::bigint AS ttft_count
             FROM usage_rollups_hourly
             WHERE hour_bucket >= $1 AND model = ANY($3)
             GROUP BY 1, 2
             "#,
         )
-        .bind(err_since)
+        .bind(aligned_since)
         .bind(bucket_secs as f64)
-        .bind(curated)
+        .bind(&curated)
         .fetch_all(&state.db);
 
         let (rollup_rows, err_cat_rows) = tokio::try_join!(rollup_fut, err_cat_fut)
@@ -146,8 +157,6 @@ pub async fn get_channel_monitor(
         for r in rollup_rows {
             let model: String = r.get("model");
             let b_idx: i64 = r.get("bucket_idx");
-            let avg_t: f64 = r.get("avg_ttft_ms");
-            // 3d rollup only stores hourly average TTFT — do not fabricate identical P50/P90 (F-031)
             succ_map.insert(
                 (model.clone(), b_idx),
                 (
@@ -155,7 +164,8 @@ pub async fn get_channel_monitor(
                     r.get("total_tokens"),
                     r.get("cache_read_tokens"),
                     r.get("total_in_tokens"),
-                    avg_t,
+                    r.get("ttft_sum_ms"),
+                    r.get("ttft_count"),
                     None,
                     None,
                 ),
@@ -175,17 +185,33 @@ pub async fn get_channel_monitor(
                    COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0)::bigint AS total_tokens,
                    COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
                    COALESCE(SUM(input_tokens + cache_read_tokens), 0)::bigint AS total_in_tokens,
-                   COALESCE(AVG(first_token_ms)::float8, 0) AS avg_ttft_ms,
-                   COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY first_token_ms), 0)::float8 AS p50_ttft_ms,
-                   COALESCE(percentile_cont(0.9) WITHIN GROUP (ORDER BY first_token_ms), 0)::float8 AS p90_ttft_ms
+                   COALESCE(SUM(first_token_ms), 0)::float8 AS ttft_sum_ms,
+                   COUNT(first_token_ms)::bigint AS ttft_count,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY first_token_ms)::float8 AS p50_ttft_ms,
+                   percentile_cont(0.9) WITHIN GROUP (ORDER BY first_token_ms)::float8 AS p90_ttft_ms
             FROM usage_logs
             WHERE created_at >= $1 AND model = ANY($3)
             GROUP BY 1, 2
             "#,
         )
-        .bind(since)
+        .bind(aligned_since)
         .bind(bucket_secs as f64)
-        .bind(curated)
+        .bind(&curated)
+        .fetch_all(&state.db);
+
+        // R2-234 / R2-261: Compute true window-wide P50/P90 per model & overall (instead of weighted average of bucket P50s).
+        let pct_fut = sqlx::query(
+            r#"
+            SELECT model,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY first_token_ms)::float8 AS p50_ttft_ms,
+                   percentile_cont(0.9) WITHIN GROUP (ORDER BY first_token_ms)::float8 AS p90_ttft_ms
+            FROM usage_logs
+            WHERE created_at >= $1 AND model = ANY($2) AND first_token_ms IS NOT NULL
+            GROUP BY GROUPING SETS ((model), ())
+            "#,
+        )
+        .bind(aligned_since)
+        .bind(&curated)
         .fetch_all(&state.db);
 
         let err_rows_fut = sqlx::query(
@@ -198,13 +224,14 @@ pub async fn get_channel_monitor(
             GROUP BY 1, 2
             "#,
         )
-        .bind(since)
+        .bind(aligned_since)
         .bind(bucket_secs as f64)
-        .bind(curated)
+        .bind(&curated)
         .fetch_all(&state.db);
 
-        let (rows, err_rows, err_cat_rows) = tokio::try_join!(rows_fut, err_rows_fut, err_cat_fut)
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let (rows, pct_rows, err_rows, err_cat_rows) =
+            tokio::try_join!(rows_fut, pct_fut, err_rows_fut, err_cat_fut)
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
         for r in rows {
             succ_map.insert(
@@ -214,11 +241,22 @@ pub async fn get_channel_monitor(
                     r.get("total_tokens"),
                     r.get("cache_read_tokens"),
                     r.get("total_in_tokens"),
-                    r.get("avg_ttft_ms"),
-                    Some(r.get("p50_ttft_ms")),
-                    Some(r.get("p90_ttft_ms")),
+                    r.get("ttft_sum_ms"),
+                    r.get("ttft_count"),
+                    r.get("p50_ttft_ms"),
+                    r.get("p90_ttft_ms"),
                 ),
             );
+        }
+        for r in pct_rows {
+            let m_opt: Option<String> = r.get("model");
+            let p50: Option<f64> = r.get("p50_ttft_ms");
+            let p90: Option<f64> = r.get("p90_ttft_ms");
+            if let Some(m) = m_opt {
+                model_exact_percentiles.insert(m, (p50, p90));
+            } else {
+                grand_exact_p50 = p50;
+            }
         }
         for r in err_rows {
             let m: Option<String> = r.get("model");
@@ -234,26 +272,25 @@ pub async fn get_channel_monitor(
     let mut total_tokens_all = 0i64;
     let mut total_cache_read_all = 0i64;
     let mut total_in_all = 0i64;
-    let mut ttft_sum_weighted = 0.0f64;
+    let mut grand_ttft_sum = 0.0f64;
+    let mut grand_ttft_count = 0i64;
 
     let mut model_rows_json = Vec::with_capacity(curated.len());
-    for model in curated {
+    for model in &curated {
         let mut m_succ = 0i64;
         let mut m_err = 0i64;
         let mut m_tokens = 0i64;
         let mut m_cache = 0i64;
         let mut m_in = 0i64;
-        let mut m_ttft_avg_acc = 0.0f64;
-        let mut m_ttft_p50_acc = 0.0f64;
-        let mut m_ttft_p90_acc = 0.0f64;
-        let mut m_ttft_buckets = 0i64;
+        let mut m_ttft_sum = 0.0f64;
+        let mut m_ttft_count = 0i64;
         let mut timeline = Vec::with_capacity(bucket_count);
 
         for b in start_bucket..=now_bucket {
-            let (s_reqs, toks, cache_r, tot_in, avg_t, p50_opt, p90_opt) = succ_map
+            let (s_reqs, toks, cache_r, tot_in, ttft_sum, ttft_cnt, p50_opt, _p90_opt) = succ_map
                 .get(&(model.clone(), b))
                 .copied()
-                .unwrap_or((0, 0, 0, 0, 0.0, None, None));
+                .unwrap_or((0, 0, 0, 0, 0.0, 0, None, None));
             let e_reqs = err_map.get(&(model.clone(), b)).copied().unwrap_or(0);
             let b_total = s_reqs + e_reqs;
 
@@ -262,13 +299,14 @@ pub async fn get_channel_monitor(
             m_tokens += toks;
             m_cache += cache_r;
             m_in += tot_in;
-            if s_reqs > 0 {
-                m_ttft_avg_acc += avg_t * (s_reqs as f64);
-                m_ttft_p50_acc += p50_opt.unwrap_or(avg_t) * (s_reqs as f64);
-                m_ttft_p90_acc += p90_opt.unwrap_or(avg_t) * (s_reqs as f64);
-                m_ttft_buckets += s_reqs;
-            }
+            m_ttft_sum += ttft_sum;
+            m_ttft_count += ttft_cnt;
 
+            let bucket_avg_ttft = if ttft_cnt > 0 {
+                Some(ttft_sum / (ttft_cnt as f64))
+            } else {
+                None
+            };
             let state_kind = if b_total == 0 { "empty" } else { "active" };
             let success_rate = if b_total > 0 {
                 (s_reqs as f64) / (b_total as f64)
@@ -291,7 +329,7 @@ pub async fn get_channel_monitor(
                 "requests": b_total,
                 "errors": e_reqs,
                 "success_rate": success_rate,
-                "ttft_avg_ms": avg_t,
+                "ttft_avg_ms": bucket_avg_ttft,
                 "ttft_p50_ms": p50_opt,
             }));
         }
@@ -301,13 +339,8 @@ pub async fn get_channel_monitor(
         total_tokens_all += m_tokens;
         total_cache_read_all += m_cache;
         total_in_all += m_in;
-        if m_ttft_buckets > 0 {
-            ttft_sum_weighted += if is_3d_rollup {
-                m_ttft_avg_acc
-            } else {
-                m_ttft_p50_acc
-            };
-        }
+        grand_ttft_sum += m_ttft_sum;
+        grand_ttft_count += m_ttft_count;
 
         let m_total = m_succ + m_err;
         let m_succ_rate = if m_total > 0 {
@@ -315,24 +348,19 @@ pub async fn get_channel_monitor(
         } else {
             1.0
         };
-        let m_avg = if m_ttft_buckets > 0 {
-            m_ttft_avg_acc / (m_ttft_buckets as f64)
+        // R2-093 / R2-234: Return `null` when zero valid TTFT samples exist (never fake `0ms`)!
+        let m_avg = if m_ttft_count > 0 {
+            Some(m_ttft_sum / (m_ttft_count as f64))
         } else {
-            0.0
-        };
-        let m_p50 = if is_3d_rollup {
             None
-        } else if m_ttft_buckets > 0 {
-            Some(m_ttft_p50_acc / (m_ttft_buckets as f64))
-        } else {
-            Some(0.0)
         };
-        let m_p90 = if is_3d_rollup {
-            None
-        } else if m_ttft_buckets > 0 {
-            Some(m_ttft_p90_acc / (m_ttft_buckets as f64))
+        let (m_p50, m_p90) = if is_3d_rollup {
+            (None, None)
         } else {
-            Some(0.0)
+            model_exact_percentiles
+                .get(model)
+                .copied()
+                .unwrap_or((None, None))
         };
         let m_cache_rate = if m_in > 0 {
             (m_cache as f64) / (m_in as f64)
@@ -366,10 +394,10 @@ pub async fn get_channel_monitor(
     } else {
         1.0
     };
-    let grand_p50 = if total_success > 0 {
-        ttft_sum_weighted / (total_success as f64)
+    let grand_ttft_avg = if grand_ttft_count > 0 {
+        Some(grand_ttft_sum / (grand_ttft_count as f64))
     } else {
-        0.0
+        None
     };
     let grand_cache_rate = if total_in_all > 0 {
         (total_cache_read_all as f64) / (total_in_all as f64)
@@ -378,11 +406,10 @@ pub async fn get_channel_monitor(
     };
     let mins = (window_secs as f64) / 60.0;
 
-    // Inline base pricing table (eliminates extra RTT!)
     let million = Decimal::from(1_000_000);
     let pricing_json: Vec<serde_json::Value> = state
         .pricing
-        .list_for_models(curated)
+        .list_for_models(&curated)
         .into_iter()
         .map(|c| {
             json!({
@@ -415,8 +442,8 @@ pub async fn get_channel_monitor(
         "kpis": {
             "success_rate": grand_success_rate,
             "error_rate": 1.0 - grand_success_rate,
-            "ttft_avg_ms": grand_p50,
-            "ttft_p50_ms": if is_3d_rollup { json!(null) } else { json!(grand_p50) },
+            "ttft_avg_ms": grand_ttft_avg,
+            "ttft_p50_ms": if is_3d_rollup { json!(null) } else { json!(grand_exact_p50) },
             "tokens_per_sec": (total_tokens_all as f64) / (window_secs as f64),
             "tpm": (total_tokens_all as f64) / mins,
             "cache_rate": grand_cache_rate,
@@ -453,13 +480,18 @@ fn default_days() -> i64 {
 }
 
 /// Unauthenticated AK Self-Lookup (POST body only — key NEVER in URL query!).
-/// Protected by strict per-IP rate limit (30 req/min) + L1 30s negative cache.
+/// Enforces `public_status_enabled` and emits `Cache-Control: private, no-store` (R2-265).
 pub async fn public_key_lookup(
     State(state): State<AppState>,
     OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
-    Json(req): Json<KeyLookupReq>,
-) -> ApiResult<Json<serde_json::Value>> {
+    AppJson(req): AppJson<KeyLookupReq>,
+) -> ApiResult<Response> {
+    if !state.settings.load().public_status_enabled {
+        return Err(
+            AppError::forbidden("PUBLIC_STATUS_DISABLED", "Public status page is disabled").into(),
+        );
+    }
     let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     if !check_ip_rate_limit(&state.redis, "key_lookup", &client_ip, 30, 60).await? {
         return Err(AppError::rate_limited(
@@ -470,15 +502,18 @@ pub async fn public_key_lookup(
         .into());
     }
 
-    // Enforce active/valid key + permitted group so revoked/expired/cross-pool keys cannot query usage (SEC-20)
     let snap = authenticate_api_key(&state, req.api_key.trim(), &client_ip, true).await?;
     let days = req.days.clamp(1, 90);
     let mut data = build_key_usage_payload(&state, &snap, days).await?;
-    // Do not expose cross-key user-level totals on unauthenticated public lookup (SEC-20)
     if let Some(obj) = data.as_object_mut() {
         obj.remove("user_quota");
     }
-    Ok(Json(data))
+    let mut resp = Json(data).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(resp)
 }
 
 pub async fn build_key_usage_payload(
@@ -486,12 +521,25 @@ pub async fn build_key_usage_payload(
     snap: &apicloud_core::domain::ApiKeyAuthSnapshot,
     days: i64,
 ) -> Result<serde_json::Value, AppError> {
-    let today_start_dt = DateTime::<Utc>::from_timestamp(
-        business_day_midnight_epoch(Utc::now(), state.cfg.timezone),
-        0,
-    )
-    .unwrap_or_else(Utc::now);
+    let now = Utc::now();
+    let today_epoch = business_day_midnight_epoch(now, state.cfg.timezone);
+    let today_start_dt = DateTime::<Utc>::from_timestamp(today_epoch, 0).unwrap_or(now);
+    // R2-054 / R2-238: Align window start to business-timezone midnight (handles 25h autumn DST day cleanly
+    // and lets PostgreSQL prune partitions at plan time via concrete TIMESTAMPTZ bind!).
+    let window_since_dt = if days <= 1 {
+        today_start_dt
+    } else {
+        let local_today = now.with_timezone(&state.cfg.timezone).date_naive();
+        let start_date = local_today - Duration::days(days - 1);
+        let anchor_utc = start_date
+            .and_hms_opt(12, 0, 0)
+            .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+            .unwrap_or_else(|| now - Duration::days(days));
+        let ep = business_day_midnight_epoch(anchor_utc, state.cfg.timezone);
+        DateTime::<Utc>::from_timestamp(ep, 0).unwrap_or(today_start_dt - Duration::days(days - 1))
+    };
 
+    // R2-143: Enforce `k.deleted_at IS NULL AND u.deleted_at IS NULL` + `fetch_optional`.
     let uk_fut = sqlx::query(
         r#"
         SELECT u.quota_limit_5h, u.quota_limit_1d, u.quota_limit_7d, u.quota_limit_total,
@@ -502,12 +550,12 @@ pub async fn build_key_usage_payload(
                k.window_5h_start AS k_window_5h_start, k.window_1d_start AS k_window_1d_start, k.window_7d_start AS k_window_7d_start
         FROM api_keys k
         JOIN users u ON u.id = k.user_id
-        WHERE k.id = $1 AND u.id = $2
+        WHERE k.id = $1 AND u.id = $2 AND k.deleted_at IS NULL AND u.deleted_at IS NULL
         "#,
     )
     .bind(snap.api_key_id)
     .bind(snap.user_id)
-    .fetch_one(&state.db);
+    .fetch_optional(&state.db);
 
     let agg_fut = sqlx::query(
         r#"
@@ -527,12 +575,12 @@ pub async fn build_key_usage_payload(
                COALESCE(SUM(total_cost), 0) AS total_cost,
                COALESCE(SUM(actual_cost), 0) AS total_actual_cost
         FROM usage_logs
-        WHERE api_key_id = $1 AND created_at >= now() - ($3 || ' days')::interval
+        WHERE api_key_id = $1 AND created_at >= $3
         "#,
     )
     .bind(snap.api_key_id)
     .bind(today_start_dt)
-    .bind(days)
+    .bind(window_since_dt)
     .fetch_one(&state.db);
 
     let daily_fut = sqlx::query(
@@ -546,12 +594,12 @@ pub async fn build_key_usage_payload(
                COALESCE(SUM(total_cost), 0) AS cost,
                COALESCE(SUM(actual_cost), 0) AS actual_cost
         FROM usage_logs
-        WHERE api_key_id = $1 AND created_at >= now() - ($2 || ' days')::interval
+        WHERE api_key_id = $1 AND created_at >= $2
         GROUP BY 1 ORDER BY 1 DESC
         "#,
     )
     .bind(snap.api_key_id)
-    .bind(days)
+    .bind(window_since_dt)
     .bind(state.cfg.timezone.name())
     .fetch_all(&state.db);
 
@@ -566,12 +614,12 @@ pub async fn build_key_usage_payload(
                COALESCE(SUM(total_cost), 0) AS cost,
                COALESCE(SUM(actual_cost), 0) AS actual_cost
         FROM usage_logs
-        WHERE api_key_id = $1 AND created_at >= now() - ($2 || ' days')::interval
+        WHERE api_key_id = $1 AND created_at >= $2
         GROUP BY model ORDER BY total_tokens DESC
         "#,
     )
     .bind(snap.api_key_id)
-    .bind(days)
+    .bind(window_since_dt)
     .fetch_all(&state.db);
 
     let err_fut = sqlx::query(
@@ -579,21 +627,26 @@ pub async fn build_key_usage_payload(
         SELECT id, request_id, model, endpoint, status_code,
                user_safe_category, user_safe_message, duration_ms, created_at
         FROM ops_error_logs
-        WHERE api_key_id = $1 AND created_at >= now() - ($2 || ' days')::interval
-        ORDER BY created_at DESC LIMIT 20
+        WHERE api_key_id = $1 AND created_at >= $2
+        ORDER BY created_at DESC, id DESC LIMIT 20
         "#,
     )
     .bind(snap.api_key_id)
-    .bind(days)
+    .bind(window_since_dt)
     .fetch_all(&state.db);
 
-    let (uk_row, agg_row, daily_rows, model_rows, err_rows) =
+    let (uk_opt, agg_row, daily_rows, model_rows, err_rows) =
         tokio::try_join!(uk_fut, agg_fut, daily_fut, model_fut, err_fut)
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let now = Utc::now();
-    let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone);
-    let eff_mult = (snap.group.rate_multiplier * peak).round_dp(4);
+    let Some(uk_row) = uk_opt else {
+        return Err(AppError::unauthorized("INVALID_API_KEY", "API key no longer exists"));
+    };
+
+    // R2-238: Align 8dp MidpointAwayFromZero rounding & non-negative clamp with billing.rs.
+    let peak = evaluate_peak_multiplier(&snap.group, now, state.cfg.timezone).max(Decimal::ZERO);
+    let eff_mult = (snap.group.rate_multiplier.max(Decimal::ZERO) * peak)
+        .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
 
     let daily: Vec<serde_json::Value> = daily_rows
         .into_iter()
@@ -725,21 +778,64 @@ pub async fn build_key_usage_payload(
 const CODEX_SETUP_SCRIPT_TEMPLATE: &str =
     include_str!("../../assets/codex-apicloud-setup.sh");
 
+/// Single-pass template replacement preventing second-pass injection if `origin` contains a placeholder (R2-127).
+fn replace_script_placeholders_single_pass(template: &str, origin: &str, base_url: &str) -> String {
+    const P_ORIGIN: &str = "__APICLOUD_ORIGIN__";
+    const P_BASE: &str = "__APICLOUD_BASE_URL__";
+    let mut out = String::with_capacity(template.len() + 64);
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next_o = rest.find(P_ORIGIN);
+        let next_b = rest.find(P_BASE);
+        match (next_o, next_b) {
+            (Some(io), Some(ib)) => {
+                if io <= ib {
+                    out.push_str(&rest[..io]);
+                    out.push_str(origin);
+                    rest = &rest[io + P_ORIGIN.len()..];
+                } else {
+                    out.push_str(&rest[..ib]);
+                    out.push_str(base_url);
+                    rest = &rest[ib + P_BASE.len()..];
+                }
+            }
+            (Some(io), None) => {
+                out.push_str(&rest[..io]);
+                out.push_str(origin);
+                rest = &rest[io + P_ORIGIN.len()..];
+            }
+            (None, Some(ib)) => {
+                out.push_str(&rest[..ib]);
+                out.push_str(base_url);
+                rest = &rest[ib + P_BASE.len()..];
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// `GET /codex-apicloud-setup.sh` — dynamically serves the macOS/Linux Codex CLI one-click setup script
-/// with the current deployment's origin and `/v1` base URL injected.
+/// with strict `Authority` validation & single-pass placeholder injection (R2-003, R2-127).
 pub async fn serve_codex_setup_script(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Prefer explicitly configured PUBLIC_BASE_URL to prevent X-Forwarded-Host tampering (SEC-21)
     let origin = if let Some(configured) = state.cfg.public_base_url.as_deref()
-        && (configured.starts_with("https://") || configured.starts_with("http://"))
-        && configured.len() <= 260
-        && configured.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_' | b'/' | b'[' | b']')
-        })
+        && let trimmed = configured.trim()
+        && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f || matches!(b, b'\'' | b'"' | b'$' | b'`' | b' ' | b'\\'))
+        && let Ok(parsed) = url::Url::parse(trimmed)
+        && matches!(parsed.scheme(), "https" | "http")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.host_str().is_some()
     {
-        configured.trim_end_matches('/').to_string()
+        parsed.as_str().trim_end_matches('/').to_string()
     } else {
         let trust = state.cfg.trust_proxy_headers;
         let raw_host = if trust {
@@ -753,44 +849,55 @@ pub async fn serve_codex_setup_script(
         .map(|s| s.split(',').next().unwrap_or("").trim())
         .unwrap_or("localhost:8080");
 
-        let safe_host = if !raw_host.is_empty()
-            && raw_host.len() <= 253
-            && raw_host.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_' | b'[' | b']')
-            })
-        {
-            raw_host
-        } else {
-            "localhost:8080"
+        // R2-127: Parse strictly as RFC 3986 `Authority` (rejects underscores, multiple colons, userinfo, etc.).
+        let authority = raw_host
+            .parse::<http::uri::Authority>()
+            .ok()
+            .filter(|a| {
+                let h = a.host();
+                !h.is_empty()
+                    && !raw_host.contains('@')
+                    && h.len() <= 253
+                    && h.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                    })
+            });
+
+        let (safe_authority, host_only) = match authority {
+            Some(a) => (a.as_str().to_string(), a.host().to_ascii_lowercase()),
+            None => ("localhost:8080".to_string(), "localhost".to_string()),
         };
+
+        let is_loopback = host_only == "localhost"
+            || host_only == "127.0.0.1"
+            || host_only == "[::1]"
+            || host_only == "::1";
 
         let raw_proto = if trust {
             headers
                 .get("x-forwarded-proto")
                 .and_then(|v| v.to_str().ok())
-                .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase())
+                .and_then(|s| s.split(',').next())
+                .map(|s| s.trim().to_ascii_lowercase())
         } else {
             None
         };
 
         let proto = match raw_proto.as_deref() {
-            Some("http") => "http",
             Some("https") => "https",
-            _ => {
-                if safe_host.starts_with("localhost") || safe_host.starts_with("127.0.0.1") {
-                    "http"
-                } else {
-                    "https"
-                }
-            }
+            Some("http") if is_loopback => "http",
+            _ if is_loopback => "http",
+            _ => "https",
         };
-        format!("{proto}://{safe_host}")
+        format!("{proto}://{safe_authority}")
     };
     let base_url = format!("{origin}/v1");
 
-    let body = CODEX_SETUP_SCRIPT_TEMPLATE
-        .replace("__APICLOUD_ORIGIN__", &origin)
-        .replace("__APICLOUD_BASE_URL__", &base_url);
+    let body = replace_script_placeholders_single_pass(
+        CODEX_SETUP_SCRIPT_TEMPLATE,
+        &origin,
+        &base_url,
+    );
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
@@ -799,7 +906,7 @@ pub async fn serve_codex_setup_script(
     );
     resp_headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
+        HeaderValue::from_static("no-cache"),
     );
     (StatusCode::OK, resp_headers, body)
 }

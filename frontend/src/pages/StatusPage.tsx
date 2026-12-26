@@ -1,47 +1,138 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { Activity, Clock, Cpu, RefreshCw, Sparkles, Zap } from 'lucide-react';
-import { apiFetch, loadSnapshotWithMeta, saveSnapshot } from '../api/client';
+import { Activity, Clock, Cpu, EyeOff, RefreshCw, Sparkles, Zap } from 'lucide-react';
+import {
+  ApiError,
+  apiFetch,
+  loadSnapshotWithMeta,
+  removeSnapshot,
+  saveSnapshot,
+} from '../api/client';
 import { KpiCard } from '../components/KpiCard';
 import { PulseMatrix } from '../components/PulseMatrix';
 import type { ChannelMonitorResponse } from '../types';
 import { formatCompactNumber, formatDurationMs, formatPct } from '../utils/format';
 
 const RANGES = ['3h', '12h', '24h', '3d'] as const;
+type MonitorRange = (typeof RANGES)[number];
+
+function isValidMonitorSnapshot(v: unknown): v is ChannelMonitorResponse {
+  if (!v || typeof v !== 'object') return false;
+  const obj = v as Record<string, unknown>;
+  return (
+    typeof obj.range === 'string' &&
+    Array.isArray(obj.models) &&
+    Array.isArray(obj.pricing) &&
+    typeof obj.kpis === 'object' &&
+    obj.kpis !== null
+  );
+}
+
+function readInitialRange(): MonitorRange {
+  if (typeof window === 'undefined') return '3h';
+  const r = new URLSearchParams(window.location.search).get('range');
+  if (r && (RANGES as readonly string[]).includes(r)) {
+    return r as MonitorRange;
+  }
+  return '3h';
+}
 
 export function StatusPage() {
-  const [range, setRange] = useState<(typeof RANGES)[number]>('3h');
+  const [range, setRange] = useState<MonitorRange>(() => readInitialRange());
   const snapKey = `channel-monitor:${range}`;
   const snapMeta = useMemo(
-    () => loadSnapshotWithMeta<ChannelMonitorResponse>(snapKey),
+    () => loadSnapshotWithMeta<ChannelMonitorResponse>(snapKey, 120_000, isValidMonitorSnapshot),
     [snapKey],
   );
 
+  const handleSelectRange = (next: MonitorRange) => {
+    setRange(next);
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (next === '3h') params.delete('range');
+      else params.set('range', next);
+      const qs = params.toString();
+      const target = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+      window.history.replaceState(null, '', target);
+    }
+  };
+
   const { data, error, isFetching, refetch } = useQuery<ChannelMonitorResponse, Error>({
     queryKey: ['channel-monitor', range],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const res = await apiFetch<ChannelMonitorResponse>(
         `/api/v1/public/channel-monitor?range=${range}`,
-        { skipAuth: true },
+        { skipAuth: true, signal },
       );
-      saveSnapshot(snapKey, res);
+      if (!signal?.aborted) {
+        saveSnapshot(snapKey, res);
+      }
       return res;
     },
     initialData: snapMeta?.data,
     initialDataUpdatedAt: snapMeta?.ts,
-    placeholderData: keepPreviousData,
-    refetchInterval: 30_000,
+    placeholderData: (prev, prevQuery) => {
+      // Do not keep stale data if public status was explicitly disabled
+      if (prevQuery?.state.error instanceof ApiError && prevQuery.state.error.code === 'PUBLIC_STATUS_DISABLED') {
+        return undefined;
+      }
+      return keepPreviousData(prev);
+    },
+    refetchInterval: (query) => {
+      const err = query.state.error;
+      if (err instanceof ApiError && err.status === 403 && err.code === 'PUBLIC_STATUS_DISABLED') {
+        return false;
+      }
+      return 30_000;
+    },
     refetchIntervalInBackground: false,
   });
 
+  const isPublicDisabled =
+    error instanceof ApiError &&
+    error.status === 403 &&
+    error.code === 'PUBLIC_STATUS_DISABLED';
+
+  useEffect(() => {
+    if (!isPublicDisabled) return;
+    for (const r of RANGES) {
+      removeSnapshot(`channel-monitor:${r}`);
+    }
+  }, [isPublicDisabled]);
+
+  if (isPublicDisabled) {
+    return (
+      <div className="g-card p-10 max-w-lg mx-auto mt-10 flex flex-col items-center text-center gap-3">
+        <span className="w-12 h-12 rounded-full bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] flex items-center justify-center">
+          <EyeOff className="w-5 h-5" />
+        </span>
+        <h1 className="text-[18px] font-semibold text-[var(--text-primary)]">
+          公共通道状态监控已关闭
+        </h1>
+        <p className="text-[13px] text-[var(--text-secondary)]">
+          管理员已关闭未登录公开状态页访问，请登录后使用个人工作台或联系管理员了解详情。
+        </p>
+        <button
+          type="button"
+          onClick={() => void refetch()}
+          className="g-btn-outline px-4 py-1.5 text-[13px] mt-1 inline-flex items-center gap-1.5 cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
+          重新检查
+        </button>
+      </div>
+    );
+  }
+
+  const effectiveRange = data?.range ?? range;
   const kpis = data?.kpis;
-  const pricing = data?.pricing ?? [];
+  const pricing = Array.isArray(data?.pricing) ? data!.pricing : [];
   const totalReqs = (kpis?.success_count ?? 0) + (kpis?.error_count ?? 0);
   const hasTraffic = totalReqs > 0;
-  const isAvgTtft = data?.ttft_metric_kind === 'avg' || range === '3d';
+  const isAvgTtft = data?.ttft_metric_kind === 'avg' || effectiveRange === '3d';
   const ttftValue = isAvgTtft
-    ? (kpis?.ttft_avg_ms ?? kpis?.ttft_p50_ms)
-    : kpis?.ttft_p50_ms;
+    ? (kpis?.ttft_avg_ms ?? kpis?.ttft_p50_ms ?? null)
+    : (kpis?.ttft_p50_ms ?? null);
 
   return (
     <div className="flex flex-col gap-6">
@@ -55,12 +146,17 @@ export function StatusPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <div className="inline-flex rounded-full bg-[var(--bg-surface-alt)] p-0.5 border border-[var(--border-hairline)]">
+          <div
+            role="group"
+            aria-label="选择监控时间范围"
+            className="inline-flex rounded-full bg-[var(--bg-surface-alt)] p-0.5 border border-[var(--border-hairline)]"
+          >
             {RANGES.map((r) => (
               <button
                 key={r}
                 type="button"
-                onClick={() => setRange(r)}
+                aria-pressed={range === r}
+                onClick={() => handleSelectRange(r)}
                 className={`px-3 py-1 rounded-full text-[12px] font-medium cursor-pointer transition-colors ${
                   range === r
                     ? 'bg-[var(--bg-surface)] text-[var(--brand-primary)] shadow-xs'
@@ -73,7 +169,7 @@ export function StatusPage() {
           </div>
           <button
             type="button"
-            onClick={() => refetch()}
+            onClick={() => void refetch()}
             className="g-btn-outline px-3.5 py-1.5 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
@@ -84,7 +180,7 @@ export function StatusPage() {
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
-          label={`${range} 综合成功率`}
+          label={`${effectiveRange} 综合成功率`}
           value={hasTraffic ? formatPct(kpis?.success_rate, 2) : '—'}
           subtext={
             hasTraffic && kpis
@@ -116,16 +212,20 @@ export function StatusPage() {
           label="吞吐量 (RPM / TPM)"
           value={kpis ? kpis.rpm.toFixed(1) : '—'}
           unit={kpis ? 'RPM' : undefined}
-          subtext={kpis ? `${formatCompactNumber(kpis.tpm)} TPM · ${kpis.tokens_per_sec.toFixed(0)} tok/s` : undefined}
+          subtext={
+            kpis
+              ? `${formatCompactNumber(kpis.tpm)} TPM · ${kpis.tokens_per_sec.toFixed(0)} tok/s`
+              : undefined
+          }
           icon={<Cpu className="w-4 h-4" />}
           accent="gray"
         />
       </div>
 
-      <PulseMatrix data={data} error={error} isFetching={isFetching} onRetry={() => refetch()} />
+      <PulseMatrix data={data} error={error} isFetching={isFetching} onRetry={() => void refetch()} />
 
       <div className="g-card overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] flex items-center justify-between">
+        <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-[var(--brand-primary)]" />
             <h2 className="text-[15px] font-semibold">OpenAI 模型额度核算参考（USD / 1M Tokens）</h2>
@@ -135,13 +235,13 @@ export function StatusPage() {
           </span>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
+          <table aria-label="OpenAI 模型额度核算参考" className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th className="py-2.5 px-5 font-medium">模型 ID</th>
-                <th className="py-2.5 px-4 font-medium text-right">输入 / 1M</th>
-                <th className="py-2.5 px-4 font-medium text-right">缓存命中 / 1M</th>
-                <th className="py-2.5 px-5 font-medium text-right">输出 / 1M</th>
+                <th scope="col" className="py-2.5 px-5 font-medium">模型 ID</th>
+                <th scope="col" className="py-2.5 px-4 font-medium text-right">输入 / 1M</th>
+                <th scope="col" className="py-2.5 px-4 font-medium text-right">缓存命中 / 1M</th>
+                <th scope="col" className="py-2.5 px-5 font-medium text-right">输出 / 1M</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)] text-[13px]">

@@ -1,13 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { CheckCircle2, Clock, Users } from 'lucide-react';
-import { apiFetch } from '../api/client';
+import { CheckCircle2, Clock, RefreshCw, Users } from 'lucide-react';
+import { apiFetch, getStoredToken } from '../api/client';
 import { useToast } from '../components/ToastProvider';
 import type { TeamItem, UserProfile } from '../types';
 
 interface OnboardingTeamPageProps {
   user: UserProfile;
-  onJoined: (profile?: UserProfile) => void;
+  onJoined: (profile?: UserProfile) => void | Promise<void>;
 }
 
 export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) {
@@ -15,37 +15,89 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [joinCode, setJoinCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const onJoinedRef = useRef(onJoined);
+  onJoinedRef.current = onJoined;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const isPending = user.team?.join_status === 'pending';
+
+  // Periodically check approval status while pending (pauses in background tabs, stable timer ref, R2-169)
+  useEffect(() => {
+    if (!isPending || !getStoredToken()) return;
+    const timer = setInterval(() => {
+      if (
+        document.visibilityState !== 'hidden' &&
+        !submittingRef.current &&
+        mountedRef.current
+      ) {
+        void onJoinedRef.current();
+      }
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [isPending]);
 
   const { data: teams = [], isLoading, isError, error: loadError, refetch } = useQuery<TeamItem[]>({
     queryKey: ['joinable-teams'],
-    queryFn: async () => {
-      const res = await apiFetch<{ teams: TeamItem[] }>('/api/v1/teams/joinable');
+    queryFn: async ({ signal }) => {
+      const res = await apiFetch<{ teams: TeamItem[] }>('/api/v1/teams/joinable', { signal });
       return res.teams ?? [];
     },
+    enabled: Boolean(getStoredToken()),
   });
 
+  const handleCheckApproval = async () => {
+    if (checkingStatus) return;
+    setCheckingStatus(true);
+    try {
+      await onJoined();
+    } finally {
+      if (mountedRef.current) setCheckingStatus(false);
+    }
+  };
+
   const handleJoin = async (team: TeamItem) => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     try {
       const res = await apiFetch<{ join_status: string; user?: UserProfile }>('/api/v1/me/join-team', {
         method: 'POST',
+        signal: ctrl.signal,
         body: JSON.stringify({
           team_id: team.id,
           join_code: team.join_policy === 'join_code' ? joinCode.trim() : undefined,
         }),
       });
+      if (!mountedRef.current || ctrl.signal.aborted) return;
       if (res.join_status === 'active') {
         toast.success(`已成功加入团队「${team.name}」`);
       } else {
         toast.success(`已提交「${team.name}」入队申请，请等待管理员审批`);
       }
-      onJoined(res.user);
+      await onJoined(res.user);
     } catch (err) {
+      if (!mountedRef.current || ctrl.signal.aborted) return;
       setError(err instanceof Error ? err.message : '加入团队失败');
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -58,17 +110,31 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
         </p>
       </div>
 
-      {user.team?.join_status === 'pending' && (
-        <div className="rounded-xl bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] p-4 flex items-center gap-3 text-[13px]">
-          <Clock className="w-5 h-5 shrink-0" />
-          <div>
-            您的入队申请正在等待管理员审批（团队：{user.team.team_name}）。您也可以在下方改选其他「开放加入」的团队立即生效并创建 API Key。
+      {isPending && (
+        <div
+          role="status"
+          className="rounded-xl bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] p-4 flex flex-wrap items-center justify-between gap-3 text-[13px]"
+        >
+          <div className="flex items-center gap-3 flex-1 min-w-0">
+            <Clock className="w-5 h-5 shrink-0" />
+            <div>
+              您的入队申请正在等待管理员审批（团队：{user.team?.team_name}）。页面每 15 秒自动检测审批结果，您也可以在下方改选其他「开放加入」团队立即生效。
+            </div>
           </div>
+          <button
+            type="button"
+            disabled={checkingStatus}
+            onClick={() => void handleCheckApproval()}
+            className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${checkingStatus ? 'animate-spin' : ''}`} />
+            刷新审批状态
+          </button>
         </div>
       )}
 
       {error && (
-        <div className="rounded-xl bg-[var(--sem-red-bg)] text-[var(--sem-red)] px-4 py-2.5 text-[13px]">
+        <div role="alert" className="rounded-xl bg-[var(--sem-red-bg)] text-[var(--sem-red)] px-4 py-2.5 text-[13px]">
           {error}
         </div>
       )}
@@ -81,7 +147,7 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
           </div>
           <button
             type="button"
-            onClick={() => refetch()}
+            onClick={() => void refetch()}
             className="g-btn-tonal px-4 py-1.5 text-[13px] cursor-pointer"
           >
             重试
@@ -106,24 +172,28 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
             return (
               <div
                 key={team.id}
-                onClick={() => {
-                  if (selectedId !== team.id) {
-                    setSelectedId(team.id);
-                    setJoinCode('');
-                    setError(null);
-                  }
-                }}
-                className={`g-card p-5 flex flex-col justify-between gap-3 cursor-pointer transition-all ${
+                className={`g-card p-5 flex flex-col justify-between gap-3 transition-all ${
                   active ? 'border-[var(--brand-primary)] ring-2 ring-[var(--brand-pill-bg)]' : ''
                 }`}
               >
-                <div>
+                <button
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    if (selectedId !== team.id) {
+                      setSelectedId(team.id);
+                      setJoinCode('');
+                      setError(null);
+                    }
+                  }}
+                  className="text-left w-full cursor-pointer"
+                >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="font-semibold text-[15px] flex items-center gap-2">
-                      <Users className="w-4 h-4 text-[var(--brand-primary)]" />
-                      {team.name}
+                    <div className="font-semibold text-[15px] flex items-center gap-2 min-w-0">
+                      <Users className="w-4 h-4 text-[var(--brand-primary)] shrink-0" />
+                      <span className="truncate">{team.name}</span>
                     </div>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] shrink-0">
                       {isCurrentPending
                         ? '已申请 · 待审批'
                         : team.join_policy === 'open'
@@ -138,18 +208,18 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
                       {team.description}
                     </p>
                   )}
-                </div>
+                </button>
 
                 {active && (
                   <div className="flex flex-col gap-2 pt-2 border-t border-[var(--border-hairline)]">
                     {team.join_policy === 'join_code' && !isCurrentPending && (
                       <input
                         type="text"
+                        aria-label={`${team.name} 团队邀请码`}
                         value={joinCode}
                         onChange={(e) => setJoinCode(e.target.value)}
                         placeholder="请输入团队邀请码"
                         className="g-input text-[13px]"
-                        onClick={(e) => e.stopPropagation()}
                       />
                     )}
                     <button
@@ -159,10 +229,7 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
                         isCurrentPending ||
                         (team.join_policy === 'join_code' && !joinCode.trim())
                       }
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleJoin(team);
-                      }}
+                      onClick={() => void handleJoin(team)}
                       className="g-btn-primary py-2 text-[13px] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <CheckCircle2 className="w-4 h-4" />
