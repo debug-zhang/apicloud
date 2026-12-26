@@ -3,7 +3,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -116,10 +116,7 @@ pub fn derive_hmac_subkey(master_key: &[u8; 32], domain: &str) -> [u8; 32] {
     hasher.update(domain.as_bytes());
     hasher.update(b":");
     hasher.update(master_key);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    hasher.finalize().into()
 }
 
 /// Constant-time byte slice equality check for MAC / join_code verification (F-003, R2-026).
@@ -129,7 +126,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Verify HMAC-SHA256 using `hmac::Mac::verify_slice` (R2-026).
 pub fn verify_hmac_sha256(key: &[u8; 32], data: &str, expected_mac: &[u8]) -> bool {
-    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(key) else {
+    let Ok(mut mac) = <HmacSha256 as HmacKeyInit>::new_from_slice(key) else {
         return false;
     };
     mac.update(data.as_bytes());
@@ -138,7 +135,7 @@ pub fn verify_hmac_sha256(key: &[u8; 32], data: &str, expected_mac: &[u8]) -> bo
 
 /// HMAC-SHA256 for OTP codes / join codes.
 pub fn hmac_sha256(key: &[u8; 32], data: &str) -> Vec<u8> {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+    let mut mac = <HmacSha256 as HmacKeyInit>::new_from_slice(key).expect("HMAC key");
     mac.update(data.as_bytes());
     mac.finalize().into_bytes().to_vec()
 }
@@ -321,7 +318,7 @@ mod tests {
     #[test]
     fn test_hmac_sha256_reference_vectors_and_rng_uniqueness() {
         // Fixed HMAC-SHA256 reference vectors lock byte-for-byte compatibility across hmac/sha2 upgrades.
-        let key_0b = [0x0bu8; 32];
+        let key_0b: [u8; 32] = std::array::from_fn(|_| 0x0bu8);
         assert_eq!(
             hex::encode(hmac_sha256(&key_0b, "Hi There")),
             "198a607eb44bfbc69903a0f1cf2bbdc5ba0aa3f3d9ae3c1c7a3b1696a0b68cf7"
