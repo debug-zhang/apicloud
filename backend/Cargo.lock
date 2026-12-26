@@ -105,7 +105,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apicloud-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "apicloud-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "apicloud-core",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "apicloud-openai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "apicloud-core",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "apicloud-redis"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "apicloud-core",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "apicloud-scheduler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "apicloud-core",
  "apicloud-redis",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "apicloud-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "apicloud-core",
