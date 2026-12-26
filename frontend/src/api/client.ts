@@ -255,12 +255,18 @@ export const ERROR_CODE_ZH: Record<string, string> = {
 };
 
 function sanitizeNonJsonErrorText(raw: string, status: number, statusText: string): string {
-  const stripped = raw
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  let plain = raw;
+  if (raw.includes('<')) {
+    if (typeof DOMParser === 'undefined') {
+      return statusText || `HTTP ${status}`;
+    }
+    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    for (const el of doc.querySelectorAll('script, style, noscript')) {
+      el.remove();
+    }
+    plain = doc.body?.textContent ?? '';
+  }
+  const stripped = plain.replace(/\s+/g, ' ').trim();
   if (!stripped) return statusText || `HTTP ${status}`;
   return stripped.length > 200 ? `${stripped.slice(0, 200)}…` : stripped;
 }

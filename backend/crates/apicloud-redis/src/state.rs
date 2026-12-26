@@ -909,9 +909,12 @@ mod tests {
         let _: () = conn.set(&wait_seq, 5).await.unwrap();
         let _: () = conn.set(&last_used, 12345).await.unwrap();
         cleanup_account_redis_keys(&pool, aid).await.unwrap();
-        for k in [&a_conc, &wait_ord, &wait_lease, &wait_seq, &last_used] {
+        for (idx, k) in [&a_conc, &wait_ord, &wait_lease, &wait_seq, &last_used]
+            .iter()
+            .enumerate()
+        {
             let exists: i64 = conn.exists(k).await.unwrap();
-            assert_eq!(exists, 0, "expected {k} to be deleted");
+            assert_eq!(exists, 0, "expected account redis key #{idx} to be deleted");
         }
 
         // Delete user/key quota cache helpers

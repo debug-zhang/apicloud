@@ -1088,7 +1088,8 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for Redis conc/wait to reach 0 for {aids:?}: conc={conc:?}, wait={wait:?}"
+                "timed out waiting for Redis conc/wait to reach 0 (tracked_accounts={})",
+                aids.len()
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

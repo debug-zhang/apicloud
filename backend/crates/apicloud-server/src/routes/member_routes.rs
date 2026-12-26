@@ -1080,14 +1080,15 @@ pub async fn create_member_key(
         )
         .into());
     }
-    if req.ip_whitelist.len() > 64 || req.ip_blacklist.len() > 64 {
+    const MAX_IP_ACL_ENTRIES: usize = 64;
+    if req.ip_whitelist.len() > MAX_IP_ACL_ENTRIES || req.ip_blacklist.len() > MAX_IP_ACL_ENTRIES {
         return Err(AppError::bad_request(
             "IP_ACL_TOO_LARGE",
             "IP whitelist and blacklist may contain at most 64 entries each",
         )
         .into());
     }
-    let mut clean_whitelist = Vec::with_capacity(req.ip_whitelist.len());
+    let mut clean_whitelist = Vec::with_capacity(req.ip_whitelist.len().min(MAX_IP_ACL_ENTRIES));
     let mut wl_set = HashSet::new();
     for raw in &req.ip_whitelist {
         let norm = normalize_and_validate_ip_acl_entry(raw)?;
@@ -1095,7 +1096,7 @@ pub async fn create_member_key(
             clean_whitelist.push(norm);
         }
     }
-    let mut clean_blacklist = Vec::with_capacity(req.ip_blacklist.len());
+    let mut clean_blacklist = Vec::with_capacity(req.ip_blacklist.len().min(MAX_IP_ACL_ENTRIES));
     let mut bl_set = HashSet::new();
     for raw in &req.ip_blacklist {
         let norm = normalize_and_validate_ip_acl_entry(raw)?;

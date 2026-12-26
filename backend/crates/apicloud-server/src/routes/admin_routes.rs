@@ -2637,16 +2637,40 @@ pub struct UpsertGroupReq {
 }
 
 fn validate_model_allowlist_value(raw: serde_json::Value) -> Result<serde_json::Value, AppError> {
-    let mut parsed: ModelAllowlist = serde_json::from_value(raw).map_err(|e| {
+    let obj = raw.as_object().ok_or_else(|| {
         AppError::bad_request(
             "INVALID_MODEL_ALLOWLIST",
-            format!("model_allowlist must be {{ enabled: bool, models: string[] }}: {e}"),
+            "model_allowlist must be { enabled: bool, models: string[] }: expected JSON object",
         )
     })?;
+    let enabled = match obj.get("enabled") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            AppError::bad_request(
+                "INVALID_MODEL_ALLOWLIST",
+                "model_allowlist must be { enabled: bool, models: string[] }: enabled must be a boolean",
+            )
+        })?,
+    };
+    let raw_models = match obj.get("models") {
+        None => &[][..],
+        Some(v) => v.as_array().map(Vec::as_slice).ok_or_else(|| {
+            AppError::bad_request(
+                "INVALID_MODEL_ALLOWLIST",
+                "model_allowlist must be { enabled: bool, models: string[] }: models must be a string array",
+            )
+        })?,
+    };
     let mut seen = HashSet::new();
-    let mut clean = Vec::with_capacity(parsed.models.len().min(MAX_ALLOWLIST_MODELS));
-    for m in parsed.models {
-        reject_nul_bytes("model_allowlist.models", &m)?;
+    let mut clean = Vec::with_capacity(raw_models.len().min(MAX_ALLOWLIST_MODELS));
+    for item in raw_models {
+        let m = item.as_str().ok_or_else(|| {
+            AppError::bad_request(
+                "INVALID_MODEL_ALLOWLIST",
+                "model_allowlist must be { enabled: bool, models: string[] }: each model entry must be a string",
+            )
+        })?;
+        reject_nul_bytes("model_allowlist.models", m)?;
         let trimmed = m.trim().to_string();
         if trimmed.is_empty() {
             continue;
@@ -2667,7 +2691,10 @@ fn validate_model_allowlist_value(raw: serde_json::Value) -> Result<serde_json::
             clean.push(trimmed);
         }
     }
-    parsed.models = clean;
+    let parsed = ModelAllowlist {
+        enabled,
+        models: clean,
+    };
     serde_json::to_value(parsed)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize model_allowlist: {e}")))
 }
@@ -6444,4 +6471,51 @@ pub async fn list_audit_logs(
         })
         .collect();
     Ok(Json(json!({ "items": items, "total": total, "page": page, "page_size": limit })))
+}
+
+#[cfg(test)]
+mod model_allowlist_tests {
+    use super::*;
+
+    #[test]
+    fn validate_model_allowlist_value_enforces_schema_dedup_and_bounds() {
+        // Empty object defaults enabled=false, models=[]
+        let empty = validate_model_allowlist_value(json!({})).unwrap();
+        assert_eq!(empty, json!({ "enabled": false, "models": [] }));
+
+        // Trims whitespace, skips empty, preserves order while deduplicating
+        let clean = validate_model_allowlist_value(json!({
+            "enabled": true,
+            "models": ["  gpt-5.4 ", "", "   ", "gpt-5.4", "gpt-5*"]
+        }))
+        .unwrap();
+        assert_eq!(
+            clean,
+            json!({ "enabled": true, "models": ["gpt-5.4", "gpt-5*"] })
+        );
+
+        // Non-object / bad enabled / bad models / non-string element rejected
+        for bad in [
+            json!("not-an-object"),
+            json!([]),
+            json!({ "enabled": "yes", "models": [] }),
+            json!({ "enabled": true, "models": "gpt-5.4" }),
+            json!({ "enabled": true, "models": [123] }),
+            json!({ "enabled": true, "models": ["gpt\0bad"] }),
+            json!({ "enabled": true, "models": ["a".repeat(129)] }),
+        ] {
+            assert!(
+                validate_model_allowlist_value(bad).is_err(),
+                "expected invalid model_allowlist to fail"
+            );
+        }
+
+        // Exceeding MAX_ALLOWLIST_MODELS rejected
+        let too_many: Vec<String> = (0..=MAX_ALLOWLIST_MODELS)
+            .map(|i| format!("model-{i}"))
+            .collect();
+        assert!(
+            validate_model_allowlist_value(json!({ "enabled": true, "models": too_many })).is_err()
+        );
+    }
 }

@@ -35,8 +35,7 @@ pub fn derive_aes_key(secret: &str) -> [u8; 32] {
 pub fn encrypt_secret(key: &[u8; 32], plaintext: &str) -> AppResult<String> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("AES key init failed: {e}")))?;
-    let mut nonce_bytes = [0u8; 12];
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce_bytes: [u8; 12] = rand::rng().random();
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
         .encrypt(nonce, plaintext.as_bytes())
@@ -242,7 +241,7 @@ mod tests {
 
         // Valid AES-GCM ciphertext containing non-UTF-8 bytes fails UTF-8 decoding
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
-        let nonce_bytes = [7u8; 12];
+        let nonce_bytes: [u8; 12] = std::array::from_fn(|_| 7u8);
         let ct = cipher
             .encrypt(Nonce::from_slice(&nonce_bytes), [0xffu8, 0xfe, 0x80].as_ref())
             .unwrap();
@@ -251,6 +250,17 @@ mod tests {
         combined.extend_from_slice(&ct);
         let non_utf8_enc = format!("v1:{}", B64.encode(combined));
         assert!(decrypt_secret(&key, &non_utf8_enc).is_err());
+
+        // Random 96-bit nonces across 128 encryptions must all be distinct and non-zero
+        let mut nonces = std::collections::HashSet::with_capacity(128);
+        let zero_nonce = [0u8; 12];
+        for _ in 0..128 {
+            let ct_enc = encrypt_secret(&key, "nonce-uniqueness-check").unwrap();
+            let raw = B64.decode(ct_enc.strip_prefix("v1:").unwrap()).unwrap();
+            let nonce: [u8; 12] = raw[..12].try_into().unwrap();
+            assert_ne!(nonce, zero_nonce, "AES-GCM nonce must never be all-zero");
+            assert!(nonces.insert(nonce), "AES-GCM nonce collision detected");
+        }
     }
 
     #[test]

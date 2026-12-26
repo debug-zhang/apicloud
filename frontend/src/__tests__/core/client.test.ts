@@ -338,6 +338,96 @@ describe('api/client: apiFetch HTTP methods, headers, body & response formats', 
     });
   });
 
+  it('strips malformed script/style end tags (e.g. </script >, </style\\t>) without regex bypasses', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            '<html><head><STYLE>body{display:none}</STYLE \t></head><body><ScRiPt>alert("xss")</ScRiPt   ><noscript>hidden</noscript><h1>502 Bad Gateway</h1></body></html>',
+            {
+              status: 502,
+              statusText: 'Bad Gateway',
+              headers: { 'content-type': 'text/html' },
+            },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response('<script>unclosed_secret_payload()', {
+            status: 503,
+            statusText: 'Service Unavailable',
+            headers: { 'content-type': 'text/html' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('upstream error: latency < 5s && retries > 0', {
+            status: 500,
+            statusText: 'Internal Server Error',
+            headers: { 'content-type': 'text/plain' },
+          }),
+        ),
+    );
+
+    await expect(apiFetch('/api/v1/xss-end-tag')).rejects.toMatchObject({
+      status: 502,
+      code: 'HTTP_502',
+      message: '502 Bad Gateway',
+    });
+
+    await expect(apiFetch('/api/v1/unclosed-script')).rejects.toMatchObject({
+      status: 503,
+      code: 'HTTP_503',
+      message: 'Service Unavailable',
+    });
+
+    await expect(apiFetch('/api/v1/plain-angles')).rejects.toMatchObject({
+      status: 500,
+      code: 'HTTP_500',
+      message: 'upstream error: latency < 5s && retries > 0',
+    });
+  });
+
+  it('falls back safely without throwing when DOMParser is unavailable', async () => {
+    const originalDomParser = globalThis.DOMParser;
+    vi.stubGlobal('DOMParser', undefined);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('<html><body><script>evil()</script><h1>Bad Gateway</h1></body></html>', {
+            status: 502,
+            statusText: 'Bad Gateway',
+            headers: { 'content-type': 'text/html' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response('<html><body>no status text</body></html>', {
+            status: 503,
+            statusText: '',
+            headers: { 'content-type': 'text/html' },
+          }),
+        ),
+    );
+
+    try {
+      await expect(apiFetch('/api/v1/no-domparser-1')).rejects.toMatchObject({
+        status: 502,
+        code: 'HTTP_502',
+        message: 'Bad Gateway',
+      });
+
+      await expect(apiFetch('/api/v1/no-domparser-2')).rejects.toMatchObject({
+        status: 503,
+        code: 'HTTP_503',
+        message: 'HTTP 503',
+      });
+    } finally {
+      vi.stubGlobal('DOMParser', originalDomParser);
+    }
+  });
+
   it('maps JSON error codes, special status overrides, flat error objects, and Retry-After headers', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-06-01T12:00:00.000Z'));

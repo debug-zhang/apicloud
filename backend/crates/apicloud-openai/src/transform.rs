@@ -20,6 +20,9 @@ pub struct IngressRequestMeta {
     pub service_tier: Option<String>,
 }
 
+/// Upper bound on distinct top-level keys accepted in a single JSON request body.
+const MAX_TOP_LEVEL_JSON_KEYS: usize = 256;
+
 /// Strict top-level JSON object deserializer that rejects duplicate keys (F-046, R2-004, R2-031, R2-243).
 struct UniqueTopLevelObject(Map<String, Value>);
 
@@ -44,6 +47,11 @@ impl<'de> Deserialize<'de> for UniqueTopLevelObject {
                 while let Some((k, v)) = access.next_entry::<String, Value>()? {
                     if map.contains_key(&k) {
                         return Err(de::Error::custom(format!("duplicate top-level key '{k}'")));
+                    }
+                    if map.len() >= MAX_TOP_LEVEL_JSON_KEYS {
+                        return Err(de::Error::custom(format!(
+                            "too many top-level JSON keys (max {MAX_TOP_LEVEL_JSON_KEYS})"
+                        )));
                     }
                     map.insert(k, v);
                 }

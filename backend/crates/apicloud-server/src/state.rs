@@ -43,11 +43,26 @@ pub type LogReloadFn = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Explicit outcome of an OAuth token refresh attempt so callers NEVER disable accounts on
 /// transient network/lock/timeout errors (R2-013, R2-124, R2-194, R2-228).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum OAuthRefreshOutcome {
     Refreshed(String),
     InProgressOrTransient(String),
     PermanentlyRejected(String),
+}
+
+impl std::fmt::Debug for OAuthRefreshOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refreshed(_) => f.debug_tuple("Refreshed").field(&"<redacted>").finish(),
+            Self::InProgressOrTransient(reason) => f
+                .debug_tuple("InProgressOrTransient")
+                .field(reason)
+                .finish(),
+            Self::PermanentlyRejected(reason) => {
+                f.debug_tuple("PermanentlyRejected").field(reason).finish()
+            }
+        }
+    }
 }
 
 struct OAuthLockGuard {
@@ -1001,5 +1016,21 @@ mod unit_tests {
         guard_rel.release().await;
 
         srv.abort();
+    }
+
+    #[test]
+    fn test_oauth_refresh_outcome_debug_redacts_token() {
+        let refreshed = OAuthRefreshOutcome::Refreshed("ey-secret-access-token".into());
+        let rendered = format!("{refreshed:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("ey-secret-access-token"));
+        assert!(
+            format!("{:?}", OAuthRefreshOutcome::InProgressOrTransient("busy".into()))
+                .contains("busy")
+        );
+        assert!(
+            format!("{:?}", OAuthRefreshOutcome::PermanentlyRejected("revoked".into()))
+                .contains("revoked")
+        );
     }
 }

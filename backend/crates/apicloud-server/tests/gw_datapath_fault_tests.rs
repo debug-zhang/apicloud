@@ -2817,9 +2817,17 @@ async fn test_upstream_fault_injection_401_429_5xx_tcp_reset_and_oauth_refresh()
         .await;
     match env.state.refresh_and_persist_oauth_token(aid_oauth_no_rt).await {
         OAuthRefreshOutcome::PermanentlyRejected(msg) => {
-            assert!(msg.contains("no refresh_token"), "{msg}");
+            assert!(
+                msg.contains("no refresh_token"),
+                "missing refresh_token rejection reason mismatch"
+            );
         }
-        other => panic!("Expected PermanentlyRejected for missing refresh_token, got {other:?}"),
+        OAuthRefreshOutcome::Refreshed(_) => {
+            panic!("Expected PermanentlyRejected for missing refresh_token, got Refreshed")
+        }
+        OAuthRefreshOutcome::InProgressOrTransient(_) => {
+            panic!("Expected PermanentlyRejected for missing refresh_token, got InProgressOrTransient")
+        }
     }
 
     // (2) Disabled proxy -> InProgressOrTransient (fail-closed, NEVER direct IP, NEVER marks account error!) (R2-194/R2-222)
@@ -2840,9 +2848,17 @@ async fn test_upstream_fault_injection_401_429_5xx_tcp_reset_and_oauth_refresh()
         .await;
     match env.state.refresh_and_persist_oauth_token(aid_oauth_dis_px).await {
         OAuthRefreshOutcome::InProgressOrTransient(msg) => {
-            assert!(msg.contains("proxy") || msg.contains("Proxy") || msg.contains("PROXY"), "{msg}");
+            assert!(
+                msg.contains("proxy") || msg.contains("Proxy") || msg.contains("PROXY"),
+                "disabled proxy transient rejection reason mismatch"
+            );
         }
-        other => panic!("Expected InProgressOrTransient for disabled proxy, got {other:?}"),
+        OAuthRefreshOutcome::Refreshed(_) => {
+            panic!("Expected InProgressOrTransient for disabled proxy, got Refreshed")
+        }
+        OAuthRefreshOutcome::PermanentlyRejected(_) => {
+            panic!("Expected InProgressOrTransient for disabled proxy, got PermanentlyRejected")
+        }
     }
 
     // (3) Concurrent peer refresh rotation under distributed lock -> detects DB update and returns Refreshed(new_tok)! (R2-013)
@@ -2886,7 +2902,12 @@ async fn test_upstream_fault_injection_401_429_5xx_tcp_reset_and_oauth_refresh()
         OAuthRefreshOutcome::Refreshed(new_tok) => {
             assert_eq!(new_tok, "fresh-rotated-tok-999");
         }
-        other => panic!("Expected Refreshed from concurrent peer rotation, got {other:?}"),
+        OAuthRefreshOutcome::InProgressOrTransient(_) => {
+            panic!("Expected Refreshed from concurrent peer rotation, got InProgressOrTransient")
+        }
+        OAuthRefreshOutcome::PermanentlyRejected(_) => {
+            panic!("Expected Refreshed from concurrent peer rotation, got PermanentlyRejected")
+        }
     }
     rot_task.await.unwrap();
 
@@ -5174,14 +5195,14 @@ async fn test_upstream_first_output_timeout_and_sse_staging_timeout() {
     assert!(fast_mock.hit_count() >= 1);
 
     // Both timed-out primaries must be marked overloaded in DB
-    for aid in [aid_h1, aid_s1] {
+    for (idx, aid) in [aid_h1, aid_s1].into_iter().enumerate() {
         let ov: Option<chrono::DateTime<Utc>> =
             sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
                 .bind(aid)
                 .fetch_one(&env.state.db)
                 .await
                 .unwrap();
-        assert!(ov.is_some(), "Timed-out account {aid} must set overload_until");
+        assert!(ov.is_some(), "Timed-out primary #{idx} must set overload_until");
     }
 
     env.assert_zero_slots(uid, kid_h, &[aid_h1, aid_h2]).await;

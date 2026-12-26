@@ -22,6 +22,10 @@ use tower::ServiceExt;
 const CTL_ADVISORY_LOCK_KEY: i64 = 847_291_001;
 static PROCESS_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
+fn fixture_pw(tag: &str) -> String {
+    format!("Fixture-{tag}-{}!", std::process::id())
+}
+
 fn assert_safe_test_targets(db_url: &str, redis_url: &str) {
     let allow_destructive = std::env::var("APICLOUD_ALLOW_DESTRUCTIVE_TESTS")
         .ok()
@@ -575,7 +579,8 @@ async fn test_registration_domain_whitelist_otp_and_profile_lifecycle() {
     assert_eq!(v["error"]["code"], "OTP_MAX_ATTEMPTS");
 
     // 7. Successful registration (case-insensitive domain, blank username -> email prefix, full UserProfile R2-088)
-    let (alice_tok, alice_id) = h.register_member("Alice@EXAMPLE.com", "AlicePass123!", Some("   ")).await;
+    let alice_reg_pw = fixture_pw("alice-reg");
+    let (alice_tok, alice_id) = h.register_member("Alice@EXAMPLE.com", &alice_reg_pw, Some("   ")).await;
     let (st, me) = h.req(Method::GET, "/api/v1/auth/me", Some(&alice_tok), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(me["id"], alice_id);
@@ -733,12 +738,13 @@ async fn test_login_rate_limit_jwt_extractor_logout_profile_and_password_change(
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (alice_tok, alice_id) = h.register_member("alice@example.com", "AlicePass123!", Some("Alice")).await;
+    let alice_pw = fixture_pw("alice-login");
+    let (alice_tok, alice_id) = h.register_member("alice@example.com", &alice_pw, Some("Alice")).await;
 
     // 1. Login validation boundaries (empty / control char / oversized password)
     for bad_body in [
         json!({ "email": "", "password": "x" }),
-        json!({ "email": "alice\n@example.com", "password": "AlicePass123!" }),
+        json!({ "email": "alice\n@example.com", "password": &alice_pw }),
         json!({ "email": "alice@example.com", "password": "" }),
         json!({ "email": "alice@example.com", "password": "a".repeat(257) }),
     ] {
@@ -768,7 +774,7 @@ async fn test_login_rate_limit_jwt_extractor_logout_profile_and_password_change(
             Method::POST,
             "/api/v1/auth/login",
             None,
-            Some(json!({ "email": "alice@example.com", "password": "AlicePass123!" })),
+            Some(json!({ "email": "alice@example.com", "password": &alice_pw })),
             Some(attacker_ip),
         )
         .await;
@@ -781,7 +787,7 @@ async fn test_login_rate_limit_jwt_extractor_logout_profile_and_password_change(
             Method::POST,
             "/api/v1/auth/login",
             None,
-            Some(json!({ "email": "alice@example.com", "password": "AlicePass123!" })),
+            Some(json!({ "email": "alice@example.com", "password": &alice_pw })),
             Some(victim_ip),
         )
         .await;
@@ -921,7 +927,7 @@ async fn test_login_rate_limit_jwt_extractor_logout_profile_and_password_change(
             Method::PUT,
             "/api/v1/auth/password",
             Some(&alice_tok),
-            Some(json!({ "current_password": "AlicePass123!", "new_password": "密码啊" })),
+            Some(json!({ "current_password": &alice_pw, "new_password": "密码啊" })),
         )
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -932,7 +938,7 @@ async fn test_login_rate_limit_jwt_extractor_logout_profile_and_password_change(
             Method::PUT,
             "/api/v1/auth/password",
             Some(&alice_tok),
-            Some(json!({ "current_password": "AlicePass123!", "new_password": "NewStrongPass456!" })),
+            Some(json!({ "current_password": &alice_pw, "new_password": "NewStrongPass456!" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "change_password failed: {v}");
@@ -992,7 +998,8 @@ async fn test_login_rate_limit_jwt_extractor_logout_profile_and_password_change(
     assert_eq!(v["error"]["code"], "USER_DISABLED");
 
     // Change password with warm L1 cache after direct DB disable -> 403 USER_DISABLED
-    let (u3_tok, u3_id) = h.register_member("u3cp@example.com", "OldPass123!", None).await;
+    let u3_old_pw = fixture_pw("u3cp-old");
+    let (u3_tok, u3_id) = h.register_member("u3cp@example.com", &u3_old_pw, None).await;
     let (st, _) = h.req(Method::GET, "/api/v1/auth/me", Some(&u3_tok), None).await;
     assert_eq!(st, StatusCode::OK);
     sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
@@ -1005,7 +1012,7 @@ async fn test_login_rate_limit_jwt_extractor_logout_profile_and_password_change(
             Method::PUT,
             "/api/v1/auth/password",
             Some(&u3_tok),
-            Some(json!({ "current_password": "OldPass123!", "new_password": "NewPass456!" })),
+            Some(json!({ "current_password": &u3_old_pw, "new_password": "NewPass456!" })),
         )
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -1073,7 +1080,8 @@ async fn test_superadmin_protection_invariants_concurrency_and_bootstrap_recover
     assert_eq!(v["error"]["code"], "CANNOT_DELETE_SELF");
 
     // 2. Cannot promote disabled user to admin
-    let (_, disabled_uid) = h.register_member("dis@example.com", "Password123!", None).await;
+    let dis_pw = fixture_pw("dis");
+    let (_, disabled_uid) = h.register_member("dis@example.com", &dis_pw, None).await;
     let (st, _) = h
         .req(
             Method::PUT,
@@ -1095,7 +1103,8 @@ async fn test_superadmin_protection_invariants_concurrency_and_bootstrap_recover
     assert_eq!(v["error"]["code"], "USER_DISABLED");
 
     // 3. Create 2nd superadmin & test concurrent mutual demotion race (F-006 regression!)
-    let (_, admin2_id) = h.register_member("admin2@example.com", "Admin2Pass123!", Some("Admin2")).await;
+    let admin2_pw = fixture_pw("admin2");
+    let (_, admin2_id) = h.register_member("admin2@example.com", &admin2_pw, Some("Admin2")).await;
     let (st, _) = h
         .req(
             Method::PUT,
@@ -1110,7 +1119,7 @@ async fn test_superadmin_protection_invariants_concurrency_and_bootstrap_recover
             Method::POST,
             "/api/v1/auth/login",
             None,
-            Some(json!({ "email": "admin2@example.com", "password": "Admin2Pass123!" })),
+            Some(json!({ "email": "admin2@example.com", "password": &admin2_pw })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -1162,7 +1171,7 @@ async fn test_superadmin_protection_invariants_concurrency_and_bootstrap_recover
 
     // Figure out who survived as admin and re-promote the demoted one to also test concurrent mutual disable & delete!
     let (surv_tok, surv_id, other_id, other_email, other_pw) = if r1.0 == StatusCode::OK {
-        (admin1_tok.clone(), admin1_id, admin2_id, "admin2@example.com", "Admin2Pass123!")
+        (admin1_tok.clone(), admin1_id, admin2_id, "admin2@example.com", admin2_pw.as_str())
     } else {
         (admin2_tok.clone(), admin2_id, admin1_id, h.cfg.admin_email.as_str(), h.cfg.admin_password.as_str())
     };
@@ -1422,9 +1431,10 @@ async fn test_team_lead_strict_readonly_isolation_and_zero_secret_leak() {
     let team_b_id = team_b["id"].as_i64().unwrap();
 
     // Register TL, normal member, and pending applicant
-    let (tl_tok, tl_id) = h.register_member("tl@example.com", "Password123!", Some("TeamLead")).await;
-    let (mem_tok, mem_id) = h.register_member("mem@example.com", "Password123!", Some("Member")).await;
-    let (pend_tok, pend_id) = h.register_member("pend@example.com", "Password123!", Some("Pending")).await;
+    let role_pw = fixture_pw("roles");
+    let (tl_tok, tl_id) = h.register_member("tl@example.com", &role_pw, Some("TeamLead")).await;
+    let (mem_tok, mem_id) = h.register_member("mem@example.com", &role_pw, Some("Member")).await;
+    let (pend_tok, pend_id) = h.register_member("pend@example.com", &role_pw, Some("Pending")).await;
 
     // Assign TL and Member to Team A; pending applicant applies to Team A (stays pending)
     let (st, _) = h
@@ -1586,7 +1596,7 @@ async fn test_team_lead_strict_readonly_isolation_and_zero_secret_leak() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let pools_raw = pools.to_string();
-    for forbidden_secret in [
+    for (idx, forbidden_secret) in [
         "10.99.88.77",
         "1080",
         "SuperSecretProxyPw!",
@@ -1595,10 +1605,13 @@ async fn test_team_lead_strict_readonly_isolation_and_zero_secret_leak() {
         "rt_super_secret_refresh",
         "SecretOAuthAcc",
         "SecretProxy",
-    ] {
+    ]
+    .iter()
+    .enumerate()
+    {
         assert!(
             !pools_raw.contains(forbidden_secret),
-            "R2-006 VIOLATION: TL pools response leaked '{forbidden_secret}': {pools_raw}"
+            "R2-006 VIOLATION: TL pools response leaked forbidden fixture #{idx}"
         );
     }
     assert_eq!(pools["pools"][0]["nodes"][0]["alias"], "Node-1");
@@ -1673,7 +1686,8 @@ async fn test_disabled_user_never_accidentally_unblocked_matrix() {
     let appr_tid = team_appr["id"].as_i64().unwrap();
 
     // User 1: applies to approval team, then gets disabled -> approve_team_member MUST reject (F-009)
-    let (u1_tok, u1_id) = h.register_member("u1@example.com", "Password123!", None).await;
+    let u1_pw = fixture_pw("u1");
+    let (u1_tok, u1_id) = h.register_member("u1@example.com", &u1_pw, None).await;
     let (st, _) = h
         .req(Method::POST, "/api/v1/me/join-team", Some(&u1_tok), Some(json!({ "team_id": appr_tid })))
         .await;
@@ -1732,7 +1746,8 @@ async fn test_disabled_user_never_accidentally_unblocked_matrix() {
     // (a) F-002 warm-L1 self-unblock via join_team / switch_team MUST fail with 403 USER_DISABLED!
     // (b) admin_update_key_status(active) MUST fail with 409 USER_NOT_ACTIVE!
     // (c) delete_team(open_tid) MUST keep User 2 strictly 'disabled'!
-    let (u2_tok, u2_id) = h.register_member("u2@example.com", "Password123!", None).await;
+    let u2_pw = fixture_pw("u2");
+    let (u2_tok, u2_id) = h.register_member("u2@example.com", &u2_pw, None).await;
     let (st, _) = h
         .req(Method::POST, "/api/v1/me/join-team", Some(&u2_tok), Some(json!({ "team_id": open_tid })))
         .await;
@@ -1838,7 +1853,8 @@ async fn test_cross_pool_prevention_and_api_key_auth_invalidation_matrix() {
     let t3_id = t3["id"].as_i64().unwrap();
 
     // Register member Bob, join T1, create key K1 with IPv6 ACL to verify R2-242 + data-plane auth!
-    let (bob_tok, bob_id) = h.register_member("bob@example.com", "Password123!", Some("Bob")).await;
+    let bob_pw = fixture_pw("bob");
+    let (bob_tok, bob_id) = h.register_member("bob@example.com", &bob_pw, Some("Bob")).await;
     let (st, _) = h
         .req(Method::POST, "/api/v1/me/join-team", Some(&bob_tok), Some(json!({ "team_id": t1_id })))
         .await;
@@ -2027,7 +2043,7 @@ async fn test_cross_pool_prevention_and_api_key_auth_invalidation_matrix() {
             Method::POST,
             "/api/v1/auth/login",
             None,
-            Some(json!({ "email": "bob@example.com", "password": "Password123!" })),
+            Some(json!({ "email": "bob@example.com", "password": &bob_pw })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -2063,7 +2079,7 @@ async fn test_cross_pool_prevention_and_api_key_auth_invalidation_matrix() {
             Method::POST,
             "/api/v1/auth/login",
             None,
-            Some(json!({ "email": "bob@example.com", "password": "Password123!" })),
+            Some(json!({ "email": "bob@example.com", "password": &bob_pw })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -2756,7 +2772,7 @@ async fn test_round2_lib_background_tasks_pubsub_readyz_cors_smtp_and_auth_rate_
 
     // `change-password` 10/600s limit + `load_user_profile_json` pending_team & soft-deleted 401
     let (u_tok, u_id) = h_rl
-        .register_member("pwrl@example.com", "Password123!", Some("PwUser"))
+        .register_member("pwrl@example.com", &fixture_pw("pwrl"), Some("PwUser"))
         .await;
     // Member with no team -> `/api/v1/auth/me` returns team=null
     let (st, me0) = h_rl.req(Method::GET, "/api/v1/auth/me", Some(&u_tok), None).await;

@@ -633,6 +633,24 @@ async fn test_compress_zstd_boundaries_high_entropy_magic_and_corrupt_decode() {
 }
 
 #[test]
+fn test_parse_unique_json_object_rejects_excessive_top_level_keys() {
+    let mut parts_256 = Vec::with_capacity(256);
+    for i in 0..256 {
+        parts_256.push(format!("\"k{i}\":{i}"));
+    }
+    let body_256 = format!("{{{}}}", parts_256.join(","));
+    let parsed = parse_unique_json_object(body_256.as_bytes()).expect("256 keys should succeed");
+    assert_eq!(parsed.as_object().map(|m| m.len()), Some(256));
+
+    let mut parts_257 = parts_256;
+    parts_257.push("\"k256\":256".to_string());
+    let body_257 = format!("{{{}}}", parts_257.join(","));
+    let err = parse_unique_json_object(body_257.as_bytes()).unwrap_err();
+    assert_eq!(err.status_code(), 400);
+    assert!(err.to_string().contains("too many top-level JSON keys"));
+}
+
+#[test]
 fn test_derive_session_hash_precedence_and_determinism() {
     let empty = HeaderMap::new();
     assert_eq!(derive_session_hash(&empty, None), None);

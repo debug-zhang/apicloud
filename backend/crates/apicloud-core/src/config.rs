@@ -578,15 +578,18 @@ mod tests {
         ]))
         .unwrap();
         let dbg = format!("{custom:?}");
-        for secret in [
+        for (idx, secret) in [
             "SECRET_DB_PASS",
             "SECRET_REDIS_PASS",
             "SUPER_SECRET_JWT_TOKEN",
             "SUPER_SECRET_ENC_KEY",
             "SUPER_SECRET_ADMIN_PW",
             "SUPER_SECRET_SMTP_PW",
-        ] {
-            assert!(!dbg.contains(secret), "Debug leaked secret: {secret}");
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(!dbg.contains(secret), "Debug leaked secret fixture #{idx}");
         }
         assert!(dbg.contains("[REDACTED]"));
         let smtp_dbg = format!("{:?}", custom.smtp);

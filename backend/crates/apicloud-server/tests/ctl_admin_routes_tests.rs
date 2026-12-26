@@ -26,6 +26,10 @@ use tower::ServiceExt;
 const CTL_ADVISORY_LOCK_KEY: i64 = 847_291_001;
 static PROCESS_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
+fn fixture_pw(tag: &str) -> String {
+    format!("Fixture-{tag}-{}!", std::process::id())
+}
+
 fn assert_safe_test_targets(db_url: &str, redis_url: &str) {
     let allow_destructive = std::env::var("APICLOUD_ALLOW_DESTRUCTIVE_TESTS")
         .ok()
@@ -403,8 +407,9 @@ async fn test_admin_teams_users_quotas_in_place_redis_and_keys_lifecycle() {
     assert_eq!(tu["has_join_code"], true);
 
     // 2. Register 2 members: M1 applies to TeamZeroDefault (approval), M2 joins TeamUnlimited (join_code)
-    let (m1_tok, m1_id) = h.register_member("m1@example.com", "Password123!").await;
-    let (m2_tok, m2_id) = h.register_member("m2@example.com", "Password123!").await;
+    let default_pw = fixture_pw("member");
+    let (m1_tok, m1_id) = h.register_member("m1@example.com", &default_pw).await;
+    let (m2_tok, m2_id) = h.register_member("m2@example.com", &default_pw).await;
 
     let (st, _) = h
         .req(
@@ -1336,7 +1341,8 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let (_, admin2_id) = h.register_member("adm2@example.com", "Admin2Pass123!").await;
+    let adm2_pw = fixture_pw("adm2");
+    let (_, admin2_id) = h.register_member("adm2@example.com", &adm2_pw).await;
     let (st, _) = h
         .req(
             Method::PUT,
@@ -1351,7 +1357,7 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
             Method::POST,
             "/api/v1/auth/login",
             None,
-            Some(json!({ "email": "adm2@example.com", "password": "Admin2Pass123!" })),
+            Some(json!({ "email": "adm2@example.com", "password": &adm2_pw })),
         )
         .await;
     let admin2_tok = adm2_login["token"].as_str().unwrap().to_string();
@@ -1551,7 +1557,12 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
     assert!(rotated || waiter.is_finished(), "waiter did not observe rotation within timeout");
     match waiter.await.unwrap() {
         OAuthRefreshOutcome::Refreshed(tok) => assert_eq!(tok, "tok_after_rotation"),
-        other => panic!("expected Refreshed from concurrent waiter, got {other:?}"),
+        OAuthRefreshOutcome::InProgressOrTransient(_) => {
+            panic!("expected Refreshed from concurrent waiter, got InProgressOrTransient")
+        }
+        OAuthRefreshOutcome::PermanentlyRejected(_) => {
+            panic!("expected Refreshed from concurrent waiter, got PermanentlyRejected")
+        }
     }
 }
 
@@ -2869,7 +2880,12 @@ async fn test_admin_round2_mock_upstream_proxy_probe_oauth_exchange_quota_refres
     }));
     match h.state.refresh_and_persist_oauth_token(oauth_acc_id).await {
         OAuthRefreshOutcome::Refreshed(t) => assert_eq!(t, "ey-no-plan-refresh"),
-        other => panic!("expected Refreshed without plan_type, got {other:?}"),
+        OAuthRefreshOutcome::InProgressOrTransient(_) => {
+            panic!("expected Refreshed without plan_type, got InProgressOrTransient")
+        }
+        OAuthRefreshOutcome::PermanentlyRejected(_) => {
+            panic!("expected Refreshed without plan_type, got PermanentlyRejected")
+        }
     }
 
     // D2: Permanent rejection (OAUTH_REFRESH_REJECTED) vs transient 503
@@ -2908,7 +2924,12 @@ async fn test_admin_round2_mock_upstream_proxy_probe_oauth_exchange_quota_refres
     };
     match h.state.refresh_and_persist_oauth_token(oauth_acc_id).await {
         OAuthRefreshOutcome::Refreshed(t) => assert_eq!(t, "ey-concurrent-winner"),
-        other => panic!("expected CAS Refreshed(concurrent-winner), got {other:?}"),
+        OAuthRefreshOutcome::InProgressOrTransient(_) => {
+            panic!("expected CAS Refreshed(concurrent-winner), got InProgressOrTransient")
+        }
+        OAuthRefreshOutcome::PermanentlyRejected(_) => {
+            panic!("expected CAS Refreshed(concurrent-winner), got PermanentlyRejected")
+        }
     }
 
     // D4: CAS rows_affected == 0 where DB ciphertext changed (fresh AES nonce) with SAME access_token -> InProgressOrTransient
@@ -2968,7 +2989,12 @@ async fn test_admin_round2_mock_upstream_proxy_probe_oauth_exchange_quota_refres
     // Waiter #2 polls snapshot / DB `updated_at` and MUST receive `Refreshed("ey-detached-rotated-tok")`
     match waiter_task.await.unwrap() {
         OAuthRefreshOutcome::Refreshed(t) => assert_eq!(t, "ey-detached-rotated-tok"),
-        other => panic!("Expected concurrent waiter to observe detached rotation, got {other:?}"),
+        OAuthRefreshOutcome::InProgressOrTransient(_) => {
+            panic!("Expected concurrent waiter to observe detached rotation, got InProgressOrTransient")
+        }
+        OAuthRefreshOutcome::PermanentlyRejected(_) => {
+            panic!("Expected concurrent waiter to observe detached rotation, got PermanentlyRejected")
+        }
     }
     // Verify lock is now released in Redis
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);

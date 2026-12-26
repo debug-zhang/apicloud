@@ -735,7 +735,7 @@ mod unit_tests {
         assert_eq!(canonicalize_ip(pure_v6), pure_v6);
 
         // Trusted loopback / private / link-local / CGNAT / ULA peers
-        for trusted in [
+        for (idx, trusted) in [
             "127.0.0.1",
             "127.255.255.254",
             "10.0.0.1",
@@ -751,9 +751,15 @@ mod unit_tests {
             "fe80::1",
             "::ffff:127.0.0.1",
             "::ffff:10.1.2.3",
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             let ip: IpAddr = trusted.parse().unwrap();
-            assert!(is_loopback_or_private_peer(ip), "{trusted} should be trusted");
+            assert!(
+                is_loopback_or_private_peer(ip),
+                "loopback/private peer #{idx} should be trusted"
+            );
         }
 
         // Public peers must NOT be trusted implicitly
