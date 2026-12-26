@@ -1,0 +1,87 @@
+name: Reusable Backend Verification
+
+on:
+  workflow_call:
+    inputs:
+      smoke-prebuilt:
+        description: "Build and smoke-test deploy/Dockerfile.prebuilt runtime image"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Backend Verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    services:
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_USER: apicloud
+          POSTGRES_PASSWORD: apicloud_dev_password
+          POSTGRES_DB: apicloud
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd="pg_isready -U apicloud -d apicloud"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6389:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install native build dependencies for BoringSSL (wreq)
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends
+          cmake clang libclang-dev lld build-essential perl pkg-config
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend -> target
+      - name: Clippy, Setup Script Check & Full Unit + E2E Tests
+        working-directory: backend
+        env:
+          TEST_DATABASE_URL: postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud
+          TEST_REDIS_URL: redis://127.0.0.1:6389/15
+          APICLOUD_ALLOW_DESTRUCTIVE_TESTS: "1"
+        run: |
+          set -euo pipefail
+          /bin/bash -n crates/apicloud-server/assets/codex-apicloud-setup.sh
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace -- --nocapture
+      - name: Smoke-test deploy/Dockerfile.prebuilt runtime image
+        if: inputs.smoke-prebuilt
+        run: |
+          set -euo pipefail
+          trap 'rm -rf prebuilt' EXIT
+          cargo build --manifest-path backend/Cargo.toml --locked --bin apicloud
+          rm -rf prebuilt
+          mkdir -p prebuilt/static
+          cp backend/target/debug/apicloud prebuilt/apicloud
+          printf '<!doctype html><html><body>ok</body></html>\n' > prebuilt/static/index.html
+          DOCKER_BUILDKIT=1 docker build -f deploy/Dockerfile.prebuilt -t apicloud-prebuilt:ci .
+          ver="$(docker run --rm apicloud-prebuilt:ci --version)"
+          [[ "${ver}" == apicloud\ * ]]
+          docker run --rm -i --entrypoint sh apicloud-prebuilt:ci -es <<'EOF'
+            test "$(id -u)" = "1000"
+            test -s /etc/ssl/certs/ca-certificates.crt
+            TZ=Asia/Shanghai date +%Z | grep -Eq "^(CST|\+08)$"
+          EOF

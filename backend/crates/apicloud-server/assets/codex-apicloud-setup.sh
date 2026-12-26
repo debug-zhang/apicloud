@@ -506,7 +506,9 @@ EOF
         warn "跳过异常首次备份路径（非普通文件）: ${BACKUP_FILE}"
       fi
 
-      local ts_prefix="${CODEX_DIR}/config.toml.apicloud.$(date +%Y%m%d-%H%M%S)-$$"
+      local ts_now=""
+      ts_now="$(date +%Y%m%d-%H%M%S)"
+      local ts_prefix="${CODEX_DIR}/config.toml.apicloud.${ts_now}-$$"
       if ! LAST_TS_BACKUP="$(mktemp "${ts_prefix}.XXXXXX")"; then
         err "无法创建安全时间戳备份文件。"
         return 1

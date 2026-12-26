@@ -4841,6 +4841,9 @@ async fn test_http_sse_advanced_failover_exhaustion_nonstream_sse_retries_and_us
     .await;
     assert_eq!(st, StatusCode::OK, "Non-stream SSE RetryRateLimit must failover: {v}");
     assert_eq!(v["id"], "resp_adv_2");
+    // Synchronize the in-memory scheduler snapshot so the async reload triggered by RetryRateLimit
+    // is deterministically visible before the next request (prevents dual-core CI runner races).
+    env.state.reload_scheduler_snapshot().await;
 
     // Non-stream SSE `invalid_encrypted_content` when input has NO encrypted_content (removed == 0) -> 502 UPSTREAM_ENCRYPTED_CONTENT_FAILED
     mock2

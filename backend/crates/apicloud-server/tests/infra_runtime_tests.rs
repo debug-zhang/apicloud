@@ -131,6 +131,14 @@ fn test_dockerfiles_and_workflows_invariants() {
         .expect("read .github/workflows/ci.yml");
     let docker_pub_yml = std::fs::read_to_string(root.join(".github/workflows/docker-publish.yml"))
         .expect("read .github/workflows/docker-publish.yml");
+    let security_yml = std::fs::read_to_string(root.join(".github/workflows/security.yml"))
+        .expect("read .github/workflows/security.yml");
+    let backend_reusable_yml =
+        std::fs::read_to_string(root.join(".github/workflows/_backend-verify.yml"))
+            .expect("read .github/workflows/_backend-verify.yml");
+    let frontend_reusable_yml =
+        std::fs::read_to_string(root.join(".github/workflows/_frontend-verify.yml"))
+            .expect("read .github/workflows/_frontend-verify.yml");
 
     // Both Dockerfiles enforce non-root runtime, TLS roots, tzdata, jemalloc conf, and HEALTHCHECK
     for (name, content) in [
@@ -161,35 +169,83 @@ fn test_dockerfiles_and_workflows_invariants() {
         !dockerfile.contains("corepack enable"),
         "deploy/Dockerfile must not depend on removed Node 25+ bundled corepack"
     );
+    assert!(dockerfile.contains("FROM node:26-alpine"));
     assert!(dockerfile.contains("pnpm@10"));
     assert!(dockerfile.contains("pnpm install --frozen-lockfile"));
     assert!(dockerfile.contains("pnpm run typecheck && pnpm run build"));
     assert!(dockerfile.contains("gzip -k -9"));
     assert!(dockerfile.contains("brotli -k -9"));
 
-    // Workflows must pin major/minor versions (never @main/@master) and keep artifact pairing intact
-    for (name, content) in [
+    // All third-party GitHub Actions across every workflow must be pinned to 40-char commit SHAs,
+    // and no workflow may silence `pnpm audit` failures with `|| true`.
+    let workflows = [
         (".github/workflows/ci.yml", &ci_yml),
         (".github/workflows/docker-publish.yml", &docker_pub_yml),
-    ] {
-        for line in content.lines() {
+        (".github/workflows/security.yml", &security_yml),
+        (".github/workflows/_backend-verify.yml", &backend_reusable_yml),
+        (".github/workflows/_frontend-verify.yml", &frontend_reusable_yml),
+    ];
+    for (name, content) in workflows {
+        for (line_idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
+            if trimmed.contains("pnpm audit") || trimmed.contains("cargo audit") {
+                assert!(
+                    !trimmed.contains("|| true") && !trimmed.contains("|| :"),
+                    "{name}:{} must not silence audit failures: {trimmed}",
+                    line_idx + 1
+                );
+            }
             if let Some(rest) = trimmed
                 .strip_prefix("uses:")
                 .or_else(|| trimmed.strip_prefix("- uses:"))
             {
                 let target = rest.split('#').next().unwrap_or("").trim();
+                if target.starts_with("./.github/workflows/") {
+                    continue;
+                }
+                let Some((_, rev)) = target.rsplit_once('@') else {
+                    panic!("{name} action missing @rev pin: {target}");
+                };
                 assert!(
-                    !target.ends_with("@main") && !target.ends_with("@master"),
-                    "{name} uses floating branch reference: {target}"
+                    rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "{name} third-party action must be pinned to a 40-char commit SHA: {target}"
                 );
             }
         }
     }
 
+    // Reusable verification workflows stay DRY and aligned with deploy/Dockerfile (Node 26, backend -> target)
+    assert!(ci_yml.contains("name: CI Gate"));
+    assert!(ci_yml.contains("uses: ./.github/workflows/_backend-verify.yml"));
+    assert!(ci_yml.contains("uses: ./.github/workflows/_frontend-verify.yml"));
+    assert!(ci_yml.contains("shellcheck -S warning"));
+    assert!(ci_yml.contains("actionlint"));
+    assert!(ci_yml.contains("cargo audit"));
+    assert!(ci_yml.contains("Full Source Dockerfile Smoke Test"));
+
+    assert!(docker_pub_yml.contains("release-version-check"));
+    assert!(docker_pub_yml.contains("uses: ./.github/workflows/_backend-verify.yml"));
+    assert!(docker_pub_yml.contains("uses: ./.github/workflows/_frontend-verify.yml"));
     assert!(docker_pub_yml.contains("name: frontend-dist"));
     assert!(docker_pub_yml.contains("path: frontend/dist"));
     assert!(docker_pub_yml.contains("file: deploy/Dockerfile.prebuilt"));
-    assert!(ci_yml.contains("Smoke-test deploy/Dockerfile.prebuilt runtime image"));
-    assert!(ci_yml.contains("Smoke-test deploy/Dockerfile frontend-builder stage"));
+    assert!(docker_pub_yml.contains("Smoke-test release container image before push"));
+    assert!(docker_pub_yml.contains("aquasecurity/trivy-action@"));
+    assert!(docker_pub_yml.contains("workspaces: backend -> target"));
+
+    assert!(backend_reusable_yml.contains("workspaces: backend -> target"));
+    assert!(backend_reusable_yml.contains("Smoke-test deploy/Dockerfile.prebuilt runtime image"));
+
+    assert!(frontend_reusable_yml.contains("node-version: 26"));
+    assert!(frontend_reusable_yml.contains("pnpm audit --prod --audit-level=high"));
+    assert!(frontend_reusable_yml.contains("pnpm run test:coverage"));
+    assert!(frontend_reusable_yml.contains("name: frontend-dist"));
+    assert!(frontend_reusable_yml.contains("path: frontend/dist"));
+    assert!(frontend_reusable_yml.contains("Smoke-test deploy/Dockerfile frontend-builder stage"));
+
+    assert!(security_yml.contains("cron:"));
+    assert!(security_yml.contains("cargo audit"));
+    assert!(security_yml.contains("pnpm audit --prod --audit-level=high"));
+    assert!(security_yml.contains("aquasecurity/trivy-action@"));
+    assert!(security_yml.contains("./scripts/coverage-report.sh"));
 }

@@ -1,0 +1,167 @@
+name: Scheduled Security, Source Docker & Coverage
+
+on:
+  schedule:
+    # Weekly Monday 02:00 UTC (10:00 Asia/Shanghai)
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: security-scheduled-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit:
+    name: Dependency & Repository Security Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-audit
+      - name: RustSec cargo-audit
+        working-directory: backend
+        run: cargo audit
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Frontend production dependency audit
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm audit --prod --audit-level=high
+      - name: Trivy repository vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  source-docker-verify:
+    name: Full Source Dockerfile Build & Trivy Scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build full source deploy/Dockerfile runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: apicloud-source:scheduled
+          cache-from: type=gha,scope=source-dockerfile
+          cache-to: type=gha,mode=max,scope=source-dockerfile
+      - name: Smoke-test source runtime container
+        run: |
+          set -euo pipefail
+          ver="$(docker run --rm apicloud-source:scheduled --version)"
+          [[ "${ver}" == apicloud\ * ]]
+          docker run --rm -i --entrypoint sh apicloud-source:scheduled -es <<'EOF'
+            test "$(id -u)" = "1000"
+            test -s /etc/ssl/certs/ca-certificates.crt
+            test -s /app/static/index.html
+            test -s /app/static/index.html.gz
+            test -s /app/static/index.html.br
+            TZ=Asia/Shanghai date +%Z | grep -Eq "^(CST|\+08)$"
+          EOF
+      - name: Scan source-built image for CRITICAL/HIGH fixable CVEs (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: apicloud-source:scheduled
+          scanners: vuln
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  coverage-report:
+    name: Full-Stack Coverage Report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    services:
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_USER: apicloud
+          POSTGRES_PASSWORD: apicloud_dev_password
+          POSTGRES_DB: apicloud
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd="pg_isready -U apicloud -d apicloud"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6389:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install native build dependencies
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends
+          cmake clang libclang-dev lld build-essential perl pkg-config
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: backend -> target
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-llvm-cov
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - name: Generate unified full-stack coverage report
+        env:
+          TEST_DATABASE_URL: postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud
+          TEST_REDIS_URL: redis://127.0.0.1:6389/15
+          APICLOUD_ALLOW_DESTRUCTIVE_TESTS: "1"
+        run: |
+          set -euo pipefail
+          log_file="$(mktemp)"
+          trap 'rm -f "${log_file}"' EXIT
+          ./scripts/coverage-report.sh | tee "${log_file}"
+          {
+            echo "### Unified Full-Stack Coverage Report"
+            echo '```text'
+            awk '/^={10,}$/{p=1} p{print}' "${log_file}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
