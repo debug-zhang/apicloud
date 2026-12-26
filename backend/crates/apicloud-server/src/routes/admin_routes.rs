@@ -14,8 +14,9 @@ use apicloud_openai::fingerprint::{
     validate_safe_device_id,
 };
 use apicloud_openai::oauth::{
-    clamp_oauth_expires_in, exchange_oauth_code, fetch_subscription_expiry, fetch_wham_usage,
-    generate_pkce_auth_url, parse_id_token_claims,
+    clamp_oauth_expires_in, exchange_oauth_code, exchange_oauth_code_at, fetch_subscription_expiry,
+    fetch_subscription_expiry_at, fetch_wham_usage, fetch_wham_usage_at, generate_pkce_auth_url,
+    parse_id_token_claims,
 };
 use apicloud_openai::pool::read_response_bytes_bounded;
 use apicloud_redis::cache::{InvalidationEvent, QuotaEntityKey};
@@ -3626,7 +3627,23 @@ pub async fn probe_proxy(
         .get(&proxy_id)
         .cloned()
         .ok_or_else(|| AppError::not_found("PROXY_NOT_FOUND", "Proxy not found"))?;
-    let resolved_ip = validate_outbound_host_ssrf(&proxy.host, proxy.port as u16).await?;
+    let loopback_override_ip = if state.test_upstream_overrides.allow_loopback_proxy_probe {
+        proxy
+            .host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .filter(|ip| {
+                *ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    || *ip == std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            })
+    } else {
+        None
+    };
+    let resolved_ip = match loopback_override_ip {
+        Some(ip) => ip,
+        None => validate_outbound_host_ssrf(&proxy.host, proxy.port as u16).await?,
+    };
 
     // Pin validated IP directly & disable redirects to eliminate DNS rebinding / redirect SSRF (R2-007)
     let mut pinned_proxy = (*proxy).clone();
@@ -3656,7 +3673,12 @@ pub async fn probe_proxy(
     let mut probe_ok = false;
     let mut latency_ms: i32 = 0;
 
-    if let Ok(resp) = client.get("https://ipwho.is/").send().await
+    let primary_probe_url = state
+        .test_upstream_overrides
+        .proxy_probe_primary_url
+        .as_deref()
+        .unwrap_or("https://ipwho.is/");
+    if let Ok(resp) = client.get(primary_probe_url).send().await
         && resp.status().is_success()
         && let Ok(bytes) = read_response_bytes_bounded(resp, MAX_PROBE_BODY_BYTES, std::time::Duration::from_secs(6)).await
         && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -3685,7 +3707,12 @@ pub async fn probe_proxy(
 
     if !probe_ok {
         let fb_start = std::time::Instant::now();
-        if let Ok(resp) = client.get("https://ipapi.co/json/").send().await
+        let fallback_probe_url = state
+            .test_upstream_overrides
+            .proxy_probe_fallback_url
+            .as_deref()
+            .unwrap_or("https://ipapi.co/json/");
+        if let Ok(resp) = client.get(fallback_probe_url).send().await
             && resp.status().is_success()
             && let Ok(bytes) = read_response_bytes_bounded(resp, MAX_PROBE_BODY_BYTES, std::time::Duration::from_secs(6)).await
             && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -3728,9 +3755,14 @@ pub async fn probe_proxy(
     }
 
     let oai_start = std::time::Instant::now();
+    let openai_probe_url = state
+        .test_upstream_overrides
+        .proxy_probe_openai_url
+        .as_deref()
+        .unwrap_or("https://chatgpt.com/robots.txt");
     let openai_reachable = match tokio::time::timeout(
         std::time::Duration::from_secs(6),
-        client.head("https://chatgpt.com/robots.txt").send(),
+        client.head(openai_probe_url).send(),
     )
     .await
     {
@@ -4909,15 +4941,32 @@ pub async fn openai_oauth_exchange(
         .into());
     }
 
-    let tok_res = exchange_oauth_code(
-        &state.http_pool,
-        0,
-        proxy.as_ref(),
-        &auth_code,
-        &verifier,
-        &redirect_uri,
-    )
-    .await;
+    let tok_res = match state.test_upstream_overrides.oauth_token_url.as_deref() {
+        Some(url) => {
+            exchange_oauth_code_at(
+                &state.http_pool,
+                0,
+                proxy.as_ref(),
+                &auth_code,
+                &verifier,
+                &redirect_uri,
+                url,
+                std::time::Duration::from_secs(20),
+            )
+            .await
+        }
+        None => {
+            exchange_oauth_code(
+                &state.http_pool,
+                0,
+                proxy.as_ref(),
+                &auth_code,
+                &verifier,
+                &redirect_uri,
+            )
+            .await
+        }
+    };
     let tok = match tok_res {
         Ok(t) => t,
         Err(e) => {
@@ -4931,14 +4980,30 @@ pub async fn openai_oauth_exchange(
         .as_deref()
         .map(parse_id_token_claims)
         .unwrap_or_default();
-    let (sub_plan, sub_exp) = fetch_subscription_expiry(
-        &state.http_pool,
-        0,
-        proxy.as_ref(),
-        &tok.access_token,
-        claims.chatgpt_account_id.as_deref(),
-    )
-    .await
+    let (sub_plan, sub_exp) = match state.test_upstream_overrides.subscriptions_url.as_deref() {
+        Some(url) => {
+            fetch_subscription_expiry_at(
+                &state.http_pool,
+                0,
+                proxy.as_ref(),
+                &tok.access_token,
+                claims.chatgpt_account_id.as_deref(),
+                url,
+                std::time::Duration::from_secs(20),
+            )
+            .await
+        }
+        None => {
+            fetch_subscription_expiry(
+                &state.http_pool,
+                0,
+                proxy.as_ref(),
+                &tok.access_token,
+                claims.chatgpt_account_id.as_deref(),
+            )
+            .await
+        }
+    }
     .unwrap_or((None, None));
     // Immediately evict temporary onboarding pool `account_id=0` so next onboarded account gets fresh TLS/H2 (R2-014)
     state.http_pool.evict_account(0);
@@ -5117,15 +5182,39 @@ pub async fn refresh_account_quota(
         }
     }
 
-    let quota = match fetch_wham_usage(
-        &state.http_pool,
-        account_id,
-        proxy.as_ref(),
-        &access_token,
-        chatgpt_aid.as_deref(),
-    )
-    .await
-    {
+    let fetch_wham = |tok: String, cid: Option<String>| {
+        let http_pool = state.http_pool.clone();
+        let proxy_ref = proxy.clone();
+        let override_url = state.test_upstream_overrides.wham_usage_url.clone();
+        async move {
+            match override_url.as_deref() {
+                Some(url) => {
+                    fetch_wham_usage_at(
+                        &http_pool,
+                        account_id,
+                        proxy_ref.as_ref(),
+                        &tok,
+                        cid.as_deref(),
+                        url,
+                        std::time::Duration::from_secs(20),
+                    )
+                    .await
+                }
+                None => {
+                    fetch_wham_usage(
+                        &http_pool,
+                        account_id,
+                        proxy_ref.as_ref(),
+                        &tok,
+                        cid.as_deref(),
+                    )
+                    .await
+                }
+            }
+        }
+    };
+
+    let quota = match fetch_wham(access_token.clone(), chatgpt_aid.clone()).await {
         Ok(q) => q,
         Err(first_err) => {
             // Retry once on 401/unauthorized by refreshing OAuth token (R2-136)
@@ -5144,14 +5233,7 @@ pub async fn refresh_account_quota(
                                 .and_then(|v| v.as_str())
                                 .map(ToString::to_string);
                         }
-                        fetch_wham_usage(
-                            &state.http_pool,
-                            account_id,
-                            proxy.as_ref(),
-                            &access_token,
-                            chatgpt_aid.as_deref(),
-                        )
-                        .await?
+                        fetch_wham(access_token.clone(), chatgpt_aid.clone()).await?
                     }
                     _ => return Err(first_err.into()),
                 }
@@ -5161,14 +5243,30 @@ pub async fn refresh_account_quota(
         }
     };
 
-    let (sub_plan, sub_exp) = fetch_subscription_expiry(
-        &state.http_pool,
-        account_id,
-        proxy.as_ref(),
-        &access_token,
-        chatgpt_aid.as_deref(),
-    )
-    .await
+    let (sub_plan, sub_exp) = match state.test_upstream_overrides.subscriptions_url.as_deref() {
+        Some(url) => {
+            fetch_subscription_expiry_at(
+                &state.http_pool,
+                account_id,
+                proxy.as_ref(),
+                &access_token,
+                chatgpt_aid.as_deref(),
+                url,
+                std::time::Duration::from_secs(20),
+            )
+            .await
+        }
+        None => {
+            fetch_subscription_expiry(
+                &state.http_pool,
+                account_id,
+                proxy.as_ref(),
+                &access_token,
+                chatgpt_aid.as_deref(),
+            )
+            .await
+        }
+    }
     .unwrap_or((None, None));
 
     // Persist updated `plan_type` into encrypted credentials when probe returns a newer value (R2-237)

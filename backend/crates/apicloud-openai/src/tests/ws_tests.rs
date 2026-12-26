@@ -1,0 +1,824 @@
+use super::*;
+use crate::fingerprint::{
+    CODEX_FINGERPRINT_MODE_KEY, CODEX_FINGERPRINT_SEED_KEY, apply_fingerprint_headers,
+    generate_fingerprint_seed, resolve_codex_fingerprint_ids,
+};
+use crate::pool::UpstreamClientPool;
+use crate::test_support::{
+    MockWsHandshakeAction, RawWsFrame, mk_test_account, mk_test_proxy, read_ws_frame,
+    spawn_mock_ws_server, write_ws_frame,
+};
+use crate::upstream_error::{UpstreamErrorAction, classify_upstream_error};
+use apicloud_core::domain::AccountAuthType;
+use http::{HeaderMap, HeaderValue};
+use serde_json::json;
+use std::sync::{
+    Arc, Mutex as StdMutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::io::AsyncWriteExt;
+
+#[test]
+fn test_handshake_compat_key_isolates_all_dimensions_and_ignores_unrelated_headers() {
+    let mut base_hdrs = HeaderMap::new();
+    base_hdrs.insert("session-id", HeaderValue::from_static("s1"));
+    base_hdrs.insert("x-unrelated", HeaderValue::from_static("foo"));
+
+    let base = compute_handshake_compat_key(1, &base_hdrs, "wss://up/v1", "full", "tok-a");
+    assert_eq!(base.len(), 32);
+
+    // Unrelated header & surrounding whitespace do not alter compat key
+    let mut same_hdrs = HeaderMap::new();
+    same_hdrs.insert("session-id", HeaderValue::from_static("  s1  "));
+    same_hdrs.insert("x-unrelated", HeaderValue::from_static("bar"));
+    assert_eq!(
+        base,
+        compute_handshake_compat_key(1, &same_hdrs, "wss://up/v1", "full", "tok-a")
+    );
+
+    // Varying api_key_id, ws_url, fingerprint_mode, bearer_token each produces a distinct key (R2-060)
+    assert_ne!(
+        base,
+        compute_handshake_compat_key(2, &base_hdrs, "wss://up/v1", "full", "tok-a")
+    );
+    assert_ne!(
+        base,
+        compute_handshake_compat_key(1, &base_hdrs, "wss://up/v2", "full", "tok-a")
+    );
+    assert_ne!(
+        base,
+        compute_handshake_compat_key(1, &base_hdrs, "wss://up/v1", "device", "tok-a")
+    );
+    assert_ne!(
+        base,
+        compute_handshake_compat_key(1, &base_hdrs, "wss://up/v1", "full", "tok-b")
+    );
+
+    // Every single tracked header participates in key derivation
+    for name in [
+        "session-id",
+        "session_id",
+        "conversation_id",
+        "x-codex-installation-id",
+        "x-codex-beta-features",
+        "x-openai-internal-codex-responses-lite",
+        "openai-beta",
+        "originator",
+        "user-agent",
+    ] {
+        let mut h = base_hdrs.clone();
+        h.insert(name, HeaderValue::from_static("mutated-val"));
+        assert_ne!(
+            base,
+            compute_handshake_compat_key(1, &h, "wss://up/v1", "full", "tok-a"),
+            "header {name} must affect compat key"
+        );
+    }
+
+    // Key helper matches UpstreamWsPool::make_key
+    let proxy = mk_test_proxy(5, "http", "1.2.3.4", 8080, None, None);
+    assert_eq!(
+        make_ws_pool_key_helper(1, Some(&proxy), base.clone()),
+        UpstreamWsPool::make_key(1, Some(&proxy), base)
+    );
+}
+
+#[tokio::test]
+async fn test_mock_ws_server_fingerprint_headers_frames_reuse_and_force_fresh() {
+    let dial_count = Arc::new(AtomicUsize::new(0));
+    let seen_headers = Arc::new(StdMutex::new(Vec::<std::collections::HashMap<String, String>>::new()));
+    let dc_srv = dial_count.clone();
+    let sh_srv = seen_headers.clone();
+
+    let server = spawn_mock_ws_server(move |req| {
+        dc_srv.fetch_add(1, Ordering::SeqCst);
+        sh_srv.lock().unwrap().push(req.headers);
+        MockWsHandshakeAction::Accept(Box::new(|mut stream, _req| {
+            Box::pin(async move {
+                while let Some(frame) = read_ws_frame(&mut stream).await {
+                    match frame.opcode {
+                        0x1 => {
+                            let txt = String::from_utf8_lossy(&frame.payload);
+                            let reply = format!("echo:{txt}");
+                            let _ = write_ws_frame(&mut stream, &RawWsFrame::text(&reply)).await;
+                        }
+                        0x2 => {
+                            let _ =
+                                write_ws_frame(&mut stream, &RawWsFrame::binary(frame.payload))
+                                    .await;
+                        }
+                        0x9 => {
+                            let _ =
+                                write_ws_frame(&mut stream, &RawWsFrame::pong(frame.payload)).await;
+                        }
+                        0x8 => {
+                            let _ = write_ws_frame(&mut stream, &RawWsFrame::close(1000, "")).await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+        }))
+    })
+    .await;
+
+    let http_pool = UpstreamClientPool::new();
+    let ws_pool = UpstreamWsPool::default();
+
+    // Build converged Codex fingerprint headers (checking WS header fingerprint consistency)
+    let seed = generate_fingerprint_seed();
+    let acc = mk_test_account(
+        10,
+        AccountAuthType::Oauth,
+        json!({}),
+        json!({
+            CODEX_FINGERPRINT_MODE_KEY: "full",
+            CODEX_FINGERPRINT_SEED_KEY: seed,
+        }),
+    );
+    let fp = resolve_codex_fingerprint_ids(&acc, &HeaderMap::new(), "off").unwrap();
+    let mut extra_hdrs = vec![(
+        "x-codex-turn-metadata".to_string(),
+        r#"{"installation_id":"old"}"#.to_string(),
+    )];
+    apply_fingerprint_headers(&mut extra_hdrs, &fp);
+
+    let key = UpstreamWsPool::make_key(10, None, "compat-1".into());
+    let ws_url = server.ws_url("/v1/responses");
+
+    // 1. Fresh dial (is_oauth = true) -> text + binary + ping/pong frames
+    let mut conn = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            true,
+            None,
+            &ws_url,
+            "oauth-bearer-1",
+            &extra_hdrs,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!conn.reused);
+    assert!(!conn.is_expired());
+    assert_eq!(dial_count.load(Ordering::SeqCst), 1);
+
+    // Assert server received converged fingerprint headers + Authorization
+    {
+        let hdrs = &seen_headers.lock().unwrap()[0];
+        assert_eq!(
+            hdrs.get("authorization").map(String::as_str),
+            Some("Bearer oauth-bearer-1")
+        );
+        assert_eq!(
+            hdrs.get("x-codex-installation-id").map(String::as_str),
+            Some(fp.installation_id.as_str())
+        );
+        assert_eq!(
+            hdrs.get("session_id").map(String::as_str),
+            fp.session_id.as_deref()
+        );
+        assert_eq!(
+            hdrs.get("x-codex-window-id").map(String::as_str),
+            fp.window_id.as_deref()
+        );
+    }
+
+    // Text frame (with multi-byte UTF-8)
+    conn.ws
+        .send(WreqWsMsg::text("你好 WS 🚀"))
+        .await
+        .unwrap();
+    let msg1 = conn.ws.next().await.unwrap().unwrap();
+    assert_eq!(msg1.into_text().unwrap().as_str(), "echo:你好 WS 🚀");
+
+    // Binary frame
+    conn.ws
+        .send(WreqWsMsg::binary(vec![1u8, 2, 3, 255]))
+        .await
+        .unwrap();
+    let msg2 = conn.ws.next().await.unwrap().unwrap();
+    assert_eq!(msg2.into_data().as_ref(), &[1u8, 2, 3, 255]);
+
+    // Ping -> Pong
+    conn.ws
+        .send(WreqWsMsg::Ping(bytes::Bytes::from_static(b"ping-1")))
+        .await
+        .unwrap();
+    let msg3 = conn.ws.next().await.unwrap().unwrap();
+    assert!(matches!(msg3, WreqWsMsg::Pong(ref b) if b.as_ref() == b"ping-1"));
+
+    // 2. Checkin and reuse same connection (dial_count stays 1, reused == true)
+    ws_pool.checkin(conn).await;
+    let mut reused_conn = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            true,
+            None,
+            &ws_url,
+            "oauth-bearer-1",
+            &extra_hdrs,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(reused_conn.reused);
+    assert_eq!(dial_count.load(Ordering::SeqCst), 1);
+
+    reused_conn.ws.send(WreqWsMsg::text("turn2")).await.unwrap();
+    let msg4 = reused_conn.ws.next().await.unwrap().unwrap();
+    assert_eq!(msg4.into_text().unwrap().as_str(), "echo:turn2");
+    ws_pool.checkin(reused_conn).await;
+
+    // 3. force_fresh = true bypasses idle pool and dials fresh (is_oauth = false exercises API key client path)
+    let fresh_conn = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &ws_url,
+            "sk-apikey",
+            &[],
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(!fresh_conn.reused);
+    assert_eq!(dial_count.load(Ordering::SeqCst), 2);
+
+    ws_close_with_timeout(fresh_conn.ws);
+    ws_pool.evict_all();
+    assert!(ws_pool.idle.is_empty());
+}
+
+async fn wait_until_idle_entry_closed(ws_pool: &UpstreamWsPool, key: &WsPoolKey, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let closed = match ws_pool.idle.get(key) {
+            None => true,
+            Some(bucket) => {
+                let guard = bucket.lock().await;
+                guard.iter().all(|e| e.checkout_tx.is_closed())
+            }
+        };
+        if closed {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for idle WS background task to close ({label})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
+    let ping_from_client_seen = Arc::new(AtomicUsize::new(0));
+    let pong_from_client_seen = Arc::new(AtomicUsize::new(0));
+    let pfc = ping_from_client_seen.clone();
+    let pofc = pong_from_client_seen.clone();
+
+    let server = spawn_mock_ws_server(move |req| {
+        let pfc = pfc.clone();
+        let pofc = pofc.clone();
+        match req.path.as_str() {
+            "/server-ping-and-client-pong" => MockWsHandshakeAction::Accept(Box::new(move |mut stream, _| {
+                Box::pin(async move {
+                    // Server sends Ping -> client idle task must respond Pong
+                    let _ = write_ws_frame(&mut stream, &RawWsFrame::ping(b"srv-ping".to_vec())).await;
+                    let mut answered_first_client_ping = false;
+                    while let Some(frame) = read_ws_frame(&mut stream).await {
+                        match frame.opcode {
+                            0xA => {
+                                if frame.payload == b"srv-ping" {
+                                    pofc.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            0x9 => {
+                                pfc.fetch_add(1, Ordering::SeqCst);
+                                // Answer first client Ping with Pong (clears awaiting_pong_since),
+                                // ignore second client Ping to trigger WS_IDLE_PONG_TIMEOUT!
+                                if !answered_first_client_ping {
+                                    answered_first_client_ping = true;
+                                    let _ = write_ws_frame(&mut stream, &RawWsFrame::pong(frame.payload)).await;
+                                }
+                            }
+                            0x8 => break,
+                            _ => {}
+                        }
+                    }
+                })
+            })),
+            "/server-close" => MockWsHandshakeAction::Accept(Box::new(|mut stream, _| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let _ = write_ws_frame(&mut stream, &RawWsFrame::close(1000, "bye")).await;
+                })
+            })),
+            "/oversized-frame" => MockWsHandshakeAction::Accept(Box::new(|mut stream, _| {
+                Box::pin(async move {
+                    // Emit RFC 6455 frame header declaring 20 MiB (> UPSTREAM_WS_MAX_FRAME_SIZE 16 MiB)
+                    let declared_len: u64 = 20 * 1024 * 1024;
+                    let mut hdr = vec![0x81u8, 127u8];
+                    hdr.extend_from_slice(&declared_len.to_be_bytes());
+                    let _ = stream.write_all(&hdr).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                })
+            })),
+            _ => MockWsHandshakeAction::Accept(Box::new(|mut stream, _| {
+                Box::pin(async move {
+                    while let Some(frame) = read_ws_frame(&mut stream).await {
+                        if frame.opcode == 0x8 {
+                            break;
+                        }
+                    }
+                })
+            })),
+        }
+    })
+    .await;
+
+    let http_pool = UpstreamClientPool::new();
+    let ws_pool = UpstreamWsPool::new();
+
+    // 1. Idle task handles server Ping -> client Pong, client Ping -> server Pong, and then Pong timeout -> dead close (R2-060)
+    // Use pong_timeout (30ms) < ping_interval (70ms), mirroring production (15s < 30s), so sleep_until(pong_deadline) fires.
+    let k1 = UpstreamWsPool::make_key(1, None, "keepalive".into());
+    let c1 = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            k1.clone(),
+            false,
+            None,
+            &server.ws_url("/server-ping-and-client-pong"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    ws_pool
+        .checkin_with_timings(
+            c1,
+            Duration::from_millis(70),
+            Duration::from_millis(30),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+
+    // Deterministic poll (up to 2s) waiting for:
+    // server Ping -> client Pong, client Ping #1 -> Pong, client Ping #2 -> sleep_until Pong timeout -> task exit
+    let k1_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let pongs = pong_from_client_seen.load(Ordering::SeqCst);
+        let pings = ping_from_client_seen.load(Ordering::SeqCst);
+        let closed = match ws_pool.idle.get(&k1) {
+            None => true,
+            Some(bucket) => bucket.lock().await.iter().all(|e| e.checkout_tx.is_closed()),
+        };
+        if pongs >= 1 && pings >= 2 && closed {
+            break;
+        }
+        assert!(
+            Instant::now() < k1_deadline,
+            "k1 keepalive timeout did not converge: pongs={pongs}, pings={pings}, closed={closed}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pong_from_client_seen.load(Ordering::SeqCst) >= 1);
+    assert!(ping_from_client_seen.load(Ordering::SeqCst) >= 2);
+
+    // After Pong timeout killed the idle task, checkout_or_dial skips dead entry, removes empty bucket, and dials fresh
+    let c1_redial = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            k1.clone(),
+            false,
+            None,
+            &server.ws_url("/plain"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!c1_redial.reused);
+
+    // 2. Expired CheckedOutWs passed to checkin closes immediately without entering pool
+    let mut expired = c1_redial;
+    expired.created_at = Instant::now() - MAX_WS_CONN_AGE - Duration::from_secs(1);
+    assert!(expired.is_expired());
+    ws_pool.checkin(expired).await;
+    assert!(!ws_pool.idle.contains_key(&k1));
+
+    // 3. Server-initiated Close while idle terminates background task cleanly
+    let k2 = UpstreamWsPool::make_key(2, None, "srv-close".into());
+    let c2 = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            k2.clone(),
+            false,
+            None,
+            &server.ws_url("/server-close"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    ws_pool.checkin(c2).await;
+    wait_until_idle_entry_closed(&ws_pool, &k2, "k2 server-close").await;
+
+    // 4. Bucket cap (> 4 idle entries pops oldest) & idle map > 256 periodic pruning branch (R2-060)
+    for i in 0..260i64 {
+        let stale_key = UpstreamWsPool::make_key(1000 + i, None, "dead".into());
+        let (tx, rx) = oneshot::channel();
+        drop(rx); // closed channel -> dead entry
+        let mut q = VecDeque::new();
+        q.push_back(IdleWsEntry {
+            created_at: Instant::now(),
+            checkout_tx: tx,
+        });
+        ws_pool.idle.insert(stale_key, Arc::new(Mutex::new(q)));
+    }
+    let k_cap = UpstreamWsPool::make_key(3, None, "cap".into());
+    for _ in 0..5 {
+        let c = ws_pool
+            .checkout_or_dial(
+                &http_pool,
+                k_cap.clone(),
+                false,
+                None,
+                &server.ws_url("/plain"),
+                "tok",
+                &[],
+                true,
+            )
+            .await
+            .unwrap();
+        ws_pool.checkin(c).await;
+    }
+    // Periodic pruning cleaned up the 260 dead buckets; k_cap retained at most 4 entries
+    assert!(ws_pool.idle.len() < 10);
+    assert_eq!(ws_pool.idle.get(&k_cap).unwrap().lock().await.len(), 4);
+
+    // 5. evict_account and evict_proxy
+    let proxy = mk_test_proxy(55, "http", "1.2.3.4", 8080, None, None);
+    let k_proxy = UpstreamWsPool::make_key(4, Some(&proxy), "px".into());
+    let (tx_p, _rx_p) = oneshot::channel();
+    ws_pool.idle.insert(
+        k_proxy.clone(),
+        Arc::new(Mutex::new(VecDeque::from([IdleWsEntry {
+            created_at: Instant::now(),
+            checkout_tx: tx_p,
+        }]))),
+    );
+    ws_pool.evict_account(3);
+    assert!(!ws_pool.idle.contains_key(&k_cap));
+    assert!(ws_pool.idle.contains_key(&k_proxy));
+    ws_pool.evict_proxy(55);
+    assert!(!ws_pool.idle.contains_key(&k_proxy));
+
+    // 6. R2-221: Stalled idle handoff times out without holding bucket lock and falls back to fresh dial
+    let k_stall = UpstreamWsPool::make_key(5, None, "stall".into());
+    let (stall_tx, stall_rx) = oneshot::channel();
+    // Hold stall_rx without replying to simulate a wedged keepalive task
+    let _hold_rx = tokio::spawn(async move {
+        let _reply_tx = stall_rx.await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    ws_pool.idle.insert(
+        k_stall.clone(),
+        Arc::new(Mutex::new(VecDeque::from([IdleWsEntry {
+            created_at: Instant::now(),
+            checkout_tx: stall_tx,
+        }]))),
+    );
+    let recovered = ws_pool
+        .checkout_or_dial_with_timeouts(
+            &http_pool,
+            k_stall,
+            false,
+            None,
+            &server.ws_url("/plain"),
+            "tok",
+            &[],
+            false,
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(!recovered.reused);
+    ws_close_with_timeout(recovered.ws);
+
+    // 7. R2-229: Oversized frame (> 16 MiB UPSTREAM_WS_MAX_FRAME_SIZE) rejected by client reader
+    let k_big = UpstreamWsPool::make_key(6, None, "big".into());
+    let mut c_big = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            k_big,
+            false,
+            None,
+            &server.ws_url("/oversized-frame"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    let frame_res = c_big.ws.next().await;
+    assert!(matches!(frame_res, Some(Err(_)) | None));
+
+    // 8. Idle loop MAX_WS_CONN_AGE retirement inside background task + ping_interval tick while awaiting_pong_since is set
+    let k_age = UpstreamWsPool::make_key(7, None, "age-retire".into());
+    let mut c_age = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            k_age.clone(),
+            false,
+            None,
+            &server.ws_url("/plain"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    // Nearly expired (25ms left) so checkin spawns task, then ping tick wakes loop after MAX_WS_CONN_AGE
+    c_age.created_at = Instant::now() - MAX_WS_CONN_AGE + Duration::from_millis(25);
+    ws_pool
+        .checkin_with_timings(
+            c_age,
+            Duration::from_millis(45),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+
+    // ping_interval (25ms) < pong_timeout (200ms) with server never replying Pong -> second ping_interval tick hits awaiting_pong_since.is_some() close branch
+    let k_ping2 = UpstreamWsPool::make_key(8, None, "ping2-timeout".into());
+    let c_ping2 = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            k_ping2.clone(),
+            false,
+            None,
+            &server.ws_url("/plain"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    ws_pool
+        .checkin_with_timings(
+            c_ping2,
+            Duration::from_millis(25),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+
+    // 9. Loop-top pong expiry check (`sent_at.elapsed() >= pong_timeout_dur`) + zero control_send_timeout error exit
+    let k_zero_ctrl = UpstreamWsPool::make_key(9, None, "zero-ctrl".into());
+    let c_zero_ctrl = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            k_zero_ctrl.clone(),
+            false,
+            None,
+            &server.ws_url("/plain"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    ws_pool
+        .checkin_with_timings(
+            c_zero_ctrl,
+            Duration::from_millis(15),
+            Duration::from_millis(100),
+            Duration::ZERO,
+            Duration::from_millis(100),
+        )
+        .await;
+
+    let k_zero_pong = UpstreamWsPool::make_key(10, None, "zero-pong".into());
+    let c_zero_pong = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            k_zero_pong.clone(),
+            false,
+            None,
+            &server.ws_url("/server-ping-and-client-pong"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    ws_pool
+        .checkin_with_timings(
+            c_zero_pong,
+            Duration::from_millis(15),
+            Duration::ZERO,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+
+    // Deterministically verify every single background keepalive retirement task actually terminated!
+    wait_until_idle_entry_closed(&ws_pool, &k_age, "k_age MAX_WS_CONN_AGE").await;
+    wait_until_idle_entry_closed(&ws_pool, &k_ping2, "k_ping2 second-tick pong timeout").await;
+    wait_until_idle_entry_closed(&ws_pool, &k_zero_ctrl, "k_zero_ctrl send timeout").await;
+    wait_until_idle_entry_closed(&ws_pool, &k_zero_pong, "k_zero_pong loop-top expiry").await;
+}
+
+#[tokio::test]
+async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
+    let server = spawn_mock_ws_server(|req| match req.path.as_str() {
+        "/reject-401" => MockWsHandshakeAction::RejectHttp {
+            status: 401,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: br#"{"error":"invalid_token"}"#.to_vec(),
+        },
+        "/reject-403-html" => MockWsHandshakeAction::RejectHttp {
+            status: 403,
+            headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+            body: b"<html>Just a moment</html>".to_vec(),
+        },
+        "/reject-429" => MockWsHandshakeAction::RejectHttp {
+            status: 429,
+            headers: vec![("Retry-After".into(), "45".into())],
+            body: b"rate limited".to_vec(),
+        },
+        "/bad-accept" => MockWsHandshakeAction::BadAcceptKey,
+        "/hang" => MockWsHandshakeAction::HangHandshake,
+        "/drop" => MockWsHandshakeAction::DropImmediately,
+        _ => MockWsHandshakeAction::RejectHttp {
+            status: 503,
+            headers: vec![],
+            body: b"unavailable".to_vec(),
+        },
+    })
+    .await;
+
+    let http_pool = UpstreamClientPool::new();
+    let ws_pool = UpstreamWsPool::new();
+    let key = UpstreamWsPool::make_key(20, None, "err-test".into());
+
+    // 1. Invalid proxy -> WsDialFailure with status=None and UPSTREAM_PROXY_INVALID
+    let bad_proxy = mk_test_proxy(88, "http", "bad host\r\n", -1, None, None);
+    let f_proxy = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            true,
+            Some(&bad_proxy),
+            &server.ws_url("/reject-401"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(f_proxy.status, None);
+    assert!(matches!(f_proxy.error, AppError::Api { ref code, .. } if code == "UPSTREAM_PROXY_INVALID"));
+
+    // 2. HTTP 401 JSON rejection preserves status + body for classify_upstream_error (R2-061)
+    let f_401 = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &server.ws_url("/reject-401"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(f_401.status, Some(401));
+    assert!(matches!(
+        classify_upstream_error(401, &f_401.headers, &f_401.body),
+        UpstreamErrorAction::OAuthTokenInvalid { .. }
+    ));
+
+    // 3. HTTP 403 HTML rejection preserves text/html hint -> CloudflareHtml403 (R2-061 + R2-250)
+    let f_403 = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &server.ws_url("/reject-403-html"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(f_403.status, Some(403));
+    assert!(f_403.body.contains("<html>"));
+    assert_eq!(
+        classify_upstream_error(403, &f_403.headers, &f_403.body),
+        UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 }
+    );
+
+    // 4. HTTP 429 preserves Retry-After header
+    let f_429 = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &server.ws_url("/reject-429"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(f_429.status, Some(429));
+    assert_eq!(
+        classify_upstream_error(429, &f_429.headers, &f_429.body),
+        UpstreamErrorAction::UsageLimitOrQuota {
+            retry_after_secs: Some(45)
+        }
+    );
+
+    // 5. Bad Sec-WebSocket-Accept -> UPSTREAM_WS_UPGRADE_FAILED
+    let f_bad = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &server.ws_url("/bad-accept"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        f_bad.error,
+        AppError::Api { ref code, .. }
+            if code == "UPSTREAM_WS_UPGRADE_FAILED" || code == "UPSTREAM_WS_DIAL_FAILED"
+    ));
+
+    // 6. Drop immediately -> UPSTREAM_WS_DIAL_FAILED
+    let f_drop = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &server.ws_url("/drop"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(f_drop.error, AppError::Api { ref code, .. } if code == "UPSTREAM_WS_DIAL_FAILED"));
+
+    // 7. Handshake hang -> UPSTREAM_WS_DIAL_TIMEOUT
+    let f_to = ws_pool
+        .checkout_or_dial_with_timeouts(
+            &http_pool,
+            key,
+            false,
+            None,
+            &server.ws_url("/hang"),
+            "tok",
+            &[],
+            false,
+            Duration::from_millis(50),
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(f_to.error, AppError::Api { ref code, status: 504, .. } if code == "UPSTREAM_WS_DIAL_TIMEOUT"));
+}

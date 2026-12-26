@@ -6,3 +6,6 @@ pub mod sse;
 pub mod transform;
 pub mod upstream_error;
 pub mod ws;
+
+#[cfg(test)]
+pub(crate) mod test_support;

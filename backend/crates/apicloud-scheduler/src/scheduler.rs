@@ -1063,4 +1063,1053 @@ mod tests {
         }
         assert_eq!(seen_first.len(), 12);
     }
+
+    use apicloud_core::domain::ProxySnapshot;
+    use apicloud_redis::state::{
+        cleanup_account_redis_keys, get_account_concurrency_and_wait_batch,
+    };
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Deterministic bounded poll replacing fragile fixed sleeps after Drop slot releases.
+    async fn wait_until_redis_slots_zero(redis: &RedisPool, aids: &[i64]) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (conc, wait) =
+                get_account_concurrency_and_wait_batch(redis, aids, Utc::now().timestamp())
+                    .await
+                    .unwrap();
+            if aids
+                .iter()
+                .all(|id| conc.get(id).copied().unwrap_or(0) == 0 && wait.get(id).copied().unwrap_or(0) == 0)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Redis conc/wait to reach 0 for {aids:?}: conc={conc:?}, wait={wait:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_until_conc_zero(redis: &RedisPool, aid: i64) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (conc, _) =
+                get_account_concurrency_and_wait_batch(redis, &[aid], Utc::now().timestamp())
+                    .await
+                    .unwrap();
+            if conc.get(&aid).copied().unwrap_or(0) == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Redis conc[{aid}] == 0"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_until_waiter_enqueued(redis: &RedisPool, aid: i64) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (_, wait) =
+                get_account_concurrency_and_wait_batch(redis, &[aid], Utc::now().timestamp())
+                    .await
+                    .unwrap();
+            if wait.get(&aid).copied().unwrap_or(0) >= 1 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Redis wait[{aid}] >= 1"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_until_wait_zero(redis: &RedisPool, aid: i64) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (_, wait) =
+                get_account_concurrency_and_wait_batch(redis, &[aid], Utc::now().timestamp())
+                    .await
+                    .unwrap();
+            if wait.get(&aid).copied().unwrap_or(0) == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Redis wait[{aid}] == 0"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    static NEXT_TEST_AID: AtomicI64 = AtomicI64::new(0);
+
+    fn next_unique_aid() -> i64 {
+        let base = 880_000_000i64 + (i64::from(std::process::id() % 1000) * 10_000);
+        base + NEXT_TEST_AID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn unique_req(tag: &str) -> String {
+        format!("sched-{tag}-{}-{}", std::process::id(), rand::rng().random::<u64>())
+    }
+
+    fn mk_proxy(id: i64, status: &str, backup: Option<i64>) -> ProxySnapshot {
+        ProxySnapshot {
+            id,
+            name: format!("proxy-{id}"),
+            protocol: "http".into(),
+            host: "1.2.3.4".into(),
+            port: 8080,
+            username: None,
+            password_plain: None,
+            status: status.into(),
+            fallback_mode: "backup".into(),
+            backup_proxy_id: backup,
+        }
+    }
+
+    fn base_req(group_id: i64, req_id: String) -> ScheduleRequest {
+        ScheduleRequest {
+            req_id,
+            group_id,
+            model: "gpt-5.4".into(),
+            require_oauth_only: false,
+            require_apikey_only: false,
+            exclude_free_plan: false,
+            exclude_codex_cli_only_oauth: false,
+            sticky_account_id: None,
+            response_account_id: None,
+            excluded_accounts: HashSet::new(),
+        }
+    }
+
+    /// Connect to isolated test Redis (preferring TEST_REDIS_URL, falling back to local DB 10).
+    async fn connect_test_redis() -> Arc<RedisPool> {
+        let mut candidates = Vec::new();
+        if let Ok(url) = std::env::var("TEST_REDIS_URL")
+            && !url.trim().is_empty()
+        {
+            candidates.push(url);
+        }
+        candidates.push("redis://:apicloud_dev_redis_pass@127.0.0.1:6389/10".to_string());
+        candidates.push("redis://127.0.0.1:6389/10".to_string());
+
+        let mut last_err = None;
+        for url in candidates {
+            match RedisPool::connect(&url).await {
+                Ok(pool) => return Arc::new(pool),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        panic!("Failed to connect to local test Redis for scheduler tests: {last_err:?}");
+    }
+
+    /// Minimal in-memory RESP2 mock server for deterministic fault injection (no external Redis needed).
+    async fn spawn_mock_resp_server(
+        fail_zcount: bool,
+        evalsha_reply: &'static str,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let eval_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = eval_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits_conn = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut pending = Vec::new();
+                    loop {
+                        let n = match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        pending.extend_from_slice(&buf[..n]);
+                        while let Some((cmd, consumed)) = parse_resp_array(&pending) {
+                            pending.drain(..consumed);
+                            let name = cmd
+                                .first()
+                                .map(|s| s.to_ascii_uppercase())
+                                .unwrap_or_default();
+                            let reply: &[u8] = match name.as_str() {
+                                "PING" => b"+PONG\r\n",
+                                "CLIENT" | "SELECT" | "AUTH" => b"+OK\r\n",
+                                "ZCOUNT" | "ZCARD" => {
+                                    if fail_zcount {
+                                        b"-ERR injected concurrency failure\r\n"
+                                    } else {
+                                        b":0\r\n"
+                                    }
+                                }
+                                "EVALSHA" | "EVAL" => {
+                                    hits_conn.fetch_add(1, Ordering::AcqRel);
+                                    evalsha_reply.as_bytes()
+                                }
+                                _ => b"+OK\r\n",
+                            };
+                            if sock.write_all(reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (format!("redis://127.0.0.1:{}", addr.port()), eval_hits)
+    }
+
+    fn parse_resp_array(data: &[u8]) -> Option<(Vec<String>, usize)> {
+        if data.first() != Some(&b'*') {
+            return None;
+        }
+        let crlf = data.windows(2).position(|w| w == b"\r\n")?;
+        let count: usize = std::str::from_utf8(&data[1..crlf]).ok()?.parse().ok()?;
+        let mut pos = crlf + 2;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            if pos >= data.len() || data[pos] != b'$' {
+                return None;
+            }
+            let len_end = data[pos..].windows(2).position(|w| w == b"\r\n")? + pos;
+            let blen: usize = std::str::from_utf8(&data[pos + 1..len_end]).ok()?.parse().ok()?;
+            pos = len_end + 2;
+            if pos + blen + 2 > data.len() {
+                return None;
+            }
+            items.push(String::from_utf8_lossy(&data[pos..pos + blen]).into_owned());
+            pos += blen + 2;
+        }
+        Some((items, pos))
+    }
+
+    #[test]
+    fn test_resolve_active_proxy_fail_closed_matrix_r2_009_r2_222() {
+        let mut proxies = HashMap::new();
+        proxies.insert(10, Arc::new(mk_proxy(10, "active", Some(11))));
+        proxies.insert(11, Arc::new(mk_proxy(11, "active", None)));
+        proxies.insert(12, Arc::new(mk_proxy(12, "disabled", None)));
+        proxies.insert(13, Arc::new(mk_proxy(13, "active", Some(12))));
+        proxies.insert(14, Arc::new(mk_proxy(14, "active", Some(999))));
+
+        // Direct account (proxy_id = None) -> Ok(None, None)
+        let mut acc = (*mk_acc(1, 1)).clone();
+        let direct = resolve_active_proxy_fail_closed(&acc, &proxies).unwrap();
+        assert!(direct.primary.is_none());
+        assert!(direct.backup.is_none());
+
+        // Missing proxy_id -> fail-closed None
+        acc.proxy_id = Some(999);
+        assert!(resolve_active_proxy_fail_closed(&acc, &proxies).is_none());
+
+        // Inactive proxy_id -> fail-closed None
+        acc.proxy_id = Some(12);
+        assert!(resolve_active_proxy_fail_closed(&acc, &proxies).is_none());
+
+        // Active primary + active backup -> both resolved
+        acc.proxy_id = Some(10);
+        let both = resolve_active_proxy_fail_closed(&acc, &proxies).unwrap();
+        assert_eq!(both.primary.unwrap().id, 10);
+        assert_eq!(both.backup.unwrap().id, 11);
+
+        // Active primary + disabled backup -> primary resolved, backup filtered out
+        acc.proxy_id = Some(13);
+        let p_only1 = resolve_active_proxy_fail_closed(&acc, &proxies).unwrap();
+        assert_eq!(p_only1.primary.unwrap().id, 13);
+        assert!(p_only1.backup.is_none());
+
+        // Active primary + missing backup -> primary resolved, backup None
+        acc.proxy_id = Some(14);
+        let p_only2 = resolve_active_proxy_fail_closed(&acc, &proxies).unwrap();
+        assert_eq!(p_only2.primary.unwrap().id, 14);
+        assert!(p_only2.backup.is_none());
+    }
+
+    #[test]
+    fn test_filter_eligible_covers_all_gates() {
+        let now = Utc::now();
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+
+        let mut a1_ok = (*mk_acc(1, 1)).clone();
+        a1_ok.auth_type = AccountAuthType::Oauth;
+
+        let mut a2_excluded = (*mk_acc(2, 1)).clone();
+        a2_excluded.auth_type = AccountAuthType::Oauth;
+
+        let mut a3_apikey = (*mk_acc(3, 1)).clone();
+        a3_apikey.auth_type = AccountAuthType::Apikey;
+
+        let mut a4_free = (*mk_acc(4, 1)).clone();
+        a4_free.credentials = serde_json::json!({"plan_type": "free"});
+
+        let mut a5_bad_proxy = (*mk_acc(5, 1)).clone();
+        a5_bad_proxy.proxy_id = Some(999);
+
+        let mut a6_paused = (*mk_acc(6, 1)).clone();
+        a6_paused.schedulable = false;
+
+        let mut a7_codex_only = (*mk_acc(7, 1)).clone();
+        a7_codex_only.extra = serde_json::json!({"codex_cli_only": true});
+
+        let snap = SchedulerPoolSnapshot::build(
+            vec![a1_ok, a2_excluded, a3_apikey, a4_free, a5_bad_proxy, a6_paused, a7_codex_only],
+            HashMap::new(),
+        );
+
+        // Missing group -> empty
+        let empty_req = base_req(999, "r0".into());
+        let (elig0, filtered0, _) = AccountScheduler::filter_eligible(&snap, &empty_req, &quota_cfg, now);
+        assert!(elig0.is_empty());
+        assert_eq!(filtered0, 0);
+
+        // Filter oauth-only + exclude_free_plan + exclude_codex_cli_only + excluded_accounts
+        let mut req = base_req(1, "r1".into());
+        req.excluded_accounts.insert(2);
+        req.require_oauth_only = true;
+        req.exclude_free_plan = true;
+        req.exclude_codex_cli_only_oauth = true;
+
+        let (elig, codex_filtered, skipped) = AccountScheduler::filter_eligible(&snap, &req, &quota_cfg, now);
+        assert_eq!(elig.len(), 1);
+        assert_eq!(elig[0].id, 1);
+        assert_eq!(codex_filtered, 1);
+        assert_eq!(skipped.len(), 6);
+
+        // Filter apikey-only selects only account 3
+        let mut req_key = base_req(1, "r2".into());
+        req_key.require_apikey_only = true;
+        let (elig_key, _, _) = AccountScheduler::filter_eligible(&snap, &req_key, &quota_cfg, now);
+        assert_eq!(elig_key.len(), 1);
+        assert_eq!(elig_key[0].id, 3);
+    }
+
+    #[test]
+    fn test_compute_pool_scores_all_dimensions_and_extreme_weights_r2_070() {
+        let now = Utc::now();
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+        let ewma = EwmaTracker::new();
+        ewma.record_success(1, 1000.0);
+        ewma.record_success(2, 18_000.0);
+        ewma.record_error(2);
+
+        let mut a1 = (*mk_acc(1, 1)).clone();
+        a1.concurrency = 4;
+        a1.load_factor = Decimal::new(5, 2); // 0.05 -> clamped to 0.1
+        a1.rate_multiplier = Decimal::ZERO;  // 0 -> clamped to 0.1 -> cost_factor = 10.0
+        a1.extra = serde_json::json!({
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_7d_used_percent": 10.0,
+            "codex_7d_reset_at": (now + chrono::Duration::days(1)).to_rfc3339()
+        });
+
+        let mut a2 = (*mk_acc(2, 3)).clone();
+        a2.concurrency = 4;
+        a2.rate_multiplier = Decimal::from(2);
+        a2.extra = serde_json::json!({
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_7d_used_percent": 70.0,
+            // R2-070: Expired reset_at must yield reset_factor = 0.0 (not 1.0)
+            "codex_7d_reset_at": (now - chrono::Duration::seconds(10)).to_rfc3339()
+        });
+
+        let accounts = vec![Arc::new(a1), Arc::new(a2)];
+        let mut conc_map = HashMap::new();
+        conc_map.insert(1, 0);
+        conc_map.insert(2, 4); // 100% loaded
+        let mut wait_map = HashMap::new();
+        wait_map.insert(1, 0);
+        wait_map.insert(2, 5); // R2-070: real wait queue depth reduces queue_factor to 1/6
+
+        let cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
+        let scored = compute_pool_scores_with_waits(&accounts, &conc_map, &wait_map, &ewma, &cfg, &quota_cfg, now);
+        assert_eq!(scored.len(), 2);
+        assert!(scored[0].base_score > scored[1].base_score);
+        assert!((scored[0].probability + scored[1].probability - 1.0).abs() < 1e-9);
+        assert_eq!(scored[1].load_rate, 100.0);
+
+        // R2-070: Verify wait_queue factor genuinely affects base_score
+        let mut w_only_q = SchedulerSettings {
+            weight_priority: 0.0,
+            weight_load: 0.0,
+            weight_queue: 10.0,
+            weight_error_rate: 0.0,
+            weight_ttft: 0.0,
+            weight_reset: 0.0,
+            weight_quota_headroom: 0.0,
+            weight_upstream_cost: 0.0,
+            ..cfg.clone()
+        };
+        let q_scored = compute_pool_scores_with_waits(&accounts, &HashMap::new(), &wait_map, &ewma, &w_only_q, &quota_cfg, now);
+        assert!((q_scored[0].base_score - 10.0).abs() < 1e-9);
+        assert!((q_scored[1].base_score - (10.0 / 6.0)).abs() < 1e-9);
+
+        // R2-070: Verify expired reset_at yields 0.0 vs upcoming reset_at > 0.0
+        w_only_q.weight_queue = 0.0;
+        w_only_q.weight_reset = 5.0;
+        let r_scored = compute_pool_scores_with_waits(&accounts, &HashMap::new(), &HashMap::new(), &ewma, &w_only_q, &quota_cfg, now);
+        assert!(r_scored[0].base_score > 4.0); // 1d remaining out of 7d -> ~6/7 * 5
+        assert_eq!(r_scored[1].base_score, 0.0);
+
+        // R2-070: Extreme non-finite / 1e308 / negative weights never produce NaN or Inf
+        let extreme_cfg = SchedulerSettings {
+            weight_priority: 1e308,
+            weight_load: f64::INFINITY,
+            weight_queue: f64::NAN,
+            weight_error_rate: f64::NEG_INFINITY,
+            weight_ttft: -50.0,
+            weight_reset: 1e308,
+            weight_quota_headroom: 1e308,
+            weight_upstream_cost: 1e308,
+            ..cfg
+        };
+        let ext = compute_pool_scores_with_waits(&accounts, &conc_map, &wait_map, &ewma, &extreme_cfg, &quota_cfg, now);
+        for item in &ext {
+            assert!(item.base_score.is_finite());
+            assert!(item.weight.is_finite() && item.weight > 0.0);
+            assert!(item.probability.is_finite() && (0.0..=1.0).contains(&item.probability));
+        }
+        assert!((ext.iter().map(|i| i.probability).sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn test_score_and_shuffle_distribution_and_preview_modes() {
+        let (mock_url, _) =
+            spawn_mock_resp_server(false, "*2\r\n$9\r\nPOOL_FULL\r\n$1\r\n0\r\n").await;
+        let redis = Arc::new(RedisPool::connect(&mock_url).await.unwrap());
+        let store = Arc::new(SnapshotStore::new());
+        let ewma = Arc::new(EwmaTracker::new());
+        let caches = Arc::new(GatewayCaches::new());
+        let sched = AccountScheduler::new(store.clone(), ewma.clone(), redis, caches);
+
+        let now = Utc::now();
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+        let cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
+
+        // 0 and 1 candidate short-circuit
+        assert!(sched.score_and_shuffle(&[], &HashMap::new(), &cfg, &quota_cfg, now).is_empty());
+        let one = vec![mk_acc(1, 1)];
+        assert_eq!(sched.score_and_shuffle(&one, &HashMap::new(), &cfg, &quota_cfg, now).len(), 1);
+
+        // Weighted two-tier distribution check (theoretical 0.80 vs 0.20)
+        let two = vec![mk_acc(1, 1), mk_acc(2, 2)];
+        let mut p1_wins = 0usize;
+        for _ in 0..3000 {
+            let ranked = sched.score_and_shuffle(&two, &HashMap::new(), &cfg, &quota_cfg, now);
+            assert_eq!(ranked.len(), 2);
+            if ranked[0].id == 1 {
+                p1_wins += 1;
+            }
+        }
+        let ratio = p1_wins as f64 / 3000.0;
+        assert!(
+            (0.75..=0.85).contains(&ratio),
+            "expected weighted p1 ratio near 0.80, got {ratio:.4}"
+        );
+
+        // R2-191: Actual score_and_shuffle on 12 equal-score accounts with lb_top_k=7 never starves accounts 8..12
+        let twelve: Vec<Arc<AccountSnapshot>> = (1..=12).map(|i| mk_acc(i, 2)).collect();
+        let mut seen_first = HashSet::new();
+        for _ in 0..400 {
+            let ranked = sched.score_and_shuffle(&twelve, &HashMap::new(), &cfg, &quota_cfg, now);
+            assert_eq!(ranked.len(), 12);
+            seen_first.insert(ranked[0].id);
+        }
+        assert_eq!(seen_first.len(), 12);
+
+        // Unweighted mode sorts strictly by priority ASC, then load_rate ASC, with random tie-break
+        let unweighted_cfg = SchedulerSettings {
+            weighted_enabled: false,
+            ..cfg.clone()
+        };
+        let three = vec![mk_acc(1, 2), mk_acc(2, 1), mk_acc(3, 1)];
+        let mut conc = HashMap::new();
+        conc.insert(2, 3); // 50% load
+        conc.insert(3, 0); // 0% load
+        let ranked_unw = sched.score_and_shuffle(&three, &conc, &unweighted_cfg, &quota_cfg, now);
+        assert_eq!(ranked_unw[0].id, 3);
+        assert_eq!(ranked_unw[1].id, 2);
+        assert_eq!(ranked_unw[2].id, 1);
+
+        // preview_group_probabilities: empty group -> []
+        assert!(sched.preview_group_probabilities(999, &HashMap::new(), &cfg, &quota_cfg).is_empty());
+
+        // Populate snapshot with 10 accounts (3 priority=1, 7 priority=2)
+        let mut raw_accs: Vec<AccountSnapshot> = (1..=3).map(|i| (*mk_acc(i, 1)).clone()).collect();
+        raw_accs.extend((4..=10).map(|i| (*mk_acc(i, 2)).clone()));
+        store.swap(SchedulerPoolSnapshot::build(raw_accs, HashMap::new()));
+
+        // Weighted preview with lb_top_k=4 truncates probabilities to top 4
+        let top4_cfg = SchedulerSettings { lb_top_k: 4, ..cfg.clone() };
+        let prev_w = sched.preview_group_probabilities(1, &HashMap::new(), &top4_cfg, &quota_cfg);
+        assert_eq!(prev_w.len(), 10);
+        let top_sum: f64 = prev_w.iter().take(4).map(|p| p.probability).sum();
+        assert!((top_sum - 1.0).abs() < 1e-9);
+        for tail in prev_w.iter().skip(4) {
+            assert_eq!(tail.weight, 0.0);
+            assert_eq!(tail.probability, 0.0);
+        }
+
+        // Unweighted preview shares 100% evenly among lowest-priority + lowest-load winners
+        let prev_unw = sched.preview_group_probabilities(1, &HashMap::new(), &unweighted_cfg, &quota_cfg);
+        let winners: Vec<_> = prev_unw.iter().filter(|p| p.probability > 0.0).collect();
+        assert_eq!(winners.len(), 3);
+        for w in winners {
+            assert!((w.probability - (1.0 / 3.0)).abs() < 1e-9);
+        }
+
+        // Saturated accounts are excluded when unsaturated exist; when ALL saturated, falls back to all eligible
+        let mut all_sat = HashMap::new();
+        for id in 1..=10 {
+            all_sat.insert(id, 6);
+        }
+        let prev_all_sat = sched.preview_group_probabilities(1, &all_sat, &top4_cfg, &quota_cfg);
+        assert_eq!(prev_all_sat.len(), 10);
+        all_sat.insert(1, 0); // only account 1 unsaturated
+        let prev_one_free = sched.preview_group_probabilities(1, &all_sat, &top4_cfg, &quota_cfg);
+        assert_eq!(prev_one_free.len(), 1);
+        assert_eq!(prev_one_free[0].account_id, 1);
+        assert!((prev_one_free[0].probability - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn test_select_and_acquire_redis_fault_degradation_r2_203() {
+        // Inject Redis ZCOUNT/ZCARD error while EVALSHA succeeds -> scheduler degrades gracefully with warn!
+        let aid = 77701i64;
+        let (mock_url, _) = spawn_mock_resp_server(
+            true,
+            "*2\r\n$8\r\nACQUIRED\r\n$5\r\n77701\r\n",
+        )
+        .await;
+        let redis = Arc::new(RedisPool::connect(&mock_url).await.unwrap());
+        let store = Arc::new(SnapshotStore::new());
+        store.swap(SchedulerPoolSnapshot::build(vec![(*mk_acc(aid, 1)).clone()], HashMap::new()));
+        let sched = AccountScheduler::new(
+            store,
+            Arc::new(EwmaTracker::new()),
+            redis,
+            Arc::new(GatewayCaches::new()),
+        );
+        let cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+
+        let req = base_req(1, unique_req("mock-degrade"));
+        let mut got = sched.select_and_acquire(&req, &cfg, &quota_cfg).await.unwrap();
+        assert_eq!(got.account.id, aid);
+        assert!(!got.via_sticky);
+        let guard_dbg = format!("{:?}", got.slot_guard);
+        assert!(guard_dbg.contains("AccountSlotGuard"));
+        got.slot_guard.as_mut().unwrap().disarm();
+    }
+
+    #[tokio::test]
+    async fn test_select_and_acquire_empty_pool_codex_only_403_and_slot_guard_drop() {
+        let redis = connect_test_redis().await;
+        let store = Arc::new(SnapshotStore::new());
+        let ewma = Arc::new(EwmaTracker::new());
+        let caches = Arc::new(GatewayCaches::new());
+        let sched = AccountScheduler::new(store.clone(), ewma, redis.clone(), caches);
+        let cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+
+        // 1. Empty pool -> 503 NO_AVAILABLE_ACCOUNTS
+        let err_empty = sched
+            .select_and_acquire(&base_req(1, unique_req("empty")), &cfg, &quota_cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(err_empty.status_code(), 503);
+
+        // 2. R2-199 / R2-235: Only codex_cli_only accounts filtered out -> 403 CODEX_CLI_ONLY
+        let aid1 = next_unique_aid();
+        let mut acc_codex = (*mk_acc(aid1, 1)).clone();
+        acc_codex.extra = serde_json::json!({"codex_cli_only": true});
+        acc_codex.proxy_id = Some(501);
+        let mut proxies = HashMap::new();
+        proxies.insert(501, mk_proxy(501, "active", Some(502)));
+        proxies.insert(502, mk_proxy(502, "active", None));
+        store.swap(SchedulerPoolSnapshot::build(vec![acc_codex.clone()], proxies.clone()));
+
+        let mut req_sdk = base_req(1, unique_req("sdk403"));
+        req_sdk.exclude_codex_cli_only_oauth = true;
+        let err_403 = sched.select_and_acquire(&req_sdk, &cfg, &quota_cfg).await.unwrap_err();
+        assert_eq!(err_403.status_code(), 403);
+        assert!(matches!(err_403, AppError::Api { ref code, .. } if code == "CODEX_CLI_ONLY"));
+
+        // 3. R2-048: Acquired AccountSlotGuard automatically releases slot on Drop when not disarmed
+        let _ = cleanup_account_redis_keys(&redis, aid1).await;
+        let req_codex = base_req(1, unique_req("guard-drop"));
+        {
+            let got = sched.select_and_acquire(&req_codex, &cfg, &quota_cfg).await.unwrap();
+            assert_eq!(got.account.id, aid1);
+            assert_eq!(got.proxy.as_ref().unwrap().id, 501);
+            assert_eq!(got.backup_proxy.as_ref().unwrap().id, 502);
+            let (conc, _) = get_account_concurrency_and_wait_batch(&redis, &[aid1], Utc::now().timestamp())
+                .await
+                .unwrap();
+            assert_eq!(conc.get(&aid1).copied().unwrap_or(0), 1);
+            // Drop without disarm() -> spawns async slot release
+        }
+        wait_until_redis_slots_zero(&redis, &[aid1]).await;
+        let _ = cleanup_account_redis_keys(&redis, aid1).await;
+    }
+
+    #[tokio::test]
+    async fn test_sticky_hit_fallback_escape_and_topk_spillover_saturation() {
+        let redis = connect_test_redis().await;
+        let aid1 = next_unique_aid();
+        let aid2 = next_unique_aid();
+        let aid3 = next_unique_aid();
+        for id in [aid1, aid2, aid3] {
+            let _ = cleanup_account_redis_keys(&redis, id).await;
+        }
+
+        let mut a1 = (*mk_acc(aid1, 1)).clone();
+        a1.concurrency = 1;
+        let mut a2 = (*mk_acc(aid2, 2)).clone();
+        a2.concurrency = 1;
+        let mut a3 = (*mk_acc(aid3, 3)).clone();
+        a3.concurrency = 1;
+
+        let store = Arc::new(SnapshotStore::new());
+        store.swap(SchedulerPoolSnapshot::build(vec![a1.clone(), a2.clone(), a3.clone()], HashMap::new()));
+        let ewma = Arc::new(EwmaTracker::new());
+        let caches = Arc::new(GatewayCaches::new());
+        let sched = AccountScheduler::new(store.clone(), ewma.clone(), redis.clone(), caches);
+        let mut cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
+        cfg.lb_top_k = 2;
+        cfg.sticky_session_wait_timeout_seconds = 0; // disable wait queue for immediate spillover checks
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+
+        // 1. Layer 1 response_account_id takes precedence over sticky_account_id
+        let mut req_l1 = base_req(1, unique_req("l1"));
+        req_l1.response_account_id = Some(aid2);
+        req_l1.sticky_account_id = Some(aid1);
+        let got_l1 = sched.select_and_acquire(&req_l1, &cfg, &quota_cfg).await.unwrap();
+        assert!(got_l1.via_sticky);
+        assert_eq!(got_l1.account.id, aid2);
+        drop(got_l1);
+        wait_until_redis_slots_zero(&redis, &[aid2]).await;
+
+        // 2. R2-190: When response_account_id is unavailable, falls back to sticky_account_id
+        let mut req_fb = base_req(1, unique_req("l1-fb"));
+        req_fb.response_account_id = Some(999_999_999);
+        req_fb.sticky_account_id = Some(aid3);
+        let got_fb = sched.select_and_acquire(&req_fb, &cfg, &quota_cfg).await.unwrap();
+        assert!(got_fb.via_sticky);
+        assert_eq!(got_fb.account.id, aid3);
+        drop(got_fb);
+        wait_until_redis_slots_zero(&redis, &[aid3]).await;
+
+        // 3. R2-190: Sticky Escape (overload_streak, high TTFT, high error_rate) excludes degraded account in Phase-2
+        ewma.record_overload(aid1);
+        for i in 0..10 {
+            let mut req_esc = base_req(1, unique_req(&format!("esc-ov-{i}")));
+            req_esc.sticky_account_id = Some(aid1);
+            let got = sched.select_and_acquire(&req_esc, &cfg, &quota_cfg).await.unwrap();
+            assert!(!got.via_sticky);
+            assert_ne!(got.account.id, aid1, "degraded sticky account must be excluded in Phase-2");
+            let picked_id = got.account.id;
+            drop(got);
+            wait_until_redis_slots_zero(&redis, &[picked_id]).await;
+        }
+        // High TTFT (>=3 samples) also triggers Sticky Escape
+        ewma.reset_account(aid1);
+        for _ in 0..3 {
+            ewma.record_success(aid1, 25_000.0);
+        }
+        let mut req_ttft = base_req(1, unique_req("esc-ttft"));
+        req_ttft.sticky_account_id = Some(aid1);
+        let got_ttft = sched.select_and_acquire(&req_ttft, &cfg, &quota_cfg).await.unwrap();
+        assert!(!got_ttft.via_sticky);
+        assert_ne!(got_ttft.account.id, aid1);
+        let ttft_picked = got_ttft.account.id;
+        drop(got_ttft);
+        wait_until_redis_slots_zero(&redis, &[ttft_picked]).await;
+
+        // High error_rate (>=3 samples) also triggers Sticky Escape
+        ewma.reset_account(aid1);
+        for _ in 0..3 {
+            ewma.record_error(aid1);
+        }
+        let mut req_err = base_req(1, unique_req("esc-err"));
+        req_err.sticky_account_id = Some(aid1);
+        let got_err = sched.select_and_acquire(&req_err, &cfg, &quota_cfg).await.unwrap();
+        assert!(!got_err.via_sticky);
+        assert_ne!(got_err.account.id, aid1);
+        let err_picked = got_err.account.id;
+        drop(got_err);
+        wait_until_redis_slots_zero(&redis, &[err_picked]).await;
+
+        // sticky_escape_enabled = false disables escape even when degraded
+        let mut cfg_no_esc = cfg.clone();
+        cfg_no_esc.sticky_escape_enabled = false;
+        let mut req_no_esc = base_req(1, unique_req("no-esc"));
+        req_no_esc.sticky_account_id = Some(aid1);
+        let got_no_esc = sched.select_and_acquire(&req_no_esc, &cfg_no_esc, &quota_cfg).await.unwrap();
+        assert!(got_no_esc.via_sticky);
+        assert_eq!(got_no_esc.account.id, aid1);
+        drop(got_no_esc);
+        wait_until_redis_slots_zero(&redis, &[aid1]).await;
+        ewma.reset_account(aid1);
+
+        // 4. R2-067: Top-K (k=2) spillover to 3rd account & 503 ACCOUNT_POOL_SATURATED when all 3 full
+        let hold1 = sched.select_and_acquire(&base_req(1, unique_req("hold1")), &cfg, &quota_cfg).await.unwrap();
+        let hold2 = sched.select_and_acquire(&base_req(1, unique_req("hold2")), &cfg, &quota_cfg).await.unwrap();
+        let hold3 = sched.select_and_acquire(&base_req(1, unique_req("hold3")), &cfg, &quota_cfg).await.unwrap();
+        let picked: HashSet<i64> = [hold1.account.id, hold2.account.id, hold3.account.id].into_iter().collect();
+        assert_eq!(picked.len(), 3);
+
+        let err_sat = sched
+            .select_and_acquire(&base_req(1, unique_req("sat4")), &cfg, &quota_cfg)
+            .await
+            .unwrap_err();
+        assert_eq!(err_sat.status_code(), 503);
+        assert!(matches!(
+            err_sat,
+            AppError::Api { ref code, .. } if code == "ACCOUNT_POOL_SATURATED"
+        ));
+
+        drop((hold1, hold2, hold3));
+        wait_until_redis_slots_zero(&redis, &[aid1, aid2, aid3]).await;
+        for id in [aid1, aid2, aid3] {
+            let _ = cleanup_account_redis_keys(&redis, id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sticky_fifo_wait_wakeup_timeout_hot_swap_and_cancel_safety() {
+        let redis = connect_test_redis().await;
+        let aid1 = next_unique_aid();
+        let aid2 = next_unique_aid();
+        let _ = cleanup_account_redis_keys(&redis, aid1).await;
+        let _ = cleanup_account_redis_keys(&redis, aid2).await;
+
+        let mut a1 = (*mk_acc(aid1, 1)).clone();
+        a1.concurrency = 1;
+        let mut a2 = (*mk_acc(aid2, 2)).clone();
+        a2.concurrency = 2;
+
+        let store = Arc::new(SnapshotStore::new());
+        store.swap(SchedulerPoolSnapshot::build(vec![a1.clone(), a2.clone()], HashMap::new()));
+        let ewma = Arc::new(EwmaTracker::new());
+        let caches = Arc::new(GatewayCaches::new());
+        let sched = Arc::new(AccountScheduler::new(
+            store.clone(),
+            ewma.clone(),
+            redis.clone(),
+            caches.clone(),
+        ));
+        let mut cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
+        cfg.sticky_session_max_waiting = 3;
+        cfg.sticky_session_wait_timeout_seconds = 2;
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+
+        // 1. Occupy aid1, wait deterministically until waiter enqueues, then release & notify -> acquires aid1 via_sticky=true
+        let mut req_hold = base_req(1, unique_req("fifo-hold"));
+        req_hold.sticky_account_id = Some(aid1);
+        let holder = sched.select_and_acquire(&req_hold, &cfg, &quota_cfg).await.unwrap();
+        assert_eq!(holder.account.id, aid1);
+
+        let caches_bg = caches.clone();
+        let redis_bg = redis.clone();
+        let releaser = tokio::spawn(async move {
+            wait_until_waiter_enqueued(&redis_bg, aid1).await;
+            drop(holder);
+            wait_until_conc_zero(&redis_bg, aid1).await;
+            caches_bg.notify_slot_released(aid1);
+        });
+
+        let mut req_wait = base_req(1, unique_req("fifo-wait"));
+        req_wait.sticky_account_id = Some(aid1);
+        let got_wait = sched.select_and_acquire(&req_wait, &cfg, &quota_cfg).await.unwrap();
+        releaser.await.unwrap();
+        assert!(got_wait.via_sticky);
+        assert_eq!(got_wait.account.id, aid1);
+
+        // 2. While aid1 is held by got_wait, a waiter with 1s timeout spills over to aid2 after timeout
+        let mut cfg_short = cfg.clone();
+        cfg_short.sticky_session_wait_timeout_seconds = 1;
+        let mut req_timeout = base_req(1, unique_req("fifo-to"));
+        req_timeout.sticky_account_id = Some(aid1);
+        let got_spill = sched.select_and_acquire(&req_timeout, &cfg_short, &quota_cfg).await.unwrap();
+        assert!(!got_spill.via_sticky);
+        assert_eq!(got_spill.account.id, aid2);
+        drop(got_spill);
+        wait_until_redis_slots_zero(&redis, &[aid2]).await;
+
+        // 3. R2-223 / R2-190: While waiting on aid1, aid1 suffers overload -> escapes mid-wait & picks aid2
+        let ewma_bg = ewma.clone();
+        let caches_bg2 = caches.clone();
+        let redis_bg2 = redis.clone();
+        let degrader = tokio::spawn(async move {
+            wait_until_waiter_enqueued(&redis_bg2, aid1).await;
+            ewma_bg.record_overload(aid1);
+            caches_bg2.notify_slot_released(aid1);
+        });
+        let mut req_mid_esc = base_req(1, unique_req("fifo-mid-esc"));
+        req_mid_esc.sticky_account_id = Some(aid1);
+        let got_mid = sched.select_and_acquire(&req_mid_esc, &cfg, &quota_cfg).await.unwrap();
+        degrader.await.unwrap();
+        assert!(!got_mid.via_sticky);
+        assert_eq!(got_mid.account.id, aid2);
+        drop(got_mid);
+        wait_until_redis_slots_zero(&redis, &[aid2]).await;
+        ewma.reset_account(aid1);
+
+        // 4. R2-064 / R2-223: While waiting on aid1, hot-swap removes aid1 from group -> exits wait & picks aid2
+        let store_bg = store.clone();
+        let caches_bg3 = caches.clone();
+        let redis_bg3 = redis.clone();
+        let a2_clone = a2.clone();
+        let swapper = tokio::spawn(async move {
+            wait_until_waiter_enqueued(&redis_bg3, aid1).await;
+            store_bg.swap(SchedulerPoolSnapshot::build(vec![a2_clone], HashMap::new()));
+            caches_bg3.notify_slot_released(aid1);
+        });
+        let mut req_swap = base_req(1, unique_req("fifo-swap"));
+        req_swap.sticky_account_id = Some(aid1);
+        let got_swap = sched.select_and_acquire(&req_swap, &cfg, &quota_cfg).await.unwrap();
+        swapper.await.unwrap();
+        assert!(!got_swap.via_sticky);
+        assert_eq!(got_swap.account.id, aid2);
+        drop(got_swap);
+        wait_until_redis_slots_zero(&redis, &[aid2]).await;
+
+        // 5. Cancellation safety: aborting waiter after deterministic enqueue triggers StickyWaitGuard::drop cleanup
+        store.swap(SchedulerPoolSnapshot::build(vec![a1.clone(), a2.clone()], HashMap::new()));
+        let mut req_cancel = base_req(1, unique_req("fifo-cancel"));
+        req_cancel.sticky_account_id = Some(aid1);
+        let sched_c = sched.clone();
+        let cfg_c = cfg.clone();
+        let quota_c = quota_cfg.clone();
+        let waiter_task = tokio::spawn(async move {
+            sched_c.select_and_acquire(&req_cancel, &cfg_c, &quota_c).await
+        });
+        wait_until_waiter_enqueued(&redis, aid1).await;
+        waiter_task.abort();
+        let _ = waiter_task.await;
+        wait_until_wait_zero(&redis, aid1).await;
+
+        // 6. R2-223: Hot-swap empties pool completely during wait -> returns 503 NO_AVAILABLE_ACCOUNTS
+        let store_bg2 = store.clone();
+        let caches_bg4 = caches.clone();
+        let redis_bg4 = redis.clone();
+        let emptier = tokio::spawn(async move {
+            wait_until_waiter_enqueued(&redis_bg4, aid1).await;
+            store_bg2.swap(SchedulerPoolSnapshot::default());
+            caches_bg4.notify_slot_released(aid1);
+        });
+        let mut req_empty_mid = base_req(1, unique_req("fifo-empty"));
+        req_empty_mid.sticky_account_id = Some(aid1);
+        let err_mid = sched.select_and_acquire(&req_empty_mid, &cfg, &quota_cfg).await.unwrap_err();
+        emptier.await.unwrap();
+        assert_eq!(err_mid.status_code(), 503);
+
+        drop(got_wait);
+        wait_until_redis_slots_zero(&redis, &[aid1, aid2]).await;
+        let _ = cleanup_account_redis_keys(&redis, aid1).await;
+        let _ = cleanup_account_redis_keys(&redis, aid2).await;
+    }
+
+    /// Minimal debug-enabled tracing subscriber so `debug!`/`warn!` formatting branches are exercised in tests.
+    struct DebugTracingSubscriber;
+    impl tracing::Subscriber for DebugTracingSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {}
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn test_mid_wait_guard_branches_codex_403_after_wait_and_debug_logging() {
+        use tracing::Instrument as _;
+        let _guard = tracing::subscriber::set_default(DebugTracingSubscriber);
+
+        let redis = connect_test_redis().await;
+        let aid1 = next_unique_aid();
+        let aid2 = next_unique_aid();
+        let _ = cleanup_account_redis_keys(&redis, aid1).await;
+        let _ = cleanup_account_redis_keys(&redis, aid2).await;
+
+        let mut a1 = (*mk_acc(aid1, 1)).clone();
+        a1.concurrency = 1;
+        let mut a2 = (*mk_acc(aid2, 2)).clone();
+        a2.concurrency = 2;
+
+        let store = Arc::new(SnapshotStore::new());
+        let ewma = Arc::new(EwmaTracker::new());
+        let caches = Arc::new(GatewayCaches::new());
+        let sched = Arc::new(AccountScheduler::new(
+            store.clone(),
+            ewma.clone(),
+            redis.clone(),
+            caches.clone(),
+        ));
+        let mut cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
+        cfg.sticky_session_max_waiting = 3;
+        cfg.sticky_session_wait_timeout_seconds = 2;
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+
+        // Exercise debug! branches on sticky hit, sticky escape, spillover, and pool saturation
+        store.swap(SchedulerPoolSnapshot::build(vec![a1.clone(), a2.clone()], HashMap::new()));
+        let mut req_hold = base_req(1, unique_req("dbg-hold"));
+        req_hold.sticky_account_id = Some(aid1);
+        let holder = sched
+            .select_and_acquire(&req_hold, &cfg, &quota_cfg)
+            .instrument(tracing::info_span!("t"))
+            .await
+            .unwrap();
+        assert!(holder.via_sticky);
+
+        // Exercise every mid-wait hot-swap guard condition in try_sticky_with_fifo_wait (R2-064)
+        type Mutator = Box<dyn FnOnce(&mut AccountSnapshot, &mut ScheduleRequest) + Send>;
+        let cases: Vec<(&str, Mutator)> = vec![
+            (
+                "removed_from_group",
+                Box::new(|acc, _| acc.group_ids = vec![99]),
+            ),
+            (
+                "switched_to_apikey_while_oauth_only",
+                Box::new(|acc, req| {
+                    acc.auth_type = AccountAuthType::Apikey;
+                    req.require_oauth_only = true;
+                }),
+            ),
+            (
+                "switched_to_free_plan",
+                Box::new(|acc, req| {
+                    acc.credentials = serde_json::json!({"plan_type": "free"});
+                    req.exclude_free_plan = true;
+                }),
+            ),
+            (
+                "switched_to_codex_cli_only",
+                Box::new(|acc, req| {
+                    acc.extra = serde_json::json!({"codex_cli_only": true});
+                    req.exclude_codex_cli_only_oauth = true;
+                }),
+            ),
+            (
+                "proxy_became_missing",
+                Box::new(|acc, _| acc.proxy_id = Some(999_999)),
+            ),
+            (
+                "became_paused",
+                Box::new(|acc, _| acc.schedulable = false),
+            ),
+        ];
+
+        for (label, mutate_fn) in cases {
+            store.swap(SchedulerPoolSnapshot::build(vec![a1.clone(), a2.clone()], HashMap::new()));
+            let mut req = base_req(1, unique_req(label));
+            req.sticky_account_id = Some(aid1);
+            let mut mutated_a1 = a1.clone();
+            mutate_fn(&mut mutated_a1, &mut req);
+
+            let store_bg = store.clone();
+            let caches_bg = caches.clone();
+            let redis_bg = redis.clone();
+            let a2_c = a2.clone();
+            let bg = tokio::spawn(async move {
+                wait_until_waiter_enqueued(&redis_bg, aid1).await;
+                store_bg.swap(SchedulerPoolSnapshot::build(vec![mutated_a1, a2_c], HashMap::new()));
+                caches_bg.notify_slot_released(aid1);
+            });
+            let got = sched.select_and_acquire(&req, &cfg, &quota_cfg).await.unwrap();
+            bg.await.unwrap();
+            assert!(!got.via_sticky, "case={label}");
+            assert_eq!(got.account.id, aid2, "case={label}");
+            drop(got);
+            wait_until_redis_slots_zero(&redis, &[aid2]).await;
+        }
+
+        // Exercise require_apikey_only mid-wait mutation (a1 starts apikey, switches to oauth mid-wait)
+        let mut a1_key = a1.clone();
+        a1_key.auth_type = AccountAuthType::Apikey;
+        let mut a2_key = a2.clone();
+        a2_key.auth_type = AccountAuthType::Apikey;
+        store.swap(SchedulerPoolSnapshot::build(vec![a1_key.clone(), a2_key.clone()], HashMap::new()));
+        let mut req_k = base_req(1, unique_req("mid-not-apikey"));
+        req_k.require_apikey_only = true;
+        req_k.sticky_account_id = Some(aid1);
+        let store_bg = store.clone();
+        let caches_bg = caches.clone();
+        let redis_bg = redis.clone();
+        let mut a1_now_oauth = a1_key.clone();
+        a1_now_oauth.auth_type = AccountAuthType::Oauth;
+        let bg_k = tokio::spawn(async move {
+            wait_until_waiter_enqueued(&redis_bg, aid1).await;
+            store_bg.swap(SchedulerPoolSnapshot::build(vec![a1_now_oauth, a2_key], HashMap::new()));
+            caches_bg.notify_slot_released(aid1);
+        });
+        let got_k = sched.select_and_acquire(&req_k, &cfg, &quota_cfg).await.unwrap();
+        bg_k.await.unwrap();
+        assert_eq!(got_k.account.id, aid2);
+        drop(got_k);
+        wait_until_redis_slots_zero(&redis, &[aid2]).await;
+
+        // R2-223 + R2-199: All remaining accounts become codex_cli_only during Phase-1 wait -> 403 CODEX_CLI_ONLY
+        store.swap(SchedulerPoolSnapshot::build(vec![a1.clone()], HashMap::new()));
+        let mut req_403_mid = base_req(1, unique_req("mid-403"));
+        req_403_mid.exclude_codex_cli_only_oauth = true;
+        req_403_mid.sticky_account_id = Some(aid1);
+        let store_bg2 = store.clone();
+        let caches_bg2 = caches.clone();
+        let redis_bg2 = redis.clone();
+        let mut a1_codex = a1.clone();
+        a1_codex.extra = serde_json::json!({"codex_cli_only": true});
+        let bg_403 = tokio::spawn(async move {
+            wait_until_waiter_enqueued(&redis_bg2, aid1).await;
+            store_bg2.swap(SchedulerPoolSnapshot::build(vec![a1_codex], HashMap::new()));
+            caches_bg2.notify_slot_released(aid1);
+        });
+        let err_403_mid = sched.select_and_acquire(&req_403_mid, &cfg, &quota_cfg).await.unwrap_err();
+        bg_403.await.unwrap();
+        assert_eq!(err_403_mid.status_code(), 403);
+        assert!(matches!(err_403_mid, AppError::Api { ref code, .. } if code == "CODEX_CLI_ONLY"));
+
+        // Exercise Sticky Escape debug! path + Phase-2 pool saturation debug! path under DebugTracingSubscriber
+        ewma.record_overload(aid1);
+        store.swap(SchedulerPoolSnapshot::build(vec![a1.clone()], HashMap::new()));
+        let mut req_esc_sat = base_req(1, unique_req("esc-sat"));
+        req_esc_sat.sticky_account_id = Some(aid1);
+        let err_esc_sat = sched.select_and_acquire(&req_esc_sat, &cfg, &quota_cfg).await.unwrap_err();
+        assert_eq!(err_esc_sat.status_code(), 503);
+        ewma.reset_account(aid1);
+
+        // Exercise drop-cleanup error warn! paths via failing mock RESP server (deterministic hit counter)
+        let (err_mock_url, eval_hits) =
+            spawn_mock_resp_server(true, "-ERR forced evalsha error\r\n").await;
+        let err_redis = Arc::new(RedisPool::connect(&err_mock_url).await.unwrap());
+        {
+            let _slot_g = AccountSlotGuard::new(err_redis.clone(), 900_001, "drop-err-slot".into());
+            let _wait_g = StickyWaitGuard {
+                redis: err_redis.clone(),
+                account_id: 900_002,
+                req_id: "drop-err-wait".into(),
+                active: true,
+            };
+        }
+        let drop_deadline = Instant::now() + Duration::from_secs(3);
+        while eval_hits.load(Ordering::Acquire) < 2 {
+            assert!(Instant::now() < drop_deadline, "timed out waiting for drop cleanup RPCs");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        drop(holder);
+        wait_until_redis_slots_zero(&redis, &[aid1, aid2]).await;
+        let _ = cleanup_account_redis_keys(&redis, aid1).await;
+        let _ = cleanup_account_redis_keys(&redis, aid2).await;
+    }
 }

@@ -489,3 +489,7 @@ mod tests {
         assert!(pool.clients.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/pool_tests.rs"]
+mod exhaustive_tests;
