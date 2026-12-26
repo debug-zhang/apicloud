@@ -2324,9 +2324,19 @@ fn prepare_upstream_responses_request(
             })?
             .to_string();
         let url = if is_compact {
-            CHATGPT_CODEX_COMPACT_URL.to_string()
+            state
+                .test_upstream_overrides
+                .codex_compact_url
+                .as_deref()
+                .unwrap_or(CHATGPT_CODEX_COMPACT_URL)
+                .to_string()
         } else {
-            CHATGPT_CODEX_RESPONSES_URL.to_string()
+            state
+                .test_upstream_overrides
+                .codex_responses_url
+                .as_deref()
+                .unwrap_or(CHATGPT_CODEX_RESPONSES_URL)
+                .to_string()
         };
         let responses_lite = inbound_headers.contains_key("x-openai-internal-codex-responses-lite")
             || inbound_headers.contains_key("x-responses-lite");
@@ -2858,7 +2868,12 @@ async fn run_ws_session(
                                     ws_excluded.insert(acc.id);
                                     continue;
                                 };
-                                (CHATGPT_CODEX_WS_URL.to_string(), t.to_string())
+                                let ws_base = state
+                                    .test_upstream_overrides
+                                    .codex_ws_url
+                                    .as_deref()
+                                    .unwrap_or(CHATGPT_CODEX_WS_URL);
+                                (ws_base.to_string(), t.to_string())
                             } else {
                                 let key = acc
                                     .credentials
@@ -4199,7 +4214,12 @@ pub async fn list_models(
             .http_pool
             .acquire_oauth_client(acc.id, resolved_px.primary.as_deref())
         {
-            let url = format!("{CHATGPT_CODEX_MODELS_URL}?client_version={client_ver}");
+            let models_base = state
+                .test_upstream_overrides
+                .codex_models_url
+                .as_deref()
+                .unwrap_or(CHATGPT_CODEX_MODELS_URL);
+            let url = format!("{models_base}?client_version={client_ver}");
             let mut hdrs = vec![
                 (
                     "originator".into(),
@@ -4567,13 +4587,20 @@ pub async fn alpha_search(
             apply_fingerprint_headers(&mut extra_hdrs, &fp);
         }
 
+        let alpha_search_url = state
+            .test_upstream_overrides
+            .codex_alpha_search_url
+            .as_deref()
+            .unwrap_or(CHATGPT_ALPHA_SEARCH_URL)
+            .to_string();
+
         let (resp, used_px_id) = match send_upstream_with_proxy_failover(
             &state,
             acc,
             true,
             sched.proxy.as_deref(),
             sched.backup_proxy.as_deref(),
-            CHATGPT_ALPHA_SEARCH_URL,
+            &alpha_search_url,
             token,
             &extra_hdrs,
             canonical_body.clone(),
@@ -4845,7 +4872,7 @@ pub async fn alpha_search(
                 requested_model: "codex-alpha-search".into(),
                 upstream_model: "codex-alpha-search".into(),
                 inbound_endpoint: "/v1/alpha/search".into(),
-                upstream_endpoint: CHATGPT_ALPHA_SEARCH_URL.into(),
+                upstream_endpoint: alpha_search_url,
                 stream: false,
                 openai_ws_mode: None,
                 service_tier: None,
@@ -5972,3 +5999,667 @@ fn record_gateway_error(
 
 #[allow(dead_code)]
 fn _unused_types(_: HashMap<i64, ProxySnapshot>, _: ScheduledAccount) {}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use apicloud_core::config::CodexClientPolicy;
+    use apicloud_core::domain::{
+        AccountAuthType, CodexModelsManifestConfig, GroupSnapshot, ModelAllowlist,
+    };
+    use rust_decimal::Decimal;
+
+    fn sample_group() -> GroupSnapshot {
+        GroupSnapshot {
+            id: 1,
+            name: "test-group".into(),
+            status: "active".into(),
+            rate_multiplier: Decimal::ONE,
+            peak_rate_enabled: false,
+            peak_start: None,
+            peak_end: None,
+            peak_rate_multiplier: Decimal::ONE,
+            rpm_limit: None,
+            long_context_pricing_enabled: true,
+            model_allowlist: ModelAllowlist::default(),
+            codex_models_manifest_config: CodexModelsManifestConfig::default(),
+            model_pricing_overrides: json!({}),
+            allow_image_generation: true,
+            image_price_1k: Decimal::new(4, 2),
+            image_price_2k: Decimal::new(8, 2),
+            image_price_4k: Decimal::new(16, 2),
+            allow_alpha_search: true,
+            web_search_price_per_call: Decimal::new(1, 2),
+            allow_messages_dispatch: false,
+            messages_dispatch_model_config: json!({}),
+            force_openai_fast: false,
+            force_openai_ultrafast: false,
+            free_openai_fast: false,
+            max_reasoning_effort: None,
+            max_reasoning_effort_over_limit: "downgrade".into(),
+            reasoning_effort_mappings: json!({}),
+            require_oauth_only: false,
+            policy_rev: 1,
+        }
+    }
+
+    fn sample_account(auth_type: AccountAuthType, creds: Value, extra: Value) -> AccountSnapshot {
+        AccountSnapshot {
+            id: 42,
+            name: "acc-unit".into(),
+            auth_type,
+            status: "active".into(),
+            error_message: None,
+            credentials: creds,
+            extra,
+            proxy_id: None,
+            priority: 1,
+            concurrency: 5,
+            load_factor: Decimal::ONE,
+            rate_multiplier: Decimal::ONE,
+            schedulable: true,
+            expires_at: None,
+            auto_pause_on_expired: true,
+            rate_limit_reset_at: None,
+            overload_until: None,
+            temp_unschedulable_until: None,
+            temp_unschedulable_reason: None,
+            parent_account_id: None,
+            quota_dimension: "global".into(),
+            group_ids: vec![1],
+            credential_error: None,
+        }
+    }
+
+    #[test]
+    fn test_redact_url_for_log_strips_secrets_and_query() {
+        assert_eq!(
+            redact_url_for_log("https://user:secret@api.openai.com/v1/responses?api_key=abc#frag"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            redact_url_for_log("http://127.0.0.1:8080/v1/models?token=123"),
+            "http://127.0.0.1:8080/v1/models"
+        );
+        assert_eq!(redact_url_for_log("not a valid url"), "<invalid-url>");
+    }
+
+    #[test]
+    fn test_build_apikey_ws_url_all_schemes_and_errors() {
+        assert_eq!(
+            build_apikey_ws_url("https://api.openai.com").unwrap(),
+            "wss://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            build_apikey_ws_url("https://api.openai.com/v1/").unwrap(),
+            "wss://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            build_apikey_ws_url("http://127.0.0.1:9000?foo=bar#baz").unwrap(),
+            "ws://127.0.0.1:9000/v1/responses"
+        );
+        assert_eq!(
+            build_apikey_ws_url("ws://127.0.0.1:9000/v1").unwrap(),
+            "ws://127.0.0.1:9000/v1/responses"
+        );
+        assert_eq!(
+            build_apikey_ws_url("wss://relay.example.com/custom").unwrap(),
+            "wss://relay.example.com/custom/v1/responses"
+        );
+        assert!(build_apikey_ws_url("ftp://example.com").is_err());
+        assert!(build_apikey_ws_url(":::invalid:::").is_err());
+    }
+
+    #[test]
+    fn test_classify_client_4xx_category_exhaustive() {
+        assert_eq!(classify_client_4xx_category(500, "err"), ErrorCategory::Upstream5xx);
+        assert_eq!(classify_client_4xx_category(503, "err"), ErrorCategory::Upstream5xx);
+        assert_eq!(classify_client_4xx_category(404, "not found"), ErrorCategory::NotFound);
+        assert_eq!(
+            classify_client_4xx_category(400, "context_length_exceeded"),
+            ErrorCategory::ContextLimit
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "Exceeds maximum context length"),
+            ErrorCategory::ContextLimit
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "exceeds context window"),
+            ErrorCategory::ContextLimit
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "content_policy violation"),
+            ErrorCategory::ContentPolicy
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "violates usage policy"),
+            ErrorCategory::ContentPolicy
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "rejected by safety system"),
+            ErrorCategory::ContentPolicy
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "prompt was flagged"),
+            ErrorCategory::ContentPolicy
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "model_not_found"),
+            ErrorCategory::ModelUnsupported
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "The model does not exist"),
+            ErrorCategory::ModelUnsupported
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "unsupported model requested"),
+            ErrorCategory::ModelUnsupported
+        );
+        assert_eq!(
+            classify_client_4xx_category(400, "invalid temperature value"),
+            ErrorCategory::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn test_sanitize_upstream_error_message_utf8_and_pointers() {
+        assert_eq!(
+            sanitize_upstream_error_message("raw stack trace", 502),
+            "Upstream AI service is temporarily unavailable. Please retry shortly."
+        );
+        assert_eq!(
+            sanitize_upstream_error_message(r#"{"error":{"message":"bad param"}}"#, 400),
+            "bad param"
+        );
+        assert_eq!(
+            sanitize_upstream_error_message(
+                r#"{"response":{"error":{"message":"nested msg"}}}"#,
+                400
+            ),
+            "nested msg"
+        );
+        assert_eq!(
+            sanitize_upstream_error_message(r#"{"message":"top level msg"}"#, 400),
+            "top level msg"
+        );
+        // UTF-8 multi-byte > 300 chars must truncate safely at char boundary without panicking
+        let long_cjk = "错".repeat(400);
+        let raw_cjk = json!({"error": {"message": long_cjk}}).to_string();
+        let sanitized = sanitize_upstream_error_message(&raw_cjk, 400);
+        assert_eq!(sanitized.chars().count(), 300);
+        // Blank or non-JSON falls back cleanly
+        assert_eq!(
+            sanitize_upstream_error_message(r#"{"error":{"message":"   "}}"#, 400),
+            "Upstream rejected the request parameters."
+        );
+        assert_eq!(
+            sanitize_upstream_error_message("plain text error", 400),
+            "Upstream rejected the request parameters."
+        );
+    }
+
+    #[test]
+    fn test_sanitize_codex_client_version_semver_boundaries() {
+        assert_eq!(sanitize_codex_client_version(Some("0.177.3"), "0.100.0"), "0.177.3");
+        assert_eq!(
+            sanitize_codex_client_version(Some("1.2.3-beta.1"), "0.100.0"),
+            "1.2.3-beta.1"
+        );
+        assert_eq!(sanitize_codex_client_version(None, "0.100.0"), "0.100.0");
+        assert_eq!(sanitize_codex_client_version(Some(""), "0.100.0"), "0.100.0");
+        assert_eq!(sanitize_codex_client_version(Some("1.2"), "0.100.0"), "0.100.0");
+        assert_eq!(sanitize_codex_client_version(Some("1.2.3.4"), "0.100.0"), "0.100.0");
+        assert_eq!(
+            sanitize_codex_client_version(Some("1.2.3?inject=1"), "0.100.0"),
+            "0.100.0"
+        );
+        assert_eq!(
+            sanitize_codex_client_version(Some("12345.0.0"), "0.100.0"),
+            "0.100.0"
+        );
+        assert_eq!(
+            sanitize_codex_client_version(Some("1.2.3-very-long-prerelease-tag-overflow"), "0.100.0"),
+            "0.100.0"
+        );
+    }
+
+    #[test]
+    fn test_filter_codex_manifest_by_allowlist() {
+        let mut g = sample_group();
+        let raw = r#"{"models":[{"slug":"gpt-5.4"},{"id":"gpt-4o"},{"slug":"o3"},{"slug":""}]}"#;
+        // Disabled allowlist returns raw unchanged
+        assert_eq!(filter_codex_manifest_by_allowlist(raw, &g), raw);
+
+        // Enabled allowlist retains only matching non-empty slug/id entries
+        g.model_allowlist = ModelAllowlist {
+            enabled: true,
+            models: vec!["gpt-5.*".into(), "gpt-4o".into()],
+        };
+        let filtered: Value =
+            serde_json::from_str(&filter_codex_manifest_by_allowlist(raw, &g)).unwrap();
+        let models = filtered["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["slug"], "gpt-5.4");
+        assert_eq!(models[1]["id"], "gpt-4o");
+
+        // Malformed JSON passes through untouched
+        assert_eq!(filter_codex_manifest_by_allowlist("not-json", &g), "not-json");
+    }
+
+    #[test]
+    fn test_select_image_unit_price_all_tiers_and_zero_fallback() {
+        let mut g = sample_group();
+        assert_eq!(select_image_unit_price(&g, Some("1024x1024")), Decimal::new(4, 2));
+        assert_eq!(select_image_unit_price(&g, Some("2048x1024")), Decimal::new(8, 2));
+        assert_eq!(select_image_unit_price(&g, Some("4096X4096")), Decimal::new(16, 2));
+        assert_eq!(select_image_unit_price(&g, Some("auto")), Decimal::new(8, 2));
+        assert_eq!(select_image_unit_price(&g, None), Decimal::new(4, 2));
+
+        // When 2k is 0, `auto` falls back to 1k; when 1k is also 0, falls back to $0.04
+        g.image_price_2k = Decimal::ZERO;
+        assert_eq!(select_image_unit_price(&g, Some("auto")), Decimal::new(4, 2));
+        g.image_price_1k = Decimal::ZERO;
+        assert_eq!(select_image_unit_price(&g, Some("auto")), Decimal::new(4, 2));
+        assert_eq!(select_image_unit_price(&g, Some("1024x1024")), Decimal::new(4, 2));
+    }
+
+    #[tokio::test]
+    async fn test_extract_image_request_params_json_multipart_and_errors() {
+        // 1. JSON with explicit fields + clamping n to 10
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let (m, sz, n, parsed) = extract_image_request_params(
+            &h,
+            Bytes::from_static(br#"{"model":"gpt-image-1","size":"2048x2048","n":99}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(m, "gpt-image-1");
+        assert_eq!(sz.as_deref(), Some("2048x2048"));
+        assert_eq!(n, 10);
+        assert!(parsed.is_some());
+
+        // Default model when omitted
+        let (m_def, _, n_def, _) =
+            extract_image_request_params(&HeaderMap::new(), Bytes::from_static(br#"{"prompt":"hi"}"#))
+                .await
+                .unwrap();
+        assert_eq!(m_def, "gpt-image-1");
+        assert_eq!(n_def, 1);
+
+        // NUL byte rejected
+        assert!(
+            extract_image_request_params(
+                &h,
+                Bytes::from_static(br#"{"model":"gpt-image-1\u0000x"}"#),
+            )
+            .await
+            .is_err()
+        );
+
+        // 2. Multipart valid with uppercase BOUNDARY and extra binary field
+        let mut mp_h = HeaderMap::new();
+        mp_h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; BOUNDARY=TESTB"),
+        );
+        let mp_body = "--TESTB\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-1\r\n--TESTB\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\n4096x4096\r\n--TESTB\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n3\r\n--TESTB\r\nContent-Disposition: form-data; name=\"image\"; filename=\"i.png\"\r\n\r\nBIN\r\n--TESTB--\r\n";
+        let (mp_m, mp_sz, mp_n, mp_json) =
+            extract_image_request_params(&mp_h, Bytes::from(mp_body))
+                .await
+                .unwrap();
+        assert_eq!(mp_m, "gpt-image-1");
+        assert_eq!(mp_sz.as_deref(), Some("4096x4096"));
+        assert_eq!(mp_n, 3);
+        assert!(mp_json.is_none());
+
+        // Multipart missing boundary -> 400
+        let mut bad_mp_h = HeaderMap::new();
+        bad_mp_h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data"),
+        );
+        assert!(
+            extract_image_request_params(&bad_mp_h, Bytes::from_static(b"x"))
+                .await
+                .is_err()
+        );
+
+        // Unsupported Content-Type -> 400
+        let mut txt_h = HeaderMap::new();
+        txt_h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(
+            extract_image_request_params(&txt_h, Bytes::from_static(b"hello"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_prepare_upstream_chat_passthrough_and_errors() {
+        let acc = sample_account(
+            AccountAuthType::Apikey,
+            json!({"api_key": "sk-up", "base_url": "https://relay.example.com/v1"}),
+            json!({}),
+        );
+        let (url, body, is_oauth, bearer, hdrs) = prepare_upstream_chat_passthrough(
+            &acc,
+            &json!({"model": "gpt-4o", "messages": []}),
+            "gpt-4o-mapped",
+            Some("priority"),
+        )
+        .unwrap();
+        assert_eq!(url, "https://relay.example.com/v1/chat/completions");
+        assert!(!is_oauth);
+        assert_eq!(bearer, "sk-up");
+        assert!(hdrs.is_empty());
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["model"], "gpt-4o-mapped");
+        assert_eq!(parsed["service_tier"], "priority");
+
+        let no_key_acc = sample_account(AccountAuthType::Apikey, json!({}), json!({}));
+        assert!(
+            prepare_upstream_chat_passthrough(&no_key_acc, &json!({}), "gpt-4o", None).is_err()
+        );
+    }
+
+    #[test]
+    fn test_build_cached_json_response_etag_matching() {
+        let etag = "\"abc123\"";
+        let resp_ok =
+            build_cached_json_response(&HeaderMap::new(), etag, "{}".into(), "MISS")
+                .ok()
+                .expect("200 cached response");
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ok.headers().get("x-cache-status").unwrap(),
+            "MISS"
+        );
+
+        let mut h_inm = HeaderMap::new();
+        h_inm.insert(header::IF_NONE_MATCH, HeaderValue::from_static("W/\"abc123\""));
+        let resp_304 = build_cached_json_response(&h_inm, etag, "{}".into(), "HIT-L1")
+            .ok()
+            .expect("304 cached response");
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_304.headers().get("x-cache-status").unwrap(),
+            "HIT-L1"
+        );
+    }
+
+    #[test]
+    fn test_check_inbound_and_codex_client_gates() {
+        let policy = CodexClientPolicy::default();
+        let mut h_codex = HeaderMap::new();
+        h_codex.insert(
+            header::USER_AGENT,
+            HeaderValue::from_static("codex_cli_rs/0.177.3 (macOS; arm64)"),
+        );
+        let kind = check_inbound_client_gate(&h_codex, &policy).unwrap();
+        assert_eq!(kind, InboundClientKind::CodexOfficial);
+
+        let mut h_curl = HeaderMap::new();
+        h_curl.insert(header::USER_AGENT, HeaderValue::from_static("curl/8.7.1"));
+        assert!(check_inbound_client_gate(&h_curl, &policy).is_err());
+
+        let oauth_codex_only = sample_account(
+            AccountAuthType::Oauth,
+            json!({"access_token": "tok"}),
+            json!({"codex_cli_only": true}),
+        );
+        assert!(check_codex_client_gate(InboundClientKind::CodexOfficial, &oauth_codex_only, &policy).is_ok());
+        assert!(check_codex_client_gate(InboundClientKind::OpenAiSdk, &oauth_codex_only, &policy).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_prepare_upstream_responses_request_oauth_and_turn_state_provenance() {
+        let Ok(test_db_url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let Ok(test_redis_url) = std::env::var("TEST_REDIS_URL") else {
+            return;
+        };
+        let allow_destructive = std::env::var("APICLOUD_ALLOW_DESTRUCTIVE_TESTS")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+        if !allow_destructive {
+            let db_name = test_db_url
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("");
+            let redis_db = test_redis_url
+                .rsplit('/')
+                .next()
+                .unwrap_or("0")
+                .split('?')
+                .next()
+                .unwrap_or("0");
+            assert!(
+                !db_name.is_empty() && db_name != "apicloud" && !redis_db.is_empty() && redis_db != "0",
+                "Refusing to run gateway_routes unit test against default DB/Redis 0"
+            );
+        }
+        let cfg = Arc::new(apicloud_core::config::BootstrapConfig {
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            database_url: test_db_url,
+            database_max_connections: 4,
+            redis_url: test_redis_url,
+            jwt_secret: "unit-jwt-secret-0123456789abcdef0123456789".into(),
+            jwt_expire_hours: 24,
+            encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            admin_email: "admin@test.local".into(),
+            admin_password: "AdminPassword123!".into(),
+            api_key_prefix: "sk-".into(),
+            timezone: chrono_tz::Asia::Shanghai,
+            static_dir: "/nonexistent-static".into(),
+            trust_proxy_headers: false,
+            email_verification_mode: apicloud_core::config::EmailVerificationMode::DevLog,
+            smtp: Default::default(),
+            max_body_size_bytes: 8 * 1024 * 1024,
+            body_memory_budget_mb: 16,
+            cors_allowed_origins: Vec::new(),
+            public_base_url: None,
+        });
+        let state = crate::init_app_state(cfg, Arc::new(|_| {}), false)
+            .await
+            .unwrap();
+        let codex_cfg = CodexClientPolicy::default();
+
+        let oauth_acc = sample_account(
+            AccountAuthType::Oauth,
+            json!({
+                "access_token": "oauth-tok-xyz",
+                "chatgpt_account_id": "acct_123"
+            }),
+            json!({
+                "codex_fingerprint_mode": "converged",
+                "codex_fingerprint_seed": "11111111-2222-4333-8444-555555555555"
+            }),
+        );
+        let mut inbound = HeaderMap::new();
+        inbound.insert("conversation_id", HeaderValue::from_static("conv_1"));
+        inbound.insert("x-responses-lite", HeaderValue::from_static("1"));
+        inbound.insert("x-codex-turn-state", HeaderValue::from_static("ts_secret"));
+
+        let req_val = json!({"model": "gpt-5.4", "input": "hello"});
+        let raw_bytes = Bytes::from(req_val.to_string());
+
+        // 1. R2-072 fail-closed: when provenance cache has NO entry, `x-codex-turn-state` MUST NOT be forwarded!
+        let (url, body, is_oauth, bearer, hdrs) = prepare_upstream_responses_request(
+            &state,
+            &oauth_acc,
+            &req_val,
+            &raw_bytes,
+            false,
+            "gpt-5.4",
+            false,
+            Some("priority"),
+            &inbound,
+            Some("sticky_abc"),
+            77,
+            &codex_cfg,
+        )
+        .unwrap();
+        assert_eq!(url, CHATGPT_CODEX_RESPONSES_URL);
+        assert!(is_oauth);
+        assert_eq!(bearer, "oauth-tok-xyz");
+        assert!(hdrs.iter().any(|(k, v)| k == "chatgpt-account-id" && v == "acct_123"));
+        assert!(hdrs.iter().any(|(k, v)| k == "conversation_id" && v == "conv_1"));
+        assert!(
+            !hdrs.iter().any(|(k, _)| k == "x-codex-turn-state"),
+            "R2-072: missing provenance must NOT forward x-codex-turn-state"
+        );
+        let body_v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body_v["parallel_tool_calls"], json!(false));
+
+        // 2. Provenance owned by DIFFERENT account -> STILL blocked
+        state
+            .caches
+            .turn_state_provenance
+            .insert((77, "sticky_abc".into()), 999);
+        let (_, _, _, _, hdrs_diff) = prepare_upstream_responses_request(
+            &state,
+            &oauth_acc,
+            &req_val,
+            &raw_bytes,
+            false,
+            "gpt-5.4",
+            true, // compact URL
+            None,
+            &inbound,
+            Some("sticky_abc"),
+            77,
+            &codex_cfg,
+        )
+        .unwrap();
+        assert!(!hdrs_diff.iter().any(|(k, _)| k == "x-codex-turn-state"));
+
+        // 3. Provenance owned by SAME account (42) -> forwarded!
+        state
+            .caches
+            .turn_state_provenance
+            .insert((77, "sticky_abc".into()), 42);
+        let (url_cmp, _, _, _, hdrs_same) = prepare_upstream_responses_request(
+            &state,
+            &oauth_acc,
+            &req_val,
+            &raw_bytes,
+            false,
+            "gpt-5.4",
+            true,
+            None,
+            &inbound,
+            Some("sticky_abc"),
+            77,
+            &codex_cfg,
+        )
+        .unwrap();
+        assert_eq!(url_cmp, CHATGPT_CODEX_COMPACT_URL);
+        assert!(hdrs_same.iter().any(|(k, v)| k == "x-codex-turn-state" && v == "ts_secret"));
+
+        // 4. API Key zero-copy vs rewrite & missing credentials error
+        let apikey_acc = sample_account(
+            AccountAuthType::Apikey,
+            json!({"api_key": "sk-k", "base_url": "http://127.0.0.1:9999/v1"}),
+            json!({}),
+        );
+        let (ak_url, ak_body, ak_oauth, _, _) = prepare_upstream_responses_request(
+            &state,
+            &apikey_acc,
+            &req_val,
+            &raw_bytes,
+            false,
+            "gpt-5.4",
+            true,
+            None,
+            &HeaderMap::new(),
+            None,
+            77,
+            &codex_cfg,
+        )
+        .unwrap();
+        assert_eq!(ak_url, "http://127.0.0.1:9999/v1/responses/compact");
+        assert!(!ak_oauth);
+        assert_eq!(ak_body, raw_bytes);
+
+        let missing_ak = sample_account(AccountAuthType::Apikey, json!({}), json!({}));
+        assert!(
+            prepare_upstream_responses_request(
+                &state,
+                &missing_ak,
+                &req_val,
+                &raw_bytes,
+                false,
+                "gpt-5.4",
+                false,
+                None,
+                &HeaderMap::new(),
+                None,
+                77,
+                &codex_cfg,
+            )
+            .is_err()
+        );
+
+        let missing_oauth = sample_account(AccountAuthType::Oauth, json!({}), json!({}));
+        assert!(
+            prepare_upstream_responses_request(
+                &state,
+                &missing_oauth,
+                &req_val,
+                &raw_bytes,
+                false,
+                "gpt-5.4",
+                false,
+                None,
+                &HeaderMap::new(),
+                None,
+                77,
+                &codex_cfg,
+            )
+            .is_err()
+        );
+
+        // 5. AdmissionGuard::refresh_slots & Drop settlement path (RAII safety on cancel/drop)
+        let now = Utc::now();
+        let guard = AdmissionGuard::new(
+            state.clone(),
+            SettleParams {
+                user_id: 9001,
+                api_key_id: 9002,
+                group_id: 1,
+                req_id: "req_unit_drop".into(),
+                actual_cost_micros: 0,
+                now_sec: now.timestamp(),
+                admitted_at_sec: now.timestamp(),
+                today_midnight_tz_sec: now.timestamp() - 60,
+                week_monday_midnight_tz_sec: now.timestamp() - 60,
+                account_id: Some(42),
+                sticky_session_hash: Some("sh".into()),
+                sticky_ttl_sec: 60,
+                expected_prev_sticky_account: None,
+            },
+            now,
+            10,
+            10,
+        );
+        guard.refresh_slots().await;
+        drop(guard); // Exercises AdmissionGuard::drop detached settle_request!
+
+        let ws_guard = WsIngressLeaseGuard::new(state.clone(), 9001, 9002, "ws_unit_drop".into());
+        drop(ws_guard); // Exercises WsIngressLeaseGuard::drop detached release!
+
+        state.bg_tasks.close();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            state.bg_tasks.wait(),
+        )
+        .await;
+        state.batcher.shutdown().await;
+    }
+}

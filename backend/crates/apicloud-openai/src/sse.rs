@@ -39,7 +39,7 @@ pub struct SseFrameInspector {
     event_data: BytesMut,
     discarding_oversized_line: bool,
     oversized_tail: Vec<u8>,
-    saw_first_chunk: bool,
+    saw_first_line: bool,
     pending_cr: bool,
     pub telemetry: SseTelemetry,
     pub saw_semantic_output: bool,
@@ -58,22 +58,14 @@ impl SseFrameInspector {
             event_data: BytesMut::with_capacity(4096),
             discarding_oversized_line: false,
             oversized_tail: Vec::new(),
-            saw_first_chunk: false,
+            saw_first_line: false,
             pending_cr: false,
             telemetry: SseTelemetry::default(),
             saw_semantic_output: false,
         }
     }
 
-    pub fn feed(&mut self, mut chunk: &[u8]) {
-        if !self.saw_first_chunk {
-            self.saw_first_chunk = true;
-            // R2-123: Strip leading UTF-8 BOM
-            if let Some(rest) = chunk.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-                chunk = rest;
-            }
-        }
-
+    pub fn feed(&mut self, chunk: &[u8]) {
         let mut i = 0;
         while i < chunk.len() {
             let b = chunk[i];
@@ -133,13 +125,24 @@ impl SseFrameInspector {
 
     fn finish_line(&mut self) {
         if self.discarding_oversized_line {
+            self.saw_first_line = true;
             // Attempt to salvage `"usage":{...}` from the oversized line tail (R2-036)
             self.salvage_oversized_usage();
             self.oversized_tail.clear();
             self.discarding_oversized_line = false;
             return;
         }
-        let line = self.line_buf.split();
+        let line_owned = self.line_buf.split();
+        let line: &[u8] = if !self.saw_first_line {
+            self.saw_first_line = true;
+            // R2-123: Strip leading UTF-8 BOM on the first line so empty leading chunks or
+            // 1-2 byte splits across the 3-byte BOM sequence never drop the first SSE event.
+            line_owned
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(&line_owned)
+        } else {
+            &line_owned
+        };
         if line.is_empty() {
             // Blank line dispatches accumulated multi-line `data:` event
             self.dispatch_event();
@@ -461,7 +464,7 @@ pub fn extract_usage_from_value(usage_val: Option<&Value>, out: &mut TokenUsage)
         .unwrap_or(0)
         .max(0);
 
-    let non_cached_input = input.saturating_sub(cache_read);
+    let non_cached_input = input.saturating_sub(cache_read).max(0);
     out.input_tokens = non_cached_input;
     out.output_tokens = output;
     out.cache_read_tokens = cache_read;
@@ -723,7 +726,7 @@ pub struct ResponsesToChatSseTranslator {
     line_buf: Vec<u8>,
     event_data: Vec<u8>,
     discarding_oversized_line: bool,
-    saw_first_chunk: bool,
+    saw_first_line: bool,
     pending_cr: bool,
 }
 
@@ -742,19 +745,13 @@ impl ResponsesToChatSseTranslator {
             line_buf: Vec::with_capacity(2048),
             event_data: Vec::with_capacity(2048),
             discarding_oversized_line: false,
-            saw_first_chunk: false,
+            saw_first_line: false,
             pending_cr: false,
         }
     }
 
-    pub fn feed(&mut self, mut chunk: &[u8]) -> Vec<Bytes> {
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<Bytes> {
         let mut out = Vec::new();
-        if !self.saw_first_chunk {
-            self.saw_first_chunk = true;
-            if let Some(rest) = chunk.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-                chunk = rest;
-            }
-        }
         for &b in chunk {
             if self.pending_cr {
                 self.pending_cr = false;
@@ -783,10 +780,20 @@ impl ResponsesToChatSseTranslator {
 
     fn finish_line(&mut self) -> Option<Vec<Bytes>> {
         if self.discarding_oversized_line {
+            self.saw_first_line = true;
             self.discarding_oversized_line = false;
             return None;
         }
-        let line = std::mem::take(&mut self.line_buf);
+        let line_owned = std::mem::take(&mut self.line_buf);
+        let line: &[u8] = if !self.saw_first_line {
+            self.saw_first_line = true;
+            // R2-123: Strip leading UTF-8 BOM on the first line so arbitrary chunk splits across BOM succeed.
+            line_owned
+                .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                .unwrap_or(&line_owned)
+        } else {
+            &line_owned
+        };
         if line.is_empty() {
             return self.dispatch_event();
         }
@@ -1218,3 +1225,7 @@ mod tests {
         assert_eq!(cap.telemetry.usage.output_tokens, 20);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/sse_tests.rs"]
+mod exhaustive_tests;

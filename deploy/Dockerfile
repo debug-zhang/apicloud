@@ -5,7 +5,7 @@
 # =============================================================================
 FROM node:26-alpine AS frontend-builder
 WORKDIR /src/frontend
-RUN corepack enable && corepack prepare pnpm@10 --activate
+RUN npm install -g pnpm@10
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=apicloud-pnpm-store,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile

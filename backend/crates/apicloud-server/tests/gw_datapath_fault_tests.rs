@@ -1,0 +1,7168 @@
+use apicloud_core::config::BootstrapConfig;
+use apicloud_core::crypto::{encrypt_secret, hash_api_key};
+use apicloud_core::domain::ModelAllowlist;
+use apicloud_redis::lua::{
+    account_concurrency_key, api_key_quota_key, user_concurrency_key, user_quota_key,
+};
+use apicloud_redis::state::{
+    acquire_oauth_refresh_lock, release_oauth_refresh_lock, set_models_manifest_cache,
+};
+use apicloud_server::state::{AppState, OAuthRefreshOutcome, TestUpstreamOverrides};
+use apicloud_server::{bootstrap_initial_admin_and_group, build_router, init_app_state};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State as AxumState;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::any;
+use bytes::Bytes;
+use chrono::{Duration, Utc};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use sqlx::Row;
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, Notify};
+use tower::ServiceExt;
+
+/// Process-local mutex serializing tests against the dedicated PG/Redis test databases so
+/// parallel Tokio test threads never trample each other's truncated tables or Redis keys.
+static TEST_MUTEX: Mutex<()> = Mutex::const_new(());
+static INIT_DEBUG_TRACING: std::sync::Once = std::sync::Once::new();
+
+fn ensure_debug_tracing() {
+    INIT_DEBUG_TRACING.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("apicloud_server=debug"))
+            .with_writer(std::io::sink)
+            .try_init();
+    });
+}
+
+const CODEX_UA: &str = "codex_cli_rs/0.177.3 (macOS; arm64) (codex-tui; 0.177.3)";
+const OPENAI_PY_UA: &str = "OpenAI/Python 1.66.0";
+const OPENAI_JS_UA: &str = "OpenAI/JS 4.86.1";
+
+fn assert_safe_test_targets(db_url: &str, redis_url: &str) {
+    let allow_destructive = std::env::var("APICLOUD_ALLOW_DESTRUCTIVE_TESTS")
+        .ok()
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    if allow_destructive {
+        return;
+    }
+    let db_name = db_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    assert!(
+        !db_name.is_empty() && db_name != "apicloud",
+        "Refusing to run destructive tests against default database '{db_name}'."
+    );
+    let redis_db = redis_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("0")
+        .split('?')
+        .next()
+        .unwrap_or("0");
+    assert!(
+        !redis_db.is_empty() && redis_db != "0",
+        "Refusing to run destructive tests against Redis DB 0."
+    );
+}
+
+fn test_bootstrap_config() -> BootstrapConfig {
+    let test_db_url = std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL must be explicitly set for gw_datapath_fault_tests");
+    let test_redis_url = std::env::var("TEST_REDIS_URL")
+        .expect("TEST_REDIS_URL must be explicitly set for gw_datapath_fault_tests");
+    assert_safe_test_targets(&test_db_url, &test_redis_url);
+
+    BootstrapConfig {
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        database_url: test_db_url,
+        database_max_connections: 12,
+        redis_url: test_redis_url,
+        jwt_secret: "test-jwt-secret-0123456789abcdef0123456789abcdef".into(),
+        jwt_expire_hours: 24,
+        encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        admin_email: "admin@test.local".into(),
+        admin_password: "AdminPassword123!".into(),
+        api_key_prefix: "sk-".into(),
+        timezone: chrono_tz::Asia::Shanghai,
+        static_dir: "/nonexistent-static".into(),
+        trust_proxy_headers: true,
+        email_verification_mode: apicloud_core::config::EmailVerificationMode::DevLog,
+        smtp: Default::default(),
+        max_body_size_bytes: 2 * 1024 * 1024, // 2 MiB to exercise PAYLOAD_TOO_LARGE cleanly
+        body_memory_budget_mb: 32,
+        cors_allowed_origins: Vec::new(),
+        public_base_url: None,
+    }
+}
+
+struct TestEnv {
+    state: AppState,
+    app: Router,
+    server_addr: SocketAddr,
+    _server_handle: tokio::task::JoinHandle<()>,
+}
+
+impl TestEnv {
+    async fn setup() -> Self {
+        Self::setup_with_overrides(TestUpstreamOverrides::default()).await
+    }
+
+    async fn setup_with_overrides(overrides: TestUpstreamOverrides) -> Self {
+        ensure_debug_tracing();
+        let cfg = Arc::new(test_bootstrap_config());
+        let state = init_app_state(cfg.clone(), Arc::new(|_| {}), false)
+            .await
+            .expect("init_app_state failed")
+            .with_test_upstream_overrides(overrides);
+
+        // Clean Redis cleanly via SCAN + DEL (never FLUSHDB/FLUSHALL)
+        let mut conn = state.redis.manager();
+        let mut cursor: u64 = 0;
+        loop {
+            let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("COUNT")
+                .arg(500)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            if !keys.is_empty() {
+                let _: i64 = redis::cmd("DEL").arg(&keys).query_async(&mut conn).await.unwrap();
+            }
+            if next_cursor == 0 {
+                break;
+            }
+            cursor = next_cursor;
+        }
+
+        sqlx::query(
+            "TRUNCATE audit_logs, email_verifications, api_keys, team_groups, team_members, account_groups, accounts, proxies, teams, groups, settings, users RESTART IDENTITY CASCADE",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query("TRUNCATE usage_logs, ops_error_logs, usage_rollups_hourly, usage_billing_dedup")
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        bootstrap_initial_admin_and_group(&state.db, &cfg)
+            .await
+            .unwrap();
+        state.reload_runtime_settings().await;
+        state.reload_scheduler_snapshot().await;
+
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let app_for_srv = app.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app_for_srv.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        Self {
+            state,
+            app,
+            server_addr,
+            _server_handle: handle,
+        }
+    }
+
+    async fn shutdown(self) {
+        self.state.shutdown_token.cancel();
+        self.state.bg_tasks.close();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.state.bg_tasks.wait(),
+        )
+        .await;
+        self.state.batcher.shutdown().await;
+        self._server_handle.abort();
+    }
+
+    async fn create_group(&self, name: &str, opts: GroupOpts) -> i64 {
+        let allowlist_json = serde_json::to_value(&opts.model_allowlist).unwrap();
+        let gid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO groups (
+                name, status, rate_multiplier, peak_rate_enabled, peak_start, peak_end,
+                peak_rate_multiplier, rpm_limit, long_context_pricing_enabled, model_allowlist,
+                codex_models_manifest_config, model_pricing_overrides,
+                allow_image_generation, image_price_1k, image_price_2k, image_price_4k,
+                allow_alpha_search, web_search_price_per_call,
+                force_openai_fast, force_openai_ultrafast, free_openai_fast, require_oauth_only
+            ) VALUES (
+                $1, 'active', $2, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, $11,
+                $12, $13, $14, $15,
+                $16, $17,
+                $18, $19, $20, $21
+            ) RETURNING id
+            "#,
+        )
+        .bind(name)
+        .bind(opts.rate_multiplier)
+        .bind(opts.peak_rate_enabled)
+        .bind(opts.peak_start)
+        .bind(opts.peak_end)
+        .bind(opts.peak_rate_multiplier)
+        .bind(opts.rpm_limit)
+        .bind(opts.long_context_pricing_enabled)
+        .bind(allowlist_json)
+        .bind(opts.codex_models_manifest_config)
+        .bind(opts.model_pricing_overrides)
+        .bind(opts.allow_image_generation)
+        .bind(opts.image_price_1k)
+        .bind(opts.image_price_2k)
+        .bind(opts.image_price_4k)
+        .bind(opts.allow_alpha_search)
+        .bind(opts.web_search_price_per_call)
+        .bind(opts.force_openai_fast)
+        .bind(opts.force_openai_ultrafast)
+        .bind(opts.free_openai_fast)
+        .bind(opts.require_oauth_only)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+        gid
+    }
+
+    async fn create_team(&self, name: &str, slug: &str, group_ids: &[i64]) -> i64 {
+        let default_gid = group_ids.first().copied();
+        let tid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO teams (name, slug, status, join_policy, default_quota_7d, default_concurrency, default_group_id)
+            VALUES ($1, $2, 'active', 'open', 100.0, 10, $3)
+            RETURNING id
+            "#,
+        )
+        .bind(name)
+        .bind(slug)
+        .bind(default_gid)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+        for &gid in group_ids {
+            sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2)")
+                .bind(tid)
+                .bind(gid)
+                .execute(&self.state.db)
+                .await
+                .unwrap();
+        }
+        tid
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_user(
+        &self,
+        email: &str,
+        team_id: i64,
+        status: &str,
+        quota_1d: Option<Decimal>,
+        quota_7d: Option<Decimal>,
+        quota_total: Option<Decimal>,
+        concurrency: i32,
+        rpm_limit: Option<i32>,
+    ) -> i64 {
+        let uid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO users (
+                email, username, password_hash, role, status,
+                quota_limit_1d, quota_limit_7d, quota_limit_total,
+                concurrency_limit, rpm_limit
+            ) VALUES ($1, $2, 'dummy_hash', 'member', $3, $4, $5, $6, $7, $8)
+            RETURNING id
+            "#,
+        )
+        .bind(email)
+        .bind(email.split('@').next().unwrap_or("user"))
+        .bind(status)
+        .bind(quota_1d)
+        .bind(quota_7d)
+        .bind(quota_total)
+        .bind(concurrency)
+        .bind(rpm_limit)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO team_members (team_id, user_id, team_role, join_status) VALUES ($1, $2, 'member', 'active')",
+        )
+        .bind(team_id)
+        .bind(uid)
+        .execute(&self.state.db)
+        .await
+        .unwrap();
+        uid
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_api_key(
+        &self,
+        user_id: i64,
+        group_id: i64,
+        raw_key: &str,
+        status: &str,
+        expires_at: Option<chrono::DateTime<Utc>>,
+        rate_limit_1d: Option<Decimal>,
+        ip_whitelist: Value,
+        ip_blacklist: Value,
+    ) -> i64 {
+        let key_hash = hash_api_key(raw_key);
+        let prefix = raw_key.chars().take(10).collect::<String>();
+        let last4 = raw_key
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>();
+        let kid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO api_keys (
+                user_id, group_id, name, key_hash, key_prefix, key_last4,
+                status, expires_at, rate_limit_1d, ip_whitelist, ip_blacklist
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            RETURNING id
+            "#,
+        )
+        .bind(user_id)
+        .bind(group_id)
+        .bind(format!("key-{last4}"))
+        .bind(&key_hash[..])
+        .bind(prefix)
+        .bind(last4)
+        .bind(status)
+        .bind(expires_at)
+        .bind(rate_limit_1d)
+        .bind(ip_whitelist)
+        .bind(ip_blacklist)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+        kid
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_account(
+        &self,
+        name: &str,
+        auth_type: &str,
+        creds: Value,
+        extra: Value,
+        priority: i32,
+        concurrency: i32,
+        proxy_id: Option<i64>,
+        group_ids: &[i64],
+    ) -> i64 {
+        let enc = encrypt_secret(self.state.aes_key_ref(), &creds.to_string()).unwrap();
+        let aid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO accounts (
+                name, auth_type, status, credentials_encrypted, extra,
+                proxy_id, priority, concurrency, schedulable
+            ) VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, TRUE)
+            RETURNING id
+            "#,
+        )
+        .bind(name)
+        .bind(auth_type)
+        .bind(enc)
+        .bind(extra)
+        .bind(proxy_id)
+        .bind(priority)
+        .bind(concurrency)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+        for &gid in group_ids {
+            sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, $2)")
+                .bind(aid)
+                .bind(gid)
+                .execute(&self.state.db)
+                .await
+                .unwrap();
+        }
+        self.state.reload_scheduler_snapshot().await;
+        aid
+    }
+
+    async fn create_proxy(
+        &self,
+        name: &str,
+        host: &str,
+        port: i32,
+        status: &str,
+        fallback_mode: &str,
+        backup_proxy_id: Option<i64>,
+    ) -> i64 {
+        let pid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO proxies (name, protocol, host, port, status, fallback_mode, backup_proxy_id)
+            VALUES ($1, 'http', $2, $3, $4, $5, $6)
+            RETURNING id
+            "#,
+        )
+        .bind(name)
+        .bind(host)
+        .bind(port)
+        .bind(status)
+        .bind(fallback_mode)
+        .bind(backup_proxy_id)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+        self.state.reload_scheduler_snapshot().await;
+        pid
+    }
+
+    async fn assert_zero_slots(&self, user_id: i64, api_key_id: i64, account_ids: &[i64]) {
+        // Give any detached settle_now task a brief window to finish
+        for _ in 0..30 {
+            let mut conn = self.state.redis.manager();
+            let u_conc: i64 = redis::cmd("ZCARD")
+                .arg(user_concurrency_key(user_id))
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            let u_inf: i64 = redis::cmd("ZCARD")
+                .arg(format!("inflight:user:{user_id}"))
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            let k_inf: i64 = redis::cmd("ZCARD")
+                .arg(format!("inflight:key:{api_key_id}"))
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            let mut acc_sum = 0i64;
+            for &aid in account_ids {
+                let c: i64 = redis::cmd("ZCARD")
+                    .arg(account_concurrency_key(aid))
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap();
+                acc_sum += c;
+            }
+            if u_conc == 0 && u_inf == 0 && k_inf == 0 && acc_sum == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let mut conn = self.state.redis.manager();
+        let u_conc: i64 = redis::cmd("ZCARD")
+            .arg(user_concurrency_key(user_id))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let u_inf: i64 = redis::cmd("ZCARD")
+            .arg(format!("inflight:user:{user_id}"))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let k_inf: i64 = redis::cmd("ZCARD")
+            .arg(format!("inflight:key:{api_key_id}"))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let mut acc_counts = Vec::new();
+        for &aid in account_ids {
+            let c: i64 = redis::cmd("ZCARD")
+                .arg(account_concurrency_key(aid))
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            acc_counts.push((aid, c));
+        }
+        panic!(
+            "Redis concurrency/inflight slot leak detected! user_conc={u_conc} user_inf={u_inf} key_inf={k_inf} accounts={acc_counts:?}"
+        );
+    }
+}
+
+struct GroupOpts {
+    rate_multiplier: Decimal,
+    peak_rate_enabled: bool,
+    peak_start: Option<String>,
+    peak_end: Option<String>,
+    peak_rate_multiplier: Decimal,
+    rpm_limit: Option<i32>,
+    long_context_pricing_enabled: bool,
+    model_allowlist: ModelAllowlist,
+    codex_models_manifest_config: Value,
+    model_pricing_overrides: Value,
+    allow_image_generation: bool,
+    image_price_1k: Decimal,
+    image_price_2k: Decimal,
+    image_price_4k: Decimal,
+    allow_alpha_search: bool,
+    web_search_price_per_call: Decimal,
+    force_openai_fast: bool,
+    force_openai_ultrafast: bool,
+    free_openai_fast: bool,
+    require_oauth_only: bool,
+}
+
+impl Default for GroupOpts {
+    fn default() -> Self {
+        Self {
+            rate_multiplier: Decimal::ONE,
+            peak_rate_enabled: false,
+            peak_start: None,
+            peak_end: None,
+            peak_rate_multiplier: Decimal::ONE,
+            rpm_limit: None,
+            long_context_pricing_enabled: true,
+            model_allowlist: ModelAllowlist::default(),
+            codex_models_manifest_config: json!({"enabled":false,"account_ids":[],"fallback_to_scheduler":true}),
+            model_pricing_overrides: json!({}),
+            allow_image_generation: false,
+            image_price_1k: Decimal::new(4, 2),
+            image_price_2k: Decimal::new(8, 2),
+            image_price_4k: Decimal::new(16, 2),
+            allow_alpha_search: false,
+            web_search_price_per_call: Decimal::new(1, 2),
+            force_openai_fast: false,
+            force_openai_ultrafast: false,
+            free_openai_fast: false,
+            require_oauth_only: false,
+        }
+    }
+}
+
+// =============================================================================
+// Programmable Mock OpenAI HTTP/SSE Fault-Injection Upstream
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct RecordedReq {
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Bytes,
+}
+
+impl RecordedReq {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Clone)]
+enum MockAction {
+    JsonOk {
+        body: Value,
+        headers: Vec<(String, String)>,
+        delay_ms: u64,
+    },
+    Raw {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+        delay_ms: u64,
+    },
+    Sse {
+        headers: Vec<(String, String)>,
+        /// (delay_ms_before_chunk, chunk_bytes)
+        chunks: Vec<(u64, Bytes)>,
+        /// If true, emit an io::Error mid-stream after sending `chunks`
+        abort_after_chunks: bool,
+    },
+    /// Send HTTP 200 SSE headers immediately, then immediately emit an io::Error on the first chunk
+    /// (exercises staging read error -> overload failover at L1503-1505).
+    SseImmediateReadErr,
+    /// Deterministic Notify-gated SSE stream for testing post-disconnect shutdown cancellation.
+    SseControlled {
+        first_chunk: Bytes,
+        second_chunk: Bytes,
+        send_second: Arc<Notify>,
+        second_sent: Arc<Notify>,
+        release_end: Arc<Notify>,
+    },
+    /// Send HTTP 200 JSON headers immediately, then stream the JSON body after `delay_ms`
+    /// so the gateway enters the detached non-stream `bg_tasks` reader before client TCP drop (R2-186).
+    DelayedBodyJson {
+        body: Value,
+        delay_ms: u64,
+    },
+    /// Send HTTP 200 JSON headers immediately, then abort the response body mid-transfer.
+    AbortBodyAfterHeaders,
+}
+
+#[derive(Clone)]
+struct MockState {
+    queue: Arc<Mutex<VecDeque<MockAction>>>,
+    default_action: Arc<Mutex<MockAction>>,
+    recorded: Arc<Mutex<Vec<RecordedReq>>>,
+    hits: Arc<AtomicUsize>,
+}
+
+impl MockState {
+    fn new(default_action: MockAction) -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            default_action: Arc::new(Mutex::new(default_action)),
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            hits: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    async fn push(&self, action: MockAction) {
+        self.queue.lock().await.push_back(action);
+    }
+
+    async fn clear_queue(&self) {
+        self.queue.lock().await.clear();
+    }
+
+    async fn recorded_requests(&self) -> Vec<RecordedReq> {
+        self.recorded.lock().await.clone()
+    }
+
+    fn hit_count(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+async fn mock_handler(
+    AxumState(ms): AxumState<MockState>,
+    req: Request<Body>,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    let headers: Vec<(String, String)> = req
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_string(), s.to_string())))
+        .collect();
+    let body = axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+
+    ms.hits.fetch_add(1, Ordering::SeqCst);
+    ms.recorded.lock().await.push(RecordedReq {
+        path,
+        headers,
+        body,
+    });
+
+    let action = {
+        let mut q = ms.queue.lock().await;
+        if let Some(a) = q.pop_front() {
+            a
+        } else {
+            ms.default_action.lock().await.clone()
+        }
+    };
+
+    match action {
+        MockAction::JsonOk {
+            body,
+            headers,
+            delay_ms,
+        } => {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let mut resp = (StatusCode::OK, axum::Json(body)).into_response();
+            for (k, v) in headers {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(&v),
+                ) {
+                    resp.headers_mut().insert(hn, hv);
+                }
+            }
+            resp
+        }
+        MockAction::Raw {
+            status,
+            headers,
+            body,
+            delay_ms,
+        } => {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let mut builder = axum::response::Response::builder()
+                .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
+            for (k, v) in headers {
+                builder = builder.header(k, v);
+            }
+            builder.body(Body::from(body)).unwrap()
+        }
+        MockAction::Sse {
+            headers,
+            chunks,
+            abort_after_chunks,
+        } => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+            tokio::spawn(async move {
+                for (delay_ms, chunk) in chunks {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return;
+                    }
+                }
+                if abort_after_chunks {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "simulated upstream mid-stream TCP reset",
+                        )))
+                        .await;
+                }
+            });
+            let mut builder = axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream");
+            for (k, v) in headers {
+                builder = builder.header(k, v);
+            }
+            builder
+                .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )))
+                .unwrap()
+        }
+        MockAction::SseImmediateReadErr => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "simulated immediate SSE staging reset",
+                    )))
+                    .await;
+            });
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )))
+                .unwrap()
+        }
+        MockAction::SseControlled {
+            first_chunk,
+            second_chunk,
+            send_second,
+            second_sent,
+            release_end,
+        } => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+            tokio::spawn(async move {
+                if tx.send(Ok(first_chunk)).await.is_err() {
+                    return;
+                }
+                send_second.notified().await;
+                // Send several chunks spaced slightly apart so Hyper observes the broken client TCP
+                // pipe, drops the downstream receiver, and flips gateway `client_alive = false`.
+                for _ in 0..4 {
+                    if tx.send(Ok(second_chunk.clone())).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                second_sent.notify_one();
+                release_end.notified().await;
+            });
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )))
+                .unwrap()
+        }
+        MockAction::DelayedBodyJson { body, delay_ms } => {
+            let payload = Bytes::from(body.to_string());
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                let _ = tx.send(Ok(payload)).await;
+            });
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )))
+                .unwrap()
+        }
+        MockAction::AbortBodyAfterHeaders => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                let _ = tx.send(Ok(Bytes::from_static(b"{\"partial\":"))).await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "simulated upstream body abort",
+                    )))
+                    .await;
+            });
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(
+                    rx,
+                )))
+                .unwrap()
+        }
+    }
+}
+
+async fn spawn_mock_upstream(default_action: MockAction) -> (String, MockState) {
+    let ms = MockState::new(default_action);
+    let router = Router::new()
+        .fallback(any(mock_handler))
+        .with_state(ms.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}"), ms)
+}
+
+/// Raw TCP fault injector that accepts connections and immediately resets/drops them without
+/// writing any HTTP response headers (simulating hard TCP crash/network partition).
+async fn spawn_tcp_reset_upstream() -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                stream.read(&mut buf),
+            )
+            .await;
+            drop(stream);
+        }
+    });
+    (format!("http://{addr}"), hits)
+}
+
+fn ok_response_json(id: &str, model: &str, input: i64, output: i64, cached: i64) -> Value {
+    json!({
+        "id": id,
+        "object": "response",
+        "status": "completed",
+        "model": model,
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello"}]
+        }],
+        "usage": {
+            "input_tokens": input,
+            "output_tokens": output,
+            "input_tokens_details": { "cached_tokens": cached }
+        }
+    })
+}
+
+fn ok_sse_chunks(id: &str, text: &str, input: i64, output: i64, cached: i64) -> Vec<(u64, Bytes)> {
+    vec![
+        (
+            0,
+            Bytes::from(format!(
+                "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{id}\"}}}}\n\n"
+            )),
+        ),
+        (
+            10,
+            Bytes::from(format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{text}\"}}\n\n"
+            )),
+        ),
+        (
+            10,
+            Bytes::from(format!(
+                "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"{id}\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":{input},\"output_tokens\":{output},\"input_tokens_details\":{{\"cached_tokens\":{cached}}}}}}}}}\n\n"
+            )),
+        ),
+        (0, Bytes::from_static(b"data: [DONE]\n\n")),
+    ]
+}
+
+async fn send_req(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Bytes,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for &(k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    let req = builder.body(Body::from(body)).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, resp_headers, bytes)
+}
+
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut hdrs = headers.to_vec();
+    let raw = if let Some(b) = body {
+        hdrs.push(("content-type", "application/json"));
+        Bytes::from(b.to_string())
+    } else {
+        Bytes::new()
+    };
+    let (st, rh, bytes) = send_req(app, method, uri, &hdrs, raw).await;
+    let val = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({"_raw": String::from_utf8_lossy(&bytes).to_string()}));
+    (st, rh, val)
+}
+
+// =============================================================================
+// Test 1: Client Gate, Endpoint Blocks, Key Auth Boundaries, Pre-Auth Middleware & Introspection
+// =============================================================================
+
+#[tokio::test]
+async fn test_client_and_endpoint_gate_and_auth_boundaries() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let gid1 = env.create_group("pool-1", GroupOpts::default()).await;
+    let gid2 = env.create_group("pool-2", GroupOpts::default()).await;
+    let tid1 = env.create_team("Team1", "team-1", &[gid1]).await;
+    let _tid2 = env.create_team("Team2", "team-2", &[gid2]).await;
+
+    let uid = env
+        .create_user(
+            "alice@corp.test",
+            tid1,
+            "active",
+            Some(Decimal::from(50)),
+            Some(Decimal::from(100)),
+            None,
+            5,
+            None,
+        )
+        .await;
+
+    let active_key = "sk-test-active-key-1111111111111111";
+    let disabled_key = "sk-test-disabled-key-22222222222222";
+    let expired_key = "sk-test-expired-key-333333333333333";
+    let cross_pool_key = "sk-test-cross-pool-key-444444444444";
+    let ip_acl_key = "sk-test-ip-acl-key-5555555555555555";
+
+    let _k_active = env
+        .create_api_key(uid, gid1, active_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let _k_dis = env
+        .create_api_key(uid, gid1, disabled_key, "disabled", None, None, json!([]), json!([]))
+        .await;
+    let _k_exp = env
+        .create_api_key(
+            uid,
+            gid1,
+            expired_key,
+            "active",
+            Some(Utc::now() - Duration::hours(1)),
+            None,
+            json!([]),
+            json!([]),
+        )
+        .await;
+    // Key points to gid2 which Team1 does NOT have access to!
+    let _k_cross = env
+        .create_api_key(uid, gid2, cross_pool_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let _k_acl = env
+        .create_api_key(
+            uid,
+            gid1,
+            ip_acl_key,
+            "active",
+            None,
+            None,
+            json!(["198.51.100.0/24"]),
+            json!(["198.51.100.99"]),
+        )
+        .await;
+
+    // 1. Blocked Anthropic endpoints (exempt from pre-auth middleware, return 403 CLIENT_NOT_ALLOWED)
+    for ep in [
+        "/v1/messages",
+        "/messages",
+        "/v1/messages/count_tokens",
+        "/messages/count_tokens",
+    ] {
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            ep,
+            &[("user-agent", "claude-code/1.0")],
+            Some(json!({"model":"claude-3-7-sonnet","messages":[]})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{ep}: {v}");
+        assert_eq!(v["error"]["code"], "CLIENT_NOT_ALLOWED");
+    }
+
+    // Silent Codex telemetry endpoint returns 204
+    let (st, _, _) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/analytics/codex/turn-costs",
+        &[],
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // 2. Client gate rejections: curl, browser, unknown, empty UA, F-036 spoofed empty UA + originator, R2-233 spoofed trailer
+    let blocked_clients: Vec<Vec<(&str, &str)>> = vec![
+        vec![("user-agent", "curl/8.7.1")],
+        vec![("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130.0.0.0")],
+        vec![("user-agent", "python-requests/2.32.0")],
+        vec![],
+        vec![("originator", "codex_cli_rs")], // F-036
+        vec![("user-agent", "mybot/1.0 (codex-tui; 0.1.0)")], // R2-233
+    ];
+    for extra in blocked_clients {
+        let mut hdrs = extra.clone();
+        let auth_val = format!("Bearer {active_key}");
+        hdrs.push(("authorization", &auth_val));
+        let (st, _, v) = send_json(&env.app, Method::GET, "/v1/models", &hdrs, None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {extra:?}, got {v}");
+        assert_eq!(v["error"]["code"], "CLIENT_NOT_ALLOWED");
+    }
+
+    // 3. Allowed clients: Codex CLI, Electron Codex VSCode, OpenAI Python SDK, OpenAI Stainless TS SDK
+    let auth_active = format!("Bearer {active_key}");
+    let allowed_clients: Vec<Vec<(&str, &str)>> = vec![
+        vec![("user-agent", CODEX_UA), ("authorization", &auth_active)],
+        vec![
+            ("user-agent", "codex_vscode/0.1.0 (Macintosh; Chrome/130.0 Electron/33.0)"),
+            ("originator", "codex_vscode"),
+            ("authorization", &auth_active),
+        ],
+        vec![("user-agent", OPENAI_PY_UA), ("authorization", &auth_active)],
+        vec![
+            ("user-agent", "openai-custom/2.0.0"),
+            ("x-stainless-lang", "typescript"),
+            ("x-api-key", active_key),
+        ],
+    ];
+    for hdrs in allowed_clients {
+        let (st, _, v) = send_json(&env.app, Method::GET, "/v1/models", &hdrs, None).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 for {hdrs:?}, got {v}");
+    }
+
+    // 4. Auth failure cases: missing key, invalid key, disabled key, expired key, cross-pool key
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models",
+        &[("user-agent", CODEX_UA)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
+    assert_eq!(v["error"]["code"], "API_KEY_REQUIRED");
+
+    for (label, key, expected_status) in [
+        ("bogus", "sk-nonexistent-key-0000000000000000", StatusCode::UNAUTHORIZED),
+        ("disabled", disabled_key, StatusCode::FORBIDDEN),
+        ("expired", expired_key, StatusCode::FORBIDDEN),
+        ("cross_pool", cross_pool_key, StatusCode::FORBIDDEN),
+    ] {
+        let auth = format!("Bearer {key}");
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/models",
+            &[("user-agent", CODEX_UA), ("authorization", &auth)],
+            None,
+        )
+        .await;
+        assert_eq!(st, expected_status, "{label} expected {expected_status}, got {st}: {v}");
+    }
+
+    // IP whitelist / blacklist enforcement
+    let auth_acl = format!("Bearer {ip_acl_key}");
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_acl),
+            ("x-real-ip", "203.0.113.5"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "non-whitelisted IP must be blocked");
+
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_acl),
+            ("x-real-ip", "198.51.100.99"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "blacklisted IP must be blocked");
+
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_acl),
+            ("x-real-ip", "198.51.100.42"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "whitelisted non-blacklisted IP must pass");
+
+    // 5. Pre-auth middleware rejects Content-Length > max_body_size_bytes BEFORE body buffering (R2-004)
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_active),
+            ("content-length", "99999999"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["code"], "PAYLOAD_TOO_LARGE");
+
+    // 6. POST /v1/responses/input_tokens: valid, non-object rejected, duplicate key rejected (R2-120)
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses/input_tokens",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_active)],
+        Some(json!({"model": "gpt-5.4", "input": "hello world from apicloud"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["input_tokens"].as_i64().unwrap_or(0) > 0);
+
+    let (st, _, _) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses/input_tokens",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_active),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(b"123"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "R2-120: non-object input_tokens must be 400");
+
+    let (st, _, _) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses/input_tokens",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_active),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(br#"{"input":"a","input":"b"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "R2-120: duplicate key in input_tokens must be 400");
+
+    // 7. Key self-introspection endpoints (/v1/usage, /v1/usage/errors, /v1/sub2api/billing) (R2-012, F-037)
+    let (st, _, usage_v) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/usage?days=7",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_active)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{usage_v}");
+    assert!(
+        usage_v.get("user_quota").is_none(),
+        "R2-012: /v1/usage must strip cross-key user_quota"
+    );
+
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/usage?days=0",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_active)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/usage?days=91",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_active)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Disabled key blocked on /v1/usage and /v1/sub2api/billing (R2-012)
+    let auth_dis = format!("Bearer {disabled_key}");
+    for ep in ["/v1/usage", "/v1/usage/errors", "/v1/sub2api/billing"] {
+        let (st, _, _) = send_json(
+            &env.app,
+            Method::GET,
+            ep,
+            &[("user-agent", CODEX_UA), ("authorization", &auth_dis)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "R2-012: disabled key must be blocked on {ep}");
+    }
+
+    // F-037: huge page overflow on /v1/usage/errors must not panic
+    for range in ["24h", "7d", "30d"] {
+        let (st, _, err_v) = send_json(
+            &env.app,
+            Method::GET,
+            &format!("/v1/usage/errors?range={range}&page=9223372036854775807&page_size=50"),
+            &[("user-agent", CODEX_UA), ("authorization", &auth_active)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{err_v}");
+        assert!(err_v["items"].is_array());
+    }
+
+    let (st, _, bill_v) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/sub2api/billing",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_active)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bill_v}");
+    assert_eq!(bill_v["object"], "apicloud.key_billing");
+    assert_eq!(bill_v["timezone"], "Asia/Shanghai");
+
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 2: /v1/models Cache (ETag 304, L1/L2, Group Allowlist, Codex Manifest & Single Model)
+// =============================================================================
+
+#[tokio::test]
+async fn test_models_cache_allowlist_and_single_model() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let gid = env
+        .create_group(
+            "filtered-models-pool",
+            GroupOpts {
+                model_allowlist: ModelAllowlist {
+                    enabled: true,
+                    models: vec!["gpt-5.4*".into(), "gpt-4o".into()],
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("ModelsTeam", "models-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "models@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(50)),
+            None,
+            5,
+            None,
+        )
+        .await;
+    let key = "sk-models-test-key-111111111111111";
+    let _kid = env
+        .create_api_key(uid, gid, key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {key}");
+
+    // 1. Standard /v1/models filtered by allowlist + ETag + 304 Not Modified (R2-130)
+    let (st, hdrs, body) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["object"], "list");
+    let data = body["data"].as_array().unwrap();
+    assert!(!data.is_empty());
+    assert!(data.iter().all(|m| {
+        let id = m["id"].as_str().unwrap_or("");
+        id.starts_with("gpt-5.4") || id == "gpt-4o"
+    }));
+    let etag = hdrs.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    assert_eq!(
+        hdrs.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    assert_eq!(
+        hdrs.get(header::VARY).and_then(|v| v.to_str().ok()),
+        Some("Authorization, x-api-key")
+    );
+
+    // Weak ETag conditional GET -> 304 Not Modified
+    let weak_etag = format!("W/{etag}");
+    let (st304, _, raw304) = send_req(
+        &env.app,
+        Method::GET,
+        "/v1/models",
+        &[
+            ("user-agent", OPENAI_PY_UA),
+            ("authorization", &auth),
+            ("if-none-match", &weak_etag),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st304, StatusCode::NOT_MODIFIED);
+    assert!(raw304.is_empty());
+
+    // 2. Single model endpoint: allowed vs disallowed vs missing
+    let (st, _, single_ok) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models/gpt-4o",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{single_ok}");
+    assert_eq!(single_ok["id"], "gpt-4o");
+
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models/o3",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "Model outside allowlist must 404");
+
+    // 3. Codex manifest path: L2 cache HIT-L2 -> populates L1 -> HIT-L1; malformed L2 falls back cleanly
+    let snap = apicloud_server::auth::authenticate_api_key(&env.state, key, "127.0.0.1", true)
+        .await
+        .unwrap();
+    let cache_key_codex =
+        apicloud_openai::catalog::codex_manifest_cache_key(&snap.group, "0.177.3", "codex");
+    let cached_manifest = json!({
+        "models": [
+            { "slug": "gpt-5.4", "display_name": "GPT-5.4" },
+            { "slug": "gpt-4o", "display_name": "GPT-4o" }
+        ]
+    })
+    .to_string();
+    set_models_manifest_cache(&env.state.redis, &cache_key_codex, &cached_manifest, 600)
+        .await
+        .unwrap();
+
+    // First fetch hits L2
+    let (st, h_l2, b_l2) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?client_version=0.177.3",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b_l2}");
+    assert_eq!(
+        h_l2.get("x-cache-status").and_then(|v| v.to_str().ok()),
+        Some("HIT-L2")
+    );
+    assert_eq!(b_l2["models"].as_array().unwrap().len(), 2);
+
+    // Second fetch hits L1
+    let (st, h_l1, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/backend-api/codex/models?client_version=0.177.3",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        h_l1.get("x-cache-status").and_then(|v| v.to_str().ok()),
+        Some("HIT-L1")
+    );
+
+    // R2-035: `?client_version=0.177.3&format=standard` MUST return standard OpenAI list (`data[]`), not `models[]`!
+    let (st, h_std, b_std) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?client_version=0.177.3&format=standard",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b_std}");
+    assert_eq!(b_std["object"], "list");
+    assert!(b_std["data"].is_array());
+    assert_eq!(
+        h_std.get("x-cache-status").and_then(|v| v.to_str().ok()),
+        Some("FALLBACK")
+    );
+
+    // R2-035: High-cardinality invalid client_version is normalized to canonical default (0.177.3 -> hits L1 without cache explosion!)
+    let (st, h_norm, b_norm) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?client_version=../../../evil-version-9999999999",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b_norm}");
+    assert_eq!(
+        h_norm.get("x-cache-status").and_then(|v| v.to_str().ok()),
+        Some("HIT-L1"),
+        "R2-035: malformed client_version must collapse onto canonical default version cache key"
+    );
+
+    // R2-130: Corrupted L2 JSON is ignored and safely falls back
+    let cache_key_bad =
+        apicloud_openai::catalog::codex_manifest_cache_key(&snap.group, "0.180.0", "codex");
+    set_models_manifest_cache(&env.state.redis, &cache_key_bad, r#"{"models":[{"slug":""}]}"#, 600)
+        .await
+        .unwrap();
+    let (st, h_fb, b_fb) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?client_version=0.180.0",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b_fb}");
+    assert_eq!(
+        h_fb.get("x-cache-status").and_then(|v| v.to_str().ok()),
+        Some("FALLBACK")
+    );
+
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 3: Group Capability Gates (Images, Embeddings, Alpha Search, OAuth-Only, Long Context, Tiers)
+// =============================================================================
+
+#[tokio::test]
+async fn test_group_capability_gates_and_pricing_branches() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let (mock_url, mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_cap_1", "gpt-5.4", 1000, 500, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    // Group A: all capabilities OFF, model allowlist restricted, long_context OFF
+    let g_off = env
+        .create_group(
+            "cap-off",
+            GroupOpts {
+                allow_image_generation: false,
+                allow_alpha_search: false,
+                require_oauth_only: false,
+                long_context_pricing_enabled: false,
+                model_allowlist: ModelAllowlist {
+                    enabled: true,
+                    models: vec!["gpt-5.4".into(), "text-embedding-3-small".into()],
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+
+    // Group B: images ON, alpha_search ON, long_context ON, force_openai_fast ON, custom image prices
+    let g_on = env
+        .create_group(
+            "cap-on",
+            GroupOpts {
+                allow_image_generation: true,
+                image_price_1k: Decimal::new(5, 2),  // $0.05
+                image_price_2k: Decimal::new(10, 2), // $0.10
+                image_price_4k: Decimal::new(20, 2), // $0.20
+                allow_alpha_search: true,
+                web_search_price_per_call: Decimal::new(2, 2),
+                long_context_pricing_enabled: true,
+                force_openai_fast: true,
+                model_allowlist: ModelAllowlist {
+                    enabled: true,
+                    models: vec![
+                        "gpt-5.4".into(),
+                        "gpt-image-1".into(),
+                        "text-embedding-3-small".into(),
+                    ],
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+
+    // Group C: require_oauth_only = true (with only an apikey account attached)
+    let g_oauth_only = env
+        .create_group(
+            "oauth-only",
+            GroupOpts {
+                require_oauth_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+
+    // Group D: codex_cli_only OAuth account test
+    let g_codex_only = env
+        .create_group("codex-only", GroupOpts::default())
+        .await;
+
+    let tid = env
+        .create_team("CapTeam", "cap-team", &[g_off, g_on, g_oauth_only, g_codex_only])
+        .await;
+    let uid = env
+        .create_user(
+            "cap@corp.test",
+            tid,
+            "active",
+            Some(Decimal::from(100)),
+            Some(Decimal::from(500)),
+            None,
+            10,
+            None,
+        )
+        .await;
+
+    let key_off = "sk-cap-off-key-111111111111111111";
+    let key_on = "sk-cap-on-key-2222222222222222222";
+    let key_oauth = "sk-cap-oauth-key-3333333333333333";
+    let key_codex = "sk-cap-codex-key-4444444444444444";
+
+    let kid_off = env
+        .create_api_key(uid, g_off, key_off, "active", None, None, json!([]), json!([]))
+        .await;
+    let kid_on = env
+        .create_api_key(uid, g_on, key_on, "active", None, None, json!([]), json!([]))
+        .await;
+    let kid_oauth = env
+        .create_api_key(uid, g_oauth_only, key_oauth, "active", None, None, json!([]), json!([]))
+        .await;
+    let kid_codex = env
+        .create_api_key(uid, g_codex_only, key_codex, "active", None, None, json!([]), json!([]))
+        .await;
+
+    let aid_apikey = env
+        .create_account(
+            "mock-apikey-cap",
+            "apikey",
+            json!({
+                "api_key": "sk-up-cap",
+                "base_url": mock_url,
+                "model_mapping": { "text-embedding-3-small": "text-embedding-3-small-v2" }
+            }),
+            json!({"openai_long_context_billing_enabled": true}),
+            1,
+            10,
+            None,
+            &[g_off, g_on, g_oauth_only],
+        )
+        .await;
+
+    let aid_codex_oauth = env
+        .create_account(
+            "mock-oauth-codex-only",
+            "oauth",
+            json!({ "access_token": "tok-dummy" }),
+            json!({ "codex_cli_only": true }),
+            1,
+            10,
+            None,
+            &[g_codex_only],
+        )
+        .await;
+
+    let auth_off = format!("Bearer {key_off}");
+    let auth_on = format!("Bearer {key_on}");
+    let auth_oauth = format!("Bearer {key_oauth}");
+    let auth_codex = format!("Bearer {key_codex}");
+
+    // 1. allow_image_generation = false -> 403
+    for ep in ["/v1/images/generations", "/v1/images/edits"] {
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            ep,
+            &[("user-agent", CODEX_UA), ("authorization", &auth_off)],
+            Some(json!({"model": "gpt-image-1", "prompt": "a cat"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{ep}: {v}");
+        assert_eq!(v["error"]["code"], "IMAGE_GENERATION_DISABLED");
+    }
+
+    // 2. allow_alpha_search = false -> 403
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/alpha/search",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_off)],
+        Some(json!({"query": "rust"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["code"], "ALPHA_SEARCH_DISABLED");
+
+    // allow_alpha_search = true but pool has only apikey account -> require_oauth_only rejects 503 + zero slots (R2-240)
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/alpha/search",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_on)],
+        Some(json!({"query": "rust"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"]["code"], "NO_AVAILABLE_ACCOUNTS");
+    env.assert_zero_slots(uid, kid_on, &[aid_apikey]).await;
+
+    // 3. require_oauth_only = true rejects apikey-only pool with 503 NO_AVAILABLE_ACCOUNTS
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_oauth)],
+        Some(json!({"model": "gpt-5.4", "input": "hi"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"]["code"], "NO_AVAILABLE_ACCOUNTS");
+    env.assert_zero_slots(uid, kid_oauth, &[aid_apikey]).await;
+
+    // 4. codex_cli_only OAuth account rejects OpenAI SDK with 403 CODEX_CLI_ONLY (R2-199/R2-235)
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth_codex)],
+        Some(json!({"model": "gpt-5.4", "input": "hi"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["code"], "CODEX_CLI_ONLY");
+    env.assert_zero_slots(uid, kid_codex, &[aid_codex_oauth]).await;
+
+    // 5. Model allowlist gate on /v1/responses, /v1/embeddings, /v1/images/generations
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_off)],
+        Some(json!({"model": "o3", "input": "hi"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["error"]["code"], "MODEL_NOT_ALLOWED");
+
+    // 6. allow_image_generation = true: JSON 4K x 2 images billed strictly by `data.len()` ($0.20 * 2 = $0.40) (R2-227)
+    mock.push(MockAction::JsonOk {
+        body: json!({
+            "created": 1700000000,
+            "data": [{"b64_json": "AAA"}, {"b64_json": "BBB"}]
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (st, _, img_v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/images/generations",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth_on)],
+        Some(json!({"model": "gpt-image-1", "prompt": "sunset", "size": "4096x4096", "n": 2})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{img_v}");
+    assert_eq!(img_v["data"].as_array().unwrap().len(), 2);
+
+    // Multipart /v1/images/edits with UPPERCASE BOUNDARY= & uppercase field name `"MODEL"` attempting disallowed dall-e-3 -> 404 MODEL_NOT_ALLOWED (R2-031)
+    let bad_mp = "--MYBOUND\r\nContent-Disposition: form-data; name=\"MODEL\"\r\n\r\ndall-e-3\r\n--MYBOUND\r\nContent-Disposition: form-data; name=\"SIZE\"\r\n\r\n4096x4096\r\n--MYBOUND--\r\n";
+    let (st, _, v) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/images/edits",
+        &[
+            ("user-agent", OPENAI_PY_UA),
+            ("authorization", &auth_on),
+            ("content-type", "multipart/form-data; BOUNDARY=MYBOUND"),
+        ],
+        Bytes::from(bad_mp),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "R2-031: uppercase BOUNDARY and field name MODEL must enforce allowlist: {}",
+        String::from_utf8_lossy(&v)
+    );
+
+    // Valid multipart /v1/images/edits with `size="auto"` + binary image field -> 200 OK
+    mock.push(MockAction::JsonOk {
+        body: json!({
+            "created": 1700000001,
+            "data": [{"b64_json": "IMG1"}]
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let ok_mp = "--MYBOUND\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-1\r\n--MYBOUND\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\nauto\r\n--MYBOUND\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n1\r\n--MYBOUND\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\n\r\nPNGDATA\r\n--MYBOUND--\r\n";
+    let (st, _, ok_mp_bytes) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/images/edits",
+        &[
+            ("user-agent", OPENAI_PY_UA),
+            ("authorization", &auth_on),
+            ("content-type", "multipart/form-data; BOUNDARY=MYBOUND"),
+        ],
+        Bytes::from(ok_mp),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&ok_mp_bytes));
+
+    // Malformed multipart fails closed with 400 (R2-031)
+    let (st, _, _) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/images/edits",
+        &[
+            ("user-agent", OPENAI_PY_UA),
+            ("authorization", &auth_on),
+            ("content-type", "multipart/form-data"),
+        ],
+        Bytes::from_static(b"garbage"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Image upstream returning corrupt empty/non-JSON body returns 502 and bills $0 (R2-122)
+    mock.push(MockAction::Raw {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(b"not-valid-json"),
+        delay_ms: 0,
+    })
+    .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/images/generations",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth_on)],
+        Some(json!({"model": "gpt-image-1", "prompt": "broken", "size": "1024x1024"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "R2-122: corrupt image body must 502: {v}");
+
+    // 7. Embeddings endpoint: model_mapping rewrite + billing + duplicate key rejection (R2-031/R2-227)
+    mock.push(MockAction::JsonOk {
+        body: json!({
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "model": "text-embedding-3-small-v2",
+            "usage": {"prompt_tokens": 1000, "total_tokens": 1000}
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (st, _, emb_v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth_on)],
+        Some(json!({"model": "text-embedding-3-small", "input": "hello"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{emb_v}");
+    let last_emb_req = mock.recorded_requests().await.pop().unwrap();
+    assert_eq!(last_emb_req.path, "/v1/embeddings");
+    assert_eq!(last_emb_req.json()["model"], "text-embedding-3-small-v2");
+
+    // Duplicate top-level key in /v1/embeddings -> 400
+    let (st, _, _) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[
+            ("user-agent", OPENAI_PY_UA),
+            ("authorization", &auth_on),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(br#"{"model":"text-embedding-3-small","model":"o3","input":"x"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 8. long_context_pricing_enabled OFF (g_off) vs ON (g_on) + force_openai_fast (R2-029)
+    // Send 300,000 input tokens (>272k threshold for gpt-5.4)
+    mock.push(MockAction::JsonOk {
+        body: ok_response_json("resp_lc_off", "gpt-5.4", 300_000, 10_000, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_off)],
+        Some(json!({"model": "gpt-5.4", "input": "long prompt off"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    mock.push(MockAction::JsonOk {
+        body: ok_response_json("resp_lc_on", "gpt-5.4", 300_000, 10_000, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_on)],
+        Some(json!({"model": "gpt-5.4", "input": "long prompt on"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Verify force_openai_fast injected `service_tier: "priority"` upstream!
+    let last_lc_req = mock.recorded_requests().await.pop().unwrap();
+    assert_eq!(last_lc_req.json()["service_tier"], "priority");
+
+    env.state.batcher.flush_now().await.unwrap();
+
+    // Check usage_logs in PG for exact billing differentiation
+    let rows = sqlx::query(
+        "SELECT group_id, inbound_endpoint, actual_cost, long_context_applied, service_tier, first_token_ms FROM usage_logs ORDER BY created_at ASC",
+    )
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+
+    let img_row = rows
+        .iter()
+        .find(|r| r.get::<String, _>("inbound_endpoint") == "/v1/images/generations")
+        .expect("image usage row must exist");
+    assert_eq!(
+        img_row.get::<Decimal, _>("actual_cost"),
+        Decimal::new(40, 2),
+        "2 x 4K images at $0.20 each must bill exactly $0.40"
+    );
+    assert!(img_row.get::<Option<i32>, _>("first_token_ms").is_none());
+
+    let lc_off_row = rows
+        .iter()
+        .find(|r| {
+            r.get::<i64, _>("group_id") == g_off
+                && r.get::<String, _>("inbound_endpoint") == "/v1/responses"
+        })
+        .expect("lc_off row");
+    let lc_on_row = rows
+        .iter()
+        .find(|r| {
+            r.get::<i64, _>("group_id") == g_on
+                && r.get::<String, _>("inbound_endpoint") == "/v1/responses"
+        })
+        .expect("lc_on row");
+    assert!(!lc_off_row.get::<bool, _>("long_context_applied"));
+    assert!(lc_on_row.get::<bool, _>("long_context_applied"));
+    assert_eq!(
+        lc_on_row.get::<Option<String>, _>("service_tier").as_deref(),
+        Some("priority"),
+        "R2-029: force_openai_fast must persist effective service_tier='priority'"
+    );
+    assert!(
+        lc_on_row.get::<Decimal, _>("actual_cost") > lc_off_row.get::<Decimal, _>("actual_cost"),
+        "long_context + priority tier must cost strictly more than base"
+    );
+
+    env.assert_zero_slots(uid, kid_off, &[aid_apikey]).await;
+    env.assert_zero_slots(uid, kid_on, &[aid_apikey]).await;
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 4: Non-Stream, SSE Stream, Chat Passthrough, Compact Fallback, Encrypted Strip & Batcher
+// =============================================================================
+
+#[tokio::test]
+async fn test_non_stream_and_sse_billing_chat_passthrough_and_batcher() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let (mock_url, mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_default", "gpt-5.4", 1000, 200, 100),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let gid = env
+        .create_group(
+            "stream-pool",
+            GroupOpts {
+                model_allowlist: ModelAllowlist {
+                    enabled: true,
+                    models: vec!["gpt-5.4".into(), "gpt-5.4-mini".into(), "gpt-4o".into()],
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("StreamTeam", "stream-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "stream@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let key = "sk-stream-test-key-111111111111111";
+    let kid = env
+        .create_api_key(uid, gid, key, "active", None, None, json!([]), json!([]))
+        .await;
+    let aid = env
+        .create_account(
+            "mock-stream-1",
+            "apikey",
+            json!({"api_key": "sk-up-stream", "base_url": mock_url}),
+            json!({}),
+            1,
+            10,
+            None,
+            &[gid],
+        )
+        .await;
+    let auth = format!("Bearer {key}");
+
+    // 1. Non-stream /v1/responses with cached tokens + reasoning_effort + Codex ratelimit headers (R2-033)
+    mock.push(MockAction::JsonOk {
+        body: ok_response_json("resp_sync_1", "gpt-5.4", 5000, 1000, 2000),
+        headers: vec![
+            ("x-codex-turn-state".into(), "ts_sync_abc".into()),
+            ("x-codex-primary-used-percent".into(), "18.5".into()),
+            ("x-codex-primary-window-minutes".into(), "300".into()),
+            ("x-codex-secondary-used-percent".into(), "42.0".into()),
+            ("x-codex-secondary-window-minutes".into(), "10080".into()),
+        ],
+        delay_ms: 0,
+    })
+    .await;
+    let (st, rh, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({
+            "model": "gpt-5.4",
+            "stream": false,
+            "reasoning": {"effort": "high"},
+            "input": "explain rust"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        rh.get("x-codex-turn-state").and_then(|x| x.to_str().ok()),
+        Some("ts_sync_abc")
+    );
+
+    // 2. SSE /v1/responses: verify TTFT populated, cached tokens billed, x-codex-turn-state forwarded
+    mock.push(MockAction::Sse {
+        headers: vec![("x-codex-turn-state".into(), "ts_sse_xyz".into())],
+        chunks: ok_sse_chunks("resp_sse_1", "Streaming chunk", 4000, 800, 1500),
+        abort_after_chunks: false,
+    })
+    .await;
+    let (st, rh, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(
+            json!({
+                "model": "gpt-5.4",
+                "stream": true,
+                "prompt_cache_key": "sess_sse_billing",
+                "input": "stream me"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        rh.get("x-codex-turn-state").and_then(|x| x.to_str().ok()),
+        Some("ts_sse_xyz")
+    );
+    let sse_body = String::from_utf8_lossy(&raw);
+    assert!(sse_body.contains("Streaming chunk"), "{sse_body}");
+
+    // 3. Native /v1/chat/completions passthrough for API Key (R2-059)
+    mock.push(MockAction::JsonOk {
+        body: json!({
+            "id": "chatcmpl_native_1",
+            "object": "chat.completion",
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Native Chat"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 200, "completion_tokens": 50, "total_tokens": 250}
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (st, _, chat_v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/chat/completions",
+        &[("user-agent", OPENAI_JS_UA), ("authorization", &auth)],
+        Some(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "ping"}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{chat_v}");
+    assert_eq!(chat_v["choices"][0]["message"]["content"], "Native Chat");
+    let chat_rec = mock.recorded_requests().await.pop().unwrap();
+    assert_eq!(chat_rec.path, "/v1/chat/completions");
+
+    // Duplicate top-level JSON key in /v1/chat/completions rejected 400 (R2-004)
+    let (st, _, _) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/chat/completions",
+        &[
+            ("user-agent", OPENAI_JS_UA),
+            ("authorization", &auth),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(br#"{"model":"gpt-4o","model":"o3","messages":[]}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. /v1/responses/compact fallback: 404 unsupported model -> rewrites to compact_fallback_model (gpt-5.4) (R2-049)
+    mock.push(MockAction::Raw {
+        status: 404,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(
+            br#"{"error":{"code":"model_not_found","message":"compact unsupported for this model"}}"#,
+        ),
+        delay_ms: 0,
+    })
+    .await;
+    mock.push(MockAction::JsonOk {
+        body: ok_response_json("resp_compact_fb", "gpt-5.4", 1000, 100, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (st, _, cmp_v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses/compact",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4-mini", "input": "summarize"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cmp_v}");
+    let cmp_req = mock.recorded_requests().await.pop().unwrap();
+    assert_eq!(cmp_req.path, "/v1/responses/compact");
+    assert_eq!(cmp_req.json()["model"], "gpt-5.4");
+
+    // R2-119: When compact_fallback_model (`gpt-5.4`) is NOT in allowlist, MUST NOT bypass allowlist!
+    let g_mini_only = env
+        .create_group(
+            "mini-only",
+            GroupOpts {
+                model_allowlist: ModelAllowlist {
+                    enabled: true,
+                    models: vec!["gpt-5.4-mini".into()],
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+    sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2)")
+        .bind(tid)
+        .bind(g_mini_only)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, $2)")
+        .bind(aid)
+        .bind(g_mini_only)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+    let key_mini = "sk-mini-only-key-22222222222222222";
+    let _kid_mini = env
+        .create_api_key(uid, g_mini_only, key_mini, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth_mini = format!("Bearer {key_mini}");
+    let hits_before = mock.hit_count();
+    mock.push(MockAction::Raw {
+        status: 404,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(
+            br#"{"error":{"code":"model_not_found","message":"compact unsupported for this model"}}"#,
+        ),
+        delay_ms: 0,
+    })
+    .await;
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses/compact",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_mini)],
+        Some(json!({"model": "gpt-5.4-mini", "input": "summarize"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "R2-119: must NOT fallback to disallowed gpt-5.4");
+    assert_eq!(mock.hit_count(), hits_before + 1, "Must not send unauthorized fallback request");
+
+    // 5. Invalid encrypted_content self-heal retry (HTTP 400 -> strips encrypted_content -> retries 200) (R2-206)
+    mock.push(MockAction::Raw {
+        status: 400,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(
+            br#"{"error":{"code":"invalid_encrypted_content","message":"encrypted content could not be verified"}}"#,
+        ),
+        delay_ms: 0,
+    })
+    .await;
+    mock.push(MockAction::JsonOk {
+        body: ok_response_json("resp_healed", "gpt-5.4", 500, 100, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (st, _, heal_v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({
+            "model": "gpt-5.4",
+            "input": [{"type": "reasoning", "encrypted_content": "deadbeef", "summary": []}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{heal_v}");
+    let healed_req = mock.recorded_requests().await.pop().unwrap().json();
+    assert!(
+        healed_req["input"][0].get("encrypted_content").is_none(),
+        "Retried body must have encrypted_content stripped"
+    );
+
+    // Wait briefly for async SSE settlement & codex ratelimit header persistence, then flush batcher
+    env.assert_zero_slots(uid, kid, &[aid]).await;
+    env.state.batcher.flush_now().await.unwrap();
+
+    // Verify usage_logs rows & fields
+    let usage_rows = sqlx::query(
+        "SELECT inbound_endpoint, stream, input_tokens, output_tokens, cache_read_tokens, actual_cost, first_token_ms, reasoning_effort FROM usage_logs ORDER BY created_at ASC",
+    )
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert!(usage_rows.len() >= 5, "expected >=5 usage_logs, got {}", usage_rows.len());
+
+    let sync_row = usage_rows
+        .iter()
+        .find(|r| {
+            r.get::<String, _>("inbound_endpoint") == "/v1/responses"
+                && !r.get::<bool, _>("stream")
+                && r.get::<i64, _>("input_tokens") == 3000
+                && r.get::<i64, _>("cache_read_tokens") == 2000
+        })
+        .expect("sync usage row (5000 total - 2000 cached = 3000 non-cached input)");
+    assert_eq!(sync_row.get::<i64, _>("cache_read_tokens"), 2000);
+    assert_eq!(sync_row.get::<Option<String>, _>("reasoning_effort").as_deref(), Some("high"));
+    assert!(sync_row.get::<Option<i32>, _>("first_token_ms").is_none(), "R2-261: non-stream has NULL first_token_ms");
+    assert!(sync_row.get::<Decimal, _>("actual_cost") > Decimal::ZERO);
+
+    let sse_row = usage_rows
+        .iter()
+        .find(|r| r.get::<bool, _>("stream"))
+        .expect("sse usage row");
+    assert_eq!(sse_row.get::<i64, _>("input_tokens"), 2500);
+    assert_eq!(sse_row.get::<i64, _>("output_tokens"), 800);
+    assert_eq!(sse_row.get::<i64, _>("cache_read_tokens"), 1500);
+    assert!(sse_row.get::<Option<i32>, _>("first_token_ms").is_some(), "SSE must record TTFT");
+
+    // Verify async Codex 5h/7d rate-limit headers persisted into accounts.extra (R2-033) via deterministic polling
+    let mut extra = Value::Null;
+    for _ in 0..80 {
+        extra = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        if extra["codex_5h_used_percent"].as_f64() == Some(18.5)
+            && extra["codex_7d_used_percent"].as_f64() == Some(42.0)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(extra["codex_5h_used_percent"].as_f64(), Some(18.5));
+    assert_eq!(extra["codex_7d_used_percent"].as_f64(), Some(42.0));
+
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 5: SQLite-Style Upstream Fault Injection (401, OAuth Refresh States, 429, 5xx, CF 524,
+//         TCP Reset, 403 Variants, 400 Non-Penalty, Proxy Failover, Failover Exhaustion)
+// =============================================================================
+
+#[tokio::test]
+async fn test_upstream_fault_injection_401_429_5xx_tcp_reset_and_oauth_refresh() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let (mock1_url, mock1) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_from_1", "gpt-5.4", 100, 20, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (mock2_url, mock2) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_from_2", "gpt-5.4", 100, 20, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (reset_url, reset_hits) = spawn_tcp_reset_upstream().await;
+
+    let gid = env.create_group("fault-pool", GroupOpts::default()).await;
+    let tid = env.create_team("FaultTeam", "fault-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "fault@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let key = "sk-fault-test-key-1111111111111111";
+    let kid = env
+        .create_api_key(uid, gid, key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {key}");
+
+    // Account 1 (priority 1, higher preference) + Account 2 (priority 10, backup)
+    let aid1 = env
+        .create_account(
+            "fault-acc-1",
+            "apikey",
+            json!({"api_key": "sk-up-1", "base_url": mock1_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "fault-acc-2",
+            "apikey",
+            json!({"api_key": "sk-up-2", "base_url": mock2_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+
+    // Helper to force deterministic primary=aid1 by resetting aid1 & giving it higher priority
+    let reset_acc = |db: sqlx::PgPool, state: AppState, aid: i64| async move {
+        sqlx::query(
+            "UPDATE accounts SET status = 'active', schedulable = TRUE, error_message = NULL, rate_limit_reset_at = NULL, overload_until = NULL, temp_unschedulable_until = NULL, temp_unschedulable_reason = NULL WHERE id = $1",
+        )
+        .bind(aid)
+        .execute(&db)
+        .await
+        .unwrap();
+        state.ewma.reset_account(aid);
+        state.reload_scheduler_snapshot().await;
+    };
+
+    // Pin sticky session to aid1 so each fault scenario deterministically hits aid1 first, then fails over to aid2!
+    let pin_sticky = |state: AppState, sess_key: &str| {
+        let sess_key = sess_key.to_string();
+        async move {
+            let mut h = HeaderMap::new();
+            h.insert("session-id", HeaderValue::from_str(&sess_key).unwrap());
+            let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+            let mut conn = state.redis.manager();
+            let _: () = redis::cmd("SET")
+                .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+                .arg(aid1.to_string())
+                .arg("EX")
+                .arg(300)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+    };
+
+    // --- 5a. Upstream 401 on API Key -> marks aid1 status='error' and fails over to aid2 ---
+    pin_sticky(env.state.clone(), "fault-401").await;
+    mock1
+        .push(MockAction::Raw {
+            status: 401,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(br#"{"error":{"code":"invalid_api_key","message":"Incorrect API key"}}"#),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "fault-401"),
+        ],
+        Some(json!({"model": "gpt-5.4", "input": "401 test"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "401 must failover to aid2: {v}");
+    assert_eq!(v["id"], "resp_from_2");
+    let st_db: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(aid1)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(st_db, "error", "401 must mark apikey account status='error'");
+    reset_acc(env.state.db.clone(), env.state.clone(), aid1).await;
+
+    // --- 5b. Upstream 429 with Retry-After: 45 -> sets rate_limit_reset_at and fails over to aid2 ---
+    pin_sticky(env.state.clone(), "fault-429").await;
+    mock1
+        .push(MockAction::Raw {
+            status: 429,
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("retry-after".into(), "45".into()),
+            ],
+            body: Bytes::from_static(br#"{"error":{"code":"rate_limit_exceeded","message":"Slow down"}}"#),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "fault-429"),
+        ],
+        Some(json!({"model": "gpt-5.4", "input": "429 test"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "429 must failover to aid2: {v}");
+    assert_eq!(v["id"], "resp_from_2");
+    let rl_at: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT rate_limit_reset_at FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(rl_at.is_some_and(|t| t > Utc::now() + Duration::seconds(20)));
+    reset_acc(env.state.db.clone(), env.state.clone(), aid1).await;
+
+    // --- 5c. Upstream 500 / 502 / 503 / Cloudflare 524 -> sets overload_until and fails over to aid2 (R2-039) ---
+    for code in [500u16, 502, 503, 524] {
+        let sid = format!("fault-{code}");
+        pin_sticky(env.state.clone(), &sid).await;
+        mock1
+            .push(MockAction::Raw {
+                status: code,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: Bytes::from(format!("upstream error {code}")),
+                delay_ms: 0,
+            })
+            .await;
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", &auth),
+                ("session-id", &sid),
+            ],
+            Some(json!({"model": "gpt-5.4", "input": "5xx test"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "HTTP {code} must failover to aid2: {v}");
+        assert_eq!(v["id"], "resp_from_2");
+        let ov_at: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+                .bind(aid1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert!(ov_at.is_some(), "HTTP {code} must set overload_until");
+        reset_acc(env.state.db.clone(), env.state.clone(), aid1).await;
+    }
+
+    // --- 5d. Upstream 403 variants: Cloudflare HTML 403, IP not authorized, JSON 403, Account Deactivated ---
+    // Cloudflare HTML 403 -> temp_unschedulable (NEVER permanent error) + failover
+    pin_sticky(env.state.clone(), "fault-cf403").await;
+    mock1
+        .push(MockAction::Raw {
+            status: 403,
+            headers: vec![("content-type".into(), "text/html".into())],
+            body: Bytes::from_static(b"<!DOCTYPE html><html>Just a moment... account_deactivated</html>"),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "fault-cf403")],
+        Some(json!({"model": "gpt-5.4", "input": "cf403"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st_cf, reason_cf): (String, Option<String>) =
+        sqlx::query_as("SELECT status, temp_unschedulable_reason FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(st_cf, "active", "Cloudflare HTML 403 must NOT permanently error account");
+    assert_eq!(reason_cf.as_deref(), Some("cloudflare_html_403"));
+    reset_acc(env.state.db.clone(), env.state.clone(), aid1).await;
+
+    // IP not authorized -> temp_unschedulable + failover
+    pin_sticky(env.state.clone(), "fault-ip403").await;
+    mock1
+        .push(MockAction::Raw {
+            status: 403,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(br#"{"error":{"code":"unsupported_country_region_territory","message":"Your IP is not authorized"}}"#),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "fault-ip403")],
+        Some(json!({"model": "gpt-5.4", "input": "ip403"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let reason_ip: Option<String> =
+        sqlx::query_scalar("SELECT temp_unschedulable_reason FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(reason_ip.as_deref().unwrap_or("").starts_with("proxy_ip_rejected:"));
+    reset_acc(env.state.db.clone(), env.state.clone(), aid1).await;
+
+    // Non-HTML JSON 403 -> ForbiddenAccount cooldown + failover
+    pin_sticky(env.state.clone(), "fault-json403").await;
+    mock1
+        .push(MockAction::Raw {
+            status: 403,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(br#"{"error":{"code":"org_forbidden","message":"Not allowed for this org"}}"#),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "fault-json403")],
+        Some(json!({"model": "gpt-5.4", "input": "json403"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let reason_f403: Option<String> =
+        sqlx::query_scalar("SELECT temp_unschedulable_reason FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(reason_f403.as_deref().unwrap_or("").starts_with("forbidden_403:"));
+    reset_acc(env.state.db.clone(), env.state.clone(), aid1).await;
+
+    // Account Deactivated -> status='error' + failover
+    pin_sticky(env.state.clone(), "fault-deact").await;
+    mock1
+        .push(MockAction::Raw {
+            status: 403,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(br#"{"error":{"code":"account_deactivated","message":"Your account has been deactivated"}}"#),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "fault-deact")],
+        Some(json!({"model": "gpt-5.4", "input": "deact"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let st_deact: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(aid1)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(st_deact, "error");
+    reset_acc(env.state.db.clone(), env.state.clone(), aid1).await;
+
+    // --- 5e. HTTP 400 context_length_exceeded & echoed overload string -> ZERO penalty, actionable message (R2-039, R2-220) ---
+    pin_sticky(env.state.clone(), "fault-400-ctx").await;
+    mock1
+        .push(MockAction::Raw {
+            status: 400,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model"}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "fault-400-ctx")],
+        Some(json!({"model": "gpt-5.4", "input": "too long"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("context window"),
+        "R2-220: context_length_exceeded must preserve actionable message: {v}"
+    );
+    let (ov_400, rl_400, st_400): (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>, String) =
+        sqlx::query_as("SELECT overload_until, rate_limit_reset_at, status FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(ov_400.is_none() && rl_400.is_none() && st_400 == "active");
+
+    // R2-039: 400 echoing "server_is_overloaded" must NOT cool down healthy account
+    pin_sticky(env.state.clone(), "fault-400-echo").await;
+    mock1
+        .push(MockAction::Raw {
+            status: 400,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"error":{"type":"invalid_request_error","message":"Unknown parameter: 'server_is_overloaded'"}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "fault-400-echo")],
+        Some(json!({"model": "gpt-5.4", "input": "echo"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let ov_echo: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(ov_echo.is_none(), "R2-039: 400 echoing overload substring must not penalize account");
+
+    // --- 5f. Hard TCP reset upstream -> transport temp_unschedulable + failover to healthy aid2 ---
+    let aid_tcp = env
+        .create_account(
+            "fault-tcp-reset",
+            "apikey",
+            json!({"api_key": "sk-up-rst", "base_url": reset_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    // Pin sticky session specifically to aid_tcp
+    {
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static("fault-tcp-rst"));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let mut conn = env.state.redis.manager();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+            .arg(aid_tcp.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "fault-tcp-rst")],
+        Some(json!({"model": "gpt-5.4", "input": "tcp reset"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "TCP reset must failover to healthy account: {v}");
+    assert!(reset_hits.load(Ordering::SeqCst) >= 1);
+    let rst_reason: Option<String> =
+        sqlx::query_scalar("SELECT temp_unschedulable_reason FROM accounts WHERE id = $1")
+            .bind(aid_tcp)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(rst_reason.as_deref().unwrap_or("").starts_with("transport:"));
+    sqlx::query("UPDATE accounts SET status = 'disabled' WHERE id = $1")
+        .bind(aid_tcp)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+
+    // --- 5g. Broken primary proxy with fallback_mode='direct' succeeds via direct failover (R2-063) ---
+    // Bind and immediately drop a TCP listener to obtain a guaranteed refused local port
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port() as i32
+    };
+    let dead_proxy_id = env
+        .create_proxy("dead-direct-fb", "127.0.0.1", dead_port, "active", "direct", None)
+        .await;
+    let aid_px_fb = env
+        .create_account(
+            "px-direct-fb-acc",
+            "apikey",
+            json!({"api_key": "sk-up-px", "base_url": mock2_url}),
+            json!({}),
+            1,
+            5,
+            Some(dead_proxy_id),
+            &[gid],
+        )
+        .await;
+    {
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static("fault-px-fb"));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let mut conn = env.state.redis.manager();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+            .arg(aid_px_fb.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "fault-px-fb")],
+        Some(json!({"model": "gpt-5.4", "input": "proxy fallback"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "R2-063: dead primary proxy with fallback_mode=direct must succeed: {v}");
+    assert_eq!(v["id"], "resp_from_2");
+    sqlx::query("UPDATE accounts SET status = 'disabled' WHERE id = $1")
+        .bind(aid_px_fb)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+
+    // --- 5h. OAuth refresh state machine (Refreshed via concurrent lock rotation, PermanentlyRejected, InProgressOrTransient) ---
+    // (1) Missing refresh_token -> PermanentlyRejected
+    let aid_oauth_no_rt = env
+        .create_account(
+            "oauth-no-rt",
+            "oauth",
+            json!({"access_token": "old-tok-1"}),
+            json!({}),
+            20,
+            5,
+            None,
+            &[],
+        )
+        .await;
+    match env.state.refresh_and_persist_oauth_token(aid_oauth_no_rt).await {
+        OAuthRefreshOutcome::PermanentlyRejected(msg) => {
+            assert!(msg.contains("no refresh_token"), "{msg}");
+        }
+        other => panic!("Expected PermanentlyRejected for missing refresh_token, got {other:?}"),
+    }
+
+    // (2) Disabled proxy -> InProgressOrTransient (fail-closed, NEVER direct IP, NEVER marks account error!) (R2-194/R2-222)
+    let dis_px = env
+        .create_proxy("dis-px-oauth", "127.0.0.1", dead_port, "disabled", "none", None)
+        .await;
+    let aid_oauth_dis_px = env
+        .create_account(
+            "oauth-dis-px",
+            "oauth",
+            json!({"access_token": "old-tok-2", "refresh_token": "rt-2"}),
+            json!({}),
+            20,
+            5,
+            Some(dis_px),
+            &[],
+        )
+        .await;
+    match env.state.refresh_and_persist_oauth_token(aid_oauth_dis_px).await {
+        OAuthRefreshOutcome::InProgressOrTransient(msg) => {
+            assert!(msg.contains("proxy") || msg.contains("Proxy") || msg.contains("PROXY"), "{msg}");
+        }
+        other => panic!("Expected InProgressOrTransient for disabled proxy, got {other:?}"),
+    }
+
+    // (3) Concurrent peer refresh rotation under distributed lock -> detects DB update and returns Refreshed(new_tok)! (R2-013)
+    let aid_oauth_peer = env
+        .create_account(
+            "oauth-peer-rot",
+            "oauth",
+            json!({"access_token": "old-tok-peer", "refresh_token": "rt-peer"}),
+            json!({}),
+            20,
+            5,
+            None,
+            &[],
+        )
+        .await;
+    let lock_tok = "peer-worker-lock-token";
+    assert!(
+        acquire_oauth_refresh_lock(&env.state.redis, aid_oauth_peer, lock_tok)
+            .await
+            .unwrap()
+    );
+    let db_rot = env.state.db.clone();
+    let aes_rot = *env.state.aes_key_ref();
+    let redis_rot = env.state.redis.clone();
+    let rot_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let enc_new = encrypt_secret(
+            &aes_rot,
+            &json!({"access_token": "fresh-rotated-tok-999", "refresh_token": "rt-peer-2"}).to_string(),
+        )
+        .unwrap();
+        sqlx::query("UPDATE accounts SET credentials_encrypted = $2, updated_at = now() + interval '1 second' WHERE id = $1")
+            .bind(aid_oauth_peer)
+            .bind(enc_new)
+            .execute(&db_rot)
+            .await
+            .unwrap();
+        let _ = release_oauth_refresh_lock(&redis_rot, aid_oauth_peer, lock_tok).await;
+    });
+    match env.state.refresh_and_persist_oauth_token(aid_oauth_peer).await {
+        OAuthRefreshOutcome::Refreshed(new_tok) => {
+            assert_eq!(new_tok, "fresh-rotated-tok-999");
+        }
+        other => panic!("Expected Refreshed from concurrent peer rotation, got {other:?}"),
+    }
+    rot_task.await.unwrap();
+
+    // (4) OAuth account with empty access_token in pool is cleanly skipped and fails over to healthy apikey account (R2-149)
+    let aid_empty_tok = env
+        .create_account(
+            "oauth-empty-tok",
+            "oauth",
+            json!({"access_token": ""}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    {
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static("fault-empty-tok"));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let mut conn = env.state.redis.manager();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+            .arg(aid_empty_tok.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "fault-empty-tok")],
+        Some(json!({"model": "gpt-5.4", "input": "skip empty token"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "R2-149: missing OAuth token must failover to healthy account");
+    sqlx::query("UPDATE accounts SET status = 'disabled' WHERE id = $1")
+        .bind(aid_empty_tok)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+
+    // --- 5i. Both accounts fail with 503 -> failover exhausted returns 503 + Retry-After + ops_error_logs ---
+    mock1
+        .push(MockAction::Raw {
+            status: 503,
+            headers: vec![("retry-after".into(), "30".into())],
+            body: Bytes::from_static(b"busy 1"),
+            delay_ms: 0,
+        })
+        .await;
+    mock2
+        .push(MockAction::Raw {
+            status: 503,
+            headers: vec![("retry-after".into(), "30".into())],
+            body: Bytes::from_static(b"busy 2"),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, rh, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "input": "all fail"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(rh.contains_key(header::RETRY_AFTER));
+
+    env.assert_zero_slots(uid, kid, &[aid1, aid2, aid_tcp, aid_px_fb, aid_empty_tok])
+        .await;
+    env.state.batcher.flush_now().await.unwrap();
+    let err_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM ops_error_logs")
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert!(err_cnt >= 2, "Expected ops_error_logs recorded, got {err_cnt}");
+
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 6: Core Regression — Non-Stream Retries MUST NOT Double-Deduct RPM or Leak Concurrency Slots
+// =============================================================================
+
+#[tokio::test]
+async fn test_non_stream_retry_invariants_no_double_rpm_no_slot_leak() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let (mock1_url, mock1) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_m1", "gpt-5.4", 100, 20, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (mock2_url, mock2) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_m2", "gpt-5.4", 100, 20, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    // Strict RPM = 2 on both user and group, strict concurrency = 1 on user and each account!
+    let gid = env
+        .create_group(
+            "rpm-strict-pool",
+            GroupOpts {
+                rpm_limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("RpmTeam", "rpm-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "rpm@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            1, // user_concurrency_limit = 1
+            Some(2), // user_rpm_limit = 2
+        )
+        .await;
+    let key = "sk-rpm-strict-key-1111111111111111";
+    let kid = env
+        .create_api_key(uid, gid, key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {key}");
+
+    // Case A: Zero accounts -> scheduling fails pre-dispatch -> RPM MUST roll back to 0 (R2-239)!
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "no accs yet"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    env.assert_zero_slots(uid, kid, &[]).await;
+
+    let min_bucket = Utc::now().timestamp() / 60;
+    let mut conn = env.state.redis.manager();
+    let u_rpm_after_rollback: i64 = redis::cmd("GET")
+        .arg(format!("rpm:user:{uid}:{min_bucket}"))
+        .query_async::<Option<i64>>(&mut conn)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    let g_rpm_after_rollback: i64 = redis::cmd("GET")
+        .arg(format!("rpm:group:{gid}:{min_bucket}"))
+        .query_async::<Option<i64>>(&mut conn)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(u_rpm_after_rollback, 0, "R2-239: pre-dispatch 503 must roll back user RPM");
+    assert_eq!(g_rpm_after_rollback, 0, "R2-239: pre-dispatch 503 must roll back group RPM");
+
+    // Seed 2 accounts each with concurrency = 1
+    let aid1 = env
+        .create_account(
+            "rpm-acc-1",
+            "apikey",
+            json!({"api_key": "sk-up-r1", "base_url": mock1_url}),
+            json!({}),
+            1,
+            1,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "rpm-acc-2",
+            "apikey",
+            json!({"api_key": "sk-up-r2", "base_url": mock2_url}),
+            json!({}),
+            10,
+            1,
+            None,
+            &[gid],
+        )
+        .await;
+
+    // Case B: Non-stream HTTP 503 on aid1 -> failover to aid2 (200 OK).
+    // MUST consume exactly 1 RPM (not 2!) and release all slots cleanly!
+    {
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static("rpm-retry-1"));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+            .arg(aid1.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    mock1
+        .push(MockAction::Raw {
+            status: 503,
+            headers: vec![],
+            body: Bytes::from_static(b"overloaded"),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "rpm-retry-1"),
+        ],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "retry test 1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], "resp_m2");
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    let min_bucket_now = Utc::now().timestamp() / 60;
+    let u_rpm_1: i64 = redis::cmd("GET")
+        .arg(format!("rpm:user:{uid}:{min_bucket_now}"))
+        .query_async::<Option<i64>>(&mut conn)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    let g_rpm_1: i64 = redis::cmd("GET")
+        .arg(format!("rpm:group:{gid}:{min_bucket_now}"))
+        .query_async::<Option<i64>>(&mut conn)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(u_rpm_1, 1, "Non-stream failover must NOT double-deduct user RPM!");
+    assert_eq!(g_rpm_1, 1, "Non-stream failover must NOT double-deduct group RPM!");
+
+    // Reset aid1 for Case C
+    sqlx::query("UPDATE accounts SET overload_until = NULL WHERE id = $1")
+        .bind(aid1)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.ewma.reset_account(aid1);
+    env.state.reload_scheduler_snapshot().await;
+
+    // Case C: Non-stream SSE-aggregated `NonStreamResult::RetryOverload` + `RetryStripEncrypted`
+    // Upstream returns Content-Type: text/event-stream even for `stream: false`, returning
+    // in-stream overload on aid1 -> returns AdmissionGuard and retries aid2 (SSE completed -> JSON)!
+    {
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static("rpm-retry-2"));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+            .arg(aid1.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![(
+                0,
+                Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"try backup\"}}\n\n",
+                ),
+            )],
+            abort_after_chunks: false,
+        })
+        .await;
+    mock2
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: ok_sse_chunks("resp_sse_agg_ok", "Aggregated", 200, 40, 0),
+            abort_after_chunks: false,
+        })
+        .await;
+
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "rpm-retry-2"),
+        ],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "retry sse agg"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "Non-stream SSE overload retry must succeed: {v}");
+    assert_eq!(v["id"], "resp_sse_agg_ok");
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // RPM count MUST now be 2 (exact 1 per logical user request), so 3rd request hits 429 RPM limit!
+    let (st_rpm, _, v_rpm) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "third req hits rpm"})),
+    )
+    .await;
+    assert_eq!(st_rpm, StatusCode::TOO_MANY_REQUESTS, "{v_rpm}");
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // Case D: Non-stream upstream returns malformed non-JSON body or SSE `response.failed` -> 502 + zero slots (R2-036/R2-234)
+    let _: i64 = redis::cmd("DEL")
+        .arg(format!("rpm:user:{uid}:{min_bucket_now}"))
+        .arg(format!("rpm:group:{gid}:{min_bucket_now}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    mock2
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(b"<html>not json</html>"),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "malformed json"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "R2-036: malformed JSON must 502: {v}");
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // Non-stream SSE `response.failed` must NOT return 200 completed (F-013/R2-036)
+    mock2
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![(
+                0,
+                Bytes::from_static(
+                    b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"internal model failure\"}}}\n\n",
+                ),
+            )],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "failed sse agg"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "F-013: non-stream SSE response.failed must 502: {v}");
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 7: Mid-Stream Faults, Pre-Output Edge Cases, Client Drop (SSE Drain & Non-Stream Billing)
+// =============================================================================
+
+#[tokio::test]
+async fn test_midstream_abort_client_disconnect_and_nonstream_disconnect_billing() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let (mock1_url, mock1) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: ok_sse_chunks("resp_sse_m1", "From M1", 500, 100, 0),
+        abort_after_chunks: false,
+    })
+    .await;
+    let (mock2_url, _mock2) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: ok_sse_chunks("resp_sse_m2", "From Backup M2", 500, 100, 0),
+        abort_after_chunks: false,
+    })
+    .await;
+
+    let gid = env.create_group("midstream-pool", GroupOpts::default()).await;
+    let tid = env.create_team("MidTeam", "mid-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "mid@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let key = "sk-midstream-key-11111111111111111";
+    let kid = env
+        .create_api_key(uid, gid, key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {key}");
+
+    let aid1 = env
+        .create_account(
+            "mid-acc-1",
+            "apikey",
+            json!({"api_key": "sk-up-mid1", "base_url": mock1_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "mid-acc-2",
+            "apikey",
+            json!({"api_key": "sk-up-mid2", "base_url": mock2_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+
+    let pin_aid1 = |state: AppState, sid: &str| {
+        let sid = sid.to_string();
+        async move {
+            sqlx::query("UPDATE accounts SET status='active', overload_until=NULL, rate_limit_reset_at=NULL, temp_unschedulable_until=NULL WHERE id=$1")
+                .bind(aid1)
+                .execute(&state.db)
+                .await
+                .unwrap();
+            state.ewma.reset_account(aid1);
+            state.reload_scheduler_snapshot().await;
+            let mut h = HeaderMap::new();
+            h.insert("session-id", HeaderValue::from_str(&sid).unwrap());
+            let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+            let mut conn = state.redis.manager();
+            let _: () = redis::cmd("SET")
+                .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+                .arg(aid1.to_string())
+                .arg("EX")
+                .arg(300)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+    };
+
+    // 7a. R2-037: `response.created` echoing literal `"output_text.delta"` followed by overload MUST still failover!
+    pin_aid1(env.state.clone(), "sse-r2-037").await;
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![
+                (
+                    0,
+                    Bytes::from_static(
+                        b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_lit\",\"instructions\":\"mention output_text.delta here\"}}\n\n",
+                    ),
+                ),
+                (
+                    5,
+                    Bytes::from_static(
+                        b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}}}\n\n",
+                    ),
+                ),
+            ],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st, _, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "sse-r2-037"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "test r2-037"}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&raw).contains("From Backup M2"),
+        "R2-037: must failover to backup M2: {}",
+        String::from_utf8_lossy(&raw)
+    );
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // 7b. R2-123: Unterminated EOF overload frame (no trailing `\n`) MUST still trigger pre-output failover!
+    pin_aid1(env.state.clone(), "sse-r2-123").await;
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![(
+                0,
+                Bytes::from_static(
+                    b"data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"eof no newline\"}}",
+                ),
+            )],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st, _, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "sse-r2-123"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "test r2-123"}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&raw).contains("From Backup M2"),
+        "R2-123: unterminated EOF overload frame must failover"
+    );
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // 7c. R2-040: Empty SSE stream early EOF MUST failover (not return empty 200 OK!)
+    pin_aid1(env.state.clone(), "sse-empty-eof").await;
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st, _, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "sse-empty-eof"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "empty eof"}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&raw).contains("From Backup M2"));
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // 7d. Pre-output rate limit (`usage_limit_reached`) -> rate-limits aid1 and fails over to aid2
+    pin_aid1(env.state.clone(), "sse-pre-rl").await;
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![(
+                0,
+                Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"usage_limit_reached\",\"retry_after\":90}}\n\n",
+                ),
+            )],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st, _, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "sse-pre-rl"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "pre rl"}).to_string()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&raw).contains("From Backup M2"));
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // 7d-2. SSE pre-output `invalid_encrypted_content` -> strips encrypted_content & retries cleanly!
+    pin_aid1(env.state.clone(), "sse-pre-strip-enc").await;
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![(
+                0,
+                Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"cannot verify\"}}\n\n",
+                ),
+            )],
+            abort_after_chunks: false,
+        })
+        .await;
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: ok_sse_chunks("resp_sse_strip_ok", "SSE Stripped OK", 200, 40, 0),
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st, _, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "sse-pre-strip-enc"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(
+            json!({
+                "model": "gpt-5.4",
+                "stream": true,
+                "input": [{"type": "reasoning", "encrypted_content": "opaque", "summary": []}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&raw).contains("SSE Stripped OK"));
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // 7e. Post-commit upstream mid-stream hard TCP reset -> records ops_error_logs, bills fallback input+output, zero slots!
+    pin_aid1(env.state.clone(), "sse-mid-abort").await;
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![
+                (
+                    0,
+                    Bytes::from_static(
+                        b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_aborted_1\"}}\n\n",
+                    ),
+                ),
+                (
+                    5,
+                    Bytes::from_static(
+                        b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial answer before crash\"}\n\n",
+                    ),
+                ),
+            ],
+            abort_after_chunks: true,
+        })
+        .await;
+    let (st, _, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "sse-mid-abort"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(
+            json!({"model": "gpt-5.4", "stream": true, "input": "a sufficiently long prompt to trigger fallback input token billing"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&raw).contains("Partial answer before crash"));
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+    env.state.batcher.flush_now().await.unwrap();
+
+    let abort_err_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM ops_error_logs WHERE user_id = $1 AND status_code = 502",
+    )
+    .bind(uid)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(abort_err_cnt >= 1, "R2-234: post-commit SSE abort must write ops_error_logs");
+
+    // 7f. Post-commit in-stream rate limit & overload -> cools down account & clears sticky
+    for (sid, err_code) in [
+        ("sse-post-rl", "usage_limit_reached"),
+        ("sse-post-ov", "server_is_overloaded"),
+    ] {
+        pin_aid1(env.state.clone(), sid).await;
+        mock1
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: vec![
+                    (
+                        0,
+                        Bytes::from_static(
+                            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Start\"}\n\n",
+                        ),
+                    ),
+                    (
+                        10,
+                        Bytes::from(format!(
+                            "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"code\":\"{err_code}\",\"message\":\"midstream fail\"}}}}\n\n"
+                        )),
+                    ),
+                ],
+                abort_after_chunks: false,
+            })
+            .await;
+        let (st, _, _) = send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", &auth),
+                ("session-id", sid),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "post err"}).to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+    }
+
+    // 7g. Real TCP Client Drop Mid-SSE: client drops TCP socket after first delta;
+    // gateway background drain MUST finish consuming upstream, bill actual usage, and release all slots!
+    pin_aid1(env.state.clone(), "sse-client-drop").await;
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![
+                (
+                    0,
+                    Bytes::from_static(
+                        b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Chunk1\"}\n\n",
+                    ),
+                ),
+                (
+                    200,
+                    Bytes::from_static(
+                        b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_drained_ok\",\"usage\":{\"input_tokens\":7777,\"output_tokens\":333}}}\n\n",
+                    ),
+                ),
+                (0, Bytes::from_static(b"data: [DONE]\n\n")),
+            ],
+            abort_after_chunks: false,
+        })
+        .await;
+    {
+        let mut stream = TcpStream::connect(env.server_addr).await.unwrap();
+        let body = json!({"model": "gpt-5.4", "stream": true, "input": "drop mid sse"}).to_string();
+        let http_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: {CODEX_UA}\r\nAuthorization: {auth}\r\nSession-Id: sse-client-drop\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(http_req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0, "Should receive HTTP headers / first chunk before dropping");
+        // Drop client TCP connection immediately before chunk 2 arrives!
+        drop(stream);
+    }
+    // Wait deterministically for background SSE drain to settle and flush usage (7777/333)
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+    let mut drained_cnt = 0i64;
+    for _ in 0..80 {
+        env.state.batcher.flush_now().await.unwrap();
+        drained_cnt = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM usage_logs WHERE input_tokens = 7777 AND output_tokens = 333",
+        )
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        if drained_cnt == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        drained_cnt, 1,
+        "Background SSE drain must capture terminal usage (7777/333) after client drop!"
+    );
+
+    // 7h. R2-186: Real TCP Client Drop During Non-Stream Body Read MUST NOT Bypass Billing ($0)!
+    pin_aid1(env.state.clone(), "ns-client-drop").await;
+    mock1
+        .push(MockAction::DelayedBodyJson {
+            body: ok_response_json("resp_ns_detached", "gpt-5.4", 8888, 444, 0),
+            delay_ms: 350,
+        })
+        .await;
+    {
+        let mut stream = TcpStream::connect(env.server_addr).await.unwrap();
+        let body = json!({"model": "gpt-5.4", "stream": false, "input": "drop nonstream"}).to_string();
+        let http_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: {CODEX_UA}\r\nAuthorization: {auth}\r\nSession-Id: ns-client-drop\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(http_req.as_bytes()).await.unwrap();
+        // Wait deterministically until user concurrency slot is acquired (upstream 200 headers arrived -> bg_tasks running),
+        // then drop TCP before the 350ms body arrives!
+        let mut slot_seen = false;
+        for _ in 0..40 {
+            let mut c = env.state.redis.manager();
+            let n: i64 = redis::cmd("ZCARD")
+                .arg(user_concurrency_key(uid))
+                .query_async(&mut c)
+                .await
+                .unwrap();
+            if n >= 1 {
+                slot_seen = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(slot_seen, "Expected non-stream request to acquire concurrency slot");
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        drop(stream);
+    }
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+    let mut detached_cost: Option<Decimal> = None;
+    for _ in 0..80 {
+        env.state.batcher.flush_now().await.unwrap();
+        detached_cost = sqlx::query_scalar(
+            "SELECT actual_cost FROM usage_logs WHERE input_tokens = 8888 AND output_tokens = 444",
+        )
+        .fetch_optional(&env.state.db)
+        .await
+        .unwrap();
+        if detached_cost.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        detached_cost.is_some_and(|c| c > Decimal::ZERO),
+        "R2-186: client disconnect during non-stream must still complete detached billing! got {detached_cost:?}"
+    );
+
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 8: Quota Exhaustion (1d/7d/Key), Concurrency Cap, Unhealthy Pool & Sticky Escape
+// =============================================================================
+
+#[tokio::test]
+async fn test_quota_exhaustion_concurrency_cap_and_sticky_escape() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let (mock1_url, mock1) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_sticky_1", "gpt-5.4", 1000, 200, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (mock2_url, mock2) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_sticky_2", "gpt-5.4", 1000, 200, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let gid = env.create_group("quota-sticky-pool", GroupOpts::default()).await;
+    let tid = env.create_team("QuotaTeam", "quota-team", &[gid]).await;
+
+    let aid1 = env
+        .create_account(
+            "sticky-acc-1",
+            "apikey",
+            json!({"api_key": "sk-up-s1", "base_url": mock1_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "sticky-acc-2",
+            "apikey",
+            json!({"api_key": "sk-up-s2", "base_url": mock2_url}),
+            json!({}),
+            5,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+
+    // --- 8a. 7d = $0 fail-closed quota exhaustion -> 429 ---
+    let uid_zero7d = env
+        .create_user(
+            "zero7d@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::ZERO),
+            None,
+            5,
+            None,
+        )
+        .await;
+    let key_z7 = "sk-zero7d-key-11111111111111111111";
+    let kid_z7 = env
+        .create_api_key(uid_zero7d, gid, key_z7, "active", None, None, json!([]), json!([]))
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &format!("Bearer {key_z7}"))],
+        Some(json!({"model": "gpt-5.4", "input": "blocked 7d"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(v["error"]["code"].as_str().unwrap_or("").contains("QUOTA"), "{v}");
+    env.assert_zero_slots(uid_zero7d, kid_z7, &[aid1, aid2]).await;
+
+    // --- 8b. 1d quota exhausted after 1 billable request ---
+    let uid_1d = env
+        .create_user(
+            "cap1d@corp.test",
+            tid,
+            "active",
+            Some(Decimal::new(2, 2)), // $0.02 daily limit
+            Some(Decimal::from(50)),
+            None,
+            5,
+            None,
+        )
+        .await;
+    let key_1d = "sk-cap1d-key-222222222222222222222";
+    let kid_1d = env
+        .create_api_key(uid_1d, gid, key_1d, "active", None, None, json!([]), json!([]))
+        .await;
+    // First request incurs >$0.02 (10,000 in / 2,000 out on gpt-5.4)
+    mock1
+        .push(MockAction::JsonOk {
+            body: ok_response_json("resp_spend_1d", "gpt-5.4", 10_000, 2_000, 0),
+            headers: vec![],
+            delay_ms: 0,
+        })
+        .await;
+    mock2
+        .push(MockAction::JsonOk {
+            body: ok_response_json("resp_spend_1d", "gpt-5.4", 10_000, 2_000, 0),
+            headers: vec![],
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &format!("Bearer {key_1d}"))],
+        Some(json!({"model": "gpt-5.4", "input": "spend 1d"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    env.assert_zero_slots(uid_1d, kid_1d, &[aid1, aid2]).await;
+
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &format!("Bearer {key_1d}"))],
+        Some(json!({"model": "gpt-5.4", "input": "over 1d"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(v["error"]["code"].as_str().unwrap_or("").contains("1D"), "{v}");
+    // Verify Redis user quota hash has usage_1d > 0
+    let mut conn = env.state.redis.manager();
+    let u1d_micros: i64 = redis::cmd("HGET")
+        .arg(user_quota_key(uid_1d))
+        .arg("usage_1d")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(u1d_micros > 2_000_000, "usage_1d should exceed $0.02, got {u1d_micros}");
+
+    // --- 8c. API Key sub-quota (rate_limit_1d = $0.01) exhausted while user has plenty ---
+    let uid_kcap = env
+        .create_user(
+            "kcap@corp.test",
+            tid,
+            "active",
+            Some(Decimal::from(100)),
+            Some(Decimal::from(100)),
+            None,
+            5,
+            None,
+        )
+        .await;
+    let key_kcap = "sk-keycap-key-33333333333333333333";
+    let kid_kcap = env
+        .create_api_key(
+            uid_kcap,
+            gid,
+            key_kcap,
+            "active",
+            None,
+            Some(Decimal::new(1, 2)), // $0.01 key limit
+            json!([]),
+            json!([]),
+        )
+        .await;
+    mock1
+        .push(MockAction::JsonOk {
+            body: ok_response_json("resp_kcap", "gpt-5.4", 10_000, 2_000, 0),
+            headers: vec![],
+            delay_ms: 0,
+        })
+        .await;
+    mock2
+        .push(MockAction::JsonOk {
+            body: ok_response_json("resp_kcap", "gpt-5.4", 10_000, 2_000, 0),
+            headers: vec![],
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &format!("Bearer {key_kcap}"))],
+        Some(json!({"model": "gpt-5.4", "input": "spend key"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &format!("Bearer {key_kcap}"))],
+        Some(json!({"model": "gpt-5.4", "input": "over key"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(v["error"]["code"].as_str().unwrap_or("").contains("KEY_QUOTA"), "{v}");
+    let k1d_micros: i64 = redis::cmd("HGET")
+        .arg(api_key_quota_key(kid_kcap))
+        .arg("usage_1d")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(k1d_micros > 1_000_000);
+    env.assert_zero_slots(uid_kcap, kid_kcap, &[aid1, aid2]).await;
+
+    // --- 8d. User concurrency cap = 1: slow in-flight request blocks concurrent 2nd request with 429 ---
+    mock1.clear_queue().await;
+    mock2.clear_queue().await;
+    let uid_conc = env
+        .create_user(
+            "conc@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            1, // max 1 concurrent
+            None,
+        )
+        .await;
+    let key_conc = "sk-conc-key-4444444444444444444444";
+    let kid_conc = env
+        .create_api_key(uid_conc, gid, key_conc, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth_conc = format!("Bearer {key_conc}");
+    mock1
+        .push(MockAction::JsonOk {
+            body: ok_response_json("resp_slow_conc", "gpt-5.4", 100, 20, 0),
+            headers: vec![],
+            delay_ms: 400,
+        })
+        .await;
+    mock2
+        .push(MockAction::JsonOk {
+            body: ok_response_json("resp_slow_conc", "gpt-5.4", 100, 20, 0),
+            headers: vec![],
+            delay_ms: 400,
+        })
+        .await;
+    let app_slow = env.app.clone();
+    let auth_slow = auth_conc.clone();
+    let slow_task = tokio::spawn(async move {
+        send_json(
+            &app_slow,
+            Method::POST,
+            "/v1/responses",
+            &[("user-agent", CODEX_UA), ("authorization", &auth_slow)],
+            Some(json!({"model": "gpt-5.4", "input": "hold slot"})),
+        )
+        .await
+    });
+    // Deterministically poll Redis until slow_task holds the user concurrency slot (zero flaky sleep!)
+    let mut held = false;
+    for _ in 0..80 {
+        let cur: i64 = redis::cmd("ZCARD")
+            .arg(user_concurrency_key(uid_conc))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        if cur == 1 {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(held, "slow_task must acquire user concurrency slot");
+    let (st_conc2, _, v_conc2) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_conc)],
+        Some(json!({"model": "gpt-5.4", "input": "concurrent blocked"})),
+    )
+    .await;
+    assert_eq!(st_conc2, StatusCode::TOO_MANY_REQUESTS, "{v_conc2}");
+    assert!(
+        v_conc2["error"]["code"].as_str().unwrap_or("").contains("CONCURRENCY"),
+        "{v_conc2}"
+    );
+    let (st_slow, _, _) = slow_task.await.unwrap();
+    assert_eq!(st_slow, StatusCode::OK);
+    env.assert_zero_slots(uid_conc, kid_conc, &[aid1, aid2]).await;
+
+    // --- 8e. Sticky Hit, Layer-1 `previous_response_id` Hit, & High-Latency / High-Error Sticky Escape (R2-190) ---
+    mock1.clear_queue().await;
+    mock2.clear_queue().await;
+    let uid_st = env
+        .create_user(
+            "sticky@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            5,
+            None,
+        )
+        .await;
+    let key_st = "sk-sticky-key-55555555555555555555";
+    let kid_st = env
+        .create_api_key(uid_st, gid, key_st, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth_st = format!("Bearer {key_st}");
+
+    // First call establishes sticky session -> determine which account won (aid1 or aid2)
+    let (st, _, v1) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_st)],
+        Some(json!({
+            "model": "gpt-5.4",
+            "prompt_cache_key": "sticky-escape-session-01",
+            "input": "turn 1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v1}");
+    let first_resp_id = v1["id"].as_str().unwrap().to_string();
+    let pinned_aid = if first_resp_id == "resp_sticky_1" {
+        aid1
+    } else {
+        aid2
+    };
+    let other_resp_id = if pinned_aid == aid1 {
+        "resp_sticky_2"
+    } else {
+        "resp_sticky_1"
+    };
+
+    // Next 3 calls with same prompt_cache_key MUST consistently hit the SAME pinned account
+    for i in 2..=4 {
+        let (st, _, vi) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[("user-agent", CODEX_UA), ("authorization", &auth_st)],
+            Some(json!({
+                "model": "gpt-5.4",
+                "prompt_cache_key": "sticky-escape-session-01",
+                "input": format!("turn {i}")
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            vi["id"].as_str().unwrap(),
+            first_resp_id,
+            "Sticky session must consistently hit pinned account"
+        );
+    }
+
+    // Layer-1 `previous_response_id` routing even without prompt_cache_key hits pinned account
+    let (st, _, v_prev) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_st)],
+        Some(json!({
+            "model": "gpt-5.4",
+            "previous_response_id": first_resp_id,
+            "input": "follow-up via previous_response_id"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v_prev["id"].as_str().unwrap(), first_resp_id);
+
+    // Inject high EWMA error rate on pinned account (samples >= 3 && error_rate > sticky_escape_error_rate)
+    for _ in 0..10 {
+        env.state.ewma.record_error(pinned_aid);
+    }
+    let (st, _, v_esc_err) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_st)],
+        Some(json!({
+            "model": "gpt-5.4",
+            "prompt_cache_key": "sticky-escape-session-01",
+            "input": "escape high error rate"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        v_esc_err["id"].as_str().unwrap(),
+        other_resp_id,
+        "R2-190: High error rate on pinned account MUST trigger Sticky Escape to healthy account!"
+    );
+
+    // Inject high EWMA TTFT on the newly pinned account -> MUST escape back!
+    let other_aid = if pinned_aid == aid1 { aid2 } else { aid1 };
+    env.state.ewma.reset_account(pinned_aid);
+    for _ in 0..10 {
+        env.state.ewma.record_success(other_aid, 50_000.0); // 50s TTFT >> sticky_escape_ttft_ms
+    }
+    let (st, _, v_esc_ttft) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_st)],
+        Some(json!({
+            "model": "gpt-5.4",
+            "prompt_cache_key": "sticky-escape-session-01",
+            "input": "escape high latency"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        v_esc_ttft["id"].as_str().unwrap(),
+        first_resp_id,
+        "R2-190: High TTFT on pinned account MUST trigger Sticky Escape!"
+    );
+
+    env.assert_zero_slots(uid_st, kid_st, &[aid1, aid2]).await;
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 9: Embeddings & Images Full Upstream Fault-Injection Matrix (`proxy_apikey_json_endpoint`)
+// =============================================================================
+
+#[tokio::test]
+async fn test_embeddings_and_images_upstream_fault_injection_matrix() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let ok_emb = json!({
+        "object": "list",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.5]}],
+        "model": "text-embedding-3-small",
+        "usage": {"prompt_tokens": 50, "total_tokens": 50}
+    });
+    let (mock1_url, mock1) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_emb.clone(),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (mock2_url, mock2) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.9]}],
+            "model": "text-embedding-3-small",
+            "usage": {"prompt_tokens": 60, "total_tokens": 60}
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (reset_url, _rst_hits) = spawn_tcp_reset_upstream().await;
+
+    let gid = env
+        .create_group(
+            "emb-fault-pool",
+            GroupOpts {
+                allow_image_generation: true,
+                rpm_limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("EmbTeam", "emb-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "emb@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            Some(50),
+        )
+        .await;
+    let key = "sk-emb-fault-key-11111111111111111";
+    let kid = env
+        .create_api_key(uid, gid, key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {key}");
+
+    // 1. Missing model -> 400 MODEL_REQUIRED
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+        Some(json!({"input": "no model"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["code"], "MODEL_REQUIRED");
+
+    // 2. Zero accounts -> 503 NO_AVAILABLE_ACCOUNTS + RPM rollback (R2-239)
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+        Some(json!({"model": "text-embedding-3-small", "input": "empty pool"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    env.assert_zero_slots(uid, kid, &[]).await;
+
+    // 3. Seed acc1 (priority 1) and acc2 (priority 10)
+    let aid1 = env
+        .create_account(
+            "emb-acc-1",
+            "apikey",
+            json!({"api_key": "sk-emb-1", "base_url": mock1_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "emb-acc-2",
+            "apikey",
+            json!({"api_key": "sk-emb-2", "base_url": mock2_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+
+    let reset_aid1 = |state: AppState| async move {
+        sqlx::query(
+            "UPDATE accounts SET status='active', schedulable=TRUE, error_message=NULL, rate_limit_reset_at=NULL, overload_until=NULL, temp_unschedulable_until=NULL, temp_unschedulable_reason=NULL WHERE id=$1",
+        )
+        .bind(aid1)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        state.ewma.reset_account(aid1);
+        state.reload_scheduler_snapshot().await;
+    };
+
+    // Disable weighted randomness so `priority = 1` strictly precedes `priority = 10` (100% deterministic!)
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    type EmbFaultCase<'a> = (&'a str, u16, Vec<(String, String)>, &'a [u8]);
+    let fault_cases: Vec<EmbFaultCase<'_>> = vec![
+        (
+            "deactivated",
+            403,
+            vec![("content-type".into(), "application/json".into())],
+            br#"{"error":{"code":"account_deactivated","message":"Account deactivated"}}"#,
+        ),
+        (
+            "ip_rejected",
+            403,
+            vec![("content-type".into(), "application/json".into())],
+            br#"{"error":{"code":"unsupported_country_region_territory","message":"Your IP is not authorized"}}"#,
+        ),
+        (
+            "cf_html_403",
+            403,
+            vec![("content-type".into(), "text/html".into())],
+            b"<!DOCTYPE html><html>Just a moment</html>",
+        ),
+        (
+            "json_403",
+            403,
+            vec![("content-type".into(), "application/json".into())],
+            br#"{"error":{"code":"org_forbidden","message":"Forbidden"}}"#,
+        ),
+        (
+            "rate_limit_429",
+            429,
+            vec![("retry-after".into(), "40".into())],
+            br#"{"error":{"code":"rate_limit_exceeded","message":"Slow down"}}"#,
+        ),
+        (
+            "overload_503",
+            503,
+            vec![("retry-after".into(), "20".into())],
+            b"overloaded",
+        ),
+        (
+            "auth_401",
+            401,
+            vec![("content-type".into(), "application/json".into())],
+            br#"{"error":{"code":"invalid_api_key","message":"Bad key"}}"#,
+        ),
+    ];
+
+    for (label, status, hdrs, body) in fault_cases {
+        reset_aid1(env.state.clone()).await;
+        mock1.clear_queue().await;
+        let hits1_before = mock1.hit_count();
+        mock1
+            .push(MockAction::Raw {
+                status,
+                headers: hdrs,
+                body: Bytes::copy_from_slice(body),
+                delay_ms: 0,
+            })
+            .await;
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/embeddings",
+            &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+            Some(json!({"model": "text-embedding-3-small", "input": label})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "embeddings {label} must failover to acc2: {v}");
+        assert_eq!(
+            mock1.hit_count(),
+            hits1_before + 1,
+            "embeddings {label} must have hit primary mock1 before failing over"
+        );
+        match label {
+            "deactivated" | "auth_401" => {
+                let s: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+                    .bind(aid1)
+                    .fetch_one(&env.state.db)
+                    .await
+                    .unwrap();
+                assert_eq!(s, "error", "embeddings {label} must mark aid1 status='error'");
+            }
+            "ip_rejected" | "cf_html_403" | "json_403" => {
+                let r: Option<String> =
+                    sqlx::query_scalar("SELECT temp_unschedulable_reason FROM accounts WHERE id = $1")
+                        .bind(aid1)
+                        .fetch_one(&env.state.db)
+                        .await
+                        .unwrap();
+                assert!(r.is_some(), "embeddings {label} must set temp_unschedulable_reason");
+            }
+            "rate_limit_429" => {
+                let rl: Option<chrono::DateTime<Utc>> =
+                    sqlx::query_scalar("SELECT rate_limit_reset_at FROM accounts WHERE id = $1")
+                        .bind(aid1)
+                        .fetch_one(&env.state.db)
+                        .await
+                        .unwrap();
+                assert!(rl.is_some(), "embeddings 429 must set rate_limit_reset_at");
+            }
+            "overload_503" => {
+                let ov: Option<chrono::DateTime<Utc>> =
+                    sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+                        .bind(aid1)
+                        .fetch_one(&env.state.db)
+                        .await
+                        .unwrap();
+                assert!(ov.is_some(), "embeddings 503 must set overload_until");
+            }
+            _ => unreachable!(),
+        }
+        env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+    }
+
+    // 4. ClientOrPolicyError (400) -> returns 400 directly without penalizing account
+    reset_aid1(env.state.clone()).await;
+    mock1.clear_queue().await;
+    mock2.clear_queue().await;
+    mock1
+        .push(MockAction::Raw {
+            status: 400,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"error":{"type":"invalid_request_error","message":"Input array cannot be empty"}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    mock2
+        .push(MockAction::Raw {
+            status: 400,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"error":{"type":"invalid_request_error","message":"Input array cannot be empty"}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+        Some(json!({"model": "text-embedding-3-small", "input": ""})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap_or("").contains("empty"));
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // 5. Upstream 200 headers followed by mid-body TCP abort -> 502 + zero slots (R2-122)
+    reset_aid1(env.state.clone()).await;
+    mock1.clear_queue().await;
+    mock2.clear_queue().await;
+    mock1.push(MockAction::AbortBodyAfterHeaders).await;
+    mock2.push(MockAction::AbortBodyAfterHeaders).await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+        Some(json!({"model": "text-embedding-3-small", "input": "abort body"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "R2-122: body abort must 502: {v}");
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // 6. Both accounts fail with 503 -> exhausts 2 attempts -> 503 UPSTREAM_FAILOVER_EXHAUSTED
+    reset_aid1(env.state.clone()).await;
+    mock1.clear_queue().await;
+    mock2.clear_queue().await;
+    mock1
+        .push(MockAction::Raw {
+            status: 503,
+            headers: vec![("retry-after".into(), "15".into())],
+            body: Bytes::from_static(b"busy 1"),
+            delay_ms: 0,
+        })
+        .await;
+    mock2
+        .push(MockAction::Raw {
+            status: 503,
+            headers: vec![("retry-after".into(), "15".into())],
+            body: Bytes::from_static(b"busy 2"),
+            delay_ms: 0,
+        })
+        .await;
+    let (st, rh, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+        Some(json!({"model": "text-embedding-3-small", "input": "exhaust"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"]["code"], "UPSTREAM_FAILOVER_EXHAUSTED");
+    assert!(rh.contains_key(header::RETRY_AFTER));
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // 7. Transport TCP reset, invalid proxy config (R2-187), and missing api_key each failover cleanly to aid2!
+    sqlx::query("UPDATE accounts SET status = 'disabled' WHERE id = $1")
+        .bind(aid1)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET overload_until = NULL WHERE id = $1")
+        .bind(aid2)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.ewma.reset_account(aid2);
+    mock2.clear_queue().await;
+
+    // 7a. TCP reset primary (priority 1) -> sets temp_unschedulable + fails over to aid2 (200 OK)
+    let aid_rst = env
+        .create_account(
+            "emb-rst",
+            "apikey",
+            json!({"api_key": "sk-rst", "base_url": reset_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+        Some(json!({"model": "text-embedding-3-small", "input": "tcp-reset"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "embeddings TCP reset must failover to aid2: {v}");
+    let rst_reason: Option<String> =
+        sqlx::query_scalar("SELECT temp_unschedulable_reason FROM accounts WHERE id = $1")
+            .bind(aid_rst)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        rst_reason.as_deref().unwrap_or("").starts_with("transport:"),
+        "expected transport temp_unschedulable_reason, got {rst_reason:?}"
+    );
+    sqlx::query("UPDATE accounts SET status = 'disabled' WHERE id = $1")
+        .bind(aid_rst)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // 7b. Missing api_key primary (priority 1) -> skipped cleanly and fails over to aid2 (200 OK)
+    let aid_nokey = env
+        .create_account(
+            "emb-nokey",
+            "apikey",
+            json!({"api_key": "", "base_url": mock2_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+        Some(json!({"model": "text-embedding-3-small", "input": "missing-key"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "embeddings missing api_key must skip and failover: {v}");
+    sqlx::query("UPDATE accounts SET status = 'disabled' WHERE id = $1")
+        .bind(aid_nokey)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+
+    // 7c. Malformed proxy URL on primary (R2-187) -> acquire_apikey_client Err logged & fails over to aid2 (200 OK)
+    let bad_px = env
+        .create_proxy("emb-bad-px", "bad host with spaces", 8080, "active", "none", None)
+        .await;
+    let aid_badpx = env
+        .create_account(
+            "emb-badpx",
+            "apikey",
+            json!({"api_key": "sk-badpx", "base_url": mock2_url}),
+            json!({}),
+            1,
+            5,
+            Some(bad_px),
+            &[gid],
+        )
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/embeddings",
+        &[("user-agent", OPENAI_PY_UA), ("authorization", &auth)],
+        Some(json!({"model": "text-embedding-3-small", "input": "bad-proxy"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "R2-187: invalid proxy must failover cleanly to aid2: {v}");
+
+    env.assert_zero_slots(uid, kid, &[aid1, aid2, aid_rst, aid_nokey, aid_badpx])
+        .await;
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 10: 4-Attempt Exhaustion, Non-Stream SSE Retries (Encrypted/RateLimit), Body Abort,
+//          PricingCatalog Single-Model Fallback, Codex Manifest Config, Alpha Search OAuth
+//          Dead-Proxy Failover, Usage Errors Items & Debug Tracing Path Verification
+// =============================================================================
+
+#[tokio::test]
+async fn test_http_sse_advanced_failover_exhaustion_nonstream_sse_retries_and_usage_errors() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let (mock1_url, mock1) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_adv_1", "gpt-5.4", 200, 50, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (mock2_url, mock2) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_adv_2", "gpt-5.4", 200, 50, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let gid = env
+        .create_group(
+            "adv-pool",
+            GroupOpts {
+                allow_alpha_search: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("AdvTeam", "adv-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "adv@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let key = "sk-adv-test-key-111111111111111111";
+    let kid = env
+        .create_api_key(uid, gid, key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {key}");
+
+    // Seed 4 accounts pointing to mock1 so 4x 503 exhausts the entire `for attempt in 0..4` loop!
+    let mut four_aids = Vec::new();
+    for i in 1..=4 {
+        let aid = env
+            .create_account(
+                &format!("adv-503-acc-{i}"),
+                "apikey",
+                json!({"api_key": format!("sk-503-{i}"), "base_url": mock1_url}),
+                json!({}),
+                i,
+                5,
+                None,
+                &[gid],
+            )
+            .await;
+        four_aids.push(aid);
+    }
+
+    // 1. Exhaust all 4 failover attempts -> hits `UPSTREAM_FAILOVER_EXHAUSTED` (L2240-L2263)
+    for _ in 0..4 {
+        mock1
+            .push(MockAction::Raw {
+                status: 503,
+                headers: vec![("retry-after".into(), "25".into())],
+                body: Bytes::from_static(b"busy"),
+                delay_ms: 0,
+            })
+            .await;
+    }
+    let (st, rh, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "exhaust 4"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"]["code"], "UPSTREAM_FAILOVER_EXHAUSTED");
+    assert!(rh.contains_key(header::RETRY_AFTER));
+    env.assert_zero_slots(uid, kid, &four_aids).await;
+
+    // Flush ops_error_logs and verify `GET /v1/usage/errors?range=7d` returns populated items (L5728-L5740)
+    env.state.batcher.flush_now().await.unwrap();
+    let (st_ue, _, ue_v) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/usage/errors?range=7d&page=1&page_size=10",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_ue, StatusCode::OK, "{ue_v}");
+    let err_items = ue_v["items"].as_array().unwrap();
+    assert!(!err_items.is_empty(), "Expected recorded error items in /v1/usage/errors");
+    assert_eq!(err_items[0]["endpoint"], "/v1/responses");
+    assert_eq!(err_items[0]["status_code"], 503);
+
+    // Disable accounts 2..4, keep acc1 active + add acc_backup on mock2
+    for &aid in &four_aids[1..] {
+        sqlx::query("UPDATE accounts SET status = 'disabled' WHERE id = $1")
+            .bind(aid)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+    }
+    let aid1 = four_aids[0];
+    sqlx::query("UPDATE accounts SET overload_until = NULL WHERE id = $1")
+        .bind(aid1)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.ewma.reset_account(aid1);
+    let aid2 = env
+        .create_account(
+            "adv-backup-2",
+            "apikey",
+            json!({"api_key": "sk-adv-2", "base_url": mock2_url}),
+            json!({}),
+            20,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+
+    // 2. Non-stream SSE `RetryStripEncrypted` (L2177-L2207) & `RetryRateLimit`
+    {
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static("ns-sse-strip"));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let mut conn = env.state.redis.manager();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+            .arg(aid1.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![(
+                0,
+                Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"cannot verify\"}}\n\n",
+                ),
+            )],
+            abort_after_chunks: false,
+        })
+        .await;
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: ok_sse_chunks("resp_ns_sse_healed", "Healed SSE", 120, 30, 0),
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "ns-sse-strip")],
+        Some(json!({
+            "model": "gpt-5.4",
+            "stream": false,
+            "input": [{"type": "reasoning", "encrypted_content": "abc", "summary": []}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "Non-stream SSE RetryStripEncrypted must succeed: {v}");
+    assert_eq!(v["id"], "resp_ns_sse_healed");
+
+    // Non-stream SSE `RetryRateLimit` -> rate limits aid1 & fails over to aid2
+    mock1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![(
+                0,
+                Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"usage_limit_reached\",\"retry_after\":60}}\n\n",
+                ),
+            )],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "ns-sse-strip")],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "ns sse rl"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "Non-stream SSE RetryRateLimit must failover: {v}");
+    assert_eq!(v["id"], "resp_adv_2");
+
+    // Non-stream SSE `invalid_encrypted_content` when input has NO encrypted_content (removed == 0) -> 502 UPSTREAM_ENCRYPTED_CONTENT_FAILED
+    mock2
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![(
+                0,
+                Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"cannot verify\"}}\n\n",
+                ),
+            )],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st_enc0, _, v_enc0) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "no encrypted field"})),
+    )
+    .await;
+    assert_eq!(st_enc0, StatusCode::BAD_GATEWAY, "{v_enc0}");
+    assert_eq!(v_enc0["error"]["code"], "UPSTREAM_ENCRYPTED_CONTENT_FAILED");
+
+    // Non-stream SSE `response.failed` WITH sticky session -> exercises `clear_sticky_session` + 502
+    mock2
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![(
+                0,
+                Bytes::from_static(
+                    b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"boom\"}}}\n\n",
+                ),
+            )],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st_sf, _, v_sf) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth), ("session-id", "clear-sticky-ns")],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "fail with sticky"})),
+    )
+    .await;
+    assert_eq!(st_sf, StatusCode::BAD_GATEWAY, "{v_sf}");
+
+    // 3. Non-stream upstream 200 headers followed by mid-body TCP abort -> 502 (L1950-L1965)
+    mock2.push(MockAction::AbortBodyAfterHeaders).await;
+    let (st, _, v) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "abort ns body"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "Non-stream body abort must 502: {v}");
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+
+    // 4. `GET /v1/models/{model}` hitting PricingCatalog fallback (not in built-in codex_defaults list) (L4325-L4338)
+    let (st_pm, _, pm_v) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models/gpt-astra-latest",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_pm, StatusCode::OK, "PricingCatalog model lookup must succeed: {pm_v}");
+    assert_eq!(pm_v["id"], "gpt-astra-latest");
+
+    // 5. OAuth account with dead local proxy (zero external network!): exercises
+    //    (a) `codex_models_manifest_config` probe & graceful FALLBACK (L4149-L4235), and
+    //    (b) `alpha_search` OAuth dispatch, transport cooldown & ALPHA_SEARCH_UNAVAILABLE (L4523-L4600, L4891-L4914)!
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port() as i32
+    };
+    let dead_px = env
+        .create_proxy("dead-oauth-px", "127.0.0.1", dead_port, "active", "none", None)
+        .await;
+    let aid_oauth = env
+        .create_account(
+            "oauth-local-dead-px",
+            "oauth",
+            json!({"access_token": "tok-local-test", "chatgpt_account_id": "acct_local"}),
+            json!({
+                "codex_fingerprint_mode": "converged",
+                "codex_fingerprint_seed": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+            }),
+            1,
+            5,
+            Some(dead_px),
+            &[gid],
+        )
+        .await;
+    let aid_oauth_free = env
+        .create_account(
+            "oauth-free-plan",
+            "oauth",
+            json!({"access_token": "tok-free", "plan_type": "free"}),
+            json!({}),
+            2,
+            5,
+            Some(dead_px),
+            &[gid],
+        )
+        .await;
+
+    // Enable `codex_models_manifest_config` targeting both accounts + fallback_to_scheduler
+    sqlx::query(
+        "UPDATE groups SET codex_models_manifest_config = $2, policy_rev = policy_rev + 1 WHERE id = $1",
+    )
+    .bind(gid)
+    .bind(json!({"enabled": true, "account_ids": [aid_oauth_free, aid_oauth], "fallback_to_scheduler": true}))
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    env.state.caches.invalidate_all_auth();
+    env.state.models_l1.invalidate_all();
+
+    let (st_mf, h_mf, b_mf) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?client_version=0.199.1",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_mf, StatusCode::OK, "{b_mf}");
+    assert_eq!(
+        h_mf.get("x-cache-status").and_then(|v| v.to_str().ok()),
+        Some("FALLBACK")
+    );
+
+    // Alpha search with dead-proxy OAuth accounts -> exercises header prep, proxy fail, cooldown & 503 ALPHA_SEARCH_UNAVAILABLE!
+    let (st_as, _, v_as) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/alpha/search",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"query": "apicloud fault injection"})),
+    )
+    .await;
+    assert_eq!(st_as, StatusCode::SERVICE_UNAVAILABLE, "{v_as}");
+    assert_eq!(v_as["error"]["code"], "ALPHA_SEARCH_UNAVAILABLE");
+    env.assert_zero_slots(uid, kid, &[aid1, aid2, aid_oauth, aid_oauth_free])
+        .await;
+
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 11: Upstream First-Output Timeout (HTTP Headers & SSE Staging) Failover & Zero-Leak
+// =============================================================================
+
+#[tokio::test]
+async fn test_upstream_first_output_timeout_and_sse_staging_timeout() {
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    // Lower runtime first_output_timeout_seconds to minimum clamp (10s)
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.codex_client.first_output_timeout_seconds = 10;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    // Upstream 1 hangs for 15s (exceeds 10s first_output_timeout_seconds)
+    let (hang_http_url, hang_http) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_too_late", "gpt-5.4", 10, 10, 0),
+        headers: vec![],
+        delay_ms: 15_000,
+    })
+    .await;
+    // Upstream 2 sends SSE 200 headers immediately, then hangs 15s before sending first semantic delta!
+    let (hang_sse_url, _hang_sse) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hang_sse\"}}\n\n",
+                ),
+            ),
+            (
+                15_000,
+                Bytes::from_static(
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"too late\"}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+    let (fast_url, fast_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_fast_backup", "gpt-5.4", 100, 20, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (fast_sse_url, _fast_sse) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: ok_sse_chunks("resp_fast_sse", "Fast SSE Backup", 100, 20, 0),
+        abort_after_chunks: false,
+    })
+    .await;
+
+    let g_http = env.create_group("to-http-pool", GroupOpts::default()).await;
+    let g_sse = env.create_group("to-sse-pool", GroupOpts::default()).await;
+    let tid = env
+        .create_team("TimeoutTeam", "timeout-team", &[g_http, g_sse])
+        .await;
+    let uid = env
+        .create_user(
+            "timeout@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let key_h = "sk-timeout-http-11111111111111111";
+    let key_s = "sk-timeout-sse-222222222222222222";
+    let kid_h = env
+        .create_api_key(uid, g_http, key_h, "active", None, None, json!([]), json!([]))
+        .await;
+    let kid_s = env
+        .create_api_key(uid, g_sse, key_s, "active", None, None, json!([]), json!([]))
+        .await;
+
+    let aid_h1 = env
+        .create_account(
+            "hang-http-1",
+            "apikey",
+            json!({"api_key": "sk-hh1", "base_url": hang_http_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_http],
+        )
+        .await;
+    let aid_h2 = env
+        .create_account(
+            "fast-http-2",
+            "apikey",
+            json!({"api_key": "sk-fh2", "base_url": fast_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[g_http],
+        )
+        .await;
+
+    let aid_s1 = env
+        .create_account(
+            "hang-sse-1",
+            "apikey",
+            json!({"api_key": "sk-hs1", "base_url": hang_sse_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_sse],
+        )
+        .await;
+    let aid_s2 = env
+        .create_account(
+            "fast-sse-2",
+            "apikey",
+            json!({"api_key": "sk-fs2", "base_url": fast_sse_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[g_sse],
+        )
+        .await;
+
+    // Pin sticky sessions so each request hits its respective hanging primary first
+    {
+        let mut conn = env.state.redis.manager();
+        for (gid_i, sid, aid) in [
+            (g_http, "to-http-sess", aid_h1),
+            (g_sse, "to-sse-sess", aid_s1),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert("session-id", HeaderValue::from_static(sid));
+            let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+            let _: () = redis::cmd("SET")
+                .arg(apicloud_redis::lua::sticky_session_key(gid_i, &sh))
+                .arg(aid.to_string())
+                .arg("EX")
+                .arg(300)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+    }
+
+    // Run both 10s timeout failover tests concurrently so total wall time is ~10.2s!
+    let auth_h = format!("Bearer {key_h}");
+    let auth_s = format!("Bearer {key_s}");
+    let app1 = env.app.clone();
+    let app2 = env.app.clone();
+    let hdrs_h = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_h.as_str()),
+        ("session-id", "to-http-sess"),
+    ];
+    let hdrs_s = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_s.as_str()),
+        ("session-id", "to-sse-sess"),
+        ("content-type", "application/json"),
+    ];
+    let (res_h, res_s) = tokio::join!(
+        send_json(
+            &app1,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_h,
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "hang http headers"})),
+        ),
+        send_req(
+            &app2,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_s,
+            Bytes::from(
+                json!({"model": "gpt-5.4", "stream": true, "input": "hang sse staging"}).to_string()
+            ),
+        )
+    );
+
+    assert_eq!(res_h.0, StatusCode::OK, "HTTP headers timeout must failover: {:?}", res_h.2);
+    assert_eq!(res_h.2["id"], "resp_fast_backup");
+    assert_eq!(res_s.0, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&res_s.2).contains("Fast SSE Backup"),
+        "SSE staging timeout must failover: {}",
+        String::from_utf8_lossy(&res_s.2)
+    );
+    assert!(hang_http.hit_count() >= 1);
+    assert!(fast_mock.hit_count() >= 1);
+
+    // Both timed-out primaries must be marked overloaded in DB
+    for aid in [aid_h1, aid_s1] {
+        let ov: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+                .bind(aid)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert!(ov.is_some(), "Timed-out account {aid} must set overload_until");
+    }
+
+    env.assert_zero_slots(uid, kid_h, &[aid_h1, aid_h2]).await;
+    env.assert_zero_slots(uid, kid_s, &[aid_s1, aid_s2]).await;
+    env.shutdown().await;
+}
+
+fn ok_oauth_sse_chunks(
+    id: &str,
+    model: &str,
+    text: &str,
+    service_tier: Option<&str>,
+    input: i64,
+    output: i64,
+    cached: i64,
+) -> Vec<(u64, Bytes)> {
+    let completed_obj = json!({
+        "type": "response.completed",
+        "response": {
+            "id": id,
+            "object": "response",
+            "status": "completed",
+            "model": model,
+            "service_tier": service_tier,
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text}]
+            }],
+            "usage": {
+                "input_tokens": input,
+                "output_tokens": output,
+                "input_tokens_details": { "cached_tokens": cached }
+            }
+        }
+    });
+    vec![
+        (
+            0,
+            Bytes::from(format!(
+                "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{id}\",\"model\":\"{model}\"}}}}\n\n"
+            )),
+        ),
+        (
+            5,
+            Bytes::from(format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{text}\"}}\n\n"
+            )),
+        ),
+        (
+            5,
+            Bytes::from(format!(
+                "event: response.completed\ndata: {}\n\n",
+                completed_obj
+            )),
+        ),
+        (0, Bytes::from_static(b"data: [DONE]\n\n")),
+    ]
+}
+
+// =============================================================================
+// Test 12 (Round 2): Full OAuth /v1/responses + /compact + /v1/chat/completions Bridge,
+//                    zstd Compression, Ultrafast Tier, and End-to-End 401 OAuth Refresh Matrix
+// =============================================================================
+
+#[tokio::test]
+async fn test_oauth_responses_chat_bridge_zstd_ultrafast_and_401_refresh_matrix() {
+    let _lock = TEST_MUTEX.lock().await;
+
+    let (codex_base, mock_codex) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: ok_oauth_sse_chunks("resp_oauth_def", "gpt-5.4", "default-oauth", None, 1000, 200, 100),
+        abort_after_chunks: false,
+    })
+    .await;
+    let (tok_base, mock_tok) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({
+            "access_token": "tok-refreshed-default",
+            "refresh_token": "rt-rotated-default",
+            "expires_in": 3600
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("{codex_base}/backend-api/codex/responses")),
+        codex_compact_url: Some(format!("{codex_base}/backend-api/codex/responses/compact")),
+        oauth_token_url: Some(format!("{tok_base}/oauth/token")),
+        ..Default::default()
+    })
+    .await;
+
+    // Deterministic priority-based scheduling
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        s.codex_client.compact_fallback_model = "gpt-5.4".into();
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let g_ultra = env
+        .create_group(
+            "oauth-ultrafast-pool",
+            GroupOpts {
+                force_openai_ultrafast: true,
+                require_oauth_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("OAuthTeam", "oauth-team", &[g_ultra]).await;
+    let uid = env
+        .create_user(
+            "oauth-dev@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(500)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let raw_key = "sk-oauth-r2-111111111111111111111";
+    let kid = env
+        .create_api_key(uid, g_ultra, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {raw_key}");
+
+    let aid1 = env
+        .create_account(
+            "oauth-primary-zstd",
+            "oauth",
+            json!({
+                "access_token": "tok-old-1",
+                "refresh_token": "rt-old-1",
+                "chatgpt_account_id": "org-oauth-primary"
+            }),
+            json!({
+                "codex_request_compression": true,
+                "codex_fingerprint_mode": "full",
+                "codex_fingerprint_seed": "11111111-2222-4333-8444-555555555555"
+            }),
+            1,
+            10,
+            None,
+            &[g_ultra],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "oauth-backup",
+            "oauth",
+            json!({
+                "access_token": "tok-backup-2",
+                "refresh_token": "rt-backup-2",
+                "chatgpt_account_id": "org-oauth-backup"
+            }),
+            json!({}),
+            10,
+            10,
+            None,
+            &[g_ultra],
+        )
+        .await;
+
+    let reset_o1 = |db: sqlx::PgPool, st: AppState, token: &'static str| async move {
+        let enc = encrypt_secret(
+            st.aes_key_ref(),
+            &json!({
+                "access_token": token,
+                "refresh_token": "rt-reset-1",
+                "chatgpt_account_id": "org-oauth-primary"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        sqlx::query(
+            "UPDATE accounts SET status = 'active', schedulable = TRUE, credentials_encrypted = $2, rate_limit_reset_at = NULL, overload_until = NULL, temp_unschedulable_until = NULL, error_message = NULL WHERE id = $1",
+        )
+        .bind(aid1)
+        .bind(enc)
+        .execute(&db)
+        .await
+        .unwrap();
+        st.reload_scheduler_snapshot().await;
+    };
+
+    // 12a. OAuth /v1/responses SSE + zstd compression (>= 64 KiB payload to also exercise spawn_blocking)
+    //      + force_openai_ultrafast + converged fingerprint headers
+    {
+        mock_codex
+            .push(MockAction::Sse {
+                headers: vec![("x-codex-turn-state".into(), "ts-oauth-sse-1".into())],
+                chunks: ok_oauth_sse_chunks(
+                    "resp_oauth_zstd",
+                    "gpt-5.4",
+                    "zstd-ultrafast-ok",
+                    Some("ultrafast"),
+                    2000,
+                    300,
+                    500,
+                ),
+                abort_after_chunks: false,
+            })
+            .await;
+        let big_prompt = "z".repeat(70 * 1024);
+        let (st, rh, body) = send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+                ("content-type", "application/json"),
+                ("session-id", "oauth-zstd-sess"),
+            ],
+            Bytes::from(
+                json!({"model": "gpt-5.4", "stream": true, "input": big_prompt}).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "OAuth zstd SSE failed: {}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            rh.get("x-codex-turn-state").and_then(|v| v.to_str().ok()),
+            Some("ts-oauth-sse-1")
+        );
+        assert!(String::from_utf8_lossy(&body).contains("zstd-ultrafast-ok"));
+
+        let reqs = mock_codex.recorded_requests().await;
+        let last = reqs.last().unwrap();
+        assert_eq!(last.path, "/backend-api/codex/responses");
+        assert_eq!(last.header("content-encoding"), Some("zstd"));
+        assert_eq!(last.header("authorization"), Some("Bearer tok-old-1"));
+        assert_eq!(last.header("chatgpt-account-id"), Some("org-oauth-primary"));
+        assert!(
+            last.body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
+            "Compressed OAuth payload must carry zstd frame magic"
+        );
+    }
+
+    // 12b. OAuth /v1/responses/compact + non-stream x-codex-turn-state provenance (L2101-2104)
+    //      + 400 "unsupported" and 404 "not found" trigger compact_fallback_model retry (L1228-1230)
+    {
+        mock_codex
+            .push(MockAction::Raw {
+                status: 400,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(
+                    br#"{"error":{"message":"compact endpoint unsupported for gpt-5.3-codex"}}"#,
+                ),
+                delay_ms: 0,
+            })
+            .await;
+        mock_codex
+            .push(MockAction::JsonOk {
+                body: ok_response_json("resp_compact_oauth", "gpt-5.4", 800, 120, 0),
+                headers: vec![("x-codex-turn-state".into(), "ts-compact-ns".into())],
+                delay_ms: 0,
+            })
+            .await;
+
+        let (st, rh, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses/compact",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+                ("session-id", "oauth-compact-sess"),
+            ],
+            Some(json!({"model": "gpt-5.3-codex", "input": "compact me"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "compact fallback must succeed: {v:?}");
+        assert_eq!(v["id"], "resp_compact_oauth");
+        assert_eq!(
+            rh.get("x-codex-turn-state").and_then(|v| v.to_str().ok()),
+            Some("ts-compact-ns")
+        );
+        // Also exercise 404 "not found" compact fallback branch (L1229-1230)
+        mock_codex
+            .push(MockAction::Raw {
+                status: 404,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(br#"{"error":{"message":"route not found"}}"#),
+                delay_ms: 0,
+            })
+            .await;
+        mock_codex
+            .push(MockAction::JsonOk {
+                body: ok_response_json("resp_compact_404_fb", "gpt-5.4", 500, 80, 0),
+                headers: vec![],
+                delay_ms: 0,
+            })
+            .await;
+        let (st_404fb, _, v_404fb) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses/compact",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"model": "gpt-5.3-codex", "input": "compact 404 fallback"})),
+        )
+        .await;
+        assert_eq!(st_404fb, StatusCode::OK, "compact 404 fallback must succeed: {v_404fb:?}");
+        assert_eq!(v_404fb["id"], "resp_compact_404_fb");
+        // Verify non-stream turn_state_provenance cache populated (R2-201, L2101-2104)
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static("oauth-compact-sess"));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        assert_eq!(
+            env.state.caches.turn_state_provenance.get(&(kid, sh)),
+            Some(aid1)
+        );
+    }
+
+    // 12c. OAuth /v1/chat/completions SSE translation (`ResponsesToChatSseTranslator` normal + post-commit abort)
+    //      Covers L1635-1638, L1692-1698, L1729-1737!
+    {
+        // Normal multi-chunk SSE translation
+        mock_codex
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: vec![
+                    (
+                        0,
+                        Bytes::from_static(
+                            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_chat_tr1\",\"model\":\"gpt-5.4\"}}\n\n",
+                        ),
+                    ),
+                    (
+                        5,
+                        Bytes::from_static(
+                            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n",
+                        ),
+                    ),
+                    (
+                        15,
+                        Bytes::from_static(
+                            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ChatBridge\"}\n\n",
+                        ),
+                    ),
+                    (
+                        10,
+                        Bytes::from(format!(
+                            "event: response.completed\ndata: {}\n\n",
+                            json!({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": "resp_chat_tr1",
+                                    "status": "completed",
+                                    "model": "gpt-5.4",
+                                    "usage": {"input_tokens": 600, "output_tokens": 80, "input_tokens_details": {"cached_tokens": 100}}
+                                }
+                            })
+                        )),
+                    ),
+                ],
+                abort_after_chunks: false,
+            })
+            .await;
+
+        let (st, _, raw) = send_req(
+            &env.app,
+            Method::POST,
+            "/v1/chat/completions",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi bridge"}]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("chat.completion.chunk"), "Expected translated chat SSE: {text}");
+        assert!(text.contains("Hello "), "Missing first translated delta: {text}");
+        assert!(text.contains("ChatBridge"), "Missing second translated delta: {text}");
+        assert!(text.contains("[DONE]"), "Missing [DONE] terminator: {text}");
+
+        // Post-commit abort on translated chat SSE -> exercises `tr.finish_aborted()` (L1729-1737)
+        mock_codex
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: vec![
+                    (
+                        0,
+                        Bytes::from_static(
+                            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_chat_abort\",\"model\":\"gpt-5.4\"}}\n\n",
+                        ),
+                    ),
+                    (
+                        5,
+                        Bytes::from_static(
+                            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"PartialBridge\"}\n\n",
+                        ),
+                    ),
+                ],
+                abort_after_chunks: true,
+            })
+            .await;
+
+        let (st_ab, _, raw_ab) = send_req(
+            &env.app,
+            Method::POST,
+            "/v1/chat/completions",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "abort mid bridge"}]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(st_ab, StatusCode::OK);
+        let ab_txt = String::from_utf8_lossy(&raw_ab);
+        assert!(ab_txt.contains("PartialBridge"), "Expected partial delta: {ab_txt}");
+        assert!(ab_txt.contains("[DONE]"), "finish_aborted must cleanly close SSE stream: {ab_txt}");
+
+        // Client TCP drop mid-stream on translated chat SSE -> exercises L1694-1697 (`client_alive = false` inside chat_translator)
+        let chat_send2 = Arc::new(Notify::new());
+        let chat_sent2 = Arc::new(Notify::new());
+        let chat_rel = Arc::new(Notify::new());
+        let chat_pad = "c".repeat(16 * 1024);
+        mock_codex
+            .push(MockAction::SseControlled {
+                first_chunk: Bytes::from_static(
+                    b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_chat_drop\",\"model\":\"gpt-5.4\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"first_chat\"}\n\n",
+                ),
+                second_chunk: Bytes::from(format!(
+                    "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{chat_pad}\"}}\n\n"
+                )),
+                send_second: chat_send2.clone(),
+                second_sent: chat_sent2.clone(),
+                release_end: chat_rel.clone(),
+            })
+            .await;
+
+        let mut tcp = TcpStream::connect(env.server_addr).await.unwrap();
+        let req_body = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "messages": [{"role": "user", "content": "drop mid translated chat"}]
+        })
+        .to_string();
+        let raw_http = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: {CODEX_UA}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        tcp.write_all(raw_http.as_bytes()).await.unwrap();
+        let mut rbuf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let n = tcp.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                rbuf.extend_from_slice(&tmp[..n]);
+                if String::from_utf8_lossy(&rbuf).contains("first_chat") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(tcp);
+        chat_send2.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), chat_sent2.notified())
+            .await
+            .unwrap();
+        chat_rel.notify_one();
+        env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+    }
+
+    // 12d. OAuth /v1/chat/completions non-stream SSE aggregation -> `responses_json_to_chat_completion` (L2161)
+    //      + non-stream SSE ending without completed payload -> 502 UPSTREAM_STREAM_FAILED (L2002-2003)
+    {
+        mock_codex
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: ok_oauth_sse_chunks(
+                    "resp_chat_ns_1",
+                    "gpt-5.4",
+                    "NonStreamChatOk",
+                    Some("ultrafast"),
+                    900,
+                    150,
+                    0,
+                ),
+                abort_after_chunks: false,
+            })
+            .await;
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/chat/completions",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+            ],
+            Some(json!({
+                "model": "gpt-5.4",
+                "stream": false,
+                "messages": [{"role": "user", "content": "non-stream chat oauth"}]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "OAuth non-stream chat bridge failed: {v:?}");
+        assert_eq!(v["object"], "chat.completion");
+        assert_eq!(v["choices"][0]["message"]["content"], "NonStreamChatOk");
+
+        // Incomplete SSE without response.completed -> default error message at L2002-2003
+        mock_codex
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: vec![
+                    (
+                        0,
+                        Bytes::from_static(
+                            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_incomplete_ns\"}}\n\n",
+                        ),
+                    ),
+                    (
+                        5,
+                        Bytes::from_static(
+                            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"no completion\"}\n\n",
+                        ),
+                    ),
+                ],
+                abort_after_chunks: false,
+            })
+            .await;
+        let (st_inc, _, v_inc) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+            ],
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "incomplete sse"})),
+        )
+        .await;
+        assert_eq!(st_inc, StatusCode::BAD_GATEWAY);
+        assert_eq!(v_inc["error"]["code"], "UPSTREAM_STREAM_FAILED");
+    }
+
+    // 12e. End-to-end 401 OAuth token refresh matrix (L1330-1360)
+    // 12e-1: 401 -> Refreshed -> same account retries with new bearer and succeeds 200
+    {
+        reset_o1(env.state.db.clone(), env.state.clone(), "tok-expired-1").await;
+        mock_codex.clear_queue().await;
+        mock_tok.clear_queue().await;
+
+        mock_codex
+            .push(MockAction::Raw {
+                status: 401,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(br#"{"error":{"message":"invalid_token expired"}}"#),
+                delay_ms: 0,
+            })
+            .await;
+        mock_codex
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: ok_oauth_sse_chunks("resp_after_refresh", "gpt-5.4", "refreshed-ok", None, 400, 50, 0),
+                abort_after_chunks: false,
+            })
+            .await;
+        mock_tok
+            .push(MockAction::JsonOk {
+                body: json!({
+                    "access_token": "tok-fresh-401-ok",
+                    "refresh_token": "rt-fresh-401-ok",
+                    "expires_in": 7200
+                }),
+                headers: vec![],
+                delay_ms: 0,
+            })
+            .await;
+
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "refresh 401"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "401 OAuth refresh retry must succeed: {v:?}");
+        assert_eq!(v["id"], "resp_after_refresh");
+        let reqs = mock_codex.recorded_requests().await;
+        assert_eq!(
+            reqs.last().unwrap().header("authorization"),
+            Some("Bearer tok-fresh-401-ok"),
+            "Second attempt must use freshly refreshed OAuth access_token"
+        );
+    }
+
+    // 12e-2: 401 -> Transient 503 from token endpoint -> temp_unschedulable (NOT error!) + failover to aid2
+    {
+        reset_o1(env.state.db.clone(), env.state.clone(), "tok-transient-1").await;
+        mock_codex.clear_queue().await;
+        mock_tok.clear_queue().await;
+
+        mock_codex
+            .push(MockAction::Raw {
+                status: 401,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(br#"{"error":{"message":"token expired"}}"#),
+                delay_ms: 0,
+            })
+            .await;
+        mock_codex
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: ok_oauth_sse_chunks("resp_failover_trans", "gpt-5.4", "backup-ok", None, 300, 40, 0),
+                abort_after_chunks: false,
+            })
+            .await;
+        mock_tok
+            .push(MockAction::Raw {
+                status: 503,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: Bytes::from_static(b"auth server temporarily unavailable"),
+                delay_ms: 0,
+            })
+            .await;
+
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "transient refresh"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "Transient refresh must failover to backup: {v:?}");
+        assert_eq!(v["id"], "resp_failover_trans");
+
+        let (acc_status, temp_until): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+            "SELECT status, temp_unschedulable_until FROM accounts WHERE id = $1",
+        )
+        .bind(aid1)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        assert_eq!(acc_status, "active", "Transient OAuth refresh must NOT disable account");
+        assert!(temp_until.is_some(), "Transient OAuth refresh must set temp_unschedulable_until");
+    }
+
+    // 12e-3: 401 -> PermanentlyRejected (400 invalid_grant) -> status='error' + failover to aid2
+    {
+        reset_o1(env.state.db.clone(), env.state.clone(), "tok-perm-1").await;
+        mock_codex.clear_queue().await;
+        mock_tok.clear_queue().await;
+
+        mock_codex
+            .push(MockAction::Raw {
+                status: 401,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(br#"{"error":{"message":"invalid token"}}"#),
+                delay_ms: 0,
+            })
+            .await;
+        mock_codex
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: ok_oauth_sse_chunks("resp_failover_perm", "gpt-5.4", "backup-perm-ok", None, 300, 40, 0),
+                abort_after_chunks: false,
+            })
+            .await;
+        mock_tok
+            .push(MockAction::Raw {
+                status: 400,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(
+                    br#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#,
+                ),
+                delay_ms: 0,
+            })
+            .await;
+
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "perm reject refresh"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "Permanent reject must failover to backup: {v:?}");
+        assert_eq!(v["id"], "resp_failover_perm");
+
+        let (acc_status, sched): (String, bool) =
+            sqlx::query_as("SELECT status, schedulable FROM accounts WHERE id = $1")
+                .bind(aid1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(acc_status, "error");
+        assert!(!sched);
+    }
+
+    // 12e-4: 401 missing_scope -> skips refresh immediately, marks error, fails over to aid2
+    //        + global enforce_codex_cli_only gate rejects OpenAI SDK at L956-958
+    {
+        reset_o1(env.state.db.clone(), env.state.clone(), "tok-scope-1").await;
+        mock_codex.clear_queue().await;
+        let tok_hits_before = mock_tok.hit_count();
+
+        mock_codex
+            .push(MockAction::Raw {
+                status: 401,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(
+                    br#"{"error":{"message":"You have insufficient permissions: missing scope api.responses.write"}}"#,
+                ),
+                delay_ms: 0,
+            })
+            .await;
+        mock_codex
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: ok_oauth_sse_chunks("resp_failover_scope", "gpt-5.4", "scope-backup", None, 200, 30, 0),
+                abort_after_chunks: false,
+            })
+            .await;
+
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "missing scope"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["id"], "resp_failover_scope");
+        assert_eq!(mock_tok.hit_count(), tok_hits_before, "missing_scope must not call OAuth token endpoint");
+
+        // Enforce global codex_cli_only policy -> OpenAI SDK cannot schedule OAuth accounts
+        {
+            let mut s = (**env.state.settings.load()).clone();
+            s.codex_client.enforce_codex_cli_only = true;
+            env.state.settings.store(Arc::new(s));
+        }
+        let (st_gate, _, v_gate) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[("user-agent", OPENAI_PY_UA), ("authorization", auth.as_str())],
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "sdk blocked by codex_cli_only"})),
+        )
+        .await;
+        assert_eq!(st_gate, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(v_gate["error"]["code"], "NO_AVAILABLE_ACCOUNTS");
+    }
+
+    env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 13 (Round 2): /v1/alpha/search Full OAuth Lifecycle, Billing, Body Faults & Error Classification Matrix
+// =============================================================================
+
+#[tokio::test]
+async fn test_alpha_search_oauth_full_lifecycle_and_fault_matrix() {
+    let _lock = TEST_MUTEX.lock().await;
+
+    let (search_base, mock_search) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({"results": [{"title": "APICloud Docs", "url": "https://example.test"}]}),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (tok_base, mock_tok) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({
+            "access_token": "tok-search-refreshed",
+            "refresh_token": "rt-search-new",
+            "expires_in": 3600
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_alpha_search_url: Some(format!("{search_base}/backend-api/codex/alpha/search")),
+        oauth_token_url: Some(format!("{tok_base}/oauth/token")),
+        ..Default::default()
+    })
+    .await;
+
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let gid = env
+        .create_group(
+            "alpha-search-pool",
+            GroupOpts {
+                allow_alpha_search: true,
+                rate_multiplier: Decimal::new(15, 1),          // 1.5x
+                web_search_price_per_call: Decimal::new(2, 2), // $0.02 -> actual $0.03
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("SearchTeam", "search-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "searcher@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let raw_key = "sk-alpha-r2-22222222222222222222";
+    let kid = env
+        .create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {raw_key}");
+
+    // Empty-token OAuth account (highest priority) -> skipped cleanly at L4538-4539
+    let aid_empty = env
+        .create_account(
+            "search-empty-tok",
+            "oauth",
+            json!({"access_token": "   "}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid1 = env
+        .create_account(
+            "search-primary",
+            "oauth",
+            json!({
+                "access_token": "tok-search-1",
+                "refresh_token": "rt-search-1",
+                "chatgpt_account_id": "org-search-1"
+            }),
+            json!({
+                "codex_fingerprint_mode": "full",
+                "codex_fingerprint_seed": "22222222-3333-4444-8555-666666666666"
+            }),
+            2,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "search-backup",
+            "oauth",
+            json!({
+                "access_token": "tok-search-2",
+                "refresh_token": "rt-search-2",
+                "chatgpt_account_id": "org-search-2"
+            }),
+            json!({}),
+            10,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+
+    let reset_s1 = |db: sqlx::PgPool, st: AppState, tok: &'static str| async move {
+        let enc = encrypt_secret(
+            st.aes_key_ref(),
+            &json!({
+                "access_token": tok,
+                "refresh_token": "rt-search-1",
+                "chatgpt_account_id": "org-search-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        sqlx::query(
+            "UPDATE accounts SET status = 'active', schedulable = TRUE, credentials_encrypted = $2, rate_limit_reset_at = NULL, overload_until = NULL, temp_unschedulable_until = NULL, error_message = NULL WHERE id = $1",
+        )
+        .bind(aid1)
+        .bind(enc)
+        .execute(&db)
+        .await
+        .unwrap();
+        st.reload_scheduler_snapshot().await;
+    };
+
+    // 13a. Happy path + exact billing verification in usage_logs (empty-token account skipped)
+    {
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"query": "rust axum sqlx"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "alpha_search happy path failed: {v:?}");
+        assert_eq!(v["results"][0]["title"], "APICloud Docs");
+
+        let reqs = mock_search.recorded_requests().await;
+        let last = reqs.last().unwrap();
+        assert_eq!(last.header("authorization"), Some("Bearer tok-search-1"));
+        assert_eq!(last.header("chatgpt-account-id"), Some("org-search-1"));
+
+        env.state.batcher.flush_now().await.unwrap();
+        let (actual_cost, first_tok): (Decimal, Option<i32>) = sqlx::query_as(
+            "SELECT actual_cost, first_token_ms FROM usage_logs WHERE inbound_endpoint = '/v1/alpha/search' ORDER BY created_at DESC LIMIT 1",
+        )
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        assert_eq!(actual_cost, Decimal::new(3, 2)); // $0.02 * 1.5 = $0.03
+        assert!(first_tok.is_none(), "Non-stream alpha_search must leave first_token_ms NULL");
+    }
+
+    // Disable aid_empty so remaining sub-tests hit aid1 directly first
+    sqlx::query("UPDATE accounts SET schedulable = FALSE WHERE id = $1")
+        .bind(aid_empty)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+
+    // 13b. Invalid/empty JSON body (L4775-4795) and mid-body transfer abort (L4798-4814) -> 502
+    {
+        mock_search
+            .push(MockAction::Raw {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(b"not-valid-json"),
+                delay_ms: 0,
+            })
+            .await;
+        let (st1, _, v1) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"query": "corrupt json"})),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::BAD_GATEWAY);
+        assert_eq!(v1["error"]["code"], "UPSTREAM_INVALID_JSON");
+
+        mock_search.push(MockAction::AbortBodyAfterHeaders).await;
+        let (st2, _, _) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"query": "abort body"})),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::BAD_GATEWAY);
+    }
+
+    // 13c. Complete UpstreamErrorAction classification & failover matrix (L4604-4756)
+    // 13c-1: 401 -> Refreshed -> same account succeeds
+    {
+        reset_s1(env.state.db.clone(), env.state.clone(), "tok-search-exp").await;
+        mock_search
+            .push(MockAction::Raw {
+                status: 401,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(br#"{"error":{"message":"expired token"}}"#),
+                delay_ms: 0,
+            })
+            .await;
+        mock_search
+            .push(MockAction::JsonOk {
+                body: json!({"results": [{"title": "RefreshedSearch"}]}),
+                headers: vec![],
+                delay_ms: 0,
+            })
+            .await;
+        mock_tok
+            .push(MockAction::JsonOk {
+                body: json!({
+                    "access_token": "tok-search-new-1",
+                    "refresh_token": "rt-search-new-1",
+                    "expires_in": 3600
+                }),
+                headers: vec![],
+                delay_ms: 0,
+            })
+            .await;
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"query": "refresh ok"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["results"][0]["title"], "RefreshedSearch");
+        assert_eq!(
+            mock_search.recorded_requests().await.last().unwrap().header("authorization"),
+            Some("Bearer tok-search-new-1")
+        );
+    }
+
+    // 13c-2: 401 -> Transient 503 -> temp_unschedulable + failover to aid2
+    {
+        reset_s1(env.state.db.clone(), env.state.clone(), "tok-s-trans").await;
+        mock_search
+            .push(MockAction::Raw {
+                status: 401,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(br#"{"error":{"message":"expired"}}"#),
+                delay_ms: 0,
+            })
+            .await;
+        mock_tok
+            .push(MockAction::Raw {
+                status: 503,
+                headers: vec![],
+                body: Bytes::from_static(b"oauth down"),
+                delay_ms: 0,
+            })
+            .await;
+        let (st, _, _) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"query": "401 transient"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (status_s, temp_u): (String, Option<chrono::DateTime<Utc>>) =
+            sqlx::query_as("SELECT status, temp_unschedulable_until FROM accounts WHERE id = $1")
+                .bind(aid1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(status_s, "active");
+        assert!(temp_u.is_some());
+    }
+
+    // 13c-3: 401 -> PermanentlyRejected (invalid_grant) -> status='error' + failover
+    {
+        reset_s1(env.state.db.clone(), env.state.clone(), "tok-s-perm").await;
+        mock_search
+            .push(MockAction::Raw {
+                status: 401,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(br#"{"error":{"message":"expired"}}"#),
+                delay_ms: 0,
+            })
+            .await;
+        mock_tok
+            .push(MockAction::Raw {
+                status: 400,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(br#"{"error":"invalid_grant"}"#),
+                delay_ms: 0,
+            })
+            .await;
+        let (st, _, _) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"query": "401 perm"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let status_s: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        assert_eq!(status_s, "error");
+    }
+
+    // 13c-4..8: 403 Deactivated / 403 IpNotAuthorized / 403 CloudflareHtml / 429 Quota / 503 Overloaded
+    type SearchFaultCase = (u16, Vec<(String, String)>, &'static [u8], &'static str);
+    let fault_matrix: Vec<SearchFaultCase> = vec![
+        (
+            403,
+            vec![("content-type".into(), "application/json".into())],
+            br#"{"error":{"code":"account_deactivated","message":"Account deactivated"}}"#,
+            "deactivated",
+        ),
+        (
+            403,
+            vec![("content-type".into(), "application/json".into())],
+            br#"{"error":{"code":"unsupported_country_region_territory","message":"IP not authorized"}}"#,
+            "ip_not_auth",
+        ),
+        (
+            403,
+            vec![("content-type".into(), "text/html".into())],
+            b"<html><head><title>Just a moment...</title></head><body>Cloudflare challenge</body></html>",
+            "cf_html",
+        ),
+        (
+            429,
+            vec![
+                ("content-type".into(), "application/json".into()),
+                ("retry-after".into(), "45".into()),
+            ],
+            br#"{"error":{"code":"rate_limit_exceeded","message":"usage limit reached"}}"#,
+            "rate_limit",
+        ),
+        (
+            503,
+            vec![("content-type".into(), "application/json".into())],
+            br#"{"error":{"message":"server overloaded"}}"#,
+            "overload",
+        ),
+    ];
+
+    for (code, hdrs, body_bytes, label) in fault_matrix {
+        reset_s1(env.state.db.clone(), env.state.clone(), "tok-s-mat").await;
+        mock_search
+            .push(MockAction::Raw {
+                status: code,
+                headers: hdrs,
+                body: Bytes::from_static(body_bytes),
+                delay_ms: 0,
+            })
+            .await;
+        let (st, _, _) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"query": format!("fault-{label}")})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "alpha_search fault '{label}' must failover to backup");
+
+        match label {
+            "deactivated" => {
+                let s: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+                    .bind(aid1)
+                    .fetch_one(&env.state.db)
+                    .await
+                    .unwrap();
+                assert_eq!(s, "error");
+            }
+            "ip_not_auth" | "cf_html" => {
+                let tu: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+                    "SELECT temp_unschedulable_until FROM accounts WHERE id = $1",
+                )
+                .bind(aid1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+                assert!(tu.is_some(), "fault '{label}' must set temp_unschedulable_until");
+            }
+            "rate_limit" => {
+                let rl: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+                    "SELECT rate_limit_reset_at FROM accounts WHERE id = $1",
+                )
+                .bind(aid1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+                assert!(rl.is_some(), "429 must set rate_limit_reset_at");
+            }
+            "overload" => {
+                let ov: Option<chrono::DateTime<Utc>> =
+                    sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+                        .bind(aid1)
+                        .fetch_one(&env.state.db)
+                        .await
+                        .unwrap();
+                assert!(ov.is_some(), "503 must set overload_until");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 13c-9: 400 ClientOrPolicyError -> zero account penalty, passthrough 400
+    {
+        reset_s1(env.state.db.clone(), env.state.clone(), "tok-s-400").await;
+        mock_search
+            .push(MockAction::Raw {
+                status: 400,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(br#"{"error":{"message":"invalid search query parameter"}}"#),
+                delay_ms: 0,
+            })
+            .await;
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"query": "bad param"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"]["code"], "UPSTREAM_ERROR");
+        let (status_s, sched): (String, bool) =
+            sqlx::query_as("SELECT status, schedulable FROM accounts WHERE id = $1")
+                .bind(aid1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(status_s, "active");
+        assert!(sched);
+    }
+
+    // 13d. Global enforce_codex_cli_only gate skips OAuth accounts for OpenAI SDK -> L4526-4528 -> 403
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.codex_client.enforce_codex_cli_only = true;
+        env.state.settings.store(Arc::new(s));
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &[("user-agent", OPENAI_PY_UA), ("authorization", auth.as_str())],
+            Some(json!({"query": "sdk blocked"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(v["error"]["code"], "CODEX_CLI_ONLY");
+    }
+
+    env.assert_zero_slots(uid, kid, &[aid_empty, aid1, aid2]).await;
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 14 (Round 2): OAuth /v1/models Manifest Fetch, Health Check, L2 Standard Cache,
+//                    All Endpoint 429 Rate Limits, Default Pagination & Multipart Errors
+// =============================================================================
+
+#[tokio::test]
+async fn test_models_oauth_manifest_fetch_health_validation_and_rate_limits() {
+    let _lock = TEST_MUTEX.lock().await;
+
+    let healthy_manifest = json!({
+        "models": [
+            {"slug": "gpt-5.4", "display_name": "GPT-5.4", "visibility": "list"},
+            {"slug": "gpt-5.3-codex", "display_name": "GPT-5.3 Codex", "visibility": "list"},
+            {"slug": "gpt-5.2-codex", "display_name": "GPT-5.2 Codex", "visibility": "list"},
+            {"slug": "gpt-5.2", "display_name": "GPT-5.2", "visibility": "list"},
+            {"slug": "gpt-5.1-codex-mini", "display_name": "GPT-5.1 Mini", "visibility": "list"},
+            {"slug": "gpt-5.1-codex-max", "display_name": "GPT-5.1 Max", "visibility": "list"},
+            {"slug": "gpt-5.1", "display_name": "GPT-5.1", "visibility": "list"},
+            {"slug": "gpt-5", "display_name": "GPT-5", "visibility": "list"}
+        ]
+    });
+
+    let (models_base, mock_models) = spawn_mock_upstream(MockAction::JsonOk {
+        body: healthy_manifest.clone(),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_models_url: Some(format!("{models_base}/backend-api/codex/models")),
+        ..Default::default()
+    })
+    .await;
+
+    let gid = env
+        .create_group(
+            "manifest-pool",
+            GroupOpts {
+                allow_image_generation: true,
+                model_allowlist: ModelAllowlist {
+                    enabled: true,
+                    models: vec!["gpt-5.4".into(), "gpt-5.3-codex".into()],
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("ModelsTeam", "models-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "models@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let raw_key = "sk-models-r2-3333333333333333333";
+    let kid = env
+        .create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {raw_key}");
+
+    let _aid_oauth = env
+        .create_account(
+            "manifest-oauth",
+            "oauth",
+            json!({
+                "access_token": "tok-manifest-1",
+                "chatgpt_account_id": "org-manifest-1"
+            }),
+            json!({
+                "codex_fingerprint_mode": "full",
+                "codex_fingerprint_seed": "33333333-4444-4555-8666-777777777777"
+            }),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+
+    // 14a. Live OAuth manifest fetch -> health validated -> allowlist filtered -> MISS -> L1 & L2 populated
+    {
+        let (st, rh, v) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/models?client_version=0.177.3",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            rh.get("x-cache-status").and_then(|x| x.to_str().ok()),
+            Some("MISS")
+        );
+        let slugs: Vec<&str> = v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["slug"].as_str())
+            .collect();
+        assert_eq!(slugs, vec!["gpt-5.4", "gpt-5.3-codex"]);
+        let reqs = mock_models.recorded_requests().await;
+        assert_eq!(reqs.last().unwrap().header("chatgpt-account-id"), Some("org-manifest-1"));
+
+        // Clear L1 -> next request must hit L2 Redis cache
+        env.state.models_l1.invalidate_all();
+        let (st2, rh2, _) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/models?client_version=0.177.3",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(
+            rh2.get("x-cache-status").and_then(|x| x.to_str().ok()),
+            Some("HIT-L2")
+        );
+
+        // `?format=standard` fetches OAuth manifest and converts via `codex_manifest_to_standard_list` (L4256-4262)
+        let (st3, rh3, v3) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/models?client_version=0.177.3&format=standard",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(
+            rh3.get("x-cache-status").and_then(|x| x.to_str().ok()),
+            Some("MISS")
+        );
+        assert_eq!(v3["object"], "list");
+        assert_eq!(v3["data"].as_array().unwrap().len(), 2);
+
+        // Clear L1 -> `?format=standard` validates standard JSON shape on L2 (L4112-4115) -> HIT-L2
+        env.state.models_l1.invalidate_all();
+        let (st4, rh4, _) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/models?client_version=0.177.3&format=standard",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK);
+        assert_eq!(
+            rh4.get("x-cache-status").and_then(|x| x.to_str().ok()),
+            Some("HIT-L2")
+        );
+    }
+
+    // 14b. Shrunk manifest rejected -> warn! (L4273) -> FALLBACK
+    {
+        mock_models
+            .push(MockAction::JsonOk {
+                body: json!({"models": [{"slug": "gpt-5.4", "visibility": "list"}]}),
+                headers: vec![],
+                delay_ms: 0,
+            })
+            .await;
+        let (st, rh, v) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/models?client_version=0.178.0",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            rh.get("x-cache-status").and_then(|x| x.to_str().ok()),
+            Some("FALLBACK")
+        );
+        assert!(v["models"].is_array());
+    }
+
+    // 14c. Single model 404 (not in standard list or PricingCatalog, L4336-4338)
+    //      + missing model in /v1/responses -> 400 MODEL_REQUIRED (L841)
+    //      + malformed multipart in /v1/images/edits -> 400 INVALID_MULTIPART (L4981-4982)
+    {
+        let g_open = env
+            .create_group(
+                "open-models-pool",
+                GroupOpts {
+                    allow_image_generation: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2)")
+            .bind(tid)
+            .bind(g_open)
+            .execute(&env.state.db)
+            .await
+            .unwrap();
+        let open_key = "sk-open-r2-444444444444444444444";
+        let _open_kid = env
+            .create_api_key(uid, g_open, open_key, "active", None, None, json!([]), json!([]))
+            .await;
+        let open_auth = format!("Bearer {open_key}");
+
+        let (st_nf, _, v_nf) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/models/totally-unknown-model-999",
+            &[("user-agent", CODEX_UA), ("authorization", open_auth.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(st_nf, StatusCode::NOT_FOUND);
+        assert_eq!(v_nf["error"]["code"], "MODEL_NOT_FOUND");
+
+        let (st_mr, _, v_mr) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[("user-agent", CODEX_UA), ("authorization", open_auth.as_str())],
+            Some(json!({"input": "missing model field"})),
+        )
+        .await;
+        assert_eq!(st_mr, StatusCode::BAD_REQUEST);
+        assert_eq!(v_mr["error"]["code"], "MODEL_REQUIRED");
+
+        // Malformed multipart payload (broken header inside part triggers multer next_field Err -> L4981-4982)
+        let (st_mp, _, raw_mp) = send_req(
+            &env.app,
+            Method::POST,
+            "/v1/images/edits",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", open_auth.as_str()),
+                ("content-type", "multipart/form-data; boundary=BOUND"),
+            ],
+            Bytes::from_static(b"--BOUND\r\nMalformedHeaderWithoutColon\r\n\r\nbody\r\n--BOUND--\r\n"),
+        )
+        .await;
+        assert_eq!(st_mp, StatusCode::BAD_REQUEST);
+        let v_mp: Value = serde_json::from_slice(&raw_mp).unwrap();
+        assert_eq!(v_mp["error"]["code"], "INVALID_MULTIPART");
+    }
+
+    // 14d. Default pagination on /v1/usage/errors (L5676-5681) + all 5 endpoint 429 rate limits
+    {
+        let client_ip = "203.0.113.77";
+        let (st_err_def, _, v_err_def) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/usage/errors",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+                ("x-real-ip", client_ip),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(st_err_def, StatusCode::OK);
+        assert_eq!(v_err_def["page"], 1);
+        assert_eq!(v_err_def["page_size"], 10);
+
+        // Pre-seed Redis rate-limit counters to their exact thresholds so the next request returns 429
+        let mut conn = env.state.redis.manager();
+        for (key, val) in [
+            (format!("ratelimit:v1_input_tokens:{kid}"), 120i64),
+            (format!("ratelimit:v1_models:{kid}"), 60i64),
+            (format!("ratelimit:v1_usage:{client_ip}"), 30i64),
+            (format!("ratelimit:v1_usage_err:{client_ip}"), 30i64),
+            (format!("ratelimit:v1_billing:{client_ip}"), 30i64),
+        ] {
+            let _: () = redis::cmd("SET")
+                .arg(&key)
+                .arg(val)
+                .arg("EX")
+                .arg(60)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        let (st_it, _, v_it) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses/input_tokens",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            Some(json!({"model": "gpt-5.4", "input": "hello"})),
+        )
+        .await;
+        assert_eq!(st_it, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(v_it["error"]["code"], "INPUT_TOKENS_RATE_LIMITED");
+
+        let (st_m, _, v_m) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/models",
+            &[("user-agent", CODEX_UA), ("authorization", auth.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(st_m, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(v_m["error"]["code"], "MODELS_RATE_LIMITED");
+
+        let (st_u, _, v_u) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/usage",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+                ("x-real-ip", client_ip),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(st_u, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(v_u["error"]["code"], "USAGE_RATE_LIMITED");
+
+        let (st_ue, _, v_ue) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/usage/errors",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+                ("x-real-ip", client_ip),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(st_ue, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(v_ue["error"]["code"], "USAGE_RATE_LIMITED");
+
+        let (st_b, _, v_b) = send_json(
+            &env.app,
+            Method::GET,
+            "/v1/sub2api/billing",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", auth.as_str()),
+                ("x-real-ip", client_ip),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(st_b, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(v_b["error"]["code"], "BILLING_RATE_LIMITED");
+    }
+
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Test 15 (Round 2): SSE Staging Read Error, Early-EOF Rate-Limit Failover,
+//                    Embeddings Transport Failover, Proxy Reset Error, and
+//                    Disconnected SSE Shutdown Cancellation
+// =============================================================================
+
+#[tokio::test]
+async fn test_sse_staging_read_error_disconnect_shutdown_embeddings_transport_and_proxy_reset() {
+    let _lock = TEST_MUTEX.lock().await;
+
+    let (up1_url, up1_mock) = spawn_mock_upstream(MockAction::SseImmediateReadErr).await;
+    let (up2_url, _up2_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: ok_sse_chunks("resp_sse_bkp", "BackupOk", 300, 50, 0),
+        abort_after_chunks: false,
+    })
+    .await;
+    let (reset_url, _reset_hits) = spawn_tcp_reset_upstream().await;
+    let (emb_ok_url, _emb_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "usage": {"prompt_tokens": 50, "total_tokens": 50}
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let g_sse = env.create_group("sse-fault-r2", GroupOpts::default()).await;
+    let g_emb = env.create_group("emb-fault-r2", GroupOpts::default()).await;
+    let g_px = env.create_group("px-fault-r2", GroupOpts::default()).await;
+    let tid = env
+        .create_team("FaultR2Team", "fault-r2-team", &[g_sse, g_emb, g_px])
+        .await;
+    let uid = env
+        .create_user(
+            "faultr2@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let k_sse = "sk-r2-sse-5555555555555555555555";
+    let k_emb = "sk-r2-emb-6666666666666666666666";
+    let k_px = "sk-r2-px-77777777777777777777777";
+    let kid_sse = env
+        .create_api_key(uid, g_sse, k_sse, "active", None, None, json!([]), json!([]))
+        .await;
+    let kid_emb = env
+        .create_api_key(uid, g_emb, k_emb, "active", None, None, json!([]), json!([]))
+        .await;
+    let kid_px = env
+        .create_api_key(uid, g_px, k_px, "active", None, None, json!([]), json!([]))
+        .await;
+
+    let aid_s1 = env
+        .create_account(
+            "sse-bad-1",
+            "apikey",
+            json!({"api_key": "sk-s1", "base_url": up1_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_sse],
+        )
+        .await;
+    let aid_s2 = env
+        .create_account(
+            "sse-ok-2",
+            "apikey",
+            json!({"api_key": "sk-s2", "base_url": up2_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[g_sse],
+        )
+        .await;
+
+    // 15a. Immediate SSE staging read Err -> warn! (L1503-1505) -> overload failover to aid_s2
+    {
+        let (st, _, raw) = send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", format!("Bearer {k_sse}").as_str()),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "stage err"}).to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&raw).contains("BackupOk"));
+    }
+
+    // 15b. Unterminated trailing SSE rate-limit event on early EOF -> stage_eof inspector.finish()
+    //      hits L1526-1527 (`need_ratelimit_failover = true`) -> failover to aid_s2
+    {
+        sqlx::query(
+            "UPDATE accounts SET status = 'active', schedulable = TRUE, overload_until = NULL, rate_limit_reset_at = NULL WHERE id = $1",
+        )
+        .bind(aid_s1)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+        env.state.reload_scheduler_snapshot().await;
+
+        up1_mock
+            .push(MockAction::Sse {
+                headers: vec![],
+                chunks: vec![(
+                    0,
+                    // Intentionally omit trailing `\n\n` so frame only flushes inside `if stage_eof { inspector.finish(); }`
+                    Bytes::from_static(
+                        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"quota hit\"}}",
+                    ),
+                )],
+                abort_after_chunks: false,
+            })
+            .await;
+
+        let (st, _, raw) = send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", format!("Bearer {k_sse}").as_str()),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from(
+                json!({"model": "gpt-5.4", "stream": true, "input": "unterminated rl eof"})
+                    .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&raw).contains("BackupOk"));
+        let rl: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT rate_limit_reset_at FROM accounts WHERE id = $1")
+                .bind(aid_s1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert!(rl.is_some(), "Early-EOF rate_limit_exceeded must set rate_limit_reset_at");
+    }
+
+    // 15c. /v1/embeddings upstream transport failure (L5269-5273) -> failover to healthy embedding account
+    let aid_e1 = env
+        .create_account(
+            "emb-reset-1",
+            "apikey",
+            json!({"api_key": "sk-e1", "base_url": reset_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_emb],
+        )
+        .await;
+    let aid_e2 = env
+        .create_account(
+            "emb-ok-2",
+            "apikey",
+            json!({"api_key": "sk-e2", "base_url": emb_ok_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[g_emb],
+        )
+        .await;
+    {
+        let (st, _, v) = send_json(
+            &env.app,
+            Method::POST,
+            "/v1/embeddings",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", format!("Bearer {k_emb}").as_str()),
+            ],
+            Some(json!({"model": "text-embedding-3-small", "input": "hello embed"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "Embeddings transport error must failover: {v:?}");
+        assert_eq!(v["data"][0]["index"], 0);
+        let tu: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT temp_unschedulable_until FROM accounts WHERE id = $1")
+                .bind(aid_e1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert!(tu.is_some());
+    }
+
+    // 15d. Proxy unread-buffer TCP RST triggers `record_proxy_h2_error` (L1132-1138) + failover
+    let rst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rst_port = rst_listener.local_addr().unwrap().port() as i32;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = rst_listener.accept().await {
+            // Leave client request bytes unread in kernel recv buffer before dropping socket so OS emits TCP RST ("Connection reset by peer")
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            drop(stream);
+        }
+    });
+    let bad_px_id = env
+        .create_proxy("reset-proxy", "127.0.0.1", rst_port, "active", "none", None)
+        .await;
+    let aid_p1 = env
+        .create_account(
+            "px-reset-1",
+            "apikey",
+            json!({"api_key": "sk-p1", "base_url": up2_url}),
+            json!({}),
+            1,
+            5,
+            Some(bad_px_id),
+            &[g_px],
+        )
+        .await;
+    let aid_p2 = env
+        .create_account(
+            "px-ok-2",
+            "apikey",
+            json!({"api_key": "sk-p2", "base_url": up2_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[g_px],
+        )
+        .await;
+    {
+        let (st, _, raw) = send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", format!("Bearer {k_px}").as_str()),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "proxy reset"}).to_string()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&raw).contains("BackupOk"));
+    }
+
+    env.assert_zero_slots(uid, kid_sse, &[aid_s1, aid_s2]).await;
+    env.assert_zero_slots(uid, kid_emb, &[aid_e1, aid_e2]).await;
+    env.assert_zero_slots(uid, kid_px, &[aid_p1, aid_p2]).await;
+    env.shutdown().await;
+
+    // 15e. Disconnected SSE client background drain stops cleanly on `shutdown_token.cancelled()` (L1673-1676)
+    let send_second = Arc::new(Notify::new());
+    let second_sent = Arc::new(Notify::new());
+    let release_end = Arc::new(Notify::new());
+    let pad = "p".repeat(16 * 1024);
+    let (ctrl_url, _ctrl_mock) = spawn_mock_upstream(MockAction::SseControlled {
+        first_chunk: Bytes::from_static(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_sd_sse\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n",
+        ),
+        second_chunk: Bytes::from(format!(
+            "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{pad}\"}}\n\n"
+        )),
+        send_second: send_second.clone(),
+        second_sent: second_sent.clone(),
+        release_end: release_end.clone(),
+    })
+    .await;
+
+    let env_sd = TestEnv::setup().await;
+    let g_sd = env_sd.create_group("sd-sse-pool", GroupOpts::default()).await;
+    let tid_sd = env_sd.create_team("SdTeam", "sd-team", &[g_sd]).await;
+    let uid_sd = env_sd
+        .create_user(
+            "sd@corp.test",
+            tid_sd,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let k_sd = "sk-r2-sd-88888888888888888888888";
+    let kid_sd = env_sd
+        .create_api_key(uid_sd, g_sd, k_sd, "active", None, None, json!([]), json!([]))
+        .await;
+    let aid_sd = env_sd
+        .create_account(
+            "sd-sse-acc",
+            "apikey",
+            json!({"api_key": "sk-sd", "base_url": ctrl_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_sd],
+        )
+        .await;
+
+    let mut tcp = TcpStream::connect(env_sd.server_addr).await.unwrap();
+    let body_str = json!({"model": "gpt-5.4", "stream": true, "input": "shutdown drain"}).to_string();
+    let raw_http = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: {CODEX_UA}\r\nAuthorization: Bearer {k_sd}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+        body_str.len()
+    );
+    tcp.write_all(raw_http.as_bytes()).await.unwrap();
+
+    // Read until first semantic delta is received by client, then drop client TCP socket
+    let mut recv_buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let got_first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let n = tcp.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before first SSE delta");
+            recv_buf.extend_from_slice(&tmp[..n]);
+            if String::from_utf8_lossy(&recv_buf).contains("\"delta\":\"first\"") {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(got_first);
+    drop(tcp);
+
+    // Wait deterministically for second chunk to push through axum -> tx.send() detects closed receiver -> client_alive = false
+    send_second.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), second_sent.notified())
+        .await
+        .expect("mock must send second chunk");
+
+    // Yield briefly for gateway loop to process chunk 2 and enter select! waiting for chunk 3, then cancel shutdown_token
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    env_sd.state.shutdown_token.cancel();
+    env_sd.state.bg_tasks.close();
+    tokio::time::timeout(std::time::Duration::from_secs(3), env_sd.state.bg_tasks.wait())
+        .await
+        .expect("Disconnected SSE drain task must stop promptly on shutdown_token cancel");
+
+    release_end.notify_one();
+    env_sd.assert_zero_slots(uid_sd, kid_sd, &[aid_sd]).await;
+    env_sd.shutdown().await;
+}
