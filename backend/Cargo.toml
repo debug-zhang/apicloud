@@ -29,7 +29,7 @@ memchr = "2"
 multer = "3"
 
 # Database & Redis (pure rustls/ring with OS native root certificates — honors container ca-certificates, R2-057)
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "chrono", "uuid", "json", "rust_decimal", "macros", "migrate"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "chrono", "uuid", "json", "rust_decimal", "macros", "migrate"] }
 redis = { version = "0.28", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls", "connection-manager", "script", "aio"] }
 
 # Unified BoringSSL Firefox fingerprint + standard HTTP/2 + WebSocket client
@@ -52,7 +52,7 @@ zstd = "0.14"
 
 # Security & Crypto
 argon2 = "0.5"
-jsonwebtoken = "9"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 aes-gcm = "0.10"
 sha2 = "0.11"
 hmac = "0.13"

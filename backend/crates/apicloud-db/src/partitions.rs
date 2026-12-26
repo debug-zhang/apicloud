@@ -1,6 +1,6 @@
 use apicloud_core::error::{AppError, AppResult};
 use chrono::{Datelike, Utc};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -56,13 +56,15 @@ pub async fn prune_expired_partitions(pool: &PgPool, retention_months: i32) -> A
             if !valid || suffix >= cutoff_suffix.as_str() {
                 continue;
             }
+            // SAFETY(SqlSafeStr): `parent` is a static literal in ["usage_logs", "ops_error_logs"]
+            // and `child` is strictly validated as `{parent}_YYYY_MM` ASCII digits above.
             let detach_sql = format!("ALTER TABLE {parent} DETACH PARTITION {child}");
             let detach_res: Result<(), sqlx::Error> = async {
                 let mut tx = pool.begin().await?;
                 sqlx::query("SET LOCAL lock_timeout = '2s'")
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query(&detach_sql).execute(&mut *tx).await?;
+                sqlx::query(AssertSqlSafe(detach_sql)).execute(&mut *tx).await?;
                 tx.commit().await?;
                 Ok(())
             }
@@ -72,7 +74,7 @@ pub async fn prune_expired_partitions(pool: &PgPool, retention_months: i32) -> A
                 continue;
             }
             let drop_sql = format!("DROP TABLE IF EXISTS {child}");
-            if let Err(e) = sqlx::query(&drop_sql).execute(pool).await {
+            if let Err(e) = sqlx::query(AssertSqlSafe(drop_sql)).execute(pool).await {
                 warn!(partition = %child, error = %e, "Failed to drop detached monthly partition");
             } else {
                 info!(partition = %child, retention_months, "Pruned expired monthly partition");
@@ -299,7 +301,7 @@ mod tests {
             cutoff_start.to_rfc3339(),
             cutoff_end.to_rfc3339(),
         );
-        sqlx::query(&cutoff_ddl).execute(&pool).await.unwrap();
+        sqlx::query(AssertSqlSafe(cutoff_ddl)).execute(&pool).await.unwrap();
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS usage_logs_legacy_keep PARTITION OF usage_logs FOR VALUES FROM ('2019-01-01 00:00:00+00') TO ('2019-02-01 00:00:00+00')",
         )
@@ -341,7 +343,7 @@ mod tests {
         let _ = sqlx::query("DROP TABLE IF EXISTS usage_logs_legacy_keep")
             .execute(&pool)
             .await;
-        let _ = sqlx::query(&format!("DROP TABLE IF EXISTS {cutoff_table}"))
+        let _ = sqlx::query(AssertSqlSafe(format!("DROP TABLE IF EXISTS {cutoff_table}")))
             .execute(&pool)
             .await;
 

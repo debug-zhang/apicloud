@@ -131,25 +131,23 @@ pub fn issue_jwt(
         iss: JWT_ISSUER.to_string(),
         aud: JWT_AUDIENCE.to_string(),
     };
-    encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|e| AppError::Internal(anyhow::anyhow!("JWT sign failed: {e}")))
+    let key = EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("JWT key invalid: {e}")))?;
+    encode(&Header::new(Algorithm::HS256), &claims, &key)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("JWT sign failed: {e}")))
 }
 
 pub fn verify_jwt(secret: &str, token: &str) -> AppResult<AuthUser> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.leeway = 5; // R2-128: tighten leeway from 60s default
+    validation.validate_nbf = true;
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     validation.set_issuer(&[JWT_ISSUER]);
     validation.set_audience(&[JWT_AUDIENCE]);
-    let data = decode::<JwtClaims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )
-    .map_err(|_| AppError::unauthorized("INVALID_TOKEN", "Invalid or expired session token"))?;
+    let key = DecodingKey::from_secret(secret.as_bytes())
+        .map_err(|_| AppError::unauthorized("INVALID_TOKEN", "Invalid or expired session token"))?;
+    let data = decode::<JwtClaims>(token, &key, &validation)
+        .map_err(|_| AppError::unauthorized("INVALID_TOKEN", "Invalid or expired session token"))?;
 
     Ok(AuthUser {
         user_id: data.claims.sub,
@@ -631,6 +629,8 @@ mod unit_tests {
 
         let now = Utc::now().timestamp();
 
+        let enc_key = EncodingKey::from_secret(TEST_SECRET.as_bytes()).unwrap();
+
         // Within 5s leeway (exp = now - 2s) -> accepted
         let near_claims = JwtClaims {
             sub: 9,
@@ -642,12 +642,7 @@ mod unit_tests {
             iss: JWT_ISSUER.into(),
             aud: JWT_AUDIENCE.into(),
         };
-        let near_tok = encode(
-            &Header::new(Algorithm::HS256),
-            &near_claims,
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
-        )
-        .unwrap();
+        let near_tok = encode(&Header::new(Algorithm::HS256), &near_claims, &enc_key).unwrap();
         assert_eq!(verify_jwt(TEST_SECRET, &near_tok).unwrap().user_id, 9);
 
         // Beyond 5s leeway (exp = now - 15s, R2-128) -> rejected
@@ -655,12 +650,8 @@ mod unit_tests {
             exp: (now - 15) as usize,
             ..near_claims.clone()
         };
-        let expired_tok = encode(
-            &Header::new(Algorithm::HS256),
-            &expired_claims,
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
-        )
-        .unwrap();
+        let expired_tok =
+            encode(&Header::new(Algorithm::HS256), &expired_claims, &enc_key).unwrap();
         assert_eq!(verify_jwt(TEST_SECRET, &expired_tok).unwrap_err().status_code(), 401);
 
         // Wrong issuer
@@ -669,12 +660,7 @@ mod unit_tests {
             iss: "other-issuer".into(),
             ..near_claims.clone()
         };
-        let bad_iss_tok = encode(
-            &Header::new(Algorithm::HS256),
-            &bad_iss,
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
-        )
-        .unwrap();
+        let bad_iss_tok = encode(&Header::new(Algorithm::HS256), &bad_iss, &enc_key).unwrap();
         assert_eq!(verify_jwt(TEST_SECRET, &bad_iss_tok).unwrap_err().status_code(), 401);
 
         // Wrong audience
@@ -683,12 +669,7 @@ mod unit_tests {
             aud: "other-aud".into(),
             ..near_claims.clone()
         };
-        let bad_aud_tok = encode(
-            &Header::new(Algorithm::HS256),
-            &bad_aud,
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
-        )
-        .unwrap();
+        let bad_aud_tok = encode(&Header::new(Algorithm::HS256), &bad_aud, &enc_key).unwrap();
         assert_eq!(verify_jwt(TEST_SECRET, &bad_aud_tok).unwrap_err().status_code(), 401);
 
         // Wrong algorithm (HS384 rejected when validator requires HS256)
@@ -696,12 +677,7 @@ mod unit_tests {
             exp: (now + 3600) as usize,
             ..near_claims
         };
-        let hs384_tok = encode(
-            &Header::new(Algorithm::HS384),
-            &valid_claims,
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
-        )
-        .unwrap();
+        let hs384_tok = encode(&Header::new(Algorithm::HS384), &valid_claims, &enc_key).unwrap();
         assert_eq!(verify_jwt(TEST_SECRET, &hs384_tok).unwrap_err().status_code(), 401);
 
         // Missing required `tv` claim (R2-128) -> rejected
@@ -714,13 +690,86 @@ mod unit_tests {
             "iss": JWT_ISSUER,
             "aud": JWT_AUDIENCE,
         });
-        let missing_tv_tok = encode(
-            &Header::new(Algorithm::HS256),
-            &missing_tv,
-            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
-        )
-        .unwrap();
+        let missing_tv_tok =
+            encode(&Header::new(Algorithm::HS256), &missing_tv, &enc_key).unwrap();
         assert_eq!(verify_jwt(TEST_SECRET, &missing_tv_tok).unwrap_err().status_code(), 401);
+    }
+
+    #[test]
+    fn jwt_security_regressions_cve_2026_25537_alg_none_and_crit_header() {
+        use apicloud_core::crypto::hmac_sha256;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let secret_32 = &TEST_SECRET[..32];
+        let secret_key: &[u8; 32] = secret_32.as_bytes().try_into().expect("32-byte ASCII secret");
+
+        let now = Utc::now().timestamp();
+        let sign_raw = |header_json: &serde_json::Value, payload_json: &serde_json::Value| -> String {
+            let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header_json).unwrap());
+            let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload_json).unwrap());
+            let signing_input = format!("{h}.{p}");
+            let sig_bytes = hmac_sha256(secret_key, &signing_input);
+            let sig = URL_SAFE_NO_PAD.encode(sig_bytes);
+            format!("{signing_input}.{sig}")
+        };
+
+        let hs256_hdr = serde_json::json!({ "alg": "HS256", "typ": "JWT" });
+
+        // Sanity check: manually constructed valid token passes verify_jwt
+        let valid_payload = serde_json::json!({
+            "sub": 77,
+            "email": "ok@corp.dev",
+            "role": "member",
+            "exp": now + 3600,
+            "iat": now,
+            "tv": 3,
+            "iss": JWT_ISSUER,
+            "aud": JWT_AUDIENCE,
+        });
+        let valid_raw = sign_raw(&hs256_hdr, &valid_payload);
+        assert_eq!(verify_jwt(secret_32, &valid_raw).unwrap().user_id, 77);
+
+        // CVE-2026-25537 type confusion: non-numeric exp/nbf or wrong-type iss/aud/sub MUST be rejected
+        let type_confused_payloads = [
+            serde_json::json!({ "sub": 77, "email": "ok@corp.dev", "role": "member", "exp": "9999999999", "iat": now, "tv": 3, "iss": JWT_ISSUER, "aud": JWT_AUDIENCE }),
+            serde_json::json!({ "sub": 77, "email": "ok@corp.dev", "role": "member", "exp": true, "iat": now, "tv": 3, "iss": JWT_ISSUER, "aud": JWT_AUDIENCE }),
+            serde_json::json!({ "sub": 77, "email": "ok@corp.dev", "role": "member", "exp": null, "iat": now, "tv": 3, "iss": JWT_ISSUER, "aud": JWT_AUDIENCE }),
+            serde_json::json!({ "sub": 77, "email": "ok@corp.dev", "role": "member", "exp": now + 3600, "nbf": "not-a-number", "iat": now, "tv": 3, "iss": JWT_ISSUER, "aud": JWT_AUDIENCE }),
+            serde_json::json!({ "sub": 77, "email": "ok@corp.dev", "role": "member", "exp": now + 3600, "nbf": now + 60, "iat": now, "tv": 3, "iss": JWT_ISSUER, "aud": JWT_AUDIENCE }),
+            serde_json::json!({ "sub": "77", "email": "ok@corp.dev", "role": "member", "exp": now + 3600, "iat": now, "tv": 3, "iss": JWT_ISSUER, "aud": JWT_AUDIENCE }),
+            serde_json::json!({ "sub": 77, "email": "ok@corp.dev", "role": "member", "exp": now + 3600, "iat": now, "tv": 3, "iss": [JWT_ISSUER], "aud": JWT_AUDIENCE }),
+            serde_json::json!({ "sub": 77, "email": "ok@corp.dev", "role": "member", "exp": now + 3600, "iat": now, "tv": 3, "iss": JWT_ISSUER, "aud": [JWT_AUDIENCE, "evil"] }),
+            serde_json::json!({ "sub": 77, "email": "ok@corp.dev", "role": "member", "exp": now + 3600, "iat": now, "tv": 3, "iss": JWT_ISSUER, "aud": 12345 }),
+        ];
+        for (idx, payload) in type_confused_payloads.iter().enumerate() {
+            let tok = sign_raw(&hs256_hdr, payload);
+            assert_eq!(
+                verify_jwt(secret_32, &tok).unwrap_err().status_code(),
+                401,
+                "type-confused JWT payload #{idx} must be rejected"
+            );
+        }
+
+        // alg: none unsigned token MUST be rejected
+        let alg_none_h = URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
+        let alg_none_p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&valid_payload).unwrap());
+        let alg_none_tok = format!("{alg_none_h}.{alg_none_p}.");
+        assert_eq!(verify_jwt(secret_32, &alg_none_tok).unwrap_err().status_code(), 401);
+
+        // RFC 7515 unknown critical (`crit`) header MUST be rejected
+        let crit_hdr = serde_json::json!({
+            "alg": "HS256",
+            "typ": "JWT",
+            "crit": ["exp", "x-unsupported-ext"],
+            "x-unsupported-ext": true
+        });
+        let crit_tok = sign_raw(&crit_hdr, &valid_payload);
+        assert_eq!(verify_jwt(secret_32, &crit_tok).unwrap_err().status_code(), 401);
+
+        // Empty secret MUST fail closed on both issue and verify (jsonwebtoken 12)
+        assert!(issue_jwt("", 77, "ok@corp.dev", SystemRole::Member, 1, 1).is_err());
+        assert_eq!(verify_jwt("", &valid_raw).unwrap_err().status_code(), 401);
     }
 
     #[test]

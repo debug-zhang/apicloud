@@ -2004,7 +2004,8 @@ fn make_mock_openai_id_token(
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &Value::Object(claims),
-        &jsonwebtoken::EncodingKey::from_secret(b"mock-openai-id-token-signing-key"),
+        &jsonwebtoken::EncodingKey::from_secret(b"mock-openai-id-token-signing-key")
+            .expect("valid mock signing key"),
     )
     .expect("encode mock id_token")
 }
