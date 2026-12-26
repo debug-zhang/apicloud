@@ -385,7 +385,11 @@ describe('AdminTeamsUsersPage (teams mode)', () => {
     // Toggle status and sync_existing_members switch
     await user.selectOptions(within(dialog).getByLabelText('团队状态'), 'active');
     await user.click(within(dialog).getByRole('switch', { name: '同步应用到现有成员' }));
-    expect(within(dialog).getByText(/警告：保存后将覆盖本团队现有 6 名普通成员/)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(
+        /警告：保存后将覆盖本团队现有非超管成员的额度、并发与 RPM 上限（团队共 6 名成员，超管不会被覆盖）。/,
+      ),
+    ).toBeInTheDocument();
 
     // API error first
     router.once(

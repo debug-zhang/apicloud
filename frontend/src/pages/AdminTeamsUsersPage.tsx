@@ -1025,7 +1025,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
               <div className="text-[13px] font-medium">同步应用到该团队现有成员</div>
               <div className="text-[11px] text-[var(--text-secondary)]">
                 {tSyncMembers
-                  ? `警告：保存后将覆盖本团队现有 ${editTeam?.member_count ?? 0} 名普通成员的 1d / 7d 限额与并发上限（不覆盖超管）。`
+                  ? `警告：保存后将覆盖本团队现有非超管成员的额度、并发与 RPM 上限（团队共 ${editTeam?.member_count ?? 0} 名成员，超管不会被覆盖）。`
                   : '默认关闭（仅影响后续新入队成员，保留现有成员自定义额度）。'}
               </div>
             </div>
