@@ -4571,3 +4571,479 @@ async fn test_admin_control_plane_be09_be12_be13_be14_be18_be19_be20_be22_be23()
     assert_eq!(team_ov["last_24h"]["errors"], 1);
     assert_eq!(team_ov["last_24h"]["total_tokens"], 150);
 }
+
+#[tokio::test]
+async fn admin_account_reset_credits_and_7d_window_usage_flow() {
+    use std::collections::VecDeque;
+
+    // Start local loopback mock server for /wham/usage, /wham/rate-limit-reset-credits, /consume, /oauth/token
+    let query_queue: Arc<tokio::sync::Mutex<VecDeque<(StatusCode, serde_json::Value)>>> =
+        Arc::new(tokio::sync::Mutex::new(VecDeque::new()));
+    let consume_queue: Arc<tokio::sync::Mutex<VecDeque<(StatusCode, serde_json::Value)>>> =
+        Arc::new(tokio::sync::Mutex::new(VecDeque::new()));
+    let usage_queue: Arc<tokio::sync::Mutex<VecDeque<(StatusCode, serde_json::Value)>>> =
+        Arc::new(tokio::sync::Mutex::new(VecDeque::new()));
+    let consumed_ids: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let consumed_redeem_ids: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let q_clone = query_queue.clone();
+    let c_clone = consume_queue.clone();
+    let u_clone = usage_queue.clone();
+    let cid_clone = consumed_ids.clone();
+    let rid_clone = consumed_redeem_ids.clone();
+
+    let mock_router = axum::Router::new()
+        .route(
+            "/wham/rate-limit-reset-credits",
+            axum::routing::get(move || {
+                let q = q_clone.clone();
+                async move {
+                    let (st, body) = q
+                        .lock()
+                        .await
+                        .pop_front()
+                        .unwrap_or((StatusCode::OK, json!({"available_count": 0, "credits": []})));
+                    (st, axum::Json(body))
+                }
+            }),
+        )
+        .route(
+            "/wham/rate-limit-reset-credits/consume",
+            axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+                let c = c_clone.clone();
+                let cid_log = cid_clone.clone();
+                let rid_log = rid_clone.clone();
+                async move {
+                    if let Some(cid) = payload.get("credit_id").and_then(|v| v.as_str()) {
+                        cid_log.lock().await.push(cid.to_string());
+                    }
+                    if let Some(rid) = payload.get("redeem_request_id").and_then(|v| v.as_str()) {
+                        rid_log.lock().await.push(rid.to_string());
+                    }
+                    let (st, body) = c
+                        .lock()
+                        .await
+                        .pop_front()
+                        .unwrap_or((StatusCode::OK, json!({"code": "reset", "windows_reset": 1})));
+                    (st, axum::Json(body))
+                }
+            }),
+        )
+        .route(
+            "/wham/usage",
+            axum::routing::get(move || {
+                let u = u_clone.clone();
+                async move {
+                    let (st, body) = u.lock().await.pop_front().unwrap_or((
+                        StatusCode::OK,
+                        json!({
+                            "plan_type": "pro",
+                            "rate_limit": {
+                                "primary_window": { "used_percent": 0.0, "limit_window_seconds": 18000, "reset_after_seconds": 18000 },
+                                "secondary_window": { "used_percent": 0.0, "limit_window_seconds": 604800, "reset_after_seconds": 604800 }
+                            },
+                            "credits": { "has_credits": true, "unlimited": false, "balance": 15.5 }
+                        }),
+                    ));
+                    (st, axum::Json(body))
+                }
+            }),
+        )
+        .route(
+            "/oauth/token",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "access_token": "ey-fresh-reset-tok",
+                        "refresh_token": "rt-fresh-reset-tok",
+                        "expires_in": 3600
+                    })),
+                )
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let h = AdminHarness::new()
+        .await
+        .with_overrides(TestUpstreamOverrides {
+            oauth_token_url: Some(format!("http://{addr}/oauth/token")),
+            wham_usage_url: Some(format!("http://{addr}/wham/usage")),
+            wham_reset_credits_url: Some(format!("http://{addr}/wham/rate-limit-reset-credits")),
+            wham_reset_credits_consume_url: Some(format!(
+                "http://{addr}/wham/rate-limit-reset-credits/consume"
+            )),
+            ..Default::default()
+        });
+    let (admin_tok, admin_uid) = h.admin_login().await;
+
+    // Create one OAuth account and one API key account
+    let (st, oauth_res) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "ResetCreditsOAuth",
+                "auth_type": "oauth",
+                "credentials": {
+                    "access_token": "ey-init-tok",
+                    "refresh_token": "rt-init-tok",
+                    "token_expires_at": (Utc::now() + Duration::hours(1)).to_rfc3339(),
+                    "chatgpt_account_id": "acct_rc_e2e",
+                    "email": "rc@example.com",
+                    "plan_type": "pro"
+                },
+                "group_ids": [1]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create oauth account failed: {oauth_res}");
+    let oauth_id = oauth_res["id"].as_i64().unwrap();
+
+    let (st, api_res) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "PlainApiKeyAcc",
+                "auth_type": "apikey",
+                "credentials": { "api_key": "sk-test-key" },
+                "group_ids": [1]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let apikey_id = api_res["id"].as_i64().unwrap();
+    h.state.reload_scheduler_snapshot().await;
+
+    // Non-OAuth account rejected on both reset-credits endpoints
+    let (st, err_non_oauth) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{apikey_id}/reset-credits/query"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err_non_oauth["error"]["code"], "NOT_OAUTH_ACCOUNT");
+
+    // Seed usage_logs for oauth_id within current 7d window so window_7d_usage aggregates accurately
+    let (st, key_res) = h
+        .req(
+            Method::POST,
+            "/api/v1/me/keys",
+            Some(&admin_tok),
+            Some(json!({ "name": "rc-usage-key", "group_id": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let key_id = key_res["id"].as_i64().unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO usage_logs (
+            request_id, user_id, api_key_id, account_id, group_id,
+            model, requested_model, upstream_model, inbound_endpoint, upstream_endpoint,
+            stream, input_tokens, output_tokens, cache_read_tokens,
+            total_cost, actual_cost, account_cost, rate_multiplier, duration_ms, created_at
+        ) VALUES (
+            'req-rc-1', $1, $2, $3, 1,
+            'gpt-5.4', 'gpt-5.4', 'gpt-5.4', '/v1/responses', '/backend-api/codex/responses',
+            TRUE, 1000, 500, 2000,
+            2.50, 2.25, 2.50, 1.0, 420, now() - interval '2 hours'
+        )
+        "#,
+    )
+    .bind(admin_uid)
+    .bind(key_id)
+    .bind(oauth_id)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    h.state.account_usage_l1.invalidate_all();
+
+    // 1. Query reset credits with 401 -> auto refresh -> retry succeeds
+    let exp_soon = (Utc::now() + Duration::days(2)).timestamp();
+    let exp_later = (Utc::now() + Duration::days(15)).timestamp();
+    {
+        let mut q = query_queue.lock().await;
+        q.push_back((StatusCode::UNAUTHORIZED, json!({"error": "expired"})));
+        q.push_back((
+            StatusCode::OK,
+            json!({
+                "available_count": 2,
+                "credits": [
+                    { "credit_id": "rc_later", "status": "available", "expires_at": exp_later },
+                    { "credit_id": "rc_soon", "status": "available", "expires_at": exp_soon }
+                ]
+            }),
+        ));
+    }
+    let (st, q_res) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{oauth_id}/reset-credits/query"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "query reset credits failed: {q_res}");
+    assert_eq!(q_res["available_count"], 2);
+    assert_eq!(q_res["credits"][0]["credit_id"], "rc_soon");
+
+    // 2. Refresh quota to populate codex_credits & verify list_accounts returns window_7d_usage + credits + reset_credits_count
+    usage_queue.lock().await.push_back((
+        StatusCode::OK,
+        json!({
+            "plan_type": "pro",
+            "rate_limit": {
+                "primary_window": { "used_percent": 10.0, "limit_window_seconds": 18000, "reset_after_seconds": 3600 },
+                "secondary_window": { "used_percent": 50.0, "limit_window_seconds": 604800, "reset_after_seconds": 432000 }
+            },
+            "credits": { "has_credits": true, "unlimited": false, "balance": 12.5 }
+        }),
+    ));
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{oauth_id}/quota/refresh"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // M3 regression: immediate GET /api/v1/admin/accounts MUST observe refreshed extra without manual snapshot reload
+    let (st, list_res) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_dto = list_res["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == oauth_id)
+        .expect("oauth account present");
+    assert_eq!(acc_dto["codex_credits"], 12.5);
+    assert_eq!(acc_dto["codex_reset_credits_count"], 2);
+    assert!(acc_dto["codex_usage_updated_at"].is_string());
+    assert_eq!(acc_dto["window_7d_usage"]["requests"], 1);
+    assert_eq!(acc_dto["window_7d_usage"]["total_tokens"], 3500);
+    assert_eq!(acc_dto["window_7d_usage"]["account_cost"], "2.50000000");
+    assert_eq!(acc_dto["window_7d_usage"]["actual_cost"], "2.25000000");
+
+    // Seed temporary rate-limit/overload timestamps to verify consume clears them on active accounts
+    sqlx::query(
+        "UPDATE accounts SET rate_limited_at = now(), rate_limit_reset_at = now() + interval '10 minutes', overload_until = now() + interval '5 minutes' WHERE id = $1",
+    )
+    .bind(oauth_id)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+
+    // 3. Consume reset credit with 401 retry: picks earliest expiring credit ("rc_soon"), reuses exact same redeem_request_id, clears cooldowns
+    {
+        let mut q = query_queue.lock().await;
+        q.push_back((
+            StatusCode::OK,
+            json!({
+                "available_count": 2,
+                "credits": [
+                    { "credit_id": "rc_later", "status": "available", "expires_at": exp_later },
+                    { "credit_id": "rc_soon", "status": "available", "expires_at": exp_soon }
+                ]
+            }),
+        ));
+        // M4 regression: post-consume query succeeds with 0 remaining credits & null next_expires_at (must NOT fall back to stale exp_later!)
+        q.push_back((
+            StatusCode::OK,
+            json!({
+                "available_count": 0,
+                "credits": []
+            }),
+        ));
+    }
+    {
+        let mut c = consume_queue.lock().await;
+        c.push_back((StatusCode::UNAUTHORIZED, json!({"error": "token_expired"})));
+        c.push_back((StatusCode::OK, json!({"code": "reset", "windows_reset": 2})));
+    }
+    usage_queue.lock().await.push_back((
+        StatusCode::OK,
+        json!({
+            "plan_type": "pro",
+            "rate_limit": {
+                "primary_window": { "used_percent": 0.0, "limit_window_seconds": 18000, "reset_after_seconds": 18000 },
+                "secondary_window": { "used_percent": 0.0, "limit_window_seconds": 604800, "reset_after_seconds": 604800 }
+            },
+            "credits": { "has_credits": true, "unlimited": false, "balance": 12.5 }
+        }),
+    ));
+
+    let (st, c_res) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{oauth_id}/reset-credits/consume"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "consume reset credit failed: {c_res}");
+    assert_eq!(c_res["consumed"], true);
+    assert_eq!(c_res["available_count"], 0);
+    assert!(c_res["next_expires_at"].is_null(), "M4: must not fall back to stale next_expires_at when post-query succeeded empty");
+    assert_eq!(c_res["quota_refreshed"], true);
+    assert_eq!(consumed_ids.lock().await.as_slice(), &["rc_soon", "rc_soon"]);
+    {
+        let rids = consumed_redeem_ids.lock().await;
+        assert_eq!(rids.len(), 2);
+        assert_eq!(rids[0], rids[1], "401 consume retry must reuse identical redeem_request_id");
+    }
+
+    // Active account cooldowns cleared & immediate list_accounts reflects cleared window_7d_usage + 0 count (M3)
+    let (st, list_after) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_after = list_after["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == oauth_id)
+        .unwrap();
+    assert_eq!(acc_after["codex_reset_credits_count"], 0);
+    assert!(acc_after["codex_reset_credits_next_expires_at"].is_null());
+    assert!(acc_after["rate_limit_reset_at"].is_null());
+    assert_eq!(acc_after["window_7d_usage"]["requests"], 0);
+
+    // 4. Consume fallback when post-consume /wham/usage & /rate-limit-reset-credits fail transiently, AND disabled account stays disabled
+    sqlx::query("UPDATE accounts SET status = 'disabled', rate_limit_reset_at = now() + interval '5 minutes' WHERE id = $1")
+        .bind(oauth_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_scheduler_snapshot().await;
+    {
+        let mut q = query_queue.lock().await;
+        q.push_back((
+            StatusCode::OK,
+            json!({
+                "available_count": 2,
+                "credits": [
+                    { "credit_id": "rc_a", "status": "available", "expires_at": exp_soon },
+                    { "credit_id": "rc_b", "status": "available", "expires_at": exp_later }
+                ]
+            }),
+        ));
+        q.push_back((StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "transient"})));
+    }
+    consume_queue
+        .lock()
+        .await
+        .push_back((StatusCode::OK, json!({"code": "reset", "windows_reset": 1})));
+    usage_queue
+        .lock()
+        .await
+        .push_back((StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "transient"})));
+    let (st, c_deg) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{oauth_id}/reset-credits/consume"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "consume degraded follow-up failed: {c_deg}");
+    assert_eq!(c_deg["available_count"], 1);
+    assert!(c_deg["next_expires_at"].is_string());
+    assert_eq!(c_deg["quota_refreshed"], false);
+    let (acc_status, acc_rl): (String, Option<chrono::DateTime<Utc>>) =
+        sqlx::query_as("SELECT status, rate_limit_reset_at FROM accounts WHERE id = $1")
+            .bind(oauth_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(acc_status, "disabled", "consume must never un-disable manually disabled account");
+    assert!(acc_rl.is_some(), "disabled account cooldown row must remain untouched");
+
+    // 5. Consume when 0 credits available -> returns 400 NO_RESET_CREDITS_AVAILABLE
+    query_queue
+        .lock()
+        .await
+        .push_back((StatusCode::OK, json!({"available_count": 0, "credits": []})));
+    let (st, no_rc) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{oauth_id}/reset-credits/consume"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 NO_RESET_CREDITS_AVAILABLE: {no_rc}");
+    assert_eq!(no_rc["error"]["code"], "NO_RESET_CREDITS_AVAILABLE");
+
+    // 6. Non-admin gets 403 ADMIN_REQUIRED on both reset-credits endpoints
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            "/api/v1/admin/settings/registration",
+            Some(&admin_tok),
+            Some(json!({ "enabled": true, "allowed_email_domains": ["example.com"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (member_tok, _) = h
+        .register_member("rc-member@example.com", "StrongPass!2026")
+        .await;
+    for ep in ["query", "consume"] {
+        let (st, f_res) = h
+            .req(
+                Method::POST,
+                &format!("/api/v1/admin/accounts/{oauth_id}/reset-credits/{ep}"),
+                Some(&member_tok),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(f_res["error"]["code"], "ADMIN_REQUIRED");
+    }
+
+    // 7. Rate-limit 429 RESET_CREDITS_RATE_LIMITED on consume (10/60s; 3 already used above -> 7 more then 11th returns 429)
+    for _ in 0..7 {
+        query_queue
+            .lock()
+            .await
+            .push_back((StatusCode::OK, json!({"available_count": 0, "credits": []})));
+        let (st, _) = h
+            .req(
+                Method::POST,
+                &format!("/api/v1/admin/accounts/{oauth_id}/reset-credits/consume"),
+                Some(&admin_tok),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let (st, rl_res) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{oauth_id}/reset-credits/consume"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "11th consume must hit 429: {rl_res}");
+    assert_eq!(rl_res["error"]["code"], "RESET_CREDITS_RATE_LIMITED");
+
+    srv_handle.abort();
+}

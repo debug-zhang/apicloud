@@ -37,7 +37,6 @@ import {
   createTeamItem,
   createTeamMemberItem,
   createTeamOverview,
-  createTeamPoolItem,
   createTlUser,
   createUsageLogItem,
   installFetchMock,
@@ -137,11 +136,6 @@ function installCompleteStrictBackend() {
         method: 'GET',
         path: /^\/api\/v1\/team\/\d+\/errors$/,
         handler: () => ({ items: [createErrorLogItem()], total: 1 }),
-      },
-      {
-        method: 'GET',
-        path: /^\/api\/v1\/team\/\d+\/pools$/,
-        handler: () => ({ pools: [createTeamPoolItem()] }),
       },
       {
         method: 'GET',
@@ -304,22 +298,10 @@ const ROUTE_CASES: RouteContractCase[] = [
     renderPage: () => <TeamPortalPage key={tl.team!.team_id} teamId={tl.team!.team_id} tab="members" />,
   },
   {
-    route: 'team-keys',
-    user: tl,
-    token: 'tok-tl',
-    renderPage: () => <TeamPortalPage key={tl.team!.team_id} teamId={tl.team!.team_id} tab="keys" />,
-  },
-  {
     route: 'team-logs',
     user: tl,
     token: 'tok-tl',
     renderPage: () => <TeamPortalPage key={tl.team!.team_id} teamId={tl.team!.team_id} tab="logs" />,
-  },
-  {
-    route: 'team-pools',
-    user: tl,
-    token: 'tok-tl',
-    renderPage: () => <TeamPortalPage key={tl.team!.team_id} teamId={tl.team!.team_id} tab="pools" />,
   },
   {
     route: 'admin-overview',

@@ -145,7 +145,7 @@ describe('MemberDashboardPage', () => {
       { token: 'tok-tl' },
     );
     expect(
-      await tlView.findByText('当前团队：Platform SRE（团队 TL · 只读超管视图已开启）'),
+      await tlView.findByText('当前团队：Platform SRE（团队 TL）'),
     ).toBeInTheDocument();
     expect(tlView.getByText('近 90 日累计 $0.00')).toBeInTheDocument();
     expect(tlView.getByText('今日均值 —')).toBeInTheDocument();

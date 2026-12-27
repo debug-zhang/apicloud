@@ -282,9 +282,10 @@ describe('AdminAccountsPage', () => {
     expect(screen.getByText('7d quota reached 95%')).toBeInTheDocument();
     expect(screen.getByText('HTTP 401 unauthorized key')).toBeInTheDocument();
     expect(screen.getByText(/限流恢复：/)).toBeInTheDocument();
-    expect(screen.getByText(/Token 过期：/)).toBeInTheDocument();
-    expect(screen.getByText(/5h: 33% · 7d: 62%/)).toBeInTheDocument();
-    expect(screen.getByText(/5h: — · 7d: —/)).toBeInTheDocument();
+    expect(screen.queryByText(/Token 过期：/)).not.toBeInTheDocument();
+    expect(screen.getByText(/订阅至|订阅已到期/)).toBeInTheDocument();
+    expect(screen.getByText('33%')).toBeInTheDocument();
+    expect(screen.getByText('62%')).toBeInTheDocument();
 
     const statusSelect = screen.getByLabelText('按状态筛选');
     const groupSelect = screen.getByLabelText('按路由分组筛选');
@@ -1169,5 +1170,127 @@ describe('AdminAccountsPage', () => {
       );
     });
     expect(await screen.findByText('已刷新 1 个账号的配额快照')).toBeInTheDocument();
+  });
+
+  it('displays sub2api-style detailed 7d usage, estimated full cost, credits, sampling time, and supports reset-credits query & consume', async () => {
+    const future7d = new Date(Date.now() + 6 * 86400_000).toISOString();
+    const past5h = new Date(Date.now() - 10_000).toISOString();
+    const { router } = setupAdminAccountsMocks({
+      accounts: [
+        createAccountItem({
+          id: 801,
+          name: 'codex-pro-alpha',
+          plan_type: 'pro',
+          auth_type: 'oauth',
+          usage_5h_percent: 0,
+          usage_7d_percent: 80,
+          codex_5h_reset_at: past5h,
+          codex_7d_reset_at: future7d,
+          codex_usage_updated_at: '2026-12-26T13:00:35Z',
+          codex_credits: 0,
+          codex_reset_credits_count: 2,
+          codex_reset_credits_next_expires_at: '2027-01-10T00:00:00Z',
+          window_7d_usage: {
+            requests: 199,
+            total_tokens: 26_500_000,
+            real_tokens: 4_200_000,
+            cache_read_tokens: 22_300_000,
+            account_cost: '22.58',
+            actual_cost: '22.58',
+            total_cost: '22.58',
+          },
+        }),
+        createAccountItem({
+          id: 802,
+          name: 'codex-unlimited',
+          plan_type: 'team',
+          auth_type: 'oauth',
+          runtime_status: 'quota_paused',
+          usage_5h_percent: 95,
+          usage_7d_percent: 100,
+          codex_credits: null,
+          codex_credits_unlimited: true,
+          codex_reset_credits_count: null,
+          expires_at: '2020-01-01T00:00:00Z',
+        }),
+      ],
+    });
+
+    router.post('/api/v1/admin/accounts/801/reset-credits/query', {
+      queried: true,
+      available_count: 3,
+      next_expires_at: '2027-01-12T00:00:00Z',
+      credits: [],
+    });
+    router.post('/api/v1/admin/accounts/801/reset-credits/consume', {
+      consumed: true,
+      available_count: 2,
+      quota_refreshed: true,
+    });
+    router.post('/api/v1/admin/accounts/802/reset-credits/query', () =>
+      apiErrorResponse(429, 'RESET_CREDITS_RATE_LIMITED', 'rate limited'),
+    );
+
+    const { user } = renderWithProviders(<AdminAccountsPage />, { token: 'admin-token' });
+
+    expect(await screen.findByText('codex-pro-alpha')).toBeInTheDocument();
+    expect(screen.getByText('199 req')).toBeInTheDocument();
+    expect(screen.getByText('26.50M')).toBeInTheDocument();
+    expect(screen.getByText('A $22.58')).toBeInTheDocument();
+    expect(screen.getAllByText('U $22.58').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('预计总费用 $28.22')).toBeInTheDocument();
+    expect(screen.getAllByText('现在').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('点数 0')).toBeInTheDocument();
+    expect(screen.getByText('点数 ∞')).toBeInTheDocument();
+    expect(screen.getByText('次数 2')).toBeInTheDocument();
+    expect(screen.getByText(/订阅已到期/)).toBeInTheDocument();
+
+    // Query reset credits (success & error branches)
+    await user.click(screen.getByRole('button', { name: '查询账号 codex-pro-alpha 重置次数' }));
+    expect(await screen.findByText(/账号「codex-pro-alpha」可用重置次数：3 次/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '查询账号 codex-unlimited 重置次数' }));
+    expect(await screen.findByText('重置卡查询或消耗过于频繁，请稍后再试')).toBeInTheDocument();
+
+    // Consume reset credit via ConfirmDialog
+    await user.click(screen.getByRole('button', { name: '消耗账号 codex-pro-alpha 重置卡' }));
+    expect(await screen.findByText('消耗上游重置卡重置额度')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '确认消耗重置' }));
+    expect(
+      await screen.findByText('账号「codex-pro-alpha」已完成上游配额重置，剩余可用重置次数：2 次'),
+    ).toBeInTheDocument();
+    expect(router.callsFor('/api/v1/admin/accounts/801/reset-credits/consume', 'POST')).toHaveLength(1);
+
+    // Clicking pool summary filter cards toggles status filter & aria-pressed
+    const activeCard = screen.getByRole('button', { name: /活跃可调度账号/ });
+    const issueCard = screen.getByRole('button', { name: /配额暂停 \/ 异常冷却/ });
+    await user.click(activeCard);
+    expect(activeCard).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('1 / 2 个账号')).toBeInTheDocument();
+    await user.click(issueCard);
+    expect(issueCard).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('1 / 2 个账号')).toBeInTheDocument();
+    await user.click(issueCard);
+    expect(issueCard).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByText('2 / 2 个账号')).toBeInTheDocument();
+  });
+
+  it('toggles summary issue card cleanly across cooling-only and error-only pools (m1)', async () => {
+    setupAdminAccountsMocks({
+      accounts: [
+        createAccountItem({ id: 901, name: 'acc-cool', runtime_status: 'rate_limited' }),
+        createAccountItem({ id: 902, name: 'acc-ok', runtime_status: 'active' }),
+      ],
+    });
+    const { user } = renderWithProviders(<AdminAccountsPage />, { token: 'admin-token' });
+    expect(await screen.findByText('acc-cool')).toBeInTheDocument();
+    const issueCard = screen.getByRole('button', { name: /配额暂停 \/ 异常冷却/ });
+    await user.click(issueCard);
+    expect(issueCard).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('1 / 2 个账号')).toBeInTheDocument();
+    expect(screen.getByText('acc-cool')).toBeInTheDocument();
+    await user.click(issueCard);
+    expect(issueCard).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByText('2 / 2 个账号')).toBeInTheDocument();
   });
 });

@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Activity,
   Check,
+  Coins,
   Copy,
   ExternalLink,
+  Gauge,
   KeyRound,
   Pencil,
   RefreshCw,
@@ -11,6 +14,7 @@ import {
   Search,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -24,7 +28,18 @@ import { RelativeTime } from '../components/RelativeTime';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
 import type { AccountItem, GroupItem, ProxyItem } from '../types';
-import { copyToClipboard, formatMultiplier, sortAccountsByHealth } from '../utils/format';
+import {
+  copyToClipboard,
+  formatCompactNumber,
+  formatCreditsBalance,
+  formatExactTime,
+  formatMultiplier,
+  formatResetCountdown,
+  formatSubscriptionExpiry,
+  formatUsd,
+  sortAccountsByHealth,
+  toNum,
+} from '../utils/format';
 import { META_STALE_TIME } from '../utils/prefetch';
 
 export interface ParsedOAuthCallback {
@@ -141,6 +156,40 @@ function formatThresholdTag(override: number | null | undefined, effective: numb
   return `≥${Number(val.toFixed(1))}%`;
 }
 
+function quotaFillColor(percent: number | null | undefined, threshold?: number): string {
+  if (percent === null || percent === undefined || !Number.isFinite(percent)) {
+    return 'var(--border-subtle)';
+  }
+  if ((threshold && threshold > 0 && percent >= threshold) || percent >= 90) {
+    return 'var(--sem-red)';
+  }
+  if (percent >= 70) {
+    return 'var(--sem-amber)';
+  }
+  return 'var(--brand-primary)';
+}
+
+function planBadgeClass(plan: string | null | undefined): string {
+  const norm = (plan ?? '').trim().toLowerCase();
+  if (norm === 'pro') return 'bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]';
+  if (norm === 'prolite' || norm === 'plus') return 'bg-[var(--sem-green-bg)] text-[var(--sem-green)]';
+  if (norm === 'team' || norm === 'enterprise') return 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]';
+  return 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]';
+}
+
+function computeEstimatedFullCost(
+  accountCost: string | number | null | undefined,
+  usage7dPercent: number | null | undefined,
+): number | null {
+  if (usage7dPercent === null || usage7dPercent === undefined || !Number.isFinite(usage7dPercent)) {
+    return null;
+  }
+  if (usage7dPercent < 1) return null;
+  const cost = toNum(accountCost, 0);
+  if (cost <= 0) return null;
+  return cost / (usage7dPercent / 100);
+}
+
 type StatusFilter = 'all' | 'active' | 'quota_paused' | 'cooling' | 'error' | 'disabled';
 
 function matchesStatusFilter(acc: AccountItem, filter: StatusFilter): boolean {
@@ -193,6 +242,8 @@ export function AdminAccountsPage({
   const refreshAllBusyRef = useRef(false);
   const [refreshingIds, setRefreshingIds] = useState<number[]>([]);
   const refreshingIdsRef = useRef<Set<number>>(new Set());
+  const [queryingResetIds, setQueryingResetIds] = useState<number[]>([]);
+  const queryingResetIdsRef = useRef<Set<number>>(new Set());
   const [togglingCodexIds, setTogglingCodexIds] = useState<number[]>([]);
   const togglingCodexIdsRef = useRef<Set<number>>(new Set());
   const refreshAbortRef = useRef<AbortController | null>(null);
@@ -448,6 +499,57 @@ export function AdminAccountsPage({
     }
   };
 
+  const queryResetCredits = async (a: AccountItem) => {
+    if (queryingResetIdsRef.current.has(a.id)) return;
+    queryingResetIdsRef.current.add(a.id);
+    setQueryingResetIds(Array.from(queryingResetIdsRef.current));
+    try {
+      const res = await apiFetch<{
+        queried: boolean;
+        available_count: number;
+        next_expires_at?: string | null;
+      }>(`/api/v1/admin/accounts/${a.id}/reset-credits/query`, { method: 'POST' });
+      void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      const expHint = res.next_expires_at
+        ? `（最早到期：${formatExactTime(res.next_expires_at)}）`
+        : '';
+      toast.success(`账号「${a.name}」可用重置次数：${res.available_count} 次${expHint}`);
+    } catch (ex) {
+      toast.error(ex, '查询重置次数失败');
+    } finally {
+      queryingResetIdsRef.current.delete(a.id);
+      setQueryingResetIds(Array.from(queryingResetIdsRef.current));
+    }
+  };
+
+  const openConsumeResetCreditConfirm = (a: AccountItem) => {
+    const knownCount = a.codex_reset_credits_count;
+    const countHint =
+      knownCount !== null && knownCount !== undefined
+        ? `当前已记录可用重置次数：${knownCount} 次`
+        : '尚未查询重置次数，确认后将先校验可用次数';
+    const expHint = a.codex_reset_credits_next_expires_at
+      ? `（最早到期：${formatExactTime(a.codex_reset_credits_next_expires_at)}）`
+      : '';
+    setConfirmState({
+      title: '消耗上游重置卡重置额度',
+      description: `确认对账号「${a.name}」消耗 1 次官方速率限制重置卡？${countHint}${expHint}。消耗后将立即重置上游配额窗口、重新采样额度并清除临时限流冷却，此操作不可撤销。`,
+      confirmLabel: '确认消耗重置',
+      danger: true,
+      onConfirm: async () => {
+        const res = await apiFetch<{
+          consumed: boolean;
+          available_count: number;
+          quota_refreshed?: boolean;
+        }>(`/api/v1/admin/accounts/${a.id}/reset-credits/consume`, { method: 'POST' });
+        invalidateAccountDependents();
+        toast.success(
+          `账号「${a.name}」已完成上游配额重置，剩余可用重置次数：${res.available_count} 次`,
+        );
+      },
+    });
+  };
+
   const refreshAllQuotas = async () => {
     if (refreshAllBusyRef.current) return;
     const targets = filteredAccounts.filter((a) => ['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type));
@@ -621,16 +723,59 @@ export function AdminAccountsPage({
     ['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type),
   ).length;
 
+  const poolSummary = useMemo(() => {
+    let activeCount = 0;
+    let quotaPausedCount = 0;
+    let errorCount = 0;
+    let coolingCount = 0;
+    let activeConc = 0;
+    let effConc = 0;
+    let rpm1m = 0;
+    let winReqs = 0;
+    let winTokens = 0;
+    let winAccCost = 0;
+    let winActCost = 0;
+    for (const a of accounts) {
+      if (a.runtime_status === 'active') activeCount += 1;
+      else if (a.runtime_status === 'quota_paused') quotaPausedCount += 1;
+      else if (a.runtime_status === 'error') errorCount += 1;
+      else if (['rate_limited', 'overloaded', 'temp_unschedulable'].includes(a.runtime_status)) {
+        coolingCount += 1;
+      }
+      activeConc += a.concurrency_active ?? 0;
+      effConc += a.effective_concurrency ?? a.concurrency ?? 0;
+      rpm1m += a.health_metrics?.rpm_1m ?? 0;
+      winReqs += a.window_7d_usage?.requests ?? 0;
+      winTokens += a.window_7d_usage?.total_tokens ?? 0;
+      winAccCost += toNum(a.window_7d_usage?.account_cost, 0);
+      winActCost += toNum(a.window_7d_usage?.actual_cost, 0);
+    }
+    return {
+      activeCount,
+      quotaPausedCount,
+      errorCount,
+      coolingCount,
+      issueCount: errorCount + coolingCount,
+      activeConc,
+      effConc,
+      rpm1m,
+      winReqs,
+      winTokens,
+      winAccCost,
+      winActCost,
+    };
+  }, [accounts]);
+
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
         <div className="flex-1 min-w-0">
           <h1 className="text-[22px] font-semibold tracking-tight">OpenAI 账号池管理</h1>
           <p
-            title="统一 OAuth PKCE 接入，支持配额自动暂停线、指纹收敛、状态重置与代理防呆锁"
+            title="统一 OAuth PKCE 接入、实时 5h/7d 用量窗口、重置卡治理与代理防呆锁"
             className="text-[13px] text-[var(--text-secondary)] mt-0.5 truncate"
           >
-            统一 OAuth PKCE 接入，支持配额自动暂停线、指纹收敛、状态重置与代理防呆锁
+            统一 OAuth PKCE 接入、实时 5h/7d 用量窗口、重置卡治理与代理防呆锁
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -665,6 +810,125 @@ export function AdminAccountsPage({
           </button>
         </div>
       </div>
+
+      {/* Compact Material 3 Pool Health Summary Strip */}
+      {accounts.length > 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+          <button
+            type="button"
+            aria-pressed={statusFilter === 'active'}
+            onClick={() => setStatusFilter((cur) => (cur === 'active' ? 'all' : 'active'))}
+            className={`g-card px-4 py-3.5 text-left transition-colors cursor-pointer ${
+              statusFilter === 'active' ? 'ring-2 ring-[var(--brand-primary)]' : 'hover:bg-[var(--bg-surface-hover)]'
+            }`}
+          >
+            <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+              <span>活跃可调度账号</span>
+              <span className="w-6 h-6 rounded-full bg-[var(--sem-green-bg)] text-[var(--sem-green)] inline-flex items-center justify-center">
+                <Activity className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <div className="mt-1.5 flex items-baseline gap-1.5 font-mono-num">
+              <span className="text-[22px] font-semibold text-[var(--text-primary)]">
+                {poolSummary.activeCount}
+              </span>
+              <span className="text-[12px] text-[var(--text-tertiary)]">/ {accounts.length} 个</span>
+            </div>
+            <div className="mt-1 text-[11px] text-[var(--text-tertiary)]">
+              实时 {poolSummary.rpm1m} RPM
+            </div>
+          </button>
+
+          <div className="g-card px-4 py-3.5">
+            <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+              <span>并发负载水位</span>
+              <span className="w-6 h-6 rounded-full bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)] inline-flex items-center justify-center">
+                <Gauge className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <div className="mt-1.5 flex items-baseline gap-1.5 font-mono-num">
+              <span className="text-[22px] font-semibold text-[var(--text-primary)]">
+                {poolSummary.activeConc}
+              </span>
+              <span className="text-[12px] text-[var(--text-tertiary)]">/ {poolSummary.effConc} 槽</span>
+            </div>
+            <div className="mt-2 h-1.5 w-full rounded-full bg-[var(--bg-surface-alt)] overflow-hidden">
+              <div
+                className="h-full rounded-full transition-all duration-300"
+                style={{
+                  width: `${poolSummary.effConc > 0 ? Math.min(100, (poolSummary.activeConc / poolSummary.effConc) * 100) : 0}%`,
+                  backgroundColor: 'var(--brand-primary)',
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="g-card px-4 py-3.5">
+            <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+              <span>当前 7d 窗口累计</span>
+              <span className="w-6 h-6 rounded-full bg-[var(--sem-indigo-bg)] text-[var(--sem-indigo)] inline-flex items-center justify-center">
+                <Coins className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <div className="mt-1.5 flex items-baseline gap-2 font-mono-num">
+              <span className="text-[22px] font-semibold text-[var(--text-primary)]">
+                {formatUsd(poolSummary.winAccCost)}
+              </span>
+              <span className="text-[11px] text-[var(--text-tertiary)]">
+                U {formatUsd(poolSummary.winActCost)}
+              </span>
+            </div>
+            <div className="mt-1 text-[11px] font-mono-num text-[var(--text-tertiary)]">
+              {formatCompactNumber(poolSummary.winReqs)} req · {formatCompactNumber(poolSummary.winTokens)} tokens
+            </div>
+          </div>
+
+          <button
+            type="button"
+            aria-pressed={
+              statusFilter === 'quota_paused' ||
+              statusFilter === 'error' ||
+              statusFilter === 'cooling'
+            }
+            onClick={() =>
+              setStatusFilter((cur) => {
+                if (cur === 'quota_paused' || cur === 'error' || cur === 'cooling') {
+                  return 'all';
+                }
+                if (poolSummary.quotaPausedCount > 0) return 'quota_paused';
+                if (poolSummary.errorCount > 0) return 'error';
+                if (poolSummary.coolingCount > 0) return 'cooling';
+                return 'quota_paused';
+              })
+            }
+            className={`g-card px-4 py-3.5 text-left transition-colors cursor-pointer ${
+              statusFilter === 'quota_paused' ||
+              statusFilter === 'error' ||
+              statusFilter === 'cooling'
+                ? 'ring-2 ring-[var(--sem-amber)]'
+                : 'hover:bg-[var(--bg-surface-hover)]'
+            }`}
+          >
+            <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
+              <span>配额暂停 / 异常冷却</span>
+              <span className="w-6 h-6 rounded-full bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] inline-flex items-center justify-center">
+                <Sparkles className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <div className="mt-1.5 flex items-baseline gap-2 font-mono-num">
+              <span className="text-[22px] font-semibold text-[var(--text-primary)]">
+                {poolSummary.quotaPausedCount}
+              </span>
+              <span className="text-[12px] text-[var(--text-tertiary)]">
+                暂停 · {poolSummary.issueCount} 异常/冷却
+              </span>
+            </div>
+            <div className="mt-1 text-[11px] text-[var(--text-tertiary)]">
+              点击快速定位受限账号
+            </div>
+          </button>
+        </div>
+      )}
 
       {/* Search & Filter Toolbar */}
       <div className="g-card p-3.5 flex flex-wrap items-center gap-3">
@@ -738,10 +1002,9 @@ export function AdminAccountsPage({
         <table aria-label="OpenAI 账号池列表" className="w-full text-left border-collapse text-[13px]">
           <thead>
             <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-              <th scope="col" className="py-2.5 px-4 font-medium">账号 / 套餐 / 分组</th>
-              <th scope="col" className="py-2.5 px-4 font-medium">实时状态</th>
-              <th scope="col" className="py-2.5 px-4 font-medium whitespace-nowrap">5h / 7d 配额水位与暂停线</th>
-              <th scope="col" className="py-2.5 px-4 font-medium whitespace-nowrap">优先级 / 并发</th>
+              <th scope="col" className="py-2.5 px-4 font-medium">账号 / 订阅 / 分组</th>
+              <th scope="col" className="py-2.5 px-4 font-medium">实时状态 / 负载</th>
+              <th scope="col" className="py-2.5 px-4 font-medium min-w-[340px]">用量窗口与重置治理</th>
               <th scope="col" className="py-2.5 px-4 font-medium whitespace-nowrap">仅 Codex</th>
               <th scope="col" className="py-2.5 px-4 font-medium">出口代理（防呆锁）</th>
               <th scope="col" className="py-2.5 px-4 font-medium text-right">操作</th>
@@ -750,7 +1013,7 @@ export function AdminAccountsPage({
           <tbody className="divide-y divide-[var(--border-hairline)]">
             {accountsError ? (
               <tr>
-                <td colSpan={7} className="py-10 text-center text-[var(--sem-red)]">
+                <td colSpan={6} className="py-10 text-center text-[var(--sem-red)]">
                   加载 OpenAI 账号池失败：{accountsErrObj instanceof Error ? accountsErrObj.message : '请重试'}{' '}
                   <button type="button" onClick={() => void refetchAccounts()} className="underline ml-2 cursor-pointer">
                     重试
@@ -758,10 +1021,10 @@ export function AdminAccountsPage({
                 </td>
               </tr>
             ) : accountsLoading ? (
-              <TableRowsSkeleton cols={7} rows={5} />
+              <TableRowsSkeleton cols={6} rows={5} />
             ) : accounts.length === 0 ? (
               <tr>
-                <td colSpan={7}>
+                <td colSpan={6}>
                   <EmptyState
                     icon={<ExternalLink className="w-5 h-5" />}
                     title="账号池暂无 OpenAI OAuth 账号"
@@ -781,7 +1044,7 @@ export function AdminAccountsPage({
               </tr>
             ) : filteredAccounts.length === 0 ? (
               <tr>
-                <td colSpan={7}>
+                <td colSpan={6}>
                   <EmptyState
                     icon={<Search className="w-5 h-5" />}
                     title="未找到匹配的账号"
@@ -804,15 +1067,42 @@ export function AdminAccountsPage({
               </tr>
             ) : (
               filteredAccounts.map((a) => {
+                const isOAuthLike = ['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type);
                 const hasCustomThreshold =
                   a.auto_pause_5h_threshold != null || a.auto_pause_7d_threshold != null;
                 const reasonText = a.runtime_reason || a.error_message;
                 const rowRefreshing = refreshingIds.includes(a.id);
+                const rowQueryingReset = queryingResetIds.includes(a.id);
+                const subExpiry = formatSubscriptionExpiry(a.expires_at);
+                const reset5hText = formatResetCountdown(a.codex_5h_reset_at);
+                const reset7dText = formatResetCountdown(a.codex_7d_reset_at);
+                const win7d = a.window_7d_usage;
+                const estTotalCost = computeEstimatedFullCost(win7d?.account_cost, a.usage_7d_percent);
+                const creditsText = formatCreditsBalance(a.codex_credits, a.codex_credits_unlimited);
+                const hasCredits =
+                  Boolean(a.codex_credits_unlimited) ||
+                  (a.codex_credits != null && a.codex_credits > 0);
+                const resetCreditsLabel =
+                  a.codex_reset_credits_count != null
+                    ? `次数 ${a.codex_reset_credits_count}`
+                    : '次数';
+                const resetCreditsTitle = a.codex_reset_credits_next_expires_at
+                  ? `点击查询最新重置卡次数（最早到期：${formatExactTime(a.codex_reset_credits_next_expires_at)}）`
+                  : '点击查询账号可用速率限制重置卡次数';
+
                 return (
-                  <tr key={a.id} className="hover:bg-[var(--bg-surface-hover)]">
-                    <td className="py-3 px-4">
-                      <div className="font-medium flex items-center gap-1.5">
-                        <span>{a.name}</span>
+                  <tr key={a.id} className="hover:bg-[var(--bg-surface-hover)] align-top">
+                    {/* Col 1: Account identity, plan, subscription expiry & groups */}
+                    <td className="py-3.5 px-4">
+                      <div className="font-medium flex flex-wrap items-center gap-1.5">
+                        <span className="text-[var(--text-primary)]">{a.name}</span>
+                        {a.plan_type && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium uppercase ${planBadgeClass(a.plan_type)}`}
+                          >
+                            {a.plan_type}
+                          </span>
+                        )}
                         {a.effective_fingerprint_mode && a.effective_fingerprint_mode !== 'off' && (
                           <span
                             className="px-1.5 py-0.5 rounded text-[10px] font-mono-num bg-[var(--brand-primary-subtle)] text-[var(--brand-primary)]"
@@ -824,21 +1114,30 @@ export function AdminAccountsPage({
                       </div>
                       <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] mt-0.5">
                         {a.auth_type}
-                        {a.plan_type ? ` · ${a.plan_type}` : ''}
+                        {a.email ? ` · ${a.email}` : ''}
                       </div>
-                      {a.email && (
-                        <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] truncate max-w-[200px]" title={a.email}>
-                          {a.email}
+                      {subExpiry && (
+                        <div
+                          className={`text-[11px] mt-1 font-mono-num ${
+                            subExpiry.tone === 'expired'
+                              ? 'text-[var(--sem-red)] font-medium'
+                              : subExpiry.tone === 'warn'
+                                ? 'text-[var(--sem-amber)]'
+                                : 'text-[var(--text-tertiary)]'
+                          }`}
+                          title={`订阅到期时间：${formatExactTime(a.expires_at)}`}
+                        >
+                          {subExpiry.label}
                         </div>
                       )}
                       {(a.group_ids ?? []).filter((gid) => groupNameMap.has(gid)).length > 0 && (
-                        <div className="flex flex-wrap gap-1 mt-1">
+                        <div className="flex flex-wrap gap-1 mt-1.5">
                           {(a.group_ids ?? [])
                             .filter((gid) => groupNameMap.has(gid))
                             .map((gid) => (
                               <span
                                 key={gid}
-                                className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
+                                className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
                               >
                                 {groupNameMap.get(gid)}
                               </span>
@@ -846,44 +1145,24 @@ export function AdminAccountsPage({
                         </div>
                       )}
                     </td>
-                    <td className="py-3 px-4">
+
+                    {/* Col 2: Runtime status, priority, concurrency & live health */}
+                    <td className="py-3.5 px-4">
                       <AccountStatusBadge status={a.runtime_status} />
                       {reasonText && (
                         <div
-                          className="text-[11px] text-[var(--text-tertiary)] mt-1 max-w-[200px] truncate"
+                          className="text-[11px] text-[var(--text-tertiary)] mt-1 max-w-[190px] truncate"
                           title={reasonText}
                         >
                           {reasonText}
                         </div>
                       )}
                       {a.rate_limit_reset_at && (
-                        <div className="text-[10px] text-[var(--sem-amber)] mt-0.5">
+                        <div className="text-[11px] text-[var(--sem-amber)] mt-1">
                           限流恢复：<RelativeTime iso={a.rate_limit_reset_at} />
                         </div>
                       )}
-                      {a.expires_at && (
-                        <div className="text-[10px] text-[var(--text-tertiary)] mt-0.5">
-                          Token 过期：<RelativeTime iso={a.expires_at} />
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 font-mono-num text-[12px]">
-                      <div>
-                        5h: {a.usage_5h_percent != null ? `${a.usage_5h_percent.toFixed(0)}%` : '—'} · 7d:{' '}
-                        {a.usage_7d_percent != null ? `${a.usage_7d_percent.toFixed(0)}%` : '—'}
-                      </div>
-                      <div
-                        className={`text-[11px] mt-0.5 whitespace-nowrap ${
-                          hasCustomThreshold ? 'text-[var(--brand-primary)]' : 'text-[var(--text-tertiary)]'
-                        }`}
-                        title={hasCustomThreshold ? '已配置账号级配额暂停阈值' : '继承全局默认配额暂停阈值'}
-                      >
-                        暂停线: 5h {formatThresholdTag(a.auto_pause_5h_threshold, a.effective_pause_5h_threshold)} · 7d{' '}
-                        {formatThresholdTag(a.auto_pause_7d_threshold, a.effective_pause_7d_threshold)}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 font-mono-num text-[12px]">
-                      <div className="flex items-center gap-1.5">
+                      <div className="mt-2 font-mono-num text-[12px] flex flex-wrap items-center gap-1.5 text-[var(--text-primary)]">
                         <span>
                           P{a.priority} · {a.concurrency_active}/{a.concurrency}
                         </span>
@@ -897,7 +1176,7 @@ export function AdminAccountsPage({
                         )}
                       </div>
                       {a.health_metrics && (a.health_metrics.samples > 0 || a.health_metrics.rpm_1m > 0) && (
-                        <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5 flex flex-wrap gap-1.5">
+                        <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] mt-0.5 flex flex-wrap gap-1.5">
                           <span>{a.health_metrics.rpm_1m} RPM</span>
                           <span
                             className={
@@ -916,13 +1195,180 @@ export function AdminAccountsPage({
                         </div>
                       )}
                       {formatMultiplier(a.rate_multiplier) !== '1x' && (
-                        <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5">
+                        <div className="text-[11px] font-mono-num text-[var(--text-tertiary)] mt-0.5">
                           倍率 {formatMultiplier(a.rate_multiplier)}
                         </div>
                       )}
                     </td>
-                    <td className="py-3 px-4">
-                      {['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type) ? (
+
+                    {/* Col 3: Usage windows (5h / 7d), detailed cost pills, sampling time & reset credit controls */}
+                    <td className="py-3.5 px-4">
+                      <div className="flex flex-col gap-2 max-w-[440px]">
+                        {/* 5h Window Bar */}
+                        <div className="flex items-center gap-2 text-[12px]">
+                          <span className="inline-flex items-center justify-center w-8 py-0.5 rounded-md text-[11px] font-semibold bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)] shrink-0">
+                            5h
+                          </span>
+                          <div className="w-24 h-2 rounded-full bg-[var(--bg-surface-alt)] overflow-hidden shrink-0">
+                            <div
+                              className="h-full rounded-full transition-all duration-300"
+                              style={{
+                                width: `${a.usage_5h_percent != null ? Math.min(100, Math.max(0, a.usage_5h_percent)) : 0}%`,
+                                backgroundColor: quotaFillColor(
+                                  a.usage_5h_percent,
+                                  a.effective_pause_5h_threshold,
+                                ),
+                              }}
+                            />
+                          </div>
+                          <span className="font-mono-num font-medium text-[var(--text-primary)] whitespace-nowrap">
+                            {a.usage_5h_percent != null ? `${a.usage_5h_percent.toFixed(0)}%` : '—'}
+                          </span>
+                          {reset5hText && (
+                            <span
+                              className="text-[11px] font-mono-num text-[var(--text-tertiary)] whitespace-nowrap"
+                              title={`5h 窗口重置时间：${formatExactTime(a.codex_5h_reset_at)}`}
+                            >
+                              {reset5hText}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Detailed 7d Window Usage Pills (sub2api-inspired M3 chips) */}
+                        {win7d && (
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono-num text-[11px]">
+                            <span
+                              className="px-2 py-0.5 rounded-md bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
+                              title="当前 7d 窗口请求次数"
+                            >
+                              {formatCompactNumber(win7d.requests)} req
+                            </span>
+                            <span
+                              className="px-2 py-0.5 rounded-md bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
+                              title={`总 Tokens（真实 ${formatCompactNumber(win7d.real_tokens)} / 缓存命中 ${formatCompactNumber(win7d.cache_read_tokens)}）`}
+                            >
+                              {formatCompactNumber(win7d.total_tokens)}
+                            </span>
+                            <span
+                              className="px-2 py-0.5 rounded-md bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
+                              title="A = 账号维度核算费用（account_cost）"
+                            >
+                              A {formatUsd(win7d.account_cost)}
+                            </span>
+                            <span
+                              className="px-2 py-0.5 rounded-md bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]"
+                              title="U = 用户侧实扣费用（actual_cost）"
+                            >
+                              U {formatUsd(win7d.actual_cost)}
+                            </span>
+                            {estTotalCost != null && (
+                              <span
+                                className="px-2 py-0.5 rounded-md bg-[var(--brand-primary-subtle)] text-[var(--brand-primary)] font-medium"
+                                title="按当前 7d 已用百分比与账号费用线性外推的满额预计总费用"
+                              >
+                                预计总费用 {formatUsd(estTotalCost)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        {/* 7d Window Bar */}
+                        <div className="flex items-center gap-2 text-[12px]">
+                          <span className="inline-flex items-center justify-center w-8 py-0.5 rounded-md text-[11px] font-semibold bg-[var(--sem-green-bg)] text-[var(--sem-green)] shrink-0">
+                            7d
+                          </span>
+                          <div className="w-24 h-2 rounded-full bg-[var(--bg-surface-alt)] overflow-hidden shrink-0">
+                            <div
+                              className="h-full rounded-full transition-all duration-300"
+                              style={{
+                                width: `${a.usage_7d_percent != null ? Math.min(100, Math.max(0, a.usage_7d_percent)) : 0}%`,
+                                backgroundColor: quotaFillColor(
+                                  a.usage_7d_percent,
+                                  a.effective_pause_7d_threshold,
+                                ),
+                              }}
+                            />
+                          </div>
+                          <span className="font-mono-num font-medium text-[var(--text-primary)] whitespace-nowrap">
+                            {a.usage_7d_percent != null ? `${a.usage_7d_percent.toFixed(0)}%` : '—'}
+                          </span>
+                          {reset7dText && (
+                            <span
+                              className="text-[11px] font-mono-num text-[var(--text-tertiary)] whitespace-nowrap"
+                              title={`7d 窗口重置时间：${formatExactTime(a.codex_7d_reset_at)}`}
+                            >
+                              {reset7dText}
+                            </span>
+                          )}
+                          <span
+                            className={`text-[11px] font-mono-num ml-auto whitespace-nowrap ${
+                              hasCustomThreshold ? 'text-[var(--brand-primary)]' : 'text-[var(--text-tertiary)]'
+                            }`}
+                            title={hasCustomThreshold ? '已配置账号级配额暂停阈值' : '继承全局默认配额暂停阈值'}
+                          >
+                            暂停线: 5h {formatThresholdTag(a.auto_pause_5h_threshold, a.effective_pause_5h_threshold)} · 7d{' '}
+                            {formatThresholdTag(a.auto_pause_7d_threshold, a.effective_pause_7d_threshold)}
+                          </span>
+                        </div>
+
+                        {/* Sampling Timestamp + Quick Actions (查询 / 次数 / 重置 / 点数) */}
+                        {isOAuthLike && (
+                          <div className="pt-1 border-t border-[var(--border-hairline)]/60 flex flex-col gap-1">
+                            <div className="text-[11px] font-mono-num text-[var(--text-tertiary)]">
+                              额度采样时间：{a.codex_usage_updated_at ? formatExactTime(a.codex_usage_updated_at) : '尚未采样'}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <button
+                                type="button"
+                                disabled={rowRefreshing}
+                                onClick={() => void refreshSingleQuota(a)}
+                                aria-label={`刷新账号 ${a.name} 配额`}
+                                title="查询上游 /wham/usage 实时配额与点数"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[var(--brand-primary)] hover:bg-[var(--brand-primary-subtle)] transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${rowRefreshing ? 'animate-spin' : ''}`} />
+                                <span>查询</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={rowQueryingReset}
+                                onClick={() => void queryResetCredits(a)}
+                                aria-label={`查询账号 ${a.name} 重置次数`}
+                                title={resetCreditsTitle}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[var(--brand-primary)] hover:bg-[var(--brand-primary-subtle)] transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${rowQueryingReset ? 'animate-spin' : ''}`} />
+                                <span className="font-mono-num">{resetCreditsLabel}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openConsumeResetCreditConfirm(a)}
+                                aria-label={`消耗账号 ${a.name} 重置卡`}
+                                title="消耗 1 次官方速率限制重置卡，立即刷新上游配额窗口"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[var(--sem-amber)] hover:bg-[var(--sem-amber-bg)] transition-colors cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>重置</span>
+                              </button>
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono-num font-medium ${
+                                  hasCredits
+                                    ? 'bg-[var(--sem-green-bg)] text-[var(--sem-green)]'
+                                    : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'
+                                }`}
+                                title="账号当前上游 Credits 点数余额（点击「查询」可同步最新值）"
+                              >
+                                点数 {creditsText}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* Col 4: Codex CLI only switch */}
+                    <td className="py-3.5 px-4">
+                      {isOAuthLike ? (
                         <Switch
                           checked={Boolean(a.codex_cli_only)}
                           disabled={togglingCodexIds.includes(a.id)}
@@ -935,12 +1381,14 @@ export function AdminAccountsPage({
                         <span className="text-[11px] text-[var(--text-tertiary)]">仅 OAuth 生效</span>
                       )}
                     </td>
-                    <td className="py-3 px-4">
+
+                    {/* Col 5: Proxy selector with safety lock */}
+                    <td className="py-3.5 px-4">
                       <select
                         aria-label={`账号 ${a.name} 出口代理`}
                         value={a.proxy_id ? String(a.proxy_id) : ''}
                         onChange={(e) => changeProxyWithLock(a, e.target.value)}
-                        className="g-input py-1 px-2 text-[12px] min-w-[185px]"
+                        className="g-input py-1 px-2 text-[12px] min-w-[175px]"
                       >
                         <option value="">直连</option>
                         {a.proxy_id != null && !proxies.some((p) => p.id === a.proxy_id) && (
@@ -957,7 +1405,9 @@ export function AdminAccountsPage({
                         ))}
                       </select>
                     </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
+
+                    {/* Col 6: Row operations */}
+                    <td className="py-3.5 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-0.5">
                         <button
                           type="button"
@@ -968,18 +1418,6 @@ export function AdminAccountsPage({
                         >
                           <Pencil className="w-4 h-4" />
                         </button>
-                        {['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type) && (
-                          <button
-                            type="button"
-                            disabled={rowRefreshing}
-                            onClick={() => void refreshSingleQuota(a)}
-                            className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] hover:bg-[var(--bg-surface-alt)] cursor-pointer disabled:opacity-50"
-                            title="刷新 /wham/usage 配额"
-                            aria-label={`刷新账号 ${a.name} 配额`}
-                          >
-                            <RefreshCw className={`w-4 h-4 ${rowRefreshing ? 'animate-spin' : ''}`} />
-                          </button>
-                        )}
                         <button
                           type="button"
                           onClick={() =>
@@ -1005,7 +1443,7 @@ export function AdminAccountsPage({
                             })
                           }
                           className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--sem-green)] hover:bg-[var(--sem-green-bg)] cursor-pointer"
-                          title="重置状态（清除异常/限流/冷却并恢复调度）"
+                          title="重置本地运行状态（清除异常/限流/冷却并恢复调度，不消耗重置卡）"
                           aria-label={`重置账号 ${a.name} 状态`}
                         >
                           <RotateCcw className="w-4 h-4" />

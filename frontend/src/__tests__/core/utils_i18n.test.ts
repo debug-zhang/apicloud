@@ -26,12 +26,15 @@ import {
   accountSortTier,
   copyToClipboard,
   formatCompactNumber,
+  formatCreditsBalance,
   formatDurationMs,
   formatExactTime,
   formatMultiplier,
   formatPct,
   formatQuotaUsd,
   formatRelativeTime,
+  formatResetCountdown,
+  formatSubscriptionExpiry,
   formatUsd,
   isLikelyPrivateOrReservedHost,
   parseLimit,
@@ -150,8 +153,14 @@ describe('utils/format: numeric, currency, duration & time formatters', () => {
     expect(formatRelativeTime('')).toBe('—');
     expect(formatRelativeTime('invalid-iso')).toBe('invalid-iso');
 
-    // Future & <10s -> 刚刚
-    expect(formatRelativeTime(new Date(now + 120_000).toISOString())).toBe('刚刚');
+    // Future buckets
+    expect(formatRelativeTime(new Date(now + 5_000).toISOString())).toBe('即将');
+    expect(formatRelativeTime(new Date(now + 35_000).toISOString())).toBe('35 秒后');
+    expect(formatRelativeTime(new Date(now + 120_000).toISOString())).toBe('2 分钟后');
+    expect(formatRelativeTime(new Date(now + 2 * 3600_000).toISOString())).toBe('2 小时后');
+    expect(formatRelativeTime(new Date(now + 3 * 86400_000).toISOString())).toBe('3 天后');
+
+    // Past <10s -> 刚刚
     expect(formatRelativeTime(new Date(now - 9_000).toISOString())).toBe('刚刚');
     // 10s..59s
     expect(formatRelativeTime(new Date(now - 10_000).toISOString())).toBe('10 秒前');
@@ -165,6 +174,44 @@ describe('utils/format: numeric, currency, duration & time formatters', () => {
     // >=1d
     expect(formatRelativeTime(new Date(now - 86400_000).toISOString())).toBe('1 天前');
     expect(formatRelativeTime(new Date(now - 5 * 86400_000).toISOString())).toBe('5 天前');
+
+    // Reset countdown
+    expect(formatResetCountdown(null)).toBe('');
+    expect(formatResetCountdown('bad')).toBe('');
+    expect(formatResetCountdown(new Date(now - 1000).toISOString())).toBe('现在');
+    expect(formatResetCountdown(new Date(now + 20 * 60_000).toISOString())).toBe('20m');
+    expect(formatResetCountdown(new Date(now + (3 * 3600 + 25 * 60) * 1000).toISOString())).toBe('3h 25m');
+    expect(formatResetCountdown(new Date(now + (6 * 86400 + 2 * 3600) * 1000).toISOString())).toBe('6d 2h');
+
+    // Subscription expiry
+    expect(formatSubscriptionExpiry(null)).toBeNull();
+    expect(formatSubscriptionExpiry('bad')).toBeNull();
+    expect(formatSubscriptionExpiry(new Date(now - 3600_000).toISOString())).toMatchObject({
+      tone: 'expired',
+    });
+    expect(formatSubscriptionExpiry(new Date(now + 5 * 3600_000).toISOString())).toMatchObject({
+      tone: 'warn',
+    });
+    expect(formatSubscriptionExpiry(new Date(now + 4 * 86400_000).toISOString())).toMatchObject({
+      tone: 'warn',
+    });
+    expect(formatSubscriptionExpiry(new Date(now + 20 * 86400_000).toISOString())).toMatchObject({
+      tone: 'normal',
+      label: '订阅至 06/21 · 剩 20 天',
+    });
+    // Cross-year expiry includes YYYY/MM/DD to prevent year ambiguity
+    expect(formatSubscriptionExpiry('2027-01-15T12:00:00.000Z')).toMatchObject({
+      tone: 'normal',
+      label: expect.stringContaining('2027/01/15'),
+    });
+
+    // Credits balance
+    expect(formatCreditsBalance(null, true)).toBe('∞');
+    expect(formatCreditsBalance(null, false)).toBe('—');
+    expect(formatCreditsBalance(Number.NaN)).toBe('—');
+    expect(formatCreditsBalance(0)).toBe('0');
+    expect(formatCreditsBalance(12.5)).toBe('12.5');
+    expect(formatCreditsBalance(25.0000001)).toBe('25');
   });
 
   it('computes parseLimit, quota ratios, sorting & pulseColorVar accurately', () => {
@@ -710,13 +757,11 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
     expect(router.callsFor('/api/v1/team/10/overview')).toHaveLength(0);
     expect(router.callsFor('/api/v1/admin/overview')).toHaveLength(0);
 
-    // Active TL: all 5 team routes + unknown team-* fallback
+    // Active TL: all 3 streamlined team routes + unknown team-* fallback
     const tl = createTlUser();
     for (const r of [
       'team-overview',
       'team-members',
-      'team-keys',
-      'team-pools',
       'team-logs',
       'team-unknown',
     ]) {
@@ -726,11 +771,11 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
     await vi.waitFor(() => {
       expect(router.callsFor('/api/v1/team/10/overview')).toHaveLength(1);
       expect(router.callsFor('/api/v1/team/10/members').length).toBeGreaterThanOrEqual(3);
-      expect(router.callsFor('/api/v1/team/10/keys').length).toBeGreaterThanOrEqual(2);
-      expect(router.callsFor('/api/v1/team/10/pools')).toHaveLength(2);
       expect(router.callsFor('/api/v1/team/10/usage')).toHaveLength(1);
       expect(router.callsFor('/api/v1/team/10/errors')).toHaveLength(1);
     });
+    expect(router.callsFor('/api/v1/team/10/keys')).toHaveLength(0);
+    expect(router.callsFor('/api/v1/team/10/pools')).toHaveLength(0);
 
     // Pending TL: blocked from team routes
     const pendingTl = createTlUser({

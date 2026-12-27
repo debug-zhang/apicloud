@@ -2,7 +2,7 @@ use apicloud_core::config::{RegistrationPolicy, RuntimeSettings, SchedulerSettin
 use apicloud_core::crypto::{
     decrypt_secret, derive_hmac_subkey, encrypt_secret, hmac_sha256, mask_api_key,
 };
-use apicloud_core::domain::{AccountAuthType, ModelAllowlist};
+use apicloud_core::domain::{AccountAuthType, AccountSnapshot, ModelAllowlist};
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
@@ -16,9 +16,10 @@ use apicloud_openai::fingerprint::{
     generate_fingerprint_seed, validate_canonical_uuid, validate_safe_device_id,
 };
 use apicloud_openai::oauth::{
-    clamp_oauth_expires_in, exchange_oauth_code, exchange_oauth_code_at, fetch_subscription_expiry,
-    fetch_subscription_expiry_at, fetch_wham_usage, fetch_wham_usage_at, generate_pkce_auth_url,
-    parse_id_token_claims,
+    clamp_oauth_expires_in, consume_wham_reset_credit, consume_wham_reset_credit_at,
+    exchange_oauth_code, exchange_oauth_code_at, fetch_subscription_expiry,
+    fetch_subscription_expiry_at, fetch_wham_reset_credits, fetch_wham_reset_credits_at,
+    fetch_wham_usage, fetch_wham_usage_at, generate_pkce_auth_url, parse_id_token_claims,
 };
 use apicloud_openai::pool::read_response_bytes_bounded;
 use apicloud_redis::cache::{InvalidationEvent, QuotaEntityKey};
@@ -4041,6 +4042,69 @@ pub async fn delete_proxy(
 // OpenAI Accounts + OAuth PKCE + Proxy Binding Safety Lock
 // =============================================================================
 
+fn compute_account_7d_window_start(a: &AccountSnapshot, now: DateTime<Utc>) -> DateTime<Utc> {
+    let default_start = now - Duration::days(7);
+    let window_mins = a
+        .extra
+        .get("codex_7d_window_minutes")
+        .and_then(|v| v.as_i64())
+        .filter(|&m| m > 0 && m <= 60 * 24 * 30)
+        .unwrap_or(7 * 24 * 60);
+    let reset_based_start = a
+        .extra
+        .get("codex_7d_reset_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .filter(|&r| r > now)
+        .map(|r| r - Duration::minutes(window_mins));
+
+    let min_bound = now - Duration::days(14);
+    let mut start = reset_based_start.unwrap_or(default_start);
+    if start < min_bound {
+        start = min_bound;
+    }
+    if start > now {
+        start = now;
+    }
+
+    if let Some(consumed_at) = a
+        .extra
+        .get("codex_last_reset_consumed_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        && consumed_at > start
+        && consumed_at <= now
+    {
+        start = consumed_at;
+    }
+    start
+}
+
+fn default_local_usage_json() -> serde_json::Value {
+    json!({
+        "requests": 0,
+        "total_tokens": 0,
+        "real_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_cost": "0",
+    })
+}
+
+fn default_window_7d_usage_json(window_start: DateTime<Utc>) -> serde_json::Value {
+    json!({
+        "requests": 0,
+        "total_tokens": 0,
+        "real_tokens": 0,
+        "cache_read_tokens": 0,
+        "account_cost": "0",
+        "actual_cost": "0",
+        "total_cost": "0",
+        "window_start": window_start.to_rfc3339(),
+    })
+}
+
 pub async fn list_accounts(
     State(state): State<AppState>,
     user: AuthUser,
@@ -4051,13 +4115,24 @@ pub async fn list_accounts(
     let now = Utc::now();
 
     let ids: Vec<i64> = snap.accounts.iter().map(|a| a.id).collect();
+    let window_starts: Vec<DateTime<Utc>> = snap
+        .accounts
+        .iter()
+        .map(|a| compute_account_7d_window_start(a, now))
+        .collect();
+    let window_start_map: HashMap<i64, DateTime<Utc>> = ids
+        .iter()
+        .copied()
+        .zip(window_starts.iter().copied())
+        .collect();
+
     let conc_fut = async {
         get_account_concurrency_batch(&state.redis, &ids, now.timestamp())
             .await
             .unwrap_or_default()
     };
 
-    // Singleflight-protected (20s TTL) bounded 90-day local relay usage per account using `account_cost` (R2-054, R2-238)
+    // Singleflight-protected (20s TTL) bounded 90-day local usage + per-account current 7d window usage (R2-054, R2-238)
     let usage_fut = async {
         if let Some(cached) = state.account_usage_l1.get(&()) {
             return cached;
@@ -4068,7 +4143,8 @@ pub async fn list_accounts(
         }
         let since_90d = now - Duration::days(90);
         let upper_ts = now + Duration::seconds(60);
-        let usage_res = sqlx::query(
+
+        let local_90d_fut = sqlx::query(
             r#"
             SELECT account_id,
                    COUNT(*) AS requests,
@@ -4083,35 +4159,94 @@ pub async fn list_accounts(
         )
         .bind(since_90d)
         .bind(upper_ts)
-        .fetch_all(&state.db)
-        .await;
+        .fetch_all(&state.db);
 
-        match usage_res {
+        let win_7d_fut = async {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let min_win_start = window_starts
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or_else(|| now - Duration::days(7));
+            sqlx::query(
+                r#"
+                WITH account_windows AS (
+                    SELECT * FROM UNNEST($1::bigint[], $2::timestamptz[]) AS t(account_id, window_start)
+                )
+                SELECT l.account_id,
+                       COUNT(*) AS requests,
+                       COALESCE(SUM(l.total_tokens), 0)::bigint AS total_tokens,
+                       COALESCE(SUM(l.input_tokens + l.output_tokens), 0)::bigint AS real_tokens,
+                       COALESCE(SUM(l.cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                       COALESCE(SUM(l.account_cost), 0) AS account_cost,
+                       COALESCE(SUM(l.actual_cost), 0) AS actual_cost,
+                       COALESCE(SUM(l.total_cost), 0) AS total_cost
+                FROM usage_logs l
+                JOIN account_windows w ON w.account_id = l.account_id
+                WHERE l.created_at >= $3 AND l.created_at <= $4
+                  AND l.created_at >= w.window_start
+                GROUP BY l.account_id
+                "#,
+            )
+            .bind(&ids)
+            .bind(&window_starts)
+            .bind(min_win_start)
+            .bind(upper_ts)
+            .fetch_all(&state.db)
+            .await
+        };
+
+        let (local_res, win_res) = tokio::join!(local_90d_fut, win_7d_fut);
+
+        let mut map: HashMap<i64, serde_json::Value> = HashMap::with_capacity(ids.len());
+        match local_res {
             Ok(usage_rows) => {
-                let mut map: HashMap<i64, serde_json::Value> =
-                    HashMap::with_capacity(usage_rows.len());
                 for r in usage_rows {
                     let aid: i64 = r.get("account_id");
-                    map.insert(
-                        aid,
-                        json!({
-                            "requests": r.get::<i64, _>("requests"),
-                            "total_tokens": r.get::<i64, _>("total_tokens"),
-                            "real_tokens": r.get::<i64, _>("real_tokens"),
-                            "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
-                            "total_cost": r.get::<Decimal, _>("total_cost"),
-                        }),
-                    );
+                    let entry = map.entry(aid).or_insert_with(|| json!({}));
+                    entry["local_usage"] = json!({
+                        "requests": r.get::<i64, _>("requests"),
+                        "total_tokens": r.get::<i64, _>("total_tokens"),
+                        "real_tokens": r.get::<i64, _>("real_tokens"),
+                        "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
+                        "total_cost": r.get::<Decimal, _>("total_cost"),
+                    });
                 }
-                let arc_map = Arc::new(map);
-                state.account_usage_l1.insert((), arc_map.clone());
-                arc_map
             }
             Err(e) => {
-                tracing::warn!("Failed to aggregate account usage summary: {e}");
-                Arc::new(HashMap::new())
+                tracing::warn!("Failed to aggregate 90d account usage summary: {e}");
             }
         }
+        match win_res {
+            Ok(win_rows) => {
+                for r in win_rows {
+                    let aid: i64 = r.get("account_id");
+                    let ws = window_start_map
+                        .get(&aid)
+                        .copied()
+                        .unwrap_or_else(|| now - Duration::days(7));
+                    let entry = map.entry(aid).or_insert_with(|| json!({}));
+                    entry["window_7d_usage"] = json!({
+                        "requests": r.get::<i64, _>("requests"),
+                        "total_tokens": r.get::<i64, _>("total_tokens"),
+                        "real_tokens": r.get::<i64, _>("real_tokens"),
+                        "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
+                        "account_cost": r.get::<Decimal, _>("account_cost"),
+                        "actual_cost": r.get::<Decimal, _>("actual_cost"),
+                        "total_cost": r.get::<Decimal, _>("total_cost"),
+                        "window_start": ws.to_rfc3339(),
+                    });
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to aggregate 7d window account usage summary: {e}");
+            }
+        }
+        let arc_map = Arc::new(map);
+        state.account_usage_l1.insert((), arc_map.clone());
+        arc_map
     };
 
     let (conc_map, usage_map) = tokio::join!(conc_fut, usage_fut);
@@ -4144,16 +4279,23 @@ pub async fn list_accounts(
         let health = state.ewma.get(a.id);
         let eff_conc = health.effective_concurrency(a.concurrency, settings.scheduler.adaptive_concurrency_enabled);
         let oauth_email = a.credentials.get("email").and_then(|v| v.as_str());
+        let ws = window_start_map
+            .get(&a.id)
+            .copied()
+            .unwrap_or_else(|| now - Duration::days(7));
 
-        let local_usage = usage_map.get(&a.id).cloned().unwrap_or_else(|| {
-            json!({
-                "requests": 0,
-                "total_tokens": 0,
-                "real_tokens": 0,
-                "cache_read_tokens": 0,
-                "total_cost": "0",
-            })
-        });
+        let cached_entry = usage_map.get(&a.id);
+        let local_usage = cached_entry
+            .and_then(|v| v.get("local_usage"))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(default_local_usage_json);
+        let window_7d_usage = cached_entry
+            .and_then(|v| v.get("window_7d_usage"))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| default_window_7d_usage_json(ws));
+
         let health_metrics = json!({
             "rpm_1m": health.rpm_1m,
             "ttft_ms": health.ttft_ms_opt().map(|v| v.round() as i64),
@@ -4164,7 +4306,7 @@ pub async fn list_accounts(
             "effective_concurrency": eff_conc,
         });
 
-        let dto = json!({
+        let mut dto = json!({
             "id": a.id,
             "name": a.name,
             "email": oauth_email,
@@ -4204,6 +4346,58 @@ pub async fn list_accounts(
             "error_message": a.error_message,
             "local_usage": local_usage,
         });
+        if let Some(obj) = dto.as_object_mut() {
+            obj.insert(
+                "codex_usage_updated_at".into(),
+                a.extra
+                    .get("codex_usage_updated_at")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert(
+                "codex_credits".into(),
+                a.extra
+                    .get("codex_credits")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert(
+                "codex_credits_has_credits".into(),
+                a.extra
+                    .get("codex_credits_has_credits")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert(
+                "codex_credits_unlimited".into(),
+                a.extra
+                    .get("codex_credits_unlimited")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert(
+                "codex_reset_credits_count".into(),
+                a.extra
+                    .get("codex_reset_credits_count")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert(
+                "codex_reset_credits_next_expires_at".into(),
+                a.extra
+                    .get("codex_reset_credits_next_expires_at")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert(
+                "codex_reset_credits_updated_at".into(),
+                a.extra
+                    .get("codex_reset_credits_updated_at")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert("window_7d_usage".into(), window_7d_usage);
+        }
         items.push((sort_tier, u7_sort, a.name.clone(), dto));
     }
 
@@ -5244,64 +5438,11 @@ pub async fn refresh_account_quota(
         .clone();
     let _sf_guard = sf_lock.lock().await;
 
-    let snap = state.snapshots.load();
-    let acc = snap
-        .by_id
-        .get(&account_id)
-        .cloned()
-        .ok_or_else(|| AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found"))?;
-    if !acc.auth_type.is_codex_oauth_like() {
-        return Err(AppError::bad_request(
-            "NOT_OAUTH_ACCOUNT",
-            "Only OAuth/Codex accounts support quota probe",
-        )
-        .into());
-    }
-
-    // Fail-closed real-time active proxy lookup (never silently fall back to server direct IP, R2-136, R2-222)
-    let proxy = if let Some(pid) = acc.proxy_id {
-        let active_p = state.load_active_proxy_from_db(pid).await?;
-        Some(active_p)
-    } else {
-        None
-    };
-
-    let mut access_token = acc
-        .credentials
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let mut chatgpt_aid = acc
-        .credentials
-        .get("chatgpt_account_id")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
-
-    let token_expiring = acc
-        .credentials
-        .get("token_expires_at")
-        .and_then(|v| v.as_str())
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .is_some_and(|exp| exp.with_timezone(&Utc) <= Utc::now() + Duration::minutes(5));
-    if (access_token.is_empty() || token_expiring)
-        && let OAuthRefreshOutcome::Refreshed(fresh_token) =
-            state.refresh_and_persist_oauth_token(account_id).await
-    {
-        access_token = fresh_token;
-        // Re-read fresh chatgpt_account_id from refreshed snapshot (R2-136)
-        if let Some(fresh_acc) = state.snapshots.load().by_id.get(&account_id) {
-            chatgpt_aid = fresh_acc
-                .credentials
-                .get("chatgpt_account_id")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-        }
-    }
+    let mut ctx = prepare_oauth_probe_context(&state, account_id).await?;
 
     let fetch_wham = |tok: String, cid: Option<String>| {
         let http_pool = state.http_pool.clone();
-        let proxy_ref = proxy.clone();
+        let proxy_ref = ctx.proxy.clone();
         let override_url = state.test_upstream_overrides.wham_usage_url.clone();
         async move {
             match override_url.as_deref() {
@@ -5331,33 +5472,26 @@ pub async fn refresh_account_quota(
         }
     };
 
-    let quota = match fetch_wham(access_token.clone(), chatgpt_aid.clone()).await {
+    let quota = match fetch_wham(ctx.access_token.clone(), ctx.chatgpt_aid.clone()).await {
         Ok(q) => q,
-        Err(first_err) => {
-            // Retry once on 401/unauthorized by refreshing OAuth token (R2-136)
-            let is_auth_err = matches!(
-                &first_err,
-                AppError::Api { status: 401, .. }
-            ) || format!("{first_err}").contains("401");
-            if is_auth_err {
-                match state.refresh_and_persist_oauth_token(account_id).await {
-                    OAuthRefreshOutcome::Refreshed(fresh_token) => {
-                        access_token = fresh_token;
-                        if let Some(fresh_acc) = state.snapshots.load().by_id.get(&account_id) {
-                            chatgpt_aid = fresh_acc
-                                .credentials
-                                .get("chatgpt_account_id")
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string);
-                        }
-                        fetch_wham(access_token.clone(), chatgpt_aid.clone()).await?
+        Err(first_err) if is_upstream_auth_error(&first_err) => {
+            // Retry once on upstream 401 by refreshing OAuth token (R2-136)
+            match state.refresh_and_persist_oauth_token(account_id).await {
+                OAuthRefreshOutcome::Refreshed(fresh_token) => {
+                    ctx.access_token = fresh_token;
+                    if let Some(fresh_acc) = state.snapshots.load().by_id.get(&account_id) {
+                        ctx.chatgpt_aid = fresh_acc
+                            .credentials
+                            .get("chatgpt_account_id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
                     }
-                    _ => return Err(first_err.into()),
+                    fetch_wham(ctx.access_token.clone(), ctx.chatgpt_aid.clone()).await?
                 }
-            } else {
-                return Err(first_err.into());
+                _ => return Err(first_err.into()),
             }
         }
+        Err(first_err) => return Err(first_err.into()),
     };
 
     let (sub_plan, sub_exp) = match state.test_upstream_overrides.subscriptions_url.as_deref() {
@@ -5365,9 +5499,9 @@ pub async fn refresh_account_quota(
             fetch_subscription_expiry_at(
                 &state.http_pool,
                 account_id,
-                proxy.as_ref(),
-                &access_token,
-                chatgpt_aid.as_deref(),
+                ctx.proxy.as_ref(),
+                &ctx.access_token,
+                ctx.chatgpt_aid.as_deref(),
                 url,
                 std::time::Duration::from_secs(20),
             )
@@ -5377,9 +5511,9 @@ pub async fn refresh_account_quota(
             fetch_subscription_expiry(
                 &state.http_pool,
                 account_id,
-                proxy.as_ref(),
-                &access_token,
-                chatgpt_aid.as_deref(),
+                ctx.proxy.as_ref(),
+                &ctx.access_token,
+                ctx.chatgpt_aid.as_deref(),
             )
             .await
         }
@@ -5416,11 +5550,17 @@ pub async fn refresh_account_quota(
         "codex_7d_reset_at": quota.seven_day_reset_at.map(|d| d.to_rfc3339()),
         "codex_7d_window_minutes": quota.seven_day_window_minutes,
         "codex_credits": quota.credits_balance,
+        "codex_credits_has_credits": quota.credits_has_credits,
+        "codex_credits_unlimited": quota.credits_unlimited,
         "codex_usage_updated_at": Utc::now().to_rfc3339(),
     });
     update_account_codex_extra(&state.db, account_id, patch, sub_exp).await?;
-    // Broadcast scheduler invalidation cluster-wide so every node sees refreshed quota immediately (R2-023)
-    state.trigger_scheduler_reload_and_broadcast();
+    // Synchronously reload local snapshot before invalidating usage L1 so immediate list_accounts never reads stale extra/window_start
+    state.reload_scheduler_snapshot().await;
+    state.account_usage_l1.invalidate_all();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
 
     audit_or_warn(
         &state,
@@ -5431,6 +5571,7 @@ pub async fn refresh_account_quota(
         json!({
             "five_hour_used_percent": quota.five_hour_used_percent,
             "seven_day_used_percent": quota.seven_day_used_percent,
+            "credits_balance": quota.credits_balance,
             "plan_type": sub_plan,
         }),
         &client_ip,
@@ -5438,6 +5579,484 @@ pub async fn refresh_account_quota(
     .await;
 
     Ok(Json(json!({ "refreshed": true, "quota": quota })))
+}
+
+struct OAuthProbeContext {
+    proxy: Option<apicloud_core::domain::ProxySnapshot>,
+    access_token: String,
+    chatgpt_aid: Option<String>,
+}
+
+async fn prepare_oauth_probe_context(
+    state: &AppState,
+    account_id: i64,
+) -> Result<OAuthProbeContext, AppError> {
+    let snap = state.snapshots.load();
+    let acc = snap
+        .by_id
+        .get(&account_id)
+        .cloned()
+        .ok_or_else(|| AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found"))?;
+    if !acc.auth_type.is_codex_oauth_like() {
+        return Err(AppError::bad_request(
+            "NOT_OAUTH_ACCOUNT",
+            "Only OAuth/Codex accounts support quota probe",
+        ));
+    }
+
+    let proxy = if let Some(pid) = acc.proxy_id {
+        Some(state.load_active_proxy_from_db(pid).await?)
+    } else {
+        None
+    };
+
+    let mut access_token = acc
+        .credentials
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut chatgpt_aid = acc
+        .credentials
+        .get("chatgpt_account_id")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    let token_expiring = acc
+        .credentials
+        .get("token_expires_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|exp| exp.with_timezone(&Utc) <= Utc::now() + Duration::minutes(5));
+    if (access_token.is_empty() || token_expiring)
+        && let OAuthRefreshOutcome::Refreshed(fresh_token) =
+            state.refresh_and_persist_oauth_token(account_id).await
+    {
+        access_token = fresh_token;
+        if let Some(fresh_acc) = state.snapshots.load().by_id.get(&account_id) {
+            chatgpt_aid = fresh_acc
+                .credentials
+                .get("chatgpt_account_id")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+        }
+    }
+
+    Ok(OAuthProbeContext {
+        proxy,
+        access_token,
+        chatgpt_aid,
+    })
+}
+
+fn is_upstream_auth_error(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::Api { code, .. }
+            if matches!(
+                code.as_str(),
+                "WHAM_USAGE_UNAUTHORIZED"
+                    | "WHAM_RESET_CREDITS_UNAUTHORIZED"
+                    | "WHAM_RESET_CONSUME_UNAUTHORIZED"
+            )
+    )
+}
+
+async fn call_wham_reset_credits(
+    state: &AppState,
+    account_id: i64,
+    ctx: &mut OAuthProbeContext,
+) -> Result<apicloud_openai::oauth::ResetCreditsSnapshot, AppError> {
+    let run_once = |tok: String, cid: Option<String>| {
+        let http_pool = state.http_pool.clone();
+        let proxy_ref = ctx.proxy.clone();
+        let override_url = state.test_upstream_overrides.wham_reset_credits_url.clone();
+        async move {
+            match override_url.as_deref() {
+                Some(url) => {
+                    fetch_wham_reset_credits_at(
+                        &http_pool,
+                        account_id,
+                        proxy_ref.as_ref(),
+                        &tok,
+                        cid.as_deref(),
+                        url,
+                        std::time::Duration::from_secs(20),
+                    )
+                    .await
+                }
+                None => {
+                    fetch_wham_reset_credits(
+                        &http_pool,
+                        account_id,
+                        proxy_ref.as_ref(),
+                        &tok,
+                        cid.as_deref(),
+                    )
+                    .await
+                }
+            }
+        }
+    };
+
+    match run_once(ctx.access_token.clone(), ctx.chatgpt_aid.clone()).await {
+        Ok(res) => Ok(res),
+        Err(first_err) if is_upstream_auth_error(&first_err) => {
+            match state.refresh_and_persist_oauth_token(account_id).await {
+                OAuthRefreshOutcome::Refreshed(fresh_token) => {
+                    ctx.access_token = fresh_token;
+                    if let Some(fresh_acc) = state.snapshots.load().by_id.get(&account_id) {
+                        ctx.chatgpt_aid = fresh_acc
+                            .credentials
+                            .get("chatgpt_account_id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                    }
+                    run_once(ctx.access_token.clone(), ctx.chatgpt_aid.clone()).await
+                }
+                _ => Err(first_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Query available upstream banked rate-limit reset credits (`/wham/rate-limit-reset-credits`).
+pub async fn query_account_reset_credits(
+    State(state): State<AppState>,
+    user: AuthUser,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    AppPath(account_id): AppPath<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+    if !check_ip_rate_limit(
+        &state.redis,
+        "account_reset_credits_query",
+        &format!("{}:{}", user.user_id, client_ip),
+        30,
+        60,
+    )
+    .await
+    .unwrap_or(true)
+    {
+        return Err(AppError::rate_limited(
+            "RESET_CREDITS_RATE_LIMITED",
+            "Too many reset-credits requests; try again shortly",
+            Some(60),
+        )
+        .into());
+    }
+
+    if state.account_quota_refresh_sf.len() > 256 {
+        state
+            .account_quota_refresh_sf
+            .retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    let sf_lock = state
+        .account_quota_refresh_sf
+        .entry(account_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _sf_guard = sf_lock.lock().await;
+
+    let mut ctx = prepare_oauth_probe_context(&state, account_id).await?;
+    let snap = call_wham_reset_credits(&state, account_id, &mut ctx).await?;
+
+    let patch = json!({
+        "codex_reset_credits_count": snap.available_count,
+        "codex_reset_credits_next_expires_at": snap.next_expires_at.map(|d| d.to_rfc3339()),
+        "codex_reset_credits_updated_at": Utc::now().to_rfc3339(),
+    });
+    update_account_codex_extra(&state.db, account_id, patch, None).await?;
+    state.reload_scheduler_snapshot().await;
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
+
+    audit_or_warn(
+        &state,
+        &user,
+        "account.query_reset_credits",
+        "account",
+        Some(&account_id.to_string()),
+        json!({
+            "available_count": snap.available_count,
+            "next_expires_at": snap.next_expires_at,
+        }),
+        &client_ip,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "queried": true,
+        "available_count": snap.available_count,
+        "next_expires_at": snap.next_expires_at,
+        "credits": snap.credits,
+    })))
+}
+
+async fn call_wham_reset_consume(
+    state: &AppState,
+    account_id: i64,
+    ctx: &mut OAuthProbeContext,
+    credit_id: Option<&str>,
+    redeem_request_id: &str,
+) -> Result<apicloud_openai::oauth::ResetCreditConsumeResult, AppError> {
+    let run_consume = |tok: String, cid: Option<String>| {
+        let http_pool = state.http_pool.clone();
+        let proxy_ref = ctx.proxy.clone();
+        let override_url = state
+            .test_upstream_overrides
+            .wham_reset_credits_consume_url
+            .clone();
+        let credit_id_opt = credit_id.map(ToString::to_string);
+        let req_id = redeem_request_id.to_string();
+        async move {
+            match override_url.as_deref() {
+                Some(url) => {
+                    consume_wham_reset_credit_at(
+                        &http_pool,
+                        account_id,
+                        proxy_ref.as_ref(),
+                        &tok,
+                        cid.as_deref(),
+                        credit_id_opt.as_deref(),
+                        &req_id,
+                        url,
+                        std::time::Duration::from_secs(20),
+                    )
+                    .await
+                }
+                None => {
+                    consume_wham_reset_credit(
+                        &http_pool,
+                        account_id,
+                        proxy_ref.as_ref(),
+                        &tok,
+                        cid.as_deref(),
+                        credit_id_opt.as_deref(),
+                        &req_id,
+                    )
+                    .await
+                }
+            }
+        }
+    };
+
+    match run_consume(ctx.access_token.clone(), ctx.chatgpt_aid.clone()).await {
+        Ok(r) => Ok(r),
+        Err(first_err) if is_upstream_auth_error(&first_err) => {
+            match state.refresh_and_persist_oauth_token(account_id).await {
+                OAuthRefreshOutcome::Refreshed(fresh_token) => {
+                    ctx.access_token = fresh_token;
+                    if let Some(fresh_acc) = state.snapshots.load().by_id.get(&account_id) {
+                        ctx.chatgpt_aid = fresh_acc
+                            .credentials
+                            .get("chatgpt_account_id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                    }
+                    run_consume(ctx.access_token.clone(), ctx.chatgpt_aid.clone()).await
+                }
+                _ => Err(first_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Consume one upstream banked rate-limit reset credit (`/wham/rate-limit-reset-credits/consume`),
+/// immediately refreshing quota snapshot and clearing transient rate-limit/cooldown flags.
+pub async fn consume_account_reset_credit(
+    State(state): State<AppState>,
+    user: AuthUser,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    AppPath(account_id): AppPath<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+    if !check_ip_rate_limit(
+        &state.redis,
+        "account_reset_credits_consume",
+        &format!("{}:{}", user.user_id, client_ip),
+        10,
+        60,
+    )
+    .await
+    .unwrap_or(true)
+    {
+        return Err(AppError::rate_limited(
+            "RESET_CREDITS_RATE_LIMITED",
+            "Too many reset-credits requests; try again shortly",
+            Some(60),
+        )
+        .into());
+    }
+
+    if state.account_quota_refresh_sf.len() > 256 {
+        state
+            .account_quota_refresh_sf
+            .retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    let sf_lock = state
+        .account_quota_refresh_sf
+        .entry(account_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _sf_guard = sf_lock.lock().await;
+
+    let mut ctx = prepare_oauth_probe_context(&state, account_id).await?;
+    let current = call_wham_reset_credits(&state, account_id, &mut ctx).await?;
+
+    if current.available_count <= 0 {
+        let zero_patch = json!({
+            "codex_reset_credits_count": 0,
+            "codex_reset_credits_next_expires_at": serde_json::Value::Null,
+            "codex_reset_credits_updated_at": Utc::now().to_rfc3339(),
+        });
+        let _ = update_account_codex_extra(&state.db, account_id, zero_patch, None).await;
+        state.reload_scheduler_snapshot().await;
+        state
+            .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+            .await;
+        return Err(AppError::bad_request(
+            "NO_RESET_CREDITS_AVAILABLE",
+            "No available rate-limit reset credits for this account",
+        )
+        .into());
+    }
+
+    let selected_credit_id = current
+        .credits
+        .first()
+        .map(|c| c.credit_id.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let redeem_request_id = uuid::Uuid::new_v4().to_string();
+
+    let consume_res = call_wham_reset_consume(
+        &state,
+        account_id,
+        &mut ctx,
+        selected_credit_id.as_deref(),
+        &redeem_request_id,
+    )
+    .await?;
+
+    let now = Utc::now();
+    // Best-effort refresh of live quota + remaining reset credits immediately after consuming
+    let refreshed_quota = match state.test_upstream_overrides.wham_usage_url.as_deref() {
+        Some(url) => {
+            fetch_wham_usage_at(
+                &state.http_pool,
+                account_id,
+                ctx.proxy.as_ref(),
+                &ctx.access_token,
+                ctx.chatgpt_aid.as_deref(),
+                url,
+                std::time::Duration::from_secs(20),
+            )
+            .await
+            .ok()
+        }
+        None => fetch_wham_usage(
+            &state.http_pool,
+            account_id,
+            ctx.proxy.as_ref(),
+            &ctx.access_token,
+            ctx.chatgpt_aid.as_deref(),
+        )
+        .await
+        .ok(),
+    };
+    let refreshed_credits = call_wham_reset_credits(&state, account_id, &mut ctx)
+        .await
+        .ok();
+
+    let next_count = refreshed_credits
+        .as_ref()
+        .map(|c| c.available_count)
+        .unwrap_or_else(|| (current.available_count - 1).max(0));
+    let next_exp = match refreshed_credits.as_ref() {
+        Some(c) => c.next_expires_at,
+        None => current.credits.iter().skip(1).find_map(|c| c.expires_at),
+    };
+
+    let mut patch = json!({
+        "codex_reset_credits_count": next_count,
+        "codex_reset_credits_next_expires_at": next_exp.map(|d| d.to_rfc3339()),
+        "codex_reset_credits_updated_at": now.to_rfc3339(),
+        "codex_last_reset_consumed_at": now.to_rfc3339(),
+    });
+    if let Some(ref q) = refreshed_quota {
+        patch["codex_5h_used_percent"] = json!(q.five_hour_used_percent);
+        patch["codex_5h_reset_at"] = json!(q.five_hour_reset_at.map(|d| d.to_rfc3339()));
+        patch["codex_7d_used_percent"] = json!(q.seven_day_used_percent);
+        patch["codex_7d_reset_at"] = json!(q.seven_day_reset_at.map(|d| d.to_rfc3339()));
+        patch["codex_7d_window_minutes"] = json!(q.seven_day_window_minutes);
+        patch["codex_credits"] = json!(q.credits_balance);
+        patch["codex_credits_has_credits"] = json!(q.credits_has_credits);
+        patch["codex_credits_unlimited"] = json!(q.credits_unlimited);
+        patch["codex_usage_updated_at"] = json!(now.to_rfc3339());
+    } else {
+        // Optimistically clear 5h/7d utilization if immediate follow-up probe transiently failed
+        patch["codex_5h_used_percent"] = json!(0.0);
+        patch["codex_7d_used_percent"] = json!(0.0);
+        patch["codex_usage_updated_at"] = json!(now.to_rfc3339());
+    }
+
+    update_account_codex_extra(&state.db, account_id, patch, None).await?;
+
+    // Clear transient rate-limit / overload / cooldown timestamps without overriding manually disabled accounts
+    let _ = sqlx::query(
+        r#"
+        UPDATE accounts SET
+            rate_limited_at = NULL,
+            rate_limit_reset_at = NULL,
+            overload_until = NULL,
+            temp_unschedulable_until = NULL,
+            temp_unschedulable_reason = NULL,
+            updated_at = now()
+        WHERE id = $1 AND deleted_at IS NULL AND status <> 'disabled'
+        "#,
+    )
+    .bind(account_id)
+    .execute(&state.db)
+    .await;
+
+    state.reload_scheduler_snapshot().await;
+    state.account_usage_l1.invalidate_all();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
+
+    audit_or_warn(
+        &state,
+        &user,
+        "account.consume_reset_credit",
+        "account",
+        Some(&account_id.to_string()),
+        json!({
+            "credit_id": consume_res.credit_id,
+            "redeem_request_id": consume_res.redeem_request_id,
+            "windows_reset": consume_res.windows_reset,
+            "remaining_count": next_count,
+            "quota_refreshed": refreshed_quota.is_some(),
+        }),
+        &client_ip,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "consumed": true,
+        "result": consume_res,
+        "available_count": next_count,
+        "next_expires_at": next_exp,
+        "quota_refreshed": refreshed_quota.is_some(),
+    })))
 }
 
 // =============================================================================

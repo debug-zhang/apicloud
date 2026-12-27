@@ -101,6 +101,10 @@ pub struct TestUpstreamOverrides {
     pub oauth_token_url: Option<String>,
     /// Overrides `CHATGPT_WHAM_USAGE_URL` (`https://chatgpt.com/backend-api/wham/usage`)
     pub wham_usage_url: Option<String>,
+    /// Overrides `CHATGPT_WHAM_RESET_CREDITS_URL` (`https://chatgpt.com/backend-api/wham/rate-limit-reset-credits`)
+    pub wham_reset_credits_url: Option<String>,
+    /// Overrides `CHATGPT_WHAM_RESET_CREDITS_CONSUME_URL` (`https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume`)
+    pub wham_reset_credits_consume_url: Option<String>,
     /// Overrides `CHATGPT_SUBSCRIPTIONS_URL` (`https://chatgpt.com/backend-api/subscriptions`)
     pub subscriptions_url: Option<String>,
     /// Overrides `https://ipwho.is/` in `probe_proxy`
@@ -204,6 +208,8 @@ impl AppState {
         for (field, opt) in [
             ("oauth_token_url", &overrides.oauth_token_url),
             ("wham_usage_url", &overrides.wham_usage_url),
+            ("wham_reset_credits_url", &overrides.wham_reset_credits_url),
+            ("wham_reset_credits_consume_url", &overrides.wham_reset_credits_consume_url),
             ("subscriptions_url", &overrides.subscriptions_url),
             ("proxy_probe_primary_url", &overrides.proxy_probe_primary_url),
             ("proxy_probe_fallback_url", &overrides.proxy_probe_fallback_url),

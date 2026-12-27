@@ -717,4 +717,244 @@ async fn test_mock_oauth_wham_usage_and_subscription_expiry_all_branches() {
     assert!(refresh_oauth_token(&pool, 9, Some(&bad_proxy), "rt").await.is_err());
     assert!(fetch_wham_usage(&pool, 9, Some(&bad_proxy), "at", None).await.is_err());
     assert!(fetch_subscription_expiry(&pool, 9, Some(&bad_proxy), "at", None).await.is_err());
+    assert!(fetch_wham_reset_credits(&pool, 9, Some(&bad_proxy), "at", None).await.is_err());
+    assert!(
+        consume_wham_reset_credit(&pool, 9, Some(&bad_proxy), "at", None, Some("rc_1"), "req_1")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn wham_reset_credits_query_and_consume_cover_all_paths() {
+    let seen_consume_body: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen_consume_body_srv = seen_consume_body.clone();
+    let future_early = (Utc::now() + TimeDelta::days(3)).timestamp();
+    let future_late_ms = (Utc::now() + TimeDelta::days(10)).timestamp_millis();
+    let past_ts = (Utc::now() - TimeDelta::days(1)).timestamp();
+
+    let server = spawn_mock_http_server(move |req| {
+        let path_only = req.path.split('?').next().unwrap_or("");
+        match path_only {
+            "/rc-ok" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "available_count": 2,
+                    "credits": [
+                        { "id": "rc_expired", "status": "available", "expires_at": past_ts },
+                        { "credit_id": "rc_consumed", "status": "consumed", "expires_at": future_early },
+                        { "credit_id": "rc_late", "status": "available", "granted_at": future_early, "expires_at": future_late_ms },
+                        { "id": "rc_early", "status": "available", "expires_at": future_early }
+                    ]
+                })
+                .to_string()
+                .into_bytes(),
+            },
+            "/rc-401" => MockHttpAction::Respond {
+                status: 401,
+                headers: vec![],
+                body: br#"{"error":"unauthorized"}"#.to_vec(),
+            },
+            "/rc-500" => MockHttpAction::Respond {
+                status: 500,
+                headers: vec![],
+                body: br#"{"error":"server_error"}"#.to_vec(),
+            },
+            "/rc-bad-json" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: b"not-json".to_vec(),
+            },
+            "/consume-ok" => {
+                *seen_consume_body_srv.lock().unwrap() =
+                    Some(String::from_utf8_lossy(&req.body).to_string());
+                MockHttpAction::Respond {
+                    status: 200,
+                    headers: vec![],
+                    body: br#"{"code":"reset","windows_reset":2}"#.to_vec(),
+                }
+            }
+            "/consume-401" => MockHttpAction::Respond {
+                status: 401,
+                headers: vec![],
+                body: br#"{"error":"unauthorized"}"#.to_vec(),
+            },
+            "/consume-500" => MockHttpAction::Respond {
+                status: 500,
+                headers: vec![],
+                body: br#"{"error":"consume_failed"}"#.to_vec(),
+            },
+            "/drop" => MockHttpAction::DropConnection,
+            "/hang" => MockHttpAction::HangForever,
+            _ => MockHttpAction::Respond {
+                status: 404,
+                headers: vec![],
+                body: b"{}".to_vec(),
+            },
+        }
+    })
+    .await;
+
+    let pool = UpstreamClientPool::new();
+    let short_to = Duration::from_millis(120);
+
+    // Query: filters expired & consumed, sorts earliest expiration first
+    let snap = fetch_wham_reset_credits_at(
+        &pool,
+        11,
+        None,
+        "at",
+        Some("acct_rc_1"),
+        &server.http_url("/rc-ok"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snap.available_count, 2);
+    assert_eq!(snap.credits.len(), 2);
+    assert_eq!(snap.credits[0].credit_id, "rc_early");
+    assert_eq!(snap.credits[1].credit_id, "rc_late");
+    assert_eq!(snap.next_expires_at, snap.credits[0].expires_at);
+
+    // Query errors: 401 -> 503 WHAM_RESET_CREDITS_UNAUTHORIZED (ErrorPhase::Upstream), 500, bad json, transport drop, timeout
+    assert!(matches!(
+        fetch_wham_reset_credits_at(&pool, 11, None, "at", None, &server.http_url("/rc-401"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Api { status: 503, ref code, .. } if code == "WHAM_RESET_CREDITS_UNAUTHORIZED"
+    ));
+    assert!(matches!(
+        fetch_wham_reset_credits_at(&pool, 11, None, "at", None, &server.http_url("/rc-500"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Api { status: 503, ref code, .. } if code == "WHAM_RESET_CREDITS_HTTP_ERROR"
+    ));
+    assert!(matches!(
+        fetch_wham_reset_credits_at(&pool, 11, None, "at", None, &server.http_url("/rc-bad-json"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Internal(_)
+    ));
+    assert!(matches!(
+        fetch_wham_reset_credits_at(&pool, 11, None, "at", None, &server.http_url("/drop"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Api { ref code, .. } if code == "WHAM_RESET_CREDITS_TRANSPORT_ERROR"
+    ));
+    assert!(matches!(
+        fetch_wham_reset_credits_at(&pool, 11, None, "at", None, &server.http_url("/hang"), short_to).await.unwrap_err(),
+        AppError::Api { ref code, .. } if code == "WHAM_RESET_CREDITS_TIMEOUT"
+    ));
+
+    // Consume happy path with credit_id and without credit_id
+    let res = consume_wham_reset_credit_at(
+        &pool,
+        11,
+        None,
+        "at",
+        Some("acct_rc_1"),
+        Some("rc_early"),
+        "redeem-uuid-1",
+        &server.http_url("/consume-ok"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.credit_id, "rc_early");
+    assert_eq!(res.redeem_request_id, "redeem-uuid-1");
+    assert_eq!(res.code.as_deref(), Some("reset"));
+    assert_eq!(res.windows_reset, Some(2));
+    let sent = seen_consume_body.lock().unwrap().clone().unwrap();
+    assert!(sent.contains("\"credit_id\":\"rc_early\""));
+    assert!(sent.contains("\"redeem_request_id\":\"redeem-uuid-1\""));
+
+    let res_no_id = consume_wham_reset_credit_at(
+        &pool,
+        11,
+        None,
+        "at",
+        None,
+        None,
+        "redeem-uuid-2",
+        &server.http_url("/consume-ok"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_no_id.credit_id, "");
+    let sent2 = seen_consume_body.lock().unwrap().clone().unwrap();
+    assert!(!sent2.contains("credit_id"));
+
+    // Consume errors: 401 -> 503 WHAM_RESET_CONSUME_UNAUTHORIZED (ErrorPhase::Upstream), 500, drop, timeout
+    assert!(matches!(
+        consume_wham_reset_credit_at(&pool, 11, None, "at", None, Some("rc"), "r1", &server.http_url("/consume-401"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Api { status: 503, ref code, .. } if code == "WHAM_RESET_CONSUME_UNAUTHORIZED"
+    ));
+    assert!(matches!(
+        consume_wham_reset_credit_at(&pool, 11, None, "at", None, Some("rc"), "r1", &server.http_url("/consume-500"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Api { status: 503, ref code, .. } if code == "WHAM_RESET_CONSUME_HTTP_ERROR"
+    ));
+    assert!(matches!(
+        consume_wham_reset_credit_at(&pool, 11, None, "at", None, Some("rc"), "r1", &server.http_url("/drop"), Duration::from_secs(5)).await.unwrap_err(),
+        AppError::Api { ref code, .. } if code == "WHAM_RESET_CONSUME_TRANSPORT_ERROR"
+    ));
+    assert!(matches!(
+        consume_wham_reset_credit_at(&pool, 11, None, "at", None, Some("rc"), "r1", &server.http_url("/hang"), short_to).await.unwrap_err(),
+        AppError::Api { ref code, .. } if code == "WHAM_RESET_CONSUME_TIMEOUT"
+    ));
+
+    // M5 + n6: generic `count` does not override filtered `credits` array, and non-positive / float-string timestamps handled safely
+    assert!(parse_upstream_timestamp(Some(&json!(0))).is_none());
+    assert!(parse_upstream_timestamp(Some(&json!(-10))).is_none());
+    assert!(parse_upstream_timestamp(Some(&json!("0"))).is_none());
+    assert!(parse_upstream_timestamp(Some(&json!("1790000000.5"))).is_some());
+
+    let edge_server = spawn_mock_http_server(|req| {
+        let p = req.path.split('?').next().unwrap_or("");
+        match p {
+            "/rc-generic-count" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({
+                    "count": 3,
+                    "credits": [
+                        { "credit_id": "c1", "status": "consumed", "expires_at": "0" },
+                        { "credit_id": "c2", "status": "expired", "expires_at": -5 }
+                    ]
+                })
+                .to_string()
+                .into_bytes(),
+            },
+            "/rc-count-only" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({ "count": 4 }).to_string().into_bytes(),
+            },
+            _ => MockHttpAction::Respond {
+                status: 404,
+                headers: vec![],
+                body: b"{}".to_vec(),
+            },
+        }
+    })
+    .await;
+    let snap_gen = fetch_wham_reset_credits_at(
+        &pool,
+        12,
+        None,
+        "at",
+        None,
+        &edge_server.http_url("/rc-generic-count"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snap_gen.available_count, 0);
+    assert!(snap_gen.credits.is_empty());
+
+    let snap_cnt = fetch_wham_reset_credits_at(
+        &pool,
+        12,
+        None,
+        "at",
+        None,
+        &edge_server.http_url("/rc-count-only"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snap_cnt.available_count, 4);
 }

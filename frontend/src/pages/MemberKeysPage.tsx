@@ -102,7 +102,6 @@ export function MemberKeysPage({
 
   const invalidateKeyDependents = () => {
     void qc.invalidateQueries({ queryKey: ['member-keys'] });
-    void qc.invalidateQueries({ queryKey: ['team-keys'] });
     void qc.invalidateQueries({ queryKey: ['team-members'] });
     void qc.invalidateQueries({ queryKey: ['admin-keys'] });
     void qc.invalidateQueries({ queryKey: ['admin-overview'] });

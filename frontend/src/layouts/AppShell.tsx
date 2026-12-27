@@ -132,7 +132,7 @@ export function AppShell({
     user?.team && user.team.join_status === 'active' && user.team.team_role === 'tl',
   );
 
-  const sections: Array<{ titleKey: I18nKey; badge?: string; items: NavItem[] }> = [
+  const sections: Array<{ titleKey: I18nKey; items: NavItem[] }> = [
     {
       titleKey: 'navPublic',
       items: [
@@ -156,13 +156,10 @@ export function AppShell({
   if (isTeamLead) {
     sections.push({
       titleKey: 'navTeam',
-      badge: '只读',
       items: [
         { id: 'team-overview', labelKey: 'navTeamOverview', sectionKey: 'navTeam', icon: <LayoutDashboard className="w-4 h-4" /> },
         { id: 'team-members', labelKey: 'navTeamMembers', sectionKey: 'navTeam', icon: <Users className="w-4 h-4" /> },
-        { id: 'team-keys', labelKey: 'navTeamKeys', sectionKey: 'navTeam', icon: <KeyRound className="w-4 h-4" /> },
         { id: 'team-logs', labelKey: 'navTeamLogs', sectionKey: 'navTeam', icon: <ScrollText className="w-4 h-4" /> },
-        { id: 'team-pools', labelKey: 'navTeamPools', sectionKey: 'navTeam', icon: <Server className="w-4 h-4" /> },
       ],
     });
   }
@@ -231,11 +228,6 @@ export function AppShell({
           <div key={sec.titleKey} className="flex flex-col gap-1">
             <div className="px-3 pb-1 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
               <span>{t(sec.titleKey)}</span>
-              {sec.badge && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]">
-                  {sec.badge}
-                </span>
-              )}
             </div>
             {sec.items.map((item) => {
               const active = route === item.id;

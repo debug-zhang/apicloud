@@ -875,6 +875,14 @@ pub fn build_router(state: AppState) -> Router {
             post(admin_routes::refresh_account_quota),
         )
         .route(
+            "/api/v1/admin/accounts/{id}/reset-credits/query",
+            post(admin_routes::query_account_reset_credits),
+        )
+        .route(
+            "/api/v1/admin/accounts/{id}/reset-credits/consume",
+            post(admin_routes::consume_account_reset_credit),
+        )
+        .route(
             "/api/v1/admin/accounts/{id}/reset-status",
             post(admin_routes::reset_account_status),
         )

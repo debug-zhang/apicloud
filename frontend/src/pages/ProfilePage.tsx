@@ -280,7 +280,7 @@ export function ProfilePage({
             {user.role === 'admin'
               ? '超级管理员'
               : user.team?.team_role === 'tl' && user.team.join_status === 'active'
-                ? '普通用户 + 团队 TL（只读）'
+                ? '团队 TL'
                 : '普通用户'}
           </div>
         </div>

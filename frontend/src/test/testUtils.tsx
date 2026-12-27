@@ -22,7 +22,6 @@ import type {
   TeamMemberItem,
   TeamMembership,
   TeamOverviewResponse,
-  TeamPoolItem,
   UsageLogItem,
   UserProfile,
 } from '../types';
@@ -916,27 +915,6 @@ export function createTeamOverview(
   };
 }
 
-export function createTeamPoolItem(overrides: Partial<TeamPoolItem> = {}): TeamPoolItem {
-  return {
-    group_id: 1,
-    group_name: 'Default Pool',
-    rate_multiplier: '1.0',
-    nodes: [
-      {
-        alias: 'Node #1',
-        runtime_status: 'active',
-        sort_tier: 0,
-        reason: null,
-        usage_5h_percent: 24,
-        usage_7d_percent: 42,
-        concurrency_active: 1,
-        concurrency_limit: 10,
-      },
-    ],
-    ...overrides,
-  };
-}
-
 export function createPublicSettings(overrides: Partial<PublicSettings> = {}): PublicSettings {
   return {
     site_name: 'APICloud',
@@ -1032,7 +1010,6 @@ export const fixtures = {
   team: createTeamItem(),
   teamMember: createTeamMemberItem(),
   teamOverview: createTeamOverview(),
-  teamPool: createTeamPoolItem(),
   account: createAccountItem(),
   apiKey: createApiKeyItem(),
   group: createGroupItem(),

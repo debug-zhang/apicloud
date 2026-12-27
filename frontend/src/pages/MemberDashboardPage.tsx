@@ -356,7 +356,7 @@ export function MemberDashboardPage({
                   profile.team.join_status === 'pending'
                     ? '（入队待审批）'
                     : profile.team.team_role === 'tl'
-                      ? '（团队 TL · 只读超管视图已开启）'
+                      ? '（团队 TL）'
                       : '（团队成员）'
                 }`
               : profile.role === 'admin'

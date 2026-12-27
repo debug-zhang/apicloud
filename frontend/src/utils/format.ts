@@ -72,11 +72,75 @@ export function formatRelativeTime(iso: string | null | undefined): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
   const diffSec = Math.floor((Date.now() - ts) / 1000);
+  if (diffSec < 0) {
+    const futureSec = Math.abs(diffSec);
+    if (futureSec < 10) return '即将';
+    if (futureSec < 60) return `${futureSec} 秒后`;
+    if (futureSec < 3600) return `${Math.floor(futureSec / 60)} 分钟后`;
+    if (futureSec < 86400) return `${Math.floor(futureSec / 3600)} 小时后`;
+    return `${Math.floor(futureSec / 86400)} 天后`;
+  }
   if (diffSec < 10) return '刚刚';
   if (diffSec < 60) return `${diffSec} 秒前`;
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
   return `${Math.floor(diffSec / 86400)} 天前`;
+}
+
+export function formatResetCountdown(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const remSec = Math.floor((ts - Date.now()) / 1000);
+  if (remSec <= 0) return '现在';
+  const days = Math.floor(remSec / 86400);
+  const hours = Math.floor((remSec % 86400) / 3600);
+  const mins = Math.floor((remSec % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${Math.max(1, mins)}m`;
+}
+
+export interface SubscriptionExpiryBadge {
+  label: string;
+  tone: 'normal' | 'warn' | 'expired';
+}
+
+export function formatSubscriptionExpiry(
+  iso: string | null | undefined,
+): SubscriptionExpiryBadge | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return null;
+  const now = new Date();
+  const remSec = Math.floor((ts - now.getTime()) / 1000);
+  const d = new Date(ts);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const dateShort =
+    d.getFullYear() !== now.getFullYear() ? `${d.getFullYear()}/${mm}/${dd}` : `${mm}/${dd}`;
+  if (remSec <= 0) {
+    return { label: `订阅已到期 (${dateShort})`, tone: 'expired' };
+  }
+  const days = Math.ceil(remSec / 86400);
+  if (days <= 1) {
+    const hours = Math.max(1, Math.ceil(remSec / 3600));
+    return { label: `订阅至 ${dateShort} · 剩 ${hours} 小时`, tone: 'warn' };
+  }
+  return {
+    label: `订阅至 ${dateShort} · 剩 ${days} 天`,
+    tone: days <= 7 ? 'warn' : 'normal',
+  };
+}
+
+export function formatCreditsBalance(
+  credits: number | null | undefined,
+  unlimited?: boolean | null,
+): string {
+  if (unlimited) return '∞';
+  if (credits === null || credits === undefined || !Number.isFinite(credits)) return '—';
+  if (Math.abs(credits - Math.round(credits)) < 1e-6) return String(Math.round(credits));
+  return String(Number(credits.toFixed(2)));
 }
 
 export function parseLimit(val: string | number | null | undefined): number | null {

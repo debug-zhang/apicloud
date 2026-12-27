@@ -247,17 +247,12 @@ export function prefetchRouteData(
     if (route === 'team-overview') {
       prefetchPrivate(qc, ['team-overview', teamId], `/api/v1/team/${teamId}/overview`, 15_000);
       prefetchPrivate(qc, ['team-members', teamId], `/api/v1/team/${teamId}/members`, 30_000);
-      prefetchPrivate(qc, ['team-pools', teamId], `/api/v1/team/${teamId}/pools`, 30_000);
     } else if (route === 'team-members') {
       prefetchPrivate(qc, ['team-members', teamId], `/api/v1/team/${teamId}/members`, 30_000);
-    } else if (route === 'team-keys') {
-      prefetchPrivate(qc, ['team-keys', teamId], `/api/v1/team/${teamId}/keys`, 15_000);
-    } else if (route === 'team-pools') {
-      prefetchPrivate(qc, ['team-pools', teamId], `/api/v1/team/${teamId}/pools`, 30_000);
     } else if (route === 'team-logs') {
       prefetchPrivate(
         qc,
-        ['team-usage', teamId, 1, '7d', '', '', '', '', 'all'],
+        ['team-usage', teamId, 1, '7d', '', '', '', 'all'],
         `/api/v1/team/${teamId}/usage?page=1&page_size=30&range=7d`,
         15_000,
       );
@@ -268,7 +263,6 @@ export function prefetchRouteData(
         15_000,
       );
       prefetchPrivate(qc, ['team-members', teamId], `/api/v1/team/${teamId}/members`, 30_000);
-      prefetchPrivate(qc, ['team-keys', teamId], `/api/v1/team/${teamId}/keys`, 15_000);
     }
     return;
   }

@@ -17,6 +17,8 @@ pub const OPENAI_OAUTH_DEFAULT_REDIRECT_URI: &str = "http://localhost:1455/auth/
 pub const CHATGPT_WHAM_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 pub const CHATGPT_WHAM_RESET_CREDITS_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+pub const CHATGPT_WHAM_RESET_CREDITS_CONSUME_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
 pub const CHATGPT_SUBSCRIPTIONS_URL: &str = "https://chatgpt.com/backend-api/subscriptions";
 pub const CHATGPT_ACCOUNTS_CHECK_URL: &str =
     "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27";
@@ -130,7 +132,32 @@ pub struct CodexQuotaSnapshot {
     pub plan_type: Option<String>,
     pub subscription_expires_at: Option<DateTime<Utc>>,
     pub credits_balance: Option<f64>,
+    pub credits_has_credits: Option<bool>,
+    pub credits_unlimited: Option<bool>,
     pub raw: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResetCreditItem {
+    pub credit_id: String,
+    pub status: String,
+    pub granted_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResetCreditsSnapshot {
+    pub available_count: i64,
+    pub credits: Vec<ResetCreditItem>,
+    pub next_expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResetCreditConsumeResult {
+    pub credit_id: String,
+    pub redeem_request_id: String,
+    pub code: Option<String>,
+    pub windows_reset: Option<i64>,
 }
 
 /// Generate PKCE S256 OpenAI OAuth authorization URL.
@@ -498,13 +525,19 @@ pub async fn fetch_wham_usage_at(
     let status = resp.status();
     let text = read_response_text_bounded(resp, 1024 * 1024, timeout).await?;
     if !status.is_success() {
+        let detail = sanitize_oauth_error(&text);
+        if status.as_u16() == 401 {
+            return Err(AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "WHAM_USAGE_UNAUTHORIZED",
+                format!("wham/usage failed ({status}): {detail}"),
+                Some(30),
+            ));
+        }
         return Err(AppError::service_unavailable(
             ErrorPhase::Upstream,
             "WHAM_USAGE_HTTP_ERROR",
-            format!(
-                "wham/usage failed ({status}): {}",
-                sanitize_oauth_error(&text)
-            ),
+            format!("wham/usage failed ({status}): {detail}"),
             Some(30),
         ));
     }
@@ -520,6 +553,12 @@ pub async fn fetch_wham_usage_at(
             .pointer("/credits/balance")
             .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
             .filter(|f| f.is_finite()),
+        credits_has_credits: raw
+            .pointer("/credits/has_credits")
+            .and_then(|v| v.as_bool()),
+        credits_unlimited: raw
+            .pointer("/credits/unlimited")
+            .and_then(|v| v.as_bool()),
         raw: raw.clone(),
         ..Default::default()
     };
@@ -569,6 +608,314 @@ pub async fn fetch_wham_usage_at(
     }
 
     Ok(snap)
+}
+
+fn parse_upstream_timestamp(val: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    let v = val?;
+    let from_positive_secs = |secs: i64| -> Option<DateTime<Utc>> {
+        if secs <= 0 {
+            return None;
+        }
+        if secs > 10_000_000_000 {
+            return DateTime::from_timestamp_millis(secs);
+        }
+        DateTime::from_timestamp(secs, 0)
+    };
+    if let Some(secs) = v.as_i64() {
+        return from_positive_secs(secs);
+    }
+    if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f > 0.0) {
+        return from_positive_secs(f as i64);
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+            return Some(dt.with_timezone(&Utc));
+        }
+        if let Ok(secs) = trimmed.parse::<i64>() {
+            return from_positive_secs(secs);
+        }
+        if let Ok(f) = trimmed.parse::<f64>()
+            && f.is_finite()
+            && f > 0.0
+        {
+            return from_positive_secs(f as i64);
+        }
+    }
+    None
+}
+
+fn is_reset_credit_available(status: &str, expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    let norm = status.trim().to_ascii_lowercase();
+    let status_ok = matches!(norm.as_str(), "" | "available" | "active" | "unused");
+    status_ok && expires_at.is_none_or(|exp| exp > now)
+}
+
+/// Fetch banked rate-limit reset credits from `chatgpt.com/backend-api/wham/rate-limit-reset-credits`.
+pub async fn fetch_wham_reset_credits(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+) -> AppResult<ResetCreditsSnapshot> {
+    fetch_wham_reset_credits_at(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        CHATGPT_WHAM_RESET_CREDITS_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_wham_reset_credits_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    reset_credits_url: &str,
+    timeout: Duration,
+) -> AppResult<ResetCreditsSnapshot> {
+    validate_oauth_endpoint_url(reset_credits_url, CHATGPT_WHAM_RESET_CREDITS_URL)?;
+    let guard = pool.acquire_oauth_client(account_id, proxy)?;
+    let mut req = guard
+        .client()
+        .get(reset_credits_url)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("Accept", "application/json");
+    if let Some(cid) = chatgpt_account_id
+        && !cid.is_empty()
+    {
+        req = req.header("chatgpt-account-id", cid);
+    }
+    let resp = tokio::time::timeout(timeout, req.send())
+        .await
+        .map_err(|_| {
+            AppError::gateway_timeout(
+                "WHAM_RESET_CREDITS_TIMEOUT",
+                "wham/rate-limit-reset-credits request timed out",
+            )
+        })?
+        .map_err(|e| {
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "WHAM_RESET_CREDITS_TRANSPORT_ERROR",
+                format!("wham/rate-limit-reset-credits transport error: {e}"),
+                Some(30),
+            )
+        })?;
+    let status = resp.status();
+    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout).await?;
+    if !status.is_success() {
+        let detail = sanitize_oauth_error(&text);
+        if status.as_u16() == 401 {
+            return Err(AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "WHAM_RESET_CREDITS_UNAUTHORIZED",
+                format!("wham/rate-limit-reset-credits failed ({status}): {detail}"),
+                Some(30),
+            ));
+        }
+        return Err(AppError::service_unavailable(
+            ErrorPhase::Upstream,
+            "WHAM_RESET_CREDITS_HTTP_ERROR",
+            format!("wham/rate-limit-reset-credits failed ({status}): {detail}"),
+            Some(30),
+        ));
+    }
+    let raw: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        AppError::Internal(anyhow::anyhow!(
+            "Invalid wham/rate-limit-reset-credits JSON: {e}"
+        ))
+    })?;
+
+    let now = Utc::now();
+    let raw_items = raw
+        .get("credits")
+        .or_else(|| raw.get("items"))
+        .or_else(|| raw.get("data"))
+        .and_then(|v| v.as_array());
+
+    let mut available_items: Vec<ResetCreditItem> = Vec::new();
+    if let Some(arr) = raw_items {
+        for item in arr.iter().take(100) {
+            let cid = item
+                .get("credit_id")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let st = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("available")
+                .to_string();
+            let granted_at = parse_upstream_timestamp(item.get("granted_at"));
+            let expires_at = parse_upstream_timestamp(
+                item.get("expires_at").or_else(|| item.get("expires_at_ts")),
+            );
+            if is_reset_credit_available(&st, expires_at, now) {
+                available_items.push(ResetCreditItem {
+                    credit_id: cid,
+                    status: if st.is_empty() {
+                        "available".to_string()
+                    } else {
+                        st
+                    },
+                    granted_at,
+                    expires_at,
+                });
+            }
+        }
+    }
+
+    // Sort FIFO by earliest expiration so consuming prefers credits expiring soonest
+    available_items.sort_by(|a, b| match (a.expires_at, b.expires_at) {
+        (Some(ea), Some(eb)) => ea.cmp(&eb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.credit_id.cmp(&b.credit_id),
+    });
+
+    let explicit_available = raw
+        .get("available_count")
+        .or_else(|| raw.get("remaining_count"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n.max(0));
+
+    let available_count = match explicit_available {
+        Some(n) => n,
+        None if raw_items.is_some() => available_items.len() as i64,
+        None => raw
+            .get("count")
+            .and_then(|v| v.as_i64())
+            .map(|n| n.max(0))
+            .unwrap_or(0),
+    };
+    let next_expires_at = available_items.iter().find_map(|c| c.expires_at);
+
+    Ok(ResetCreditsSnapshot {
+        available_count,
+        credits: available_items,
+        next_expires_at,
+    })
+}
+
+/// Consume one banked rate-limit reset credit via `POST /backend-api/wham/rate-limit-reset-credits/consume`.
+pub async fn consume_wham_reset_credit(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    credit_id: Option<&str>,
+    redeem_request_id: &str,
+) -> AppResult<ResetCreditConsumeResult> {
+    consume_wham_reset_credit_at(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        credit_id,
+        redeem_request_id,
+        CHATGPT_WHAM_RESET_CREDITS_CONSUME_URL,
+        OAUTH_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_wham_reset_credit_at(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    credit_id: Option<&str>,
+    redeem_request_id: &str,
+    consume_url: &str,
+    timeout: Duration,
+) -> AppResult<ResetCreditConsumeResult> {
+    validate_oauth_endpoint_url(consume_url, CHATGPT_WHAM_RESET_CREDITS_CONSUME_URL)?;
+    let guard = pool.acquire_oauth_client(account_id, proxy)?;
+    let mut payload = serde_json::Map::new();
+    let trimmed_cid = credit_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(cid) = trimmed_cid {
+        payload.insert("credit_id".into(), serde_json::Value::String(cid.to_string()));
+    }
+    payload.insert(
+        "redeem_request_id".into(),
+        serde_json::Value::String(redeem_request_id.to_string()),
+    );
+
+    let mut req = guard
+        .client()
+        .post(consume_url)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("Accept", "application/json")
+        .json(&serde_json::Value::Object(payload));
+    if let Some(cid) = chatgpt_account_id
+        && !cid.is_empty()
+    {
+        req = req.header("chatgpt-account-id", cid);
+    }
+
+    let resp = tokio::time::timeout(timeout, req.send())
+        .await
+        .map_err(|_| {
+            AppError::gateway_timeout(
+                "WHAM_RESET_CONSUME_TIMEOUT",
+                "wham/rate-limit-reset-credits/consume request timed out",
+            )
+        })?
+        .map_err(|e| {
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "WHAM_RESET_CONSUME_TRANSPORT_ERROR",
+                format!("wham/rate-limit-reset-credits/consume transport error: {e}"),
+                Some(30),
+            )
+        })?;
+    let status = resp.status();
+    let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout).await?;
+    if !status.is_success() {
+        let detail = sanitize_oauth_error(&text);
+        if status.as_u16() == 401 {
+            return Err(AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "WHAM_RESET_CONSUME_UNAUTHORIZED",
+                format!("wham/rate-limit-reset-credits/consume failed ({status}): {detail}"),
+                Some(30),
+            ));
+        }
+        return Err(AppError::service_unavailable(
+            ErrorPhase::Upstream,
+            "WHAM_RESET_CONSUME_HTTP_ERROR",
+            format!("wham/rate-limit-reset-credits/consume failed ({status}): {detail}"),
+            Some(30),
+        ));
+    }
+
+    let val: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    Ok(ResetCreditConsumeResult {
+        credit_id: trimmed_cid.unwrap_or("").to_string(),
+        redeem_request_id: redeem_request_id.to_string(),
+        code: val
+            .get("code")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string),
+        windows_reset: val.get("windows_reset").and_then(|v| v.as_i64()),
+    })
 }
 
 /// Fetch subscription expiry timestamp & plan type from `chatgpt.com/backend-api/subscriptions`.
@@ -771,6 +1118,14 @@ mod tests {
         ));
         assert!(matches!(
             fetch_subscription_expiry_at(&pool, 1, None, "at", None, "https://evil.example.com/s", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+        assert!(matches!(
+            fetch_wham_reset_credits_at(&pool, 1, None, "at", None, "https://evil.example.com/rc", to).await.unwrap_err(),
+            AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
+        ));
+        assert!(matches!(
+            consume_wham_reset_credit_at(&pool, 1, None, "at", None, Some("rc_1"), "req-1", "https://evil.example.com/rcc", to).await.unwrap_err(),
             AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
         ));
     }

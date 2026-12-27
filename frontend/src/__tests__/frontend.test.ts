@@ -497,7 +497,7 @@ describe('APICloud Frontend Core Logic (R2 Hardened)', () => {
         JSON.stringify({ ts: Date.now() + 300_000, data: { ok: true } }),
       );
       expect(loadSnapshotWithMeta('clock-skew', 120_000)).toBeUndefined();
-      expect(formatRelativeTime(new Date(Date.now() + 60_000).toISOString())).toBe('刚刚');
+      expect(formatRelativeTime(new Date(Date.now() + 60_000).toISOString())).toBe('1 分钟后');
 
       expect(isSessionInvalidError(new ApiError(401, 'INVALID_TOKEN', 'expired'))).toBe(true);
       expect(isSessionInvalidError(new ApiError(403, 'USER_DISABLED', 'disabled'))).toBe(true);

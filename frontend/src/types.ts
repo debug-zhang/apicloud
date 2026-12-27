@@ -245,6 +245,13 @@ export interface AccountItem {
   usage_7d_percent?: number | null;
   codex_5h_reset_at?: string | null;
   codex_7d_reset_at?: string | null;
+  codex_usage_updated_at?: string | null;
+  codex_credits?: number | null;
+  codex_credits_has_credits?: boolean | null;
+  codex_credits_unlimited?: boolean | null;
+  codex_reset_credits_count?: number | null;
+  codex_reset_credits_next_expires_at?: string | null;
+  codex_reset_credits_updated_at?: string | null;
   priority: number;
   concurrency_active: number;
   concurrency: number;
@@ -272,6 +279,16 @@ export interface AccountItem {
     real_tokens: number;
     cache_read_tokens: number;
     total_cost: string;
+  };
+  window_7d_usage?: {
+    requests: number;
+    total_tokens: number;
+    real_tokens: number;
+    cache_read_tokens: number;
+    account_cost: string;
+    actual_cost: string;
+    total_cost: string;
+    window_start?: string | null;
   };
 }
 
@@ -457,20 +474,4 @@ export interface TeamOverviewResponse {
     real_tokens: number;
     actual_cost: string;
   };
-}
-
-export interface TeamPoolItem {
-  group_id: number;
-  group_name: string;
-  rate_multiplier: string;
-  nodes: Array<{
-    alias: string;
-    runtime_status: AccountRuntimeStatus;
-    sort_tier?: number;
-    reason?: string | null;
-    usage_5h_percent: number | null;
-    usage_7d_percent: number | null;
-    concurrency_active: number;
-    concurrency_limit: number;
-  }>;
 }

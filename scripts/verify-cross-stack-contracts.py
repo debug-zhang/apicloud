@@ -57,6 +57,9 @@ C1_AUTH_401_403_REQUIRED = {
 C2_BACKEND_UNCONSUMED_ALLOWLIST = {
     "POST /api/v1/admin/accounts",
     "POST /api/v1/public/key-lookup",
+    # Retained strictly read-only TL endpoints after Team Portal UI simplification
+    "GET /api/v1/team/{team_id}/keys",
+    "GET /api/v1/team/{team_id}/pools",
 }
 
 C3_REQUIRED_OPS_VARS = [

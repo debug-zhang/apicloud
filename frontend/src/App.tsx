@@ -230,9 +230,7 @@ const ROUTE_TO_PATH: Record<string, string> = {
   'me-profile': '/profile',
   'team-overview': '/team',
   'team-members': '/team/members',
-  'team-keys': '/team/keys',
   'team-logs': '/team/logs',
-  'team-pools': '/team/pools',
   'admin-overview': '/admin',
   'admin-teams': '/admin/teams',
   'admin-users': '/admin/users',
@@ -288,9 +286,7 @@ function getSkeletonVariant(route: string): SkeletonVariant {
     route === 'me-keys' ||
     route === 'me-usage' ||
     route === 'team-members' ||
-    route === 'team-keys' ||
     route === 'team-logs' ||
-    route === 'team-pools' ||
     route === 'admin-teams' ||
     route === 'admin-users' ||
     route === 'admin-keys' ||
@@ -757,10 +753,17 @@ function AppContent() {
       return <ProfilePage user={user} onGoOnboarding={() => navigate('onboarding', { replace: true })} />;
     }
 
-    // Team TL Read-Only views (requires active join_status, R2-092)
+    // Team Lead views (requires active join_status, R2-092)
     if (route.startsWith('team-') && canAccessTeamPortal && user.team) {
-      const tab = route.replace('team-', '') as 'overview' | 'members' | 'keys' | 'logs' | 'pools';
-      return <TeamPortalPage key={user.team.team_id} teamId={user.team.team_id} tab={tab} />;
+      const tab = route.replace('team-', '') as 'overview' | 'members' | 'logs';
+      return (
+        <TeamPortalPage
+          key={user.team.team_id}
+          teamId={user.team.team_id}
+          teamName={user.team.team_name}
+          tab={tab}
+        />
+      );
     }
 
     // Admin views (key={mode} resets modal/dialog state on cross-mode navigation, R2-163/R2-172)

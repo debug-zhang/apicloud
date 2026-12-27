@@ -381,7 +381,7 @@ describe('layouts/AppShell: role menus, i18n, theme, mobile drawer, prefetch & p
     expect(screen.getByRole('alert')).toHaveTextContent('系统初始化默认密码');
     fireEvent.click(screen.getByRole('button', { name: '立即前往修改' }));
     expect(onNavigate).toHaveBeenCalledWith('me-profile');
-    expect(screen.queryByText('团队视图（只读）')).not.toBeInTheDocument();
+    expect(screen.queryByText('团队视图')).not.toBeInTheDocument();
     expect(screen.queryByText('管理员控制台')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '切换主题' }));
     expect(onToggleDark).toHaveBeenCalledTimes(1);
@@ -407,7 +407,7 @@ describe('layouts/AppShell: role menus, i18n, theme, mobile drawer, prefetch & p
       </AppShell>,
     );
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.queryByText('团队视图（只读）')).not.toBeInTheDocument();
+    expect(screen.queryByText('团队视图')).not.toBeInTheDocument();
     expect(screen.getByTitle('切换浅色模式')).toBeInTheDocument();
     rPendingTl.unmount();
 
@@ -428,7 +428,11 @@ describe('layouts/AppShell: role menus, i18n, theme, mobile drawer, prefetch & p
       </AppShell>,
       { locale: 'en-US' },
     );
-    expect(screen.getByText('Team View (Read-Only)')).toBeInTheDocument();
+    expect(screen.getByText('Team View')).toBeInTheDocument();
+    expect(screen.queryByText('Team View (Read-Only)')).not.toBeInTheDocument();
+    expect(screen.queryByText('只读')).not.toBeInTheDocument();
+    expect(screen.queryByText('Team Keys')).not.toBeInTheDocument();
+    expect(screen.queryByText('Pool Health')).not.toBeInTheDocument();
     expect(screen.getByText('Admin Console')).toBeInTheDocument();
     expect(screen.getByText('Global Overview')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Sign out' })).toBeInTheDocument();
@@ -1175,9 +1179,7 @@ describe('App.tsx: routing, hash compat, theme init, auth guards, RBAC, storage 
       ['个人设置', 'page-me-profile'],
       ['团队总览', 'page-team-overview'],
       ['团队成员', 'page-team-members'],
-      ['团队 Key', 'page-team-keys'],
       ['团队调用与错误', 'page-team-logs'],
-      ['号池健康', 'page-team-pools'],
     ];
     for (const [label, testId] of navAssertions) {
       fireEvent.click(screen.getByRole('button', { name: label }));

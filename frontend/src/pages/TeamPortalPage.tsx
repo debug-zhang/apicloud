@@ -2,54 +2,71 @@ import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
+  AlertCircle,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Cpu,
   DollarSign,
-  Eye,
-  KeyRound,
   RefreshCw,
   RotateCcw,
-  Server,
+  Search,
   Users,
+  X,
 } from 'lucide-react';
 import { apiFetch, getStoredToken } from '../api/client';
-import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import { EmptyState } from '../components/EmptyState';
 import { KpiCard } from '../components/KpiCard';
 import { QuotaBar } from '../components/QuotaBar';
 import { RelativeTime } from '../components/RelativeTime';
 import type {
-  ApiKeyItem,
   ErrorLogItem,
   TeamMemberItem,
   TeamOverviewResponse,
-  TeamPoolItem,
   UsageLogItem,
 } from '../types';
 import {
   formatCompactNumber,
   formatDurationMs,
-  formatMultiplier,
   formatUsd,
   parseLimit,
-  sortApiKeysByUsage,
+  quotaRawRatio,
   toNum,
 } from '../utils/format';
 
-export type TeamViewTab = 'overview' | 'members' | 'keys' | 'logs' | 'pools';
+export type TeamViewTab = 'overview' | 'members' | 'logs';
+type MemberStatusFilter = 'all' | 'active' | 'pending' | 'disabled';
 
 const ERR_PAGE_SIZE = 30;
 const USAGE_PAGE_SIZE = 30;
 
-/**
- * STRICTLY READ-ONLY Team Lead Portal:
- * Zero mutation buttons, zero plaintext keys, strictly anonymized pool health.
- */
+const TAB_META: Record<TeamViewTab, { title: string; subtitle: string }> = {
+  overview: {
+    title: '团队总览',
+    subtitle: '查看本团队成员活跃度、额度消耗排行与 24 小时调用概览',
+  },
+  members: {
+    title: '团队成员',
+    subtitle: '查看本团队成员状态、并发配置与 1d / 7d 额度使用情况',
+  },
+  logs: {
+    title: '团队调用与错误',
+    subtitle: '按成员、模型与端点追踪本团队调用明细与错误诊断',
+  },
+};
+
+function memberInitial(username: string | null | undefined, email: string | null | undefined): string {
+  const src = (username || email || '?').trim();
+  return src ? src.slice(0, 1).toUpperCase() : '?';
+}
+
 export function TeamPortalPage({
   teamId,
+  teamName,
   tab,
 }: {
   teamId: number;
+  teamName?: string;
   tab: TeamViewTab;
 }) {
   const hasToken = Boolean(getStoredToken());
@@ -81,26 +98,12 @@ export function TeamPortalPage({
     staleTime: 30_000,
   });
 
-  const {
-    data: keysRes,
-    isLoading: keysLoading,
-    isFetching: keysFetching,
-    isError: keysError,
-    error: keysErrObj,
-    refetch: refetchKeys,
-  } = useQuery<{ keys: ApiKeyItem[] }>({
-    queryKey: ['team-keys', teamId],
-    queryFn: ({ signal }) => apiFetch<{ keys: ApiKeyItem[] }>(`/api/v1/team/${teamId}/keys`, { signal }),
-    enabled: hasToken && (tab === 'keys' || tab === 'logs'),
-  });
+  // Member search & status filter
+  const [memberSearch, setMemberSearch] = useState('');
+  const [memberStatusFilter, setMemberStatusFilter] = useState<MemberStatusFilter>('all');
 
-  const sortedTeamKeys = useMemo(
-    () => sortApiKeysByUsage(keysRes?.keys ?? []),
-    [keysRes?.keys],
-  );
-
+  // Logs filter & pagination state
   const [logUserId, setLogUserId] = useState('');
-  const [logKeyId, setLogKeyId] = useState('');
   const [logModel, setLogModel] = useState('');
   const [logEndpoint, setLogEndpoint] = useState('');
   const [logStream, setLogStream] = useState<'all' | 'true' | 'false'>('all');
@@ -111,12 +114,15 @@ export function TeamPortalPage({
   const [cachedLogEndpoints, setCachedLogEndpoints] = useState<string[]>([]);
 
   useEffect(() => {
+    setMemberSearch('');
+    setMemberStatusFilter('all');
     setCachedLogModels([]);
     setCachedLogEndpoints([]);
     setLogUserId('');
-    setLogKeyId('');
     setLogModel('');
     setLogEndpoint('');
+    setLogStream('all');
+    setLogRange('7d');
     setLogPage(1);
     setErrPage(1);
   }, [teamId]);
@@ -127,7 +133,6 @@ export function TeamPortalPage({
     p.set('page_size', String(USAGE_PAGE_SIZE));
     p.set('range', logRange);
     if (logUserId) p.set('user_id', logUserId);
-    if (logKeyId) p.set('api_key_id', logKeyId);
     if (logModel) p.set('model', logModel);
     if (logEndpoint) p.set('endpoint', logEndpoint);
     if (logStream !== 'all') p.set('stream', logStream);
@@ -156,11 +161,10 @@ export function TeamPortalPage({
     total?: number;
     filter_options?: { models?: string[]; endpoints?: string[] };
   }>({
-    queryKey: ['team-usage', teamId, logPage, logRange, logUserId, logKeyId, logModel, logEndpoint, logStream],
+    queryKey: ['team-usage', teamId, logPage, logRange, logUserId, logModel, logEndpoint, logStream],
     queryFn: ({ signal }) =>
       apiFetch(`/api/v1/team/${teamId}/usage?${buildTeamUsageParams()}`, { signal }),
     enabled: hasToken && tab === 'logs',
-    // Keep previous data ONLY when staying on the same teamId (R2-160)
     placeholderData: (prev, prevQuery) =>
       prevQuery?.queryKey[1] === teamId ? prev : undefined,
   });
@@ -170,7 +174,7 @@ export function TeamPortalPage({
     if (usageRes?.filter_options?.endpoints) setCachedLogEndpoints(usageRes.filter_options.endpoints);
   }, [usageRes?.filter_options]);
 
-  const members = membersRes?.members ?? [];
+  const members = useMemo(() => membersRes?.members ?? [], [membersRes?.members]);
   const rawTeamModelOptions = usageRes?.filter_options?.models ?? cachedLogModels;
   const rawTeamEndpointOptions = usageRes?.filter_options?.endpoints ?? cachedLogEndpoints;
   const teamModelOptions =
@@ -182,7 +186,6 @@ export function TeamPortalPage({
       ? [logEndpoint, ...rawTeamEndpointOptions]
       : rawTeamEndpointOptions;
   const hasGhostUser = Boolean(logUserId) && !members.some((m) => String(m.user_id) === logUserId);
-  const hasGhostKey = Boolean(logKeyId) && !sortedTeamKeys.some((k) => String(k.id) === logKeyId);
 
   const {
     data: errRes,
@@ -209,7 +212,6 @@ export function TeamPortalPage({
   const teamErrTotal = errRes?.total ?? (errRes?.items?.length ?? 0);
   const teamErrPages = Math.max(1, Math.ceil(teamErrTotal / ERR_PAGE_SIZE));
 
-  // Auto-clamp pages if filtered totals drop (R2-091)
   useEffect(() => {
     if (!usagePlaceholder && usageRes && logPage > teamLogPages) {
       setLogPage(teamLogPages);
@@ -222,79 +224,118 @@ export function TeamPortalPage({
     }
   }, [errPage, errPlaceholder, errRes, teamErrPages]);
 
-  const {
-    data: poolsRes,
-    isLoading: poolsLoading,
-    isFetching: poolsFetching,
-    isError: poolsError,
-    error: poolsErrObj,
-    refetch: refetchPools,
-  } = useQuery<{ pools: TeamPoolItem[] }>({
-    queryKey: ['team-pools', teamId],
-    queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/pools`, { signal }),
-    enabled: hasToken && (tab === 'pools' || tab === 'overview'),
-    staleTime: 30_000,
-  });
+  const memberSummary = useMemo(() => {
+    let activeCount = 0;
+    let pendingCount = 0;
+    let disabledCount = 0;
+    let totalUsage1d = 0;
+    let totalUsage7d = 0;
+    const highUsageMembers: Array<{ member: TeamMemberItem; ratio7d: number }> = [];
+
+    for (const m of members) {
+      if (m.status === 'disabled') {
+        disabledCount += 1;
+        continue;
+      }
+      if (m.join_status === 'pending') {
+        pendingCount += 1;
+        continue;
+      }
+      if (m.join_status === 'active') {
+        activeCount += 1;
+        totalUsage1d += toNum(m.usage_1d);
+        totalUsage7d += toNum(m.usage_7d);
+        const lim7d = parseLimit(m.quota_limit_7d);
+        if (lim7d !== null && lim7d > 0) {
+          const ratio = quotaRawRatio(m.usage_7d, lim7d);
+          if (ratio >= 0.8) {
+            highUsageMembers.push({ member: m, ratio7d: ratio });
+          }
+        }
+      }
+    }
+
+    highUsageMembers.sort((a, b) => b.ratio7d - a.ratio7d);
+
+    return {
+      activeCount,
+      pendingCount,
+      disabledCount,
+      totalUsage1d,
+      totalUsage7d,
+      highUsageMembers: highUsageMembers.slice(0, 5),
+    };
+  }, [members]);
 
   const activeRankedMembers = useMemo(
     () =>
       members
         .filter((m) => m.status !== 'disabled' && m.join_status === 'active')
         .sort((a, b) => toNum(b.usage_7d) - toNum(a.usage_7d))
-        .slice(0, 6),
+        .slice(0, 8),
     [members],
   );
 
-  const TAB_TITLES: Record<typeof tab, string> = {
-    overview: '团队总览',
-    members: '团队成员',
-    keys: '团队 Key',
-    logs: '团队调用与错误',
-    pools: '号池健康',
-  };
+  const filteredMembers = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase();
+    return members.filter((m) => {
+      if (memberStatusFilter === 'disabled' && m.status !== 'disabled') return false;
+      if (memberStatusFilter === 'pending' && (m.status === 'disabled' || m.join_status !== 'pending')) {
+        return false;
+      }
+      if (memberStatusFilter === 'active' && (m.status === 'disabled' || m.join_status !== 'active')) {
+        return false;
+      }
+      if (!q) return true;
+      return `${m.username ?? ''} ${m.email ?? ''}`.toLowerCase().includes(q);
+    });
+  }, [members, memberSearch, memberStatusFilter]);
 
   const handleRefreshCurrentTab = () => {
     if (tab === 'overview') {
       void refetchOverview();
       void refetchMembers();
-      void refetchPools();
     } else if (tab === 'members') {
       void refetchMembers();
-    } else if (tab === 'keys') {
-      void refetchKeys();
     } else if (tab === 'logs') {
       void refetchTeamUsage();
       void refetchTeamErrors();
-    } else if (tab === 'pools') {
-      void refetchPools();
     }
   };
 
   const isTabFetching =
-    (tab === 'overview' && (overviewFetching || membersFetching || poolsFetching)) ||
+    (tab === 'overview' && (overviewFetching || membersFetching)) ||
     (tab === 'members' && membersFetching) ||
-    (tab === 'keys' && keysFetching) ||
-    (tab === 'logs' && (usageFetching || errFetching)) ||
-    (tab === 'pools' && poolsFetching);
+    (tab === 'logs' && (usageFetching || errFetching));
+
+  const displayTeamName = overview?.team?.name || teamName;
+  const req24h = overview?.last_24h?.requests ?? 0;
+  const err24h = overview?.last_24h?.errors ?? 0;
+  const successRate24h =
+    req24h + err24h > 0 ? `${((req24h / (req24h + err24h)) * 100).toFixed(1)}%` : '—';
 
   return (
-    <div className="flex flex-col gap-5" data-testid="team-tl-readonly-view">
+    <div className="flex flex-col gap-5" data-testid="team-portal-view">
+      {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <h1 className="text-[22px] font-semibold tracking-tight">{TAB_TITLES[tab]}</h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-[22px] font-semibold tracking-tight">{TAB_META[tab].title}</h1>
+            {displayTeamName && (
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]">
+                {displayTeamName}
+              </span>
+            )}
+          </div>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5 text-pretty">
-            查看本团队全员额度、掩码 Key、调用诊断与号池健康水位（无跨团队数据、无写操作权限）
+            {TAB_META[tab].subtitle}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[12px] font-medium bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)] whitespace-nowrap">
-            <Eye className="w-3.5 h-3.5" />
-            团队 TL · 仅查看（只读）
-          </span>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={handleRefreshCurrentTab}
-            className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+            className="g-btn-outline px-3.5 py-1.5 text-[12px] inline-flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isTabFetching ? 'animate-spin' : ''}`} />
             刷新
@@ -302,6 +343,7 @@ export function TeamPortalPage({
         </div>
       </div>
 
+      {/* Overview Tab */}
       {tab === 'overview' && overviewError && !overview && (
         <div className="g-card p-8 flex flex-col items-center text-center gap-3">
           <div className="text-[15px] font-semibold text-[var(--text-primary)]">加载团队总览失败</div>
@@ -325,9 +367,9 @@ export function TeamPortalPage({
               <div key={idx} className="g-card p-5 h-28 g-skeleton" />
             ))}
           </div>
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="g-card p-5 h-56 g-skeleton" />
-            <div className="g-card p-5 h-56 g-skeleton" />
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="g-card p-5 h-64 lg:col-span-7 g-skeleton" />
+            <div className="g-card p-5 h-64 lg:col-span-5 g-skeleton" />
           </div>
         </div>
       )}
@@ -344,8 +386,8 @@ export function TeamPortalPage({
             />
             <KpiCard
               label="24h 团队请求"
-              value={formatCompactNumber(overview.last_24h?.requests ?? 0)}
-              subtext={`错误 ${formatCompactNumber(overview.last_24h?.errors ?? 0)}`}
+              value={formatCompactNumber(req24h)}
+              subtext={`成功率 ${successRate24h} · 错误 ${formatCompactNumber(err24h)}`}
               icon={<Activity className="w-4 h-4" />}
               accent="green"
             />
@@ -353,7 +395,7 @@ export function TeamPortalPage({
               label="24h 总 Tokens"
               value={formatCompactNumber(overview.last_24h?.total_tokens ?? 0)}
               subtext={`真实 ${formatCompactNumber(overview.last_24h?.real_tokens ?? 0)}`}
-              icon={<KeyRound className="w-4 h-4" />}
+              icon={<Cpu className="w-4 h-4" />}
               accent="amber"
             />
             <KpiCard
@@ -365,12 +407,18 @@ export function TeamPortalPage({
             />
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="g-card p-5 flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <div className="text-[14px] font-semibold">活跃成员 7d 额度消耗排行</div>
-                <span className="text-[11px] text-[var(--text-tertiary)]">
-                  共 {members.filter((m) => m.status !== 'disabled' && m.join_status === 'active').length} 位活跃成员
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Left 7 cols: Active member 7d usage leaderboard */}
+            <div className="g-card p-5 lg:col-span-7 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[14px] font-semibold">活跃成员 7d 额度消耗排行</div>
+                  <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5">
+                    按自然周消耗从高到低排列，展示前 {activeRankedMembers.length} 位活跃成员
+                  </div>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono-num bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                  共 {memberSummary.activeCount} 位活跃
                 </span>
               </div>
               {membersError ? (
@@ -385,27 +433,48 @@ export function TeamPortalPage({
               ) : activeRankedMembers.length === 0 ? (
                 <div className="text-[12px] text-[var(--text-tertiary)] py-6 text-center">暂无活跃成员数据</div>
               ) : (
-                <div className="flex flex-col gap-2.5">
-                  {activeRankedMembers.map((m) => (
+                <div className="flex flex-col divide-y divide-[var(--border-hairline)]">
+                  {activeRankedMembers.map((m, idx) => (
                     <div
                       key={m.user_id}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4 py-2 border-b border-[var(--border-hairline)] last:border-b-0"
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4 py-2.5"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div title={m.username} className="text-[13px] font-medium truncate">
-                          {m.username || '—'}
-                        </div>
-                        <div title={m.email} className="text-[11px] font-mono-num text-[var(--text-tertiary)] truncate">
-                          {m.email || '—'}
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <span
+                          className={`w-6 h-6 rounded-full text-[11px] font-mono-num font-semibold inline-flex items-center justify-center shrink-0 ${
+                            idx < 3
+                              ? 'bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]'
+                              : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span title={m.username} className="text-[13px] font-medium truncate">
+                              {m.username || '—'}
+                            </span>
+                            {m.team_role === 'tl' && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--brand-primary-subtle)] text-[var(--brand-primary)] shrink-0">
+                                TL
+                              </span>
+                            )}
+                          </div>
+                          <div title={m.email} className="text-[11px] font-mono-num text-[var(--text-tertiary)] truncate">
+                            {m.email || '—'}
+                          </div>
                         </div>
                       </div>
-                      <div className="w-full sm:w-64 shrink-0">
+                      <div className="w-full sm:w-64 shrink-0 flex flex-col gap-0.5">
                         <QuotaBar
                           compact
                           label="7d"
                           used={toNum(m.usage_7d)}
                           limit={parseLimit(m.quota_limit_7d)}
                         />
+                        <div className="text-[10px] font-mono-num text-[var(--text-tertiary)] text-right">
+                          今日 {formatUsd(m.usage_1d)}
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -413,231 +482,297 @@ export function TeamPortalPage({
               )}
             </div>
 
-            <div className="g-card p-5 flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <div className="text-[14px] font-semibold">绑定路由池健康速览</div>
-                <span className="text-[11px] text-[var(--text-tertiary)]">
-                  共 {(poolsRes?.pools ?? []).length} 个路由池
-                </span>
+            {/* Right 5 cols: Team composition & quota alerts */}
+            <div className="g-card p-5 lg:col-span-5 flex flex-col gap-4">
+              <div>
+                <div className="text-[14px] font-semibold">团队构成与额度水位</div>
+                <div className="text-[11px] text-[var(--text-tertiary)] mt-0.5">
+                  成员状态分布与 7d 高水位消耗预警（≥80%）
+                </div>
               </div>
-              {poolsError ? (
+
+              {membersError ? (
                 <div className="text-[12px] text-[var(--sem-red)] py-6 text-center">
-                  加载号池失败：{poolsErrObj instanceof Error ? poolsErrObj.message : '请重试'}{' '}
-                  <button type="button" onClick={() => void refetchPools()} className="underline ml-1 cursor-pointer">
+                  加载团队构成失败：{membersErrObj instanceof Error ? membersErrObj.message : '请重试'}{' '}
+                  <button type="button" onClick={() => void refetchMembers()} className="underline ml-1 cursor-pointer">
                     重试
                   </button>
                 </div>
-              ) : poolsLoading && !poolsRes ? (
-                <div className="text-[12px] text-[var(--text-tertiary)] py-6 text-center">正在加载号池健康…</div>
-              ) : (poolsRes?.pools ?? []).length === 0 ? (
-                <div className="text-[12px] text-[var(--text-tertiary)] py-6 text-center">暂未分配可用路由池</div>
+              ) : membersLoading && !membersRes ? (
+                <div className="text-[12px] text-[var(--text-tertiary)] py-6 text-center">
+                  正在加载成员构成与水位…
+                </div>
               ) : (
-                <div className="flex flex-col gap-3">
-                  {(poolsRes?.pools ?? []).map((p) => (
-                    <div
-                      key={p.group_id}
-                      className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/50 p-3 flex flex-col gap-2"
-                    >
-                      <div className="flex items-center justify-between text-[13px]">
-                        <span className="font-medium">{p.group_name}</span>
-                        <span className="font-mono-num text-[11px] text-[var(--text-secondary)]">
-                          {formatMultiplier(p.rate_multiplier)} · {p.nodes.length} 节点
-                        </span>
+                <>
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div className="rounded-xl bg-[var(--bg-surface-alt)]/70 p-3">
+                      <div className="text-[11px] text-[var(--text-tertiary)]">正常活跃</div>
+                      <div className="mt-1 text-[18px] font-semibold font-mono-num text-[var(--sem-green)]">
+                        {memberSummary.activeCount}
                       </div>
-                      <div className="flex flex-wrap gap-2">
-                        {p.nodes.map((n) => (
+                    </div>
+                    <div className="rounded-xl bg-[var(--bg-surface-alt)]/70 p-3">
+                      <div className="text-[11px] text-[var(--text-tertiary)]">待审批</div>
+                      <div className="mt-1 text-[18px] font-semibold font-mono-num text-[var(--sem-amber)]">
+                        {memberSummary.pendingCount}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[var(--bg-surface-alt)]/70 p-3">
+                      <div className="text-[11px] text-[var(--text-tertiary)]">已停用</div>
+                      <div className="mt-1 text-[18px] font-semibold font-mono-num text-[var(--text-secondary)]">
+                        {memberSummary.disabledCount}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-[var(--border-hairline)] p-3.5 flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-[11px] text-[var(--text-tertiary)]">团队本周累计实扣</div>
+                      <div className="text-[18px] font-semibold font-mono-num text-[var(--text-primary)] mt-0.5">
+                        {formatUsd(memberSummary.totalUsage7d)}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[11px] text-[var(--text-tertiary)]">今日实扣</div>
+                      <div className="text-[14px] font-medium font-mono-num text-[var(--text-secondary)] mt-0.5">
+                        {formatUsd(memberSummary.totalUsage1d)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-2">
+                    <div className="text-[12px] font-medium text-[var(--text-secondary)]">
+                      高水位成员提醒
+                    </div>
+                    {memberSummary.highUsageMembers.length === 0 ? (
+                      <div className="rounded-xl bg-[var(--sem-green-bg)] text-[var(--sem-green)] px-3.5 py-3 text-[12px] flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        <span>当前所有活跃成员 7d 额度水位均低于 80%，运行健康。</span>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-2">
+                        {memberSummary.highUsageMembers.map(({ member, ratio7d }) => (
                           <div
-                            key={n.alias}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[11px]"
+                            key={member.user_id}
+                            className="rounded-xl border border-[var(--sem-amber)]/30 bg-[var(--sem-amber-bg)]/50 px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
                           >
-                            <span className="font-mono-num">{n.alias}</span>
-                            <AccountStatusBadge status={n.runtime_status} />
+                            <div className="min-w-0 flex items-center gap-2">
+                              <AlertCircle className="w-3.5 h-3.5 text-[var(--sem-amber)] shrink-0" />
+                              <span className="font-medium truncate">{member.username || member.email}</span>
+                            </div>
+                            <span className="font-mono-num font-semibold text-[var(--sem-amber)] shrink-0">
+                              {Math.round(ratio7d * 100)}%
+                            </span>
                           </div>
                         ))}
                       </div>
-                    </div>
-                  ))}
-                </div>
+                    )}
+                  </div>
+                </>
               )}
             </div>
           </div>
         </div>
       )}
 
+      {/* Members Tab */}
       {tab === 'members' && (
-        <div className="g-card overflow-x-auto">
-          <table aria-label="团队成员列表" className="w-full text-left border-collapse text-[13px]">
-            <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
-                <th scope="col" className="py-2.5 px-4 font-medium">角色 / 状态</th>
-                <th scope="col" className="py-2.5 px-4 font-medium">Key 数 / 并发</th>
-                <th scope="col" className="py-2.5 px-4 font-medium min-w-[240px]">1d / 7d 消耗</th>
-                <th scope="col" className="py-2.5 px-4 font-medium text-right">最近活跃</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-hairline)]">
-              {membersError ? (
-                <tr>
-                  <td colSpan={5} className="py-10 text-center text-[var(--sem-red)]">
-                    加载团队成员失败：{membersErrObj instanceof Error ? membersErrObj.message : '请重试'}{' '}
-                    <button type="button" onClick={() => void refetchMembers()} className="underline ml-2 cursor-pointer">
-                      重试
-                    </button>
-                  </td>
+        <div className="flex flex-col gap-4">
+          <div className="g-card p-3.5 flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="w-4 h-4 text-[var(--text-tertiary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                value={memberSearch}
+                onChange={(e) => setMemberSearch(e.target.value)}
+                placeholder="搜索成员名称或邮箱…"
+                className="g-input w-full pl-9 pr-8 py-1.5 text-[13px]"
+              />
+              {memberSearch && (
+                <button
+                  type="button"
+                  aria-label="清空成员搜索"
+                  onClick={() => setMemberSearch('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['all', `全部 (${members.length})`],
+                  ['active', `正常 (${memberSummary.activeCount})`],
+                  ['pending', `待审批 (${memberSummary.pendingCount})`],
+                  ['disabled', `已停用 (${memberSummary.disabledCount})`],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={memberStatusFilter === key}
+                  onClick={() => setMemberStatusFilter(key)}
+                  className={`px-3 py-1 rounded-full text-[12px] font-medium transition-colors cursor-pointer ${
+                    memberStatusFilter === key
+                      ? 'bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]'
+                      : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="g-card overflow-x-auto">
+            <table aria-label="团队成员列表" className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">角色 / 状态</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">并发上限</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium min-w-[260px]">1d / 7d 额度消耗</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">最近活跃</th>
                 </tr>
-              ) : membersLoading ? (
-                <tr>
-                  <td colSpan={5} className="py-10 text-center text-[var(--text-secondary)]">
-                    加载团队成员中…
-                  </td>
-                </tr>
-              ) : members.length === 0 ? (
-                <tr>
-                  <td colSpan={5}>
-                    <EmptyState
-                      icon={<Users className="w-5 h-5" />}
-                      title="暂无团队成员"
-                      description="目前该团队下还没有成员记录。"
-                    />
-                  </td>
-                </tr>
-              ) : (
-                members.map((m) => {
-                  const isPending = m.join_status === 'pending';
-                  const statusLabel =
-                    m.status === 'disabled'
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {membersError ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-[var(--sem-red)]">
+                      加载团队成员失败：{membersErrObj instanceof Error ? membersErrObj.message : '请重试'}{' '}
+                      <button type="button" onClick={() => void refetchMembers()} className="underline ml-2 cursor-pointer">
+                        重试
+                      </button>
+                    </td>
+                  </tr>
+                ) : membersLoading ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-[var(--text-secondary)]">
+                      加载团队成员中…
+                    </td>
+                  </tr>
+                ) : members.length === 0 ? (
+                  <tr>
+                    <td colSpan={5}>
+                      <EmptyState
+                        icon={<Users className="w-5 h-5" />}
+                        title="暂无团队成员"
+                        description="目前该团队下还没有成员记录。"
+                      />
+                    </td>
+                  </tr>
+                ) : filteredMembers.length === 0 ? (
+                  <tr>
+                    <td colSpan={5}>
+                      <EmptyState
+                        icon={<Search className="w-5 h-5" />}
+                        title="未找到匹配的团队成员"
+                        description="请调整搜索关键词或状态筛选条件。"
+                        action={
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMemberSearch('');
+                              setMemberStatusFilter('all');
+                            }}
+                            className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
+                          >
+                            清空筛选
+                          </button>
+                        }
+                      />
+                    </td>
+                  </tr>
+                ) : (
+                  filteredMembers.map((m) => {
+                    const isPending = m.join_status === 'pending';
+                    const isDisabled = m.status === 'disabled';
+                    const statusLabel = isDisabled
                       ? '账号已停用'
                       : m.join_status === 'active'
                         ? '正常'
-                        : m.join_status === 'pending'
+                        : isPending
                           ? '待审批'
                           : m.join_status || '—';
-                  return (
-                    <tr key={m.user_id} className="hover:bg-[var(--bg-surface-hover)]">
-                      <td className="py-3 px-4">
-                        <div className="font-medium">{m.username || '—'}</div>
-                        <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                          {m.email || '—'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
-                          {m.team_role === 'tl' ? '团队 TL' : '成员'} · {statusLabel}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 font-mono-num text-[12px] whitespace-nowrap">
-                        {m.key_count ?? 0} 个 Key · 并发 {m.concurrency_limit ?? 0}
-                      </td>
-                      <td className="py-3 px-4">
-                        {isPending ? (
-                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] bg-[var(--sem-gray-bg)] text-[var(--sem-gray)]">
-                            待审批，审批后自动下发默认额度
-                          </span>
-                        ) : (
-                          <div className="flex flex-col gap-1">
-                            <QuotaBar
-                              compact
-                              label="1d"
-                              used={toNum(m.usage_1d)}
-                              limit={parseLimit(m.quota_limit_1d)}
-                            />
-                            <QuotaBar
-                              compact
-                              label="7d"
-                              used={toNum(m.usage_7d)}
-                              limit={parseLimit(m.quota_limit_7d)}
-                            />
+                    const statusTone = isDisabled
+                      ? 'bg-[var(--sem-red-bg)] text-[var(--sem-red)]'
+                      : isPending
+                        ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]'
+                        : 'bg-[var(--sem-green-bg)] text-[var(--sem-green)]';
+                    return (
+                      <tr key={m.user_id} className="hover:bg-[var(--bg-surface-hover)]">
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2.5">
+                            <span className="w-8 h-8 rounded-full bg-[var(--brand-primary-subtle)] text-[var(--brand-primary)] text-[12px] font-semibold inline-flex items-center justify-center shrink-0">
+                              {memberInitial(m.username, m.email)}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="font-medium truncate">{m.username || '—'}</div>
+                              <div className="font-mono-num text-[11px] text-[var(--text-tertiary)] truncate">
+                                {m.email || '—'}
+                              </div>
+                            </div>
                           </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                        <RelativeTime iso={m.last_active_at} />
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                                m.team_role === 'tl'
+                                  ? 'bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]'
+                                  : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'
+                              }`}
+                            >
+                              {m.team_role === 'tl' ? '团队 TL' : '成员'}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${statusTone}`}>
+                              {statusLabel}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 font-mono-num text-[12px] whitespace-nowrap text-[var(--text-secondary)]">
+                          {isPending ? '—' : `${m.concurrency_limit ?? 0} 并发`}
+                        </td>
+                        <td className="py-3 px-4">
+                          {isPending ? (
+                            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] bg-[var(--sem-gray-bg)] text-[var(--sem-gray)]">
+                              待审批，审批后自动下发默认额度
+                            </span>
+                          ) : (
+                            <div className="flex flex-col gap-1">
+                              <QuotaBar
+                                compact
+                                label="1d"
+                                used={toNum(m.usage_1d)}
+                                limit={parseLimit(m.quota_limit_1d)}
+                              />
+                              <QuotaBar
+                                compact
+                                label="7d"
+                                used={toNum(m.usage_7d)}
+                                limit={parseLimit(m.quota_limit_7d)}
+                              />
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                          <RelativeTime iso={m.last_active_at} />
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
-      {tab === 'keys' && (
-        <div className="g-card overflow-x-auto">
-          <table aria-label="团队 API Key 列表" className="w-full text-left border-collapse text-[13px]">
-            <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th scope="col" className="py-2.5 px-4 font-medium">归属成员</th>
-                <th scope="col" className="py-2.5 px-4 font-medium">Key 名称与掩码</th>
-                <th scope="col" className="py-2.5 px-4 font-medium">路由池</th>
-                <th scope="col" className="py-2.5 px-4 font-medium min-w-[240px]">1d / 7d 消耗</th>
-                <th scope="col" className="py-2.5 px-4 font-medium text-right">最近使用</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-hairline)]">
-              {keysError ? (
-                <tr>
-                  <td colSpan={5} className="py-10 text-center text-[var(--sem-red)]">
-                    加载团队 Key 失败：{keysErrObj instanceof Error ? keysErrObj.message : '请重试'}{' '}
-                    <button type="button" onClick={() => void refetchKeys()} className="underline ml-2 cursor-pointer">
-                      重试
-                    </button>
-                  </td>
-                </tr>
-              ) : keysLoading ? (
-                <tr>
-                  <td colSpan={5} className="py-10 text-center text-[var(--text-secondary)]">
-                    加载团队 Key 中…
-                  </td>
-                </tr>
-              ) : sortedTeamKeys.length === 0 ? (
-                <tr>
-                  <td colSpan={5}>
-                    <EmptyState
-                      icon={<KeyRound className="w-5 h-5" />}
-                      title="暂无团队 API Key"
-                      description="成员创建 API Key 后，其掩码与消耗水位将汇总展示于此。"
-                    />
-                  </td>
-                </tr>
-              ) : (
-                sortedTeamKeys.map((k) => (
-                  <tr key={k.id} className="hover:bg-[var(--bg-surface-hover)]">
-                    <td className="py-3 px-4">
-                      <div className="font-medium">{k.username || '—'}</div>
-                      <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                        {k.user_email || '—'}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="font-medium">{k.name}</div>
-                      <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                        {k.masked_key}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-[var(--text-secondary)]">{k.group_name || '—'}</td>
-                    <td className="py-3 px-4">
-                      <div className="flex flex-col gap-1">
-                        <QuotaBar compact label="1d" used={toNum(k.usage_1d)} limit={parseLimit(k.rate_limit_1d)} />
-                        <QuotaBar compact label="7d" used={toNum(k.usage_7d)} limit={parseLimit(k.rate_limit_7d)} />
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-right text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                      <RelativeTime iso={k.last_used_at} />
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      )}
-
+      {/* Usage & Errors Tab */}
       {tab === 'logs' && (
         <div className="flex flex-col gap-4">
           <div className="g-card p-4 flex flex-col gap-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 成员
                 <select
@@ -656,27 +791,6 @@ export function TeamPortalPage({
                   {members.map((m) => (
                     <option key={m.user_id} value={String(m.user_id)}>
                       {m.username} ({m.email})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                API 密钥
-                <select
-                  value={logKeyId}
-                  onChange={(e) => {
-                    setLogKeyId(e.target.value);
-                    setLogPage(1);
-                  }}
-                  className="g-input text-[13px]"
-                >
-                  <option value="">全部 API 密钥</option>
-                  {hasGhostKey && (
-                    <option value={logKeyId}>已删除或不在列表中的密钥 (#{logKeyId})</option>
-                  )}
-                  {sortedTeamKeys.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.name} ({k.masked_key})
                     </option>
                   ))}
                 </select>
@@ -770,7 +884,6 @@ export function TeamPortalPage({
                   type="button"
                   onClick={() => {
                     setLogUserId('');
-                    setLogKeyId('');
                     setLogModel('');
                     setLogEndpoint('');
                     setLogStream('all');
@@ -788,25 +901,27 @@ export function TeamPortalPage({
           </div>
 
           <div className="g-card overflow-x-auto">
-            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold">
-              团队调用明细
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold flex items-center justify-between gap-2">
+              <span>团队调用明细</span>
+              <span className="text-[12px] font-normal font-mono-num text-[var(--text-tertiary)]">
+                共 {teamLogTotal} 条
+              </span>
             </div>
             <table aria-label="团队调用明细" className="w-full text-left border-collapse text-[13px]">
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                  <th scope="col" className="py-2 px-4 font-medium">时间</th>
-                  <th scope="col" className="py-2 px-4 font-medium">成员</th>
-                  <th scope="col" className="py-2 px-4 font-medium">API 密钥</th>
-                  <th scope="col" className="py-2 px-4 font-medium">模型 / 类型</th>
-                  <th scope="col" className="py-2 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
-                  <th scope="col" className="py-2 px-4 font-medium text-right">TTFT / 耗时</th>
-                  <th scope="col" className="py-2 px-4 font-medium text-right">实扣</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">模型 / 类型</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">实扣</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
                 {usageError ? (
                   <tr>
-                    <td colSpan={7} className="py-8 text-center text-[var(--sem-red)]">
+                    <td colSpan={6} className="py-8 text-center text-[var(--sem-red)]">
                       加载团队调用记录失败：{usageErrObj instanceof Error ? usageErrObj.message : '请重试'}{' '}
                       <button type="button" onClick={() => void refetchTeamUsage()} className="underline ml-2 cursor-pointer">
                         重试
@@ -815,50 +930,47 @@ export function TeamPortalPage({
                   </tr>
                 ) : usageLoading ? (
                   <tr>
-                    <td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">
+                    <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
                       加载团队调用记录中…
                     </td>
                   </tr>
                 ) : (usageRes?.items ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">
+                    <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
                       未找到匹配的团队调用记录
                     </td>
                   </tr>
                 ) : (
                   (usageRes?.items ?? []).map((it) => (
                     <tr key={it.id} className="hover:bg-[var(--bg-surface-hover)]">
-                      <td className="py-2 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
                         <RelativeTime iso={it.created_at} />
                       </td>
-                      <td className="py-2 px-4 text-[12px]">
+                      <td className="py-2.5 px-4 text-[12px]">
                         <div className="font-medium">{it.username || '—'}</div>
                         <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
                           {it.user_email || '—'}
                         </div>
                       </td>
-                      <td className="py-2 px-4 text-[12px] whitespace-nowrap">
-                        {it.api_key_name ?? (it.api_key_id != null ? `#${it.api_key_id}` : '—')}
-                      </td>
-                      <td className="py-2 px-4 font-mono-num whitespace-nowrap">
+                      <td className="py-2.5 px-4 font-mono-num whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
                           <span>{it.model || '—'}</span>
-                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                          <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
                             {it.stream ? '流式' : '非流式'}
                           </span>
                         </div>
                       </td>
-                      <td className="py-2 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
+                      <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
                         {formatCompactNumber(it.input_tokens ?? 0)} /{' '}
                         <span className="text-[var(--sem-green)]">
                           {formatCompactNumber(it.cache_read_tokens ?? 0)}
                         </span>{' '}
                         / {formatCompactNumber(it.output_tokens ?? 0)}
                       </td>
-                      <td className="py-2 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
+                      <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
                         {formatDurationMs(it.first_token_ms)} / {formatDurationMs(it.duration_ms)}
                       </td>
-                      <td className="py-2 px-4 font-mono-num text-right font-medium whitespace-nowrap">
+                      <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">
                         {formatUsd(it.actual_cost ?? '0', 4)}
                       </td>
                     </tr>
@@ -948,17 +1060,17 @@ export function TeamPortalPage({
                   </tr>
                 ) : (
                   (errRes?.items ?? []).map((e) => (
-                    <tr key={e.id}>
-                      <td className="py-2 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                    <tr key={e.id} className="hover:bg-[var(--bg-surface-hover)]">
+                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
                         <RelativeTime iso={e.created_at} />
                       </td>
-                      <td className="py-2 px-4 font-mono-num text-[12px]">{e.user_email || '—'}</td>
-                      <td className="py-2 px-4 whitespace-nowrap">
+                      <td className="py-2.5 px-4 font-mono-num text-[12px]">{e.user_email || '—'}</td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
                         <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
                           {e.status_code} · {e.category || 'error'}
                         </span>
                       </td>
-                      <td className="py-2 px-4">{e.message || '—'}</td>
+                      <td className="py-2.5 px-4">{e.message || '—'}</td>
                     </tr>
                   ))
                 )}
@@ -990,75 +1102,6 @@ export function TeamPortalPage({
               </div>
             )}
           </div>
-        </div>
-      )}
-
-      {tab === 'pools' && (
-        <div className="flex flex-col gap-4">
-          {poolsError ? (
-            <div className="g-card p-8 flex flex-col items-center text-center gap-3">
-              <div className="text-[15px] font-semibold text-[var(--text-primary)]">加载号池健康状态失败</div>
-              <div className="text-[13px] text-[var(--text-secondary)]">
-                {poolsErrObj instanceof Error ? poolsErrObj.message : '服务暂时不可达，请重试'}
-              </div>
-              <button
-                type="button"
-                onClick={() => void refetchPools()}
-                className="g-btn-tonal px-4 py-1.5 text-[13px] cursor-pointer"
-              >
-                重试
-              </button>
-            </div>
-          ) : poolsLoading ? (
-            <div className="g-card p-8 text-center text-[13px] text-[var(--text-secondary)]">
-              加载路由池健康水位中…
-            </div>
-          ) : (poolsRes?.pools ?? []).length === 0 ? (
-            <div className="g-card">
-              <EmptyState
-                icon={<Server className="w-5 h-5" />}
-                title="当前团队暂未分配可用路由池"
-                description="请联系超级管理员在「团队与 TL 管理」中为本团队绑定默认路由分组并分配活跃 OpenAI 账号。"
-              />
-            </div>
-          ) : (
-            (poolsRes?.pools ?? []).map((pool) => (
-              <div key={pool.group_id} className="g-card overflow-hidden">
-                <div className="px-5 py-3 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-semibold text-[14px] flex items-center gap-2">
-                    <Server className="w-4 h-4 text-[var(--brand-primary)]" />
-                    {pool.group_name}
-                  </div>
-                  <span className="text-[12px] font-mono-num text-[var(--text-secondary)]">
-                    倍率 {formatMultiplier(pool.rate_multiplier)} · {pool.nodes.length} 个匿名节点
-                  </span>
-                </div>
-                {pool.nodes.length === 0 ? (
-                  <div className="px-5 py-8 text-center text-[13px] text-[var(--text-secondary)]">
-                    该路由池暂未分配活跃上游节点
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-4">
-                    {pool.nodes.map((n) => (
-                      <div key={n.alias} className="rounded-xl border border-[var(--border-hairline)] p-3 flex flex-col gap-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono-num font-semibold text-[13px]">{n.alias}</span>
-                          <AccountStatusBadge status={n.runtime_status} />
-                        </div>
-                        <div className="text-[12px] font-mono-num text-[var(--text-secondary)] flex justify-between">
-                          <span>5h: {n.usage_5h_percent != null ? `${n.usage_5h_percent.toFixed(0)}%` : '—'}</span>
-                          <span>7d: {n.usage_7d_percent != null ? `${n.usage_7d_percent.toFixed(0)}%` : '—'}</span>
-                          <span>
-                            并发: {n.concurrency_active}/{n.concurrency_limit}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))
-          )}
         </div>
       )}
     </div>
