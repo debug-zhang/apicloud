@@ -224,6 +224,11 @@ function installCompleteStrictBackend() {
           filter_options: { models: ['gpt-5.3-codex'], endpoints: ['/v1/responses'] },
         }),
       },
+      {
+        method: 'GET',
+        path: '/api/v1/admin/errors',
+        handler: () => ({ items: [], total: 0 }),
+      },
     ],
     { onUnhandled: 'error' },
   );

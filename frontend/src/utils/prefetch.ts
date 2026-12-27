@@ -102,27 +102,25 @@ function resolveStatusPrefetchRange(): string {
 }
 
 function resolveMemberUsagePrefetchParams(): {
-  tab: 'usage' | 'errors';
   range: string;
   page: number;
   errPage: number;
 } {
   if (typeof window === 'undefined') {
-    return { tab: 'usage', range: '7d', page: 1, errPage: 1 };
+    return { range: '7d', page: 1, errPage: 1 };
   }
   const cleanPath = window.location.pathname.replace(/\/+$/, '') || '/';
   if (cleanPath !== '/usage') {
-    return { tab: 'usage', range: '7d', page: 1, errPage: 1 };
+    return { range: '7d', page: 1, errPage: 1 };
   }
   const p = new URLSearchParams(window.location.search);
-  const tab = p.get('tab') === 'errors' ? 'errors' : 'usage';
   const rawRange = p.get('range');
   const range = rawRange && USAGE_RANGES.has(rawRange) ? rawRange : '7d';
   const rawPage = Number(p.get('page'));
   const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
   const rawErrPage = Number(p.get('err_page'));
   const errPage = Number.isInteger(rawErrPage) && rawErrPage > 0 ? rawErrPage : 1;
-  return { tab, range, page, errPage };
+  return { range, page, errPage };
 }
 
 export function prefetchRouteData(
@@ -210,16 +208,7 @@ export function prefetchRouteData(
   }
 
   if (route === 'me-usage') {
-    const { tab, range, page, errPage } = resolveMemberUsagePrefetchParams();
-    if (tab === 'errors') {
-      prefetchPrivate(
-        qc,
-        ['member-errors', errPage],
-        `/api/v1/me/errors?page=${errPage}&page_size=30`,
-        15_000,
-      );
-      return;
-    }
+    const { range, page, errPage } = resolveMemberUsagePrefetchParams();
     prefetchPrivate<ApiKeyItem[]>(
       qc,
       ['member-keys'],
@@ -231,6 +220,12 @@ export function prefetchRouteData(
       qc,
       ['member-usage', page, range, '', '', '', 'all'],
       `/api/v1/me/usage?page=${page}&page_size=30&range=${range}`,
+      15_000,
+    );
+    prefetchPrivate(
+      qc,
+      ['member-errors', errPage, range, '', '', ''],
+      `/api/v1/me/errors?page=${errPage}&page_size=30&range=${range}`,
       15_000,
     );
     return;
@@ -339,6 +334,12 @@ export function prefetchRouteData(
       '/api/v1/admin/accounts',
       30_000,
       (raw) => (raw as { accounts?: AccountItem[] }).accounts ?? [],
+    );
+    prefetchPrivate(
+      qc,
+      ['admin-account-errors', 1, '7d', '', ''],
+      '/api/v1/admin/errors?page=1&page_size=30&range=7d&has_account=true',
+      15_000,
     );
     prefetchPrivate<GroupItem[]>(
       qc,

@@ -13,10 +13,11 @@ import {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  window.history.replaceState(null, '', '/');
 });
 
 describe('MemberUsageErrorsPage', () => {
-  it('reads initial URL query params, explicitly passes range=all, preserves ghost filter options, and syncs URL', async () => {
+  it('reads initial URL query params, shares filters across tabs, preserves ghost options, and syncs URL', async () => {
     const key1 = createApiKeyItem({ id: 300, name: 'laptop-key', masked_key: 'sk-lap…300' });
     const key2 = createApiKeyItem({ id: 301, name: 'deleted-soon', masked_key: 'sk-del…301' });
     const log1 = createUsageLogItem({
@@ -50,6 +51,22 @@ describe('MemberUsageErrorsPage', () => {
         },
       }),
     );
+    router.get('/api/v1/me/errors', () =>
+      jsonResponse({
+        items: [
+          createErrorLogItem({
+            id: 'me-e-1',
+            status_code: 429,
+            category: 'rate_limit',
+            model: 'gpt-5.4',
+            endpoint: '/v1/chat/completions',
+            message: 'Too many requests',
+            duration_ms: 410,
+          }),
+        ],
+        total: 3,
+      }),
+    );
 
     const { user, queryClient } = renderWithProviders(<MemberUsageErrorsPage />, {
       token: 'tok-usage-1',
@@ -62,11 +79,21 @@ describe('MemberUsageErrorsPage', () => {
     expect(within(table).getByText('流式')).toBeInTheDocument();
     expect(within(table).getByText('非流式')).toBeInTheDocument();
 
-    // Verify range=all is explicitly passed in initial request
+    // Live tab badges & quick jump pill reflect both usage & error totals
+    const usageTab = screen.getByRole('tab', { name: /调用明细/ });
+    const errTab = screen.getByRole('tab', { name: /错误诊断/ });
+    expect(usageTab).toHaveAttribute('aria-selected', 'true');
+    expect(usageTab).toHaveTextContent('2');
+    expect(errTab).toHaveTextContent('3');
+    expect(screen.getByRole('button', { name: /查看 3 条错误诊断/ })).toBeInTheDocument();
+
+    // Verify range=all is explicitly passed in initial request for both usage and errors
     const firstCall = router.lastCall('/api/v1/me/usage', 'GET');
     expect(firstCall?.searchParams.get('range')).toBe('all');
     expect(firstCall?.searchParams.get('page')).toBe('1');
     expect(firstCall?.searchParams.get('page_size')).toBe('30');
+    const firstErrCall = router.lastCall('/api/v1/me/errors', 'GET');
+    expect(firstErrCall?.searchParams.get('range')).toBe('all');
 
     // Select filters: apiKey=301, model=gpt-5.4, endpoint=/v1/chat/completions, stream=false
     const apiKeySelect = screen.getByLabelText('API 密钥') as HTMLSelectElement;
@@ -87,9 +114,25 @@ describe('MemberUsageErrorsPage', () => {
       expect(last?.searchParams.get('endpoint')).toBe('/v1/chat/completions');
       expect(last?.searchParams.get('stream')).toBe('false');
       expect(last?.searchParams.get('range')).toBe('all');
+
+      const lastErr = router.lastCall('/api/v1/me/errors', 'GET');
+      expect(lastErr?.searchParams.get('api_key_id')).toBe('301');
+      expect(lastErr?.searchParams.get('model')).toBe('gpt-5.4');
+      expect(lastErr?.searchParams.get('endpoint')).toBe('/v1/chat/completions');
+      expect(lastErr?.searchParams.get('range')).toBe('all');
     });
 
-    // Narrow backend filter_options AND remove key 301 from /api/v1/me/keys -> ghost values MUST remain visible and selected!
+    // Click quick-jump pill to errors tab -> hides stream select, keeps 4 shared filters, shows duration & details
+    await user.click(screen.getByRole('button', { name: /查看 3 条错误诊断/ }));
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByLabelText('请求类型')).not.toBeInTheDocument();
+    expect(await screen.findByText('Too many requests')).toBeInTheDocument();
+    expect(screen.getByText('410ms')).toBeInTheDocument();
+
+    // Switch back to usage tab
+    await user.click(usageTab);
+
+    // Narrow backend filter_options AND remove key 301 -> ghost values MUST remain visible and selected!
     router.get('/api/v1/me/keys', () => jsonResponse({ keys: [key1] }));
     router.get('/api/v1/me/usage', () =>
       jsonResponse({
@@ -119,12 +162,13 @@ describe('MemberUsageErrorsPage', () => {
     await user.selectOptions(rangeSelect, '24h');
     await waitFor(() => expect(window.location.search).toBe('?range=24h'));
 
-    // Click refresh
+    // Click header refresh and toolbar refresh-all
     const beforeRefresh = router.callsFor('/api/v1/me/usage', 'GET').length;
     await user.click(screen.getByRole('button', { name: '刷新' }));
     await waitFor(() =>
       expect(router.callsFor('/api/v1/me/usage', 'GET').length).toBeGreaterThan(beforeRefresh),
     );
+    await user.click(screen.getByRole('button', { name: '刷新全部' }));
 
     // Click reset -> restores default range=7d and clears URL query
     await user.click(screen.getByRole('button', { name: '重置' }));
@@ -132,7 +176,7 @@ describe('MemberUsageErrorsPage', () => {
       expect(apiKeySelect.value).toBe('');
       expect(modelSelect.value).toBe('');
       expect(endpointSelect.value).toBe('');
-      expect(streamSelect.value).toBe('all');
+      expect((screen.getByLabelText('请求类型') as HTMLSelectElement).value).toBe('all');
       expect(rangeSelect.value).toBe('7d');
       expect(window.location.search).toBe('');
     });
@@ -141,6 +185,7 @@ describe('MemberUsageErrorsPage', () => {
   it('paginates usage logs, clamps out-of-range page when total shrinks (R2-091), and recovers from API error', async () => {
     const { router } = installFetchMock();
     router.get('/api/v1/me/keys', () => jsonResponse({ keys: [] }));
+    router.get('/api/v1/me/errors', () => jsonResponse({ items: [], total: 0 }));
     router.once('GET', '/api/v1/me/usage', () =>
       apiErrorResponse(500, 'USAGE_ERR', '查询调用明细失败'),
     );
@@ -150,6 +195,7 @@ describe('MemberUsageErrorsPage', () => {
     });
 
     expect(await screen.findByText(/加载调用明细失败：查询调用明细失败/)).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /调用明细/ })).toHaveTextContent('!');
 
     // Retry returns 45 total items (2 pages)
     router.get('/api/v1/me/usage', (ctx) => {
@@ -195,6 +241,8 @@ describe('MemberUsageErrorsPage', () => {
 
   it('switches to errors tab (including via URL query), paginates, auto-clamps error page, and handles error/empty/retry states', async () => {
     const { router } = installFetchMock();
+    router.get('/api/v1/me/keys', () => jsonResponse({ keys: [] }));
+    router.get('/api/v1/me/usage', () => jsonResponse({ items: [], total: 0 }));
     router.once('GET', '/api/v1/me/errors', () =>
       apiErrorResponse(503, 'ERR_LIST_DOWN', '诊断服务暂不可用'),
     );
@@ -205,6 +253,7 @@ describe('MemberUsageErrorsPage', () => {
     });
 
     expect(await screen.findByText(/加载错误记录失败：诊断服务暂不可用/)).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /错误诊断/ })).toHaveTextContent('!');
 
     // Retry returns 40 error items (2 pages)
     router.get('/api/v1/me/errors', (ctx) => {
@@ -252,18 +301,16 @@ describe('MemberUsageErrorsPage', () => {
     await act(async () => {
       await queryClient.invalidateQueries({ queryKey: ['member-errors'] });
     });
-    expect(await screen.findByText('近期无错误记录')).toBeInTheDocument();
+    expect(await screen.findByText('无错误记录')).toBeInTheDocument();
 
-    // Switch back to usage tab via toggle button
-    router.get('/api/v1/me/keys', () => jsonResponse({ keys: [] }));
-    router.get('/api/v1/me/usage', () => jsonResponse({ items: [], total: 0 }));
-    await user.click(screen.getByRole('button', { name: '调用明细' }));
+    // Switch back to usage tab and back to errors tab
+    await user.click(screen.getByRole('tab', { name: /调用明细/ }));
     expect(await screen.findByText('未找到匹配的调用记录')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '错误诊断' }));
-    expect(await screen.findByText('近期无错误记录')).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: /错误诊断/ }));
+    expect(await screen.findByText('无错误记录')).toBeInTheDocument();
   });
 
-  it('handles missing optional fields, omitted items/keys arrays, and non-Error fetch rejections', async () => {
+  it('handles missing optional fields, omitted items/keys arrays, loading badges, and non-Error fetch rejections', async () => {
     const { router } = installFetchMock();
     router.get('/api/v1/me/keys', () => jsonResponse({}));
     router.get('/api/v1/me/usage', () =>
@@ -297,28 +344,32 @@ describe('MemberUsageErrorsPage', () => {
         ],
       }),
     );
+    router.get('/api/v1/me/errors', () =>
+      jsonResponse({
+        items: [
+          {
+            ...createErrorLogItem({ id: 'e-empty-msg', message: '' }),
+            status_code: undefined as unknown as number,
+          },
+        ],
+      }),
+    );
 
     const { user, unmount } = renderWithProviders(<MemberUsageErrorsPage />, {
       token: 'tok-sparse',
     });
     expect(await screen.findByText('$0.0000')).toBeInTheDocument();
 
+    await user.click(screen.getByRole('tab', { name: /错误诊断/ }));
+    expect(await screen.findByText('— · rate_limit')).toBeInTheDocument();
+
     // Omitted items on usage & errors
     router.get('/api/v1/me/usage', () => jsonResponse({ total: 0 }));
-    await user.click(screen.getByRole('button', { name: '刷新' }));
-    expect(await screen.findByText('未找到匹配的调用记录')).toBeInTheDocument();
-
-    router.get('/api/v1/me/errors', () =>
-      jsonResponse({
-        items: [createErrorLogItem({ id: 'e-empty-msg', message: '' })],
-      }),
-    );
-    await user.click(screen.getByRole('button', { name: '错误诊断' }));
-    expect(await screen.findByText('429 · rate_limit')).toBeInTheDocument();
-
     router.get('/api/v1/me/errors', () => jsonResponse({ total: 0 }));
-    await user.click(screen.getByRole('button', { name: '刷新' }));
-    expect(await screen.findByText('近期无错误记录')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '刷新全部' }));
+    expect(await screen.findByText('无错误记录')).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: /调用明细/ }));
+    expect(await screen.findByText('未找到匹配的调用记录')).toBeInTheDocument();
     unmount();
 
     // Non-Error rejections on usage and errors
@@ -333,11 +384,12 @@ describe('MemberUsageErrorsPage', () => {
       initialPath: '/usage',
     });
     expect(await v2.findByText(/加载调用明细失败：请重试/)).toBeInTheDocument();
-    await v2.user.click(v2.getByRole('button', { name: '错误诊断' }));
+    expect(v2.getByRole('button', { name: /查看错误诊断异常/ })).toBeInTheDocument();
+    await v2.user.click(v2.getByRole('button', { name: /查看错误诊断异常/ }));
     expect(await v2.findByText(/加载错误记录失败：请重试/)).toBeInTheDocument();
   });
 
-  it('FE-14: initializes err_page from URL, syncs err_page without unrelated range on errors tab', async () => {
+  it('FE-14: preserves shared range on errors tab, supports WAI-ARIA keyboard navigation and browser popstate', async () => {
     const { router } = installFetchMock();
     router.get('/api/v1/me/keys', () => jsonResponse({ keys: [] }));
     router.get('/api/v1/me/usage', () => jsonResponse({ items: [], total: 0 }));
@@ -354,18 +406,50 @@ describe('MemberUsageErrorsPage', () => {
       initialPath: '/usage?tab=errors&range=30d&err_page=2',
     });
 
-    // Starts on errors tab page 2, and URL omits unrelated range param
+    // Starts on errors tab page 2, keeping shared range=30d in both request & URL
     expect(await screen.findByText('Err page 2')).toBeInTheDocument();
     expect(router.lastCall('/api/v1/me/errors')?.searchParams.get('page')).toBe('2');
-    expect(window.location.search).toBe('?tab=errors&err_page=2');
+    expect(router.lastCall('/api/v1/me/errors')?.searchParams.get('range')).toBe('30d');
+    expect(window.location.search).toBe('?tab=errors&range=30d&err_page=2');
 
-    // Navigate back to error page 1 -> removes err_page=1 from URL
+    // Navigate back to error page 1 -> removes err_page=1 while keeping shared range=30d
     await user.click(screen.getByRole('button', { name: /上一页/ }));
     expect(await screen.findByText('Err page 1')).toBeInTheDocument();
-    expect(window.location.search).toBe('?tab=errors');
+    expect(window.location.search).toBe('?tab=errors&range=30d');
 
-    // Switch to usage tab -> restores usage range (30d) without tab/err_page
-    await user.click(screen.getByRole('button', { name: '调用明细' }));
+    // WAI-ARIA roving tabIndex & keyboard switching
+    const usageTab = screen.getByRole('tab', { name: /调用明细/ });
+    const errTab = screen.getByRole('tab', { name: /错误诊断/ });
+    expect(errTab).toHaveAttribute('tabindex', '0');
+    expect(errTab).toHaveAttribute('aria-controls', 'member-logs-panel-errors');
+    expect(usageTab).toHaveAttribute('tabindex', '-1');
+    expect(usageTab).not.toHaveAttribute('aria-controls');
+
+    errTab.focus();
+    await user.keyboard('{Home}');
+    expect(usageTab).toHaveAttribute('aria-selected', 'true');
+    expect(usageTab).toHaveFocus();
     await waitFor(() => expect(window.location.search).toBe('?range=30d'));
+
+    await user.keyboard('{End}');
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    expect(errTab).toHaveFocus();
+
+    await user.keyboard('{ArrowLeft}');
+    expect(usageTab).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{ArrowRight}');
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{Escape}');
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+
+    // Browser popstate syncs tab & range cleanly
+    window.history.replaceState(null, '', '/usage?range=24h');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await waitFor(() => {
+      expect(usageTab).toHaveAttribute('aria-selected', 'true');
+      expect((screen.getByLabelText('时间范围') as HTMLSelectElement).value).toBe('24h');
+    });
   });
 });

@@ -1,20 +1,28 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdminAccountsPage, parseOAuthCallback } from '../../../pages/AdminAccountsPage';
-import type { AccountItem, GroupItem, ProxyItem } from '../../../types';
+import type { AccountItem, ErrorLogItem, GroupItem, ProxyItem } from '../../../types';
 import {
   apiErrorResponse,
   createAccountItem,
+  createErrorLogItem,
   createGroupItem,
   createProxyItem,
   installFetchMock,
+  jsonResponse,
   renderWithProviders,
 } from '../../../test/testUtils';
+
+afterEach(() => {
+  window.history.replaceState(null, '', '/');
+});
 
 function setupAdminAccountsMocks(options: {
   accounts?: AccountItem[];
   groups?: GroupItem[];
   proxies?: ProxyItem[];
+  errors?: ErrorLogItem[];
+  errorsTotal?: number;
 } = {}) {
   const accounts = options.accounts ?? [createAccountItem()];
   const groups = options.groups ?? [
@@ -25,11 +33,14 @@ function setupAdminAccountsMocks(options: {
     createProxyItem({ id: 20, name: 'jp-edge-01' }),
     createProxyItem({ id: 21, name: 'sg-edge-02' }),
   ];
+  const errors = options.errors ?? [];
+  const errorsTotal = options.errorsTotal ?? errors.length;
 
   const { router, mockFetch } = installFetchMock([
     { method: 'GET', path: '/api/v1/admin/accounts', handler: { accounts } },
     { method: 'GET', path: '/api/v1/admin/groups', handler: { groups } },
     { method: 'GET', path: '/api/v1/admin/proxies', handler: { proxies } },
+    { method: 'GET', path: '/api/v1/admin/errors', handler: { items: errors, total: errorsTotal } },
   ]);
 
   return { router, mockFetch, accounts, groups, proxies };
@@ -231,7 +242,7 @@ describe('AdminAccountsPage', () => {
         auth_type: 'setup_token',
         effective_fingerprint_mode: 'off',
         runtime_status: 'rate_limited',
-        rate_limit_reset_at: '2026-12-26T09:00:00Z',
+        rate_limit_reset_at: new Date(Date.now() + 10 * 60_000).toISOString(),
         group_ids: [1],
       }),
       createAccountItem({
@@ -1278,12 +1289,24 @@ describe('AdminAccountsPage', () => {
   it('toggles summary issue card cleanly across cooling-only and error-only pools (m1)', async () => {
     setupAdminAccountsMocks({
       accounts: [
-        createAccountItem({ id: 901, name: 'acc-cool', runtime_status: 'rate_limited' }),
-        createAccountItem({ id: 902, name: 'acc-ok', runtime_status: 'active' }),
+        createAccountItem({
+          id: 901,
+          name: 'acc-cool',
+          runtime_status: 'rate_limited',
+          rate_limit_reset_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+        }),
+        createAccountItem({
+          id: 902,
+          name: 'acc-ok',
+          runtime_status: 'active',
+          rate_limit_reset_at: '2026-01-01T00:00:00Z', // expired historical timestamp must NOT be rendered
+        }),
       ],
     });
     const { user } = renderWithProviders(<AdminAccountsPage />, { token: 'admin-token' });
     expect(await screen.findByText('acc-cool')).toBeInTheDocument();
+    // Only the active future rate_limit_reset_at should render (1 match, not 2)
+    expect(screen.getAllByText(/限流恢复：/)).toHaveLength(1);
     const issueCard = screen.getByRole('button', { name: /配额暂停 \/ 异常冷却/ });
     await user.click(issueCard);
     expect(issueCard).toHaveAttribute('aria-pressed', 'true');
@@ -1292,5 +1315,193 @@ describe('AdminAccountsPage', () => {
     await user.click(issueCard);
     expect(issueCard).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByText('2 / 2 个账号')).toBeInTheDocument();
+  });
+
+  it('supports pool error diagnostics tab (7d default, has_account=true, filters, pagination, keyboard nav, popstate, error/empty states)', async () => {
+    const accounts = [
+      createAccountItem({ id: 4, name: '青觉', proxy_id: 20 }),
+      createAccountItem({ id: 5, name: '汉连', proxy_id: null }),
+    ];
+    const errItem1: ErrorLogItem = {
+      ...createErrorLogItem({
+        id: 'pool-e-1',
+        request_id: 'req_pool_01',
+        status_code: 503,
+        model: 'gpt-6.3-astra',
+        endpoint: '/v1/responses',
+        duration_ms: 12400,
+      }),
+      account_id: 4,
+      account_name: '青觉',
+      proxy_id: 20,
+      proxy_name: 'tokyo-01',
+      upstream_status_code: 529,
+      error_phase: 'upstream',
+      error_category: 'rate_or_capacity',
+      internal_message: 'Upstream SSE stream overloaded',
+      cf_ray: 'ray-sin-001',
+    };
+    const errItem2: ErrorLogItem = {
+      ...createErrorLogItem({
+        id: 'pool-e-2',
+        request_id: 'req_pool_02',
+        status_code: 429,
+        model: null,
+        endpoint: '',
+        duration_ms: 0,
+      }),
+      account_id: 5,
+      account_name: null, // falls back to local accountNameMap
+      proxy_id: null,
+      proxy_name: null,
+      upstream_status_code: 429,
+      error_phase: '',
+      error_category: '',
+      internal_message: '',
+      user_safe_message: 'Rate limited',
+    };
+
+    const { router } = setupAdminAccountsMocks({
+      accounts,
+      errors: [errItem1, errItem2],
+      errorsTotal: 40,
+    });
+
+    const { user, queryClient } = renderWithProviders(<AdminAccountsPage />, {
+      token: 'admin-token',
+      initialPath: '/admin/accounts',
+    });
+
+    const poolTab = screen.getByRole('tab', { name: /账号池明细/ });
+    const errTab = screen.getByRole('tab', { name: /号池错误诊断/ });
+
+    // Initial request queries /api/v1/admin/errors with range=7d & has_account=true
+    await waitFor(() => {
+      const firstErr = router.lastCall('/api/v1/admin/errors', 'GET');
+      expect(firstErr?.searchParams.get('range')).toBe('7d');
+      expect(firstErr?.searchParams.get('has_account')).toBe('true');
+      expect(errTab).toHaveTextContent('40');
+    });
+
+    // Quick jump pill from pool tab opens error diagnostics tab and updates URL to ?tab=errors
+    await user.click(screen.getByRole('button', { name: /查看 最近 7 天 40 条错误/ }));
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    expect(window.location.search).toBe('?tab=errors');
+
+    const errTable = screen.getByRole('table', { name: '账号池错误诊断' });
+    expect(within(errTable).getByText('青觉')).toBeInTheDocument();
+    expect(within(errTable).getByText('tokyo-01')).toBeInTheDocument();
+    expect(within(errTable).getByText('上游 529')).toBeInTheDocument();
+    expect(within(errTable).getByText('Upstream SSE stream overloaded')).toBeInTheDocument();
+    expect(within(errTable).getByText(/req_pool_01 · CF-Ray ray-sin-001/)).toBeInTheDocument();
+    expect(within(errTable).getByText('汉连')).toBeInTheDocument();
+    expect(within(errTable).getByText('直连')).toBeInTheDocument();
+    expect(within(errTable).getByText('Rate limited')).toBeInTheDocument();
+
+    // Filter by account, status code, and time range
+    const accSelect = screen.getByLabelText('账号') as HTMLSelectElement;
+    const statusSelect = screen.getByLabelText('状态码') as HTMLSelectElement;
+    const rangeSelect = screen.getByLabelText('时间范围') as HTMLSelectElement;
+    await user.selectOptions(accSelect, '4');
+    await user.selectOptions(statusSelect, '503');
+    await user.selectOptions(rangeSelect, '30d');
+    await waitFor(() => {
+      const last = router.lastCall('/api/v1/admin/errors', 'GET');
+      expect(last?.searchParams.get('account_id')).toBe('4');
+      expect(last?.searchParams.get('status_code')).toBe('503');
+      expect(last?.searchParams.get('range')).toBe('30d');
+      expect(last?.searchParams.get('has_account')).toBe('true');
+    });
+
+    // Switching back to pool tab while error filters are active annotates quick-jump pill with "（已筛选）"
+    await user.click(poolTab);
+    expect(screen.getByRole('button', { name: /查看 最近 30 天（已筛选） 40 条错误/ })).toBeInTheDocument();
+    await user.click(errTab);
+
+    // Pagination + real auto-clamp from page 2 -> page 1 when filtered total shrinks to 0
+    await user.click(screen.getByRole('button', { name: /下一页/ }));
+    await waitFor(() => {
+      expect(router.lastCall('/api/v1/admin/errors', 'GET')?.searchParams.get('page')).toBe('2');
+    });
+    await user.click(screen.getByRole('button', { name: /上一页/ }));
+    await user.click(screen.getByRole('button', { name: /下一页/ }));
+    await waitFor(() => {
+      expect(router.lastCall('/api/v1/admin/errors', 'GET')?.searchParams.get('page')).toBe('2');
+    });
+
+    // Shrink total to 0 while on page 2 -> auto-clamps errPage back to 1 and displays empty state
+    router.get('/api/v1/admin/errors', () => jsonResponse({ items: [], total: 0 }));
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['admin-account-errors'] });
+    });
+    expect(await screen.findByText('无号池错误记录')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(router.lastCall('/api/v1/admin/errors', 'GET')?.searchParams.get('page')).toBe('1');
+    });
+
+    // Header refresh & toolbar refresh-all both refresh accounts + errors together
+    const accountsBefore = router.callsFor('/api/v1/admin/accounts', 'GET').length;
+    const errorsBefore = router.callsFor('/api/v1/admin/errors', 'GET').length;
+    await user.click(screen.getByRole('button', { name: '刷新全部' }));
+    await waitFor(() => {
+      expect(router.callsFor('/api/v1/admin/accounts', 'GET').length).toBeGreaterThan(accountsBefore);
+      expect(router.callsFor('/api/v1/admin/errors', 'GET').length).toBeGreaterThan(errorsBefore);
+    });
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+
+    // Reset restores account/status/range filters cleanly
+    await user.click(screen.getByRole('button', { name: '重置' }));
+    expect((screen.getByLabelText('账号') as HTMLSelectElement).value).toBe('');
+    expect((screen.getByLabelText('状态码') as HTMLSelectElement).value).toBe('');
+    expect((screen.getByLabelText('时间范围') as HTMLSelectElement).value).toBe('7d');
+
+    // WAI-ARIA keyboard navigation & popstate
+    errTab.focus();
+    await user.keyboard('{Home}');
+    expect(poolTab).toHaveAttribute('aria-selected', 'true');
+    expect(poolTab).toHaveFocus();
+    expect(window.location.search).toBe('');
+
+    await user.keyboard('{End}');
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    expect(errTab).toHaveFocus();
+    expect(window.location.search).toBe('?tab=errors');
+
+    await user.keyboard('{ArrowLeft}');
+    expect(poolTab).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{ArrowRight}');
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{Escape}');
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+
+    window.history.replaceState(null, '', '/admin/accounts');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await waitFor(() => expect(poolTab).toHaveAttribute('aria-selected', 'true'));
+  });
+
+  it('surfaces pool error-query failure badge on pool tab and retries cleanly', async () => {
+    const { router } = setupAdminAccountsMocks();
+    router.once('GET', '/api/v1/admin/errors', () =>
+      apiErrorResponse(500, 'POOL_ERR_FAIL', '号池错误查询失败'),
+    );
+
+    const { user } = renderWithProviders(<AdminAccountsPage />, {
+      token: 'admin-token',
+      initialPath: '/admin/accounts',
+    });
+
+    const errTab = screen.getByRole('tab', { name: /号池错误诊断/ });
+    await waitFor(() => {
+      expect(errTab).toHaveTextContent('!');
+    });
+
+    await user.click(screen.getByRole('button', { name: /查看号池错误异常/ }));
+    expect(await screen.findByText(/加载号池错误记录失败：号池错误查询失败/)).toBeInTheDocument();
+
+    router.get('/api/v1/admin/errors', () => jsonResponse({ items: [], total: 0 }));
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByText('无号池错误记录')).toBeInTheDocument();
   });
 });

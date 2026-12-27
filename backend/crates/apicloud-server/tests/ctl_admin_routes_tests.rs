@@ -1956,6 +1956,116 @@ async fn test_admin_overview_usage_errors_and_audit_logs_filters_and_pagination(
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(e_all["total"], 1);
+    assert_eq!(e_all["items"][0]["account_name"], "FilterAcc_One");
+
+    // 3b. has_account=true/false + proxy_name across 7d, all, and JOIN filter branches
+    let proxy_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO proxies (name, protocol, host, port, status)
+        VALUES ('FilterProxy_Edge', 'http', '203.0.113.10', 8080, 'active')
+        RETURNING id
+        "#,
+    )
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE ops_error_logs SET proxy_id = $1 WHERE request_id = 'err_recent'")
+        .bind(proxy_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO ops_error_logs (
+            request_id, user_id, api_key_id, group_id, account_id, proxy_id,
+            model, endpoint, status_code, upstream_status_code,
+            error_phase, error_category, user_safe_category, user_safe_message, internal_message,
+            duration_ms, client_ip, created_at
+        ) VALUES
+        ('err_no_acc_recent', $1, $2, 1, NULL, NULL, 'gpt-5.4', '/v1/responses', 403, NULL, 'auth', 'client_gate', 'forbidden', 'Blocked', 'client gate rejected', 5, '198.51.100.3', $3),
+        ('err_no_acc_old', $1, $2, 1, NULL, NULL, 'gpt-4o', '/v1/chat/completions', 401, NULL, 'auth', 'auth_invalid', 'unauthorized', 'Invalid key', 'invalid api key', 4, '198.51.100.4', $4)
+        "#,
+    )
+    .bind(admin_id)
+    .bind(key_id)
+    .bind(ts_recent)
+    .bind(ts_old)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+
+    // Non-JOIN + 7d
+    let (st, e_has_acc_7d) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?range=7d&has_account=true",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_has_acc_7d["total"], 1);
+    assert_eq!(e_has_acc_7d["items"][0]["account_name"], "FilterAcc_One");
+    assert_eq!(e_has_acc_7d["items"][0]["proxy_name"], "FilterProxy_Edge");
+
+    let (st, e_no_acc_7d) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?range=7d&has_account=false",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_no_acc_7d["total"], 1);
+    assert!(e_no_acc_7d["items"][0]["account_id"].is_null());
+    assert!(e_no_acc_7d["items"][0]["proxy_name"].is_null());
+
+    // Non-JOIN + all
+    let (st, e_has_acc_all) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?range=all&has_account=true",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_has_acc_all["total"], 2);
+
+    let (st, e_no_acc_all) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?range=all&has_account=false",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_no_acc_all["total"], 2);
+
+    // JOIN (user_q=admin) + 7d & all
+    let (st, e_join_has_7d) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?range=7d&user_q=admin&has_account=true",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_join_has_7d["total"], 1);
+
+    let (st, e_join_no_all) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?range=all&user_q=admin&has_account=false",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_join_no_all["total"], 2);
 
     // 4. list_audit_logs: action ILIKE filter, range=all
     let (st, aud) = h
@@ -4975,6 +5085,40 @@ async fn admin_account_reset_credits_and_7d_window_usage_flow() {
             .unwrap();
     assert_eq!(acc_status, "disabled", "consume must never un-disable manually disabled account");
     assert!(acc_rl.is_some(), "disabled account cooldown row must remain untouched");
+
+    // Verify list_admin_accounts only exposes active (future) rate_limit_reset_at and hides expired ones
+    let (st, list_future_rl) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_future_rl = list_future_rl["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == oauth_id)
+        .unwrap();
+    assert!(acc_future_rl["rate_limit_reset_at"].is_string(), "future rate_limit_reset_at must be exposed");
+
+    sqlx::query("UPDATE accounts SET rate_limit_reset_at = now() - interval '6 hours' WHERE id = $1")
+        .bind(oauth_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_scheduler_snapshot().await;
+    let (st, list_expired_rl) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_expired_rl = list_expired_rl["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == oauth_id)
+        .unwrap();
+    assert!(
+        acc_expired_rl["rate_limit_reset_at"].is_null(),
+        "expired historical rate_limit_reset_at must be suppressed as null"
+    );
 
     // 5. Consume when 0 credits available -> returns 400 NO_RESET_CREDITS_AVAILABLE
     query_queue

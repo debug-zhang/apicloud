@@ -729,6 +729,7 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
       { method: 'GET', path: '/api/v1/admin/proxies', handler: () => ({}) },
       { method: 'GET', path: '/api/v1/admin/settings', handler: () => ({ log_level: 'info' }) },
       { method: 'GET', path: '/api/v1/admin/usage', handler: () => ({ items: [] }) },
+      { method: 'GET', path: '/api/v1/admin/errors', handler: () => ({ items: [], total: 0 }) },
     ]);
 
     setStoredToken('tok-prefetch-123456');
@@ -799,8 +800,11 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
       'admin-settings',
       'admin-logs',
     ];
+    let adminAccountsQc: QueryClient | null = null;
     for (const r of adminRoutes) {
-      prefetchRouteData(createPrefetchQc(), r, admin);
+      const qc = createPrefetchQc();
+      if (r === 'admin-accounts') adminAccountsQc = qc;
+      prefetchRouteData(qc, r, admin);
     }
     await vi.waitFor(() => {
       expect(router.callsFor('/api/v1/admin/overview')).toHaveLength(1);
@@ -812,7 +816,15 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
       expect(router.callsFor('/api/v1/admin/proxies')).toHaveLength(2);
       expect(router.callsFor('/api/v1/admin/settings')).toHaveLength(1);
       expect(router.callsFor('/api/v1/admin/usage')).toHaveLength(1);
+      expect(router.callsFor('/api/v1/admin/errors')).toHaveLength(1);
+      expect(adminAccountsQc?.getQueryData(['admin-account-errors', 1, '7d', '', ''])).toEqual({
+        items: [],
+        total: 0,
+      });
     });
+    const adminErrCall = router.lastCall('/api/v1/admin/errors');
+    expect(adminErrCall?.searchParams.get('range')).toBe('7d');
+    expect(adminErrCall?.searchParams.get('has_account')).toBe('true');
   });
 
   it('aligns status & me-usage prefetches with URL query params and aborts/discards on session switch (FE-02, FE-05)', async () => {
@@ -849,7 +861,7 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
       expect(qcStatusFallback.getQueryData(['channel-monitor', '3h'])).toBeDefined();
     });
 
-    // 2. me-usage with ?tab=errors&err_page=3 -> prefetches member-errors page 3 only
+    // 2. me-usage with ?tab=errors&err_page=3 -> prefetches member-errors (range=7d, page=3) alongside usage & keys for live tab badges
     setStoredToken('tok-url-prefetch');
     const member = createMemberUser();
     window.history.replaceState(null, '', '/usage?tab=errors&err_page=3');
@@ -857,23 +869,26 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
     const qcErr = createPrefetchQc();
     prefetchRouteData(qcErr, 'me-usage', member);
     await vi.waitFor(() => {
-      expect(qcErr.getQueryData(['member-errors', 3])).toBeDefined();
+      expect(qcErr.getQueryData(['member-errors', 3, '7d', '', '', ''])).toBeDefined();
     });
     expect(router.callsFor('/api/v1/me/errors')).toHaveLength(1);
     expect(router.lastCall('/api/v1/me/errors')?.searchParams.get('page')).toBe('3');
-    expect(router.callsFor('/api/v1/me/usage')).toHaveLength(0);
+    expect(router.lastCall('/api/v1/me/errors')?.searchParams.get('range')).toBe('7d');
+    expect(router.callsFor('/api/v1/me/usage')).toHaveLength(1);
 
-    // 3. me-usage with ?range=30d&page=2 -> prefetches matching queryKey & URL
+    // 3. me-usage with ?range=30d&page=2 -> prefetches matching queryKey & URL for both tabs
     window.history.replaceState(null, '', '/usage?range=30d&page=2');
     router.clearCalls();
     const qcUsage = createPrefetchQc();
     prefetchRouteData(qcUsage, 'me-usage', member);
     await vi.waitFor(() => {
       expect(qcUsage.getQueryData(['member-usage', 2, '30d', '', '', '', 'all'])).toBeDefined();
+      expect(qcUsage.getQueryData(['member-errors', 1, '30d', '', '', ''])).toBeDefined();
     });
     const lastUsage = router.lastCall('/api/v1/me/usage');
     expect(lastUsage?.searchParams.get('range')).toBe('30d');
     expect(lastUsage?.searchParams.get('page')).toBe('2');
+    expect(router.lastCall('/api/v1/me/errors')?.searchParams.get('range')).toBe('30d');
 
     // 4. FE-02: abortAllPrefetches() aborts in-flight private prefetch signal, and token switch discards late response
     window.history.replaceState(null, '', '/');

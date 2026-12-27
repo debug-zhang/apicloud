@@ -4341,7 +4341,7 @@ pub async fn list_accounts(
             "proxy_name": proxy_name,
             "group_ids": a.group_ids,
             "expires_at": a.expires_at,
-            "rate_limit_reset_at": a.rate_limit_reset_at,
+            "rate_limit_reset_at": a.rate_limit_reset_at.filter(|r| *r > now),
             "auto_pause_on_expired": a.auto_pause_on_expired,
             "error_message": a.error_message,
             "local_usage": local_usage,
@@ -6884,6 +6884,7 @@ pub async fn list_admin_errors(
                       AND ($4::text IS NULL OR e.model = $4)
                       AND ($5::text IS NULL OR e.endpoint = $5)
                       AND ($7::int IS NULL OR e.status_code = $7)
+                      AND ($9::bool IS NULL OR ($9 AND e.account_id IS NOT NULL) OR (NOT $9 AND e.account_id IS NULL))
                     "#,
                 )
                 .bind(q.user_id)
@@ -6894,6 +6895,7 @@ pub async fn list_admin_errors(
                 .bind(ts)
                 .bind(q.status_code)
                 .bind(upper_ts)
+                .bind(q.has_account)
                 .fetch_one(&state.db)
                 .await
             } else {
@@ -6906,6 +6908,7 @@ pub async fn list_admin_errors(
                       AND ($4::text IS NULL OR e.model = $4)
                       AND ($5::text IS NULL OR e.endpoint = $5)
                       AND ($6::int IS NULL OR e.status_code = $6)
+                      AND ($7::bool IS NULL OR ($7 AND e.account_id IS NOT NULL) OR (NOT $7 AND e.account_id IS NULL))
                     "#,
                 )
                 .bind(q.user_id)
@@ -6914,6 +6917,7 @@ pub async fn list_admin_errors(
                 .bind(&model_exact)
                 .bind(&endpoint_exact)
                 .bind(q.status_code)
+                .bind(q.has_account)
                 .fetch_one(&state.db)
                 .await
             }
@@ -6935,6 +6939,7 @@ pub async fn list_admin_errors(
                   AND ($7::text IS NULL OR e.model = $7)
                   AND ($8::text IS NULL OR e.endpoint = $8)
                   AND ($10::int IS NULL OR e.status_code = $10)
+                  AND ($12::bool IS NULL OR ($12 AND e.account_id IS NOT NULL) OR (NOT $12 AND e.account_id IS NULL))
                 "#,
             )
             .bind(q.user_id)
@@ -6948,6 +6953,7 @@ pub async fn list_admin_errors(
             .bind(ts)
             .bind(q.status_code)
             .bind(upper_ts)
+            .bind(q.has_account)
             .fetch_one(&state.db)
             .await
         } else {
@@ -6966,6 +6972,7 @@ pub async fn list_admin_errors(
                   AND ($7::text IS NULL OR e.model = $7)
                   AND ($8::text IS NULL OR e.endpoint = $8)
                   AND ($9::int IS NULL OR e.status_code = $9)
+                  AND ($10::bool IS NULL OR ($10 AND e.account_id IS NOT NULL) OR (NOT $10 AND e.account_id IS NULL))
                 "#,
             )
             .bind(q.user_id)
@@ -6977,6 +6984,7 @@ pub async fn list_admin_errors(
             .bind(&model_exact)
             .bind(&endpoint_exact)
             .bind(q.status_code)
+            .bind(q.has_account)
             .fetch_one(&state.db)
             .await
         }
@@ -6986,7 +6994,8 @@ pub async fn list_admin_errors(
         if let Some(ts) = since_ts {
             sqlx::query(
                 r#"
-                SELECT e.id, e.request_id, e.user_id, e.team_id, e.api_key_id, e.account_id, e.proxy_id,
+                SELECT e.id, e.request_id, e.user_id, e.team_id, e.api_key_id, e.account_id,
+                       a.name AS account_name, e.proxy_id, p.name AS proxy_name,
                        e.model, e.endpoint, e.status_code, e.upstream_status_code,
                        e.error_phase, e.error_category, e.user_safe_message, e.internal_message,
                        e.duration_ms, e.client_ip, e.cf_ray, e.created_at, e.count_in_sla
@@ -6994,6 +7003,7 @@ pub async fn list_admin_errors(
                 LEFT JOIN users u ON u.id = e.user_id
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
                 LEFT JOIN accounts a ON a.id = e.account_id
+                LEFT JOIN proxies p ON p.id = e.proxy_id
                 WHERE e.created_at >= $9
                   AND e.created_at <= $13
                   AND ($1::bigint IS NULL OR e.user_id = $1)
@@ -7005,6 +7015,7 @@ pub async fn list_admin_errors(
                   AND ($7::text IS NULL OR e.model = $7)
                   AND ($8::text IS NULL OR e.endpoint = $8)
                   AND ($10::int IS NULL OR e.status_code = $10)
+                  AND ($14::bool IS NULL OR ($14 AND e.account_id IS NOT NULL) OR (NOT $14 AND e.account_id IS NULL))
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT $11 OFFSET $12
                 "#,
@@ -7022,12 +7033,14 @@ pub async fn list_admin_errors(
             .bind(limit)
             .bind(offset)
             .bind(upper_ts)
+            .bind(q.has_account)
             .fetch_all(&state.db)
             .await
         } else {
             sqlx::query(
                 r#"
-                SELECT e.id, e.request_id, e.user_id, e.team_id, e.api_key_id, e.account_id, e.proxy_id,
+                SELECT e.id, e.request_id, e.user_id, e.team_id, e.api_key_id, e.account_id,
+                       a.name AS account_name, e.proxy_id, p.name AS proxy_name,
                        e.model, e.endpoint, e.status_code, e.upstream_status_code,
                        e.error_phase, e.error_category, e.user_safe_message, e.internal_message,
                        e.duration_ms, e.client_ip, e.cf_ray, e.created_at, e.count_in_sla
@@ -7035,6 +7048,7 @@ pub async fn list_admin_errors(
                 LEFT JOIN users u ON u.id = e.user_id
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
                 LEFT JOIN accounts a ON a.id = e.account_id
+                LEFT JOIN proxies p ON p.id = e.proxy_id
                 WHERE ($1::bigint IS NULL OR e.user_id = $1)
                   AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
                   AND ($3::bigint IS NULL OR e.api_key_id = $3)
@@ -7044,6 +7058,7 @@ pub async fn list_admin_errors(
                   AND ($7::text IS NULL OR e.model = $7)
                   AND ($8::text IS NULL OR e.endpoint = $8)
                   AND ($9::int IS NULL OR e.status_code = $9)
+                  AND ($12::bool IS NULL OR ($12 AND e.account_id IS NOT NULL) OR (NOT $12 AND e.account_id IS NULL))
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT $10 OFFSET $11
                 "#,
@@ -7059,6 +7074,7 @@ pub async fn list_admin_errors(
             .bind(q.status_code)
             .bind(limit)
             .bind(offset)
+            .bind(q.has_account)
             .fetch_all(&state.db)
             .await
         }
@@ -7077,7 +7093,9 @@ pub async fn list_admin_errors(
                 "team_id": r.get::<Option<i64>, _>("team_id"),
                 "api_key_id": r.get::<Option<i64>, _>("api_key_id"),
                 "account_id": r.get::<Option<i64>, _>("account_id"),
+                "account_name": r.get::<Option<String>, _>("account_name"),
                 "proxy_id": r.get::<Option<i64>, _>("proxy_id"),
+                "proxy_name": r.get::<Option<String>, _>("proxy_name"),
                 "model": r.get::<Option<String>, _>("model"),
                 "endpoint": r.get::<String, _>("endpoint"),
                 "status_code": r.get::<i32, _>("status_code"),

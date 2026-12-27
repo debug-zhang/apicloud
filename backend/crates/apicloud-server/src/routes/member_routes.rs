@@ -1395,6 +1395,7 @@ pub struct PageQuery {
     pub user_q: Option<String>,
     pub account_id: Option<i64>,
     pub account_q: Option<String>,
+    pub has_account: Option<bool>,
     pub group_id: Option<i64>,
     pub status_code: Option<i32>,
     pub action: Option<String>,

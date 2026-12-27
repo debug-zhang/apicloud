@@ -1,8 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  AlertCircle,
   Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Coins,
   Copy,
   ExternalLink,
@@ -27,11 +31,12 @@ import { TableRowsSkeleton } from '../components/PageSkeleton';
 import { RelativeTime } from '../components/RelativeTime';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
-import type { AccountItem, GroupItem, ProxyItem } from '../types';
+import type { AccountItem, ErrorLogItem, GroupItem, ProxyItem } from '../types';
 import {
   copyToClipboard,
   formatCompactNumber,
   formatCreditsBalance,
+  formatDurationMs,
   formatExactTime,
   formatMultiplier,
   formatResetCountdown,
@@ -191,6 +196,28 @@ function computeEstimatedFullCost(
 }
 
 type StatusFilter = 'all' | 'active' | 'quota_paused' | 'cooling' | 'error' | 'disabled';
+type AccountPoolTab = 'pool' | 'errors';
+type PoolErrRange = '24h' | '7d' | '30d' | 'all';
+
+const POOL_ERR_PAGE_SIZE = 30;
+const POOL_ERR_RANGE_LABELS: Record<PoolErrRange, string> = {
+  '24h': '最近 24 小时',
+  '7d': '最近 7 天',
+  '30d': '最近 30 天',
+  all: '全部时间',
+};
+
+function readAccountPoolTabFromLocation(): AccountPoolTab {
+  if (typeof window === 'undefined') return 'pool';
+  const params = new URLSearchParams(window.location.search);
+  return params.get('tab') === 'errors' ? 'errors' : 'pool';
+}
+
+function isFutureIso(iso?: string | null): boolean {
+  if (!iso) return false;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) && ts > Date.now();
+}
 
 function matchesStatusFilter(acc: AccountItem, filter: StatusFilter): boolean {
   if (filter === 'all') return true;
@@ -233,6 +260,57 @@ export function AdminAccountsPage({
   const oauthBusyRef = useRef(false);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Tab & pool error diagnostics filter state
+  const [poolTab, setPoolTab] = useState<AccountPoolTab>(() => readAccountPoolTabFromLocation());
+  const poolTabRef = useRef<HTMLButtonElement>(null);
+  const poolErrorsTabRef = useRef<HTMLButtonElement>(null);
+  const [errAccountId, setErrAccountId] = useState('');
+  const [errStatusCode, setErrStatusCode] = useState('');
+  const [errRange, setErrRange] = useState<PoolErrRange>('7d');
+  const [errPage, setErrPage] = useState(1);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncFromLocation = () => setPoolTab(readAccountPoolTabFromLocation());
+    window.addEventListener('popstate', syncFromLocation);
+    return () => window.removeEventListener('popstate', syncFromLocation);
+  }, []);
+
+  const selectPoolTab = (next: AccountPoolTab) => {
+    setPoolTab(next);
+    if (typeof window === 'undefined') return;
+    const p = new URLSearchParams(window.location.search);
+    if (next === 'errors') {
+      p.set('tab', 'errors');
+    } else {
+      p.delete('tab');
+    }
+    const qs = p.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+    if (nextUrl !== `${window.location.pathname}${window.location.search}`) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  };
+
+  const handlePoolTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    let next: AccountPoolTab | null = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      next = poolTab === 'pool' ? 'errors' : 'pool';
+    } else if (e.key === 'Home') {
+      next = 'pool';
+    } else if (e.key === 'End') {
+      next = 'errors';
+    }
+    if (!next) return;
+    e.preventDefault();
+    selectPoolTab(next);
+    if (next === 'pool') {
+      poolTabRef.current?.focus();
+    } else {
+      poolErrorsTabRef.current?.focus();
+    }
+  };
 
   // Search & filter state
   const [searchQuery, setSearchQuery] = useState('');
@@ -284,14 +362,16 @@ export function AdminAccountsPage({
 
   const invalidateAccountDependents = () => {
     void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+    void qc.invalidateQueries({ queryKey: ['admin-account-errors'] });
     void qc.invalidateQueries({ queryKey: ['admin-groups'] });
     void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
     void qc.invalidateQueries({ queryKey: ['admin-overview'] });
   };
 
   const {
-    data: rawAccounts = [],
+    data: rawAccountsData,
     isLoading: accountsLoading,
+    isFetching: accountsFetching,
     isError: accountsError,
     error: accountsErrObj,
     refetch: refetchAccounts,
@@ -302,7 +382,67 @@ export function AdminAccountsPage({
     enabled: hasToken,
     staleTime: 30_000,
   });
+  const hasAccountsData = rawAccountsData !== undefined;
+  const rawAccounts = rawAccountsData ?? [];
   const accounts = useMemo(() => sortAccountsByHealth(rawAccounts), [rawAccounts]);
+
+  const buildPoolErrorParams = () => {
+    const p = new URLSearchParams();
+    p.set('page', String(errPage));
+    p.set('page_size', String(POOL_ERR_PAGE_SIZE));
+    p.set('range', errRange);
+    p.set('has_account', 'true');
+    if (errAccountId) p.set('account_id', errAccountId);
+    if (errStatusCode) p.set('status_code', errStatusCode);
+    return p.toString();
+  };
+
+  const {
+    data: poolErrData,
+    isLoading: poolErrLoading,
+    isFetching: poolErrFetching,
+    isPlaceholderData: poolErrPlaceholder,
+    isError: poolErrError,
+    error: poolErrObj,
+    refetch: refetchPoolErrors,
+  } = useQuery<{ items: ErrorLogItem[]; total?: number }>({
+    queryKey: ['admin-account-errors', errPage, errRange, errAccountId, errStatusCode],
+    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/errors?${buildPoolErrorParams()}`, { signal }),
+    enabled: hasToken,
+    placeholderData: keepPreviousData,
+    staleTime: 15_000,
+  });
+
+  const hasPoolErrData = poolErrData !== undefined;
+  const hasPoolErrFilter = Boolean(errAccountId || errStatusCode);
+  const poolErrTotal = poolErrData?.total ?? (poolErrData?.items?.length ?? 0);
+  const poolErrTotalPages = Math.max(1, Math.ceil(poolErrTotal / POOL_ERR_PAGE_SIZE));
+
+  const handleRefreshPoolAndErrors = () => {
+    void refetchAccounts();
+    void refetchPoolErrors();
+  };
+
+  const accountsBadgeIsError = accountsError && !hasAccountsData;
+  const accountsBadgeLabel = hasAccountsData
+    ? formatCompactNumber(accounts.length)
+    : accountsError
+      ? '!'
+      : '—';
+  const poolErrBadgeIsError = poolErrError && !hasPoolErrData;
+  const poolErrBadgeHasCount = hasPoolErrData && poolErrTotal > 0;
+  const poolErrBadgeIsAlert = poolErrBadgeHasCount || poolErrBadgeIsError;
+  const poolErrBadgeLabel = hasPoolErrData
+    ? formatCompactNumber(poolErrTotal)
+    : poolErrError
+      ? '!'
+      : '—';
+
+  useEffect(() => {
+    if (!poolErrPlaceholder && poolErrData && errPage > poolErrTotalPages) {
+      setErrPage(poolErrTotalPages);
+    }
+  }, [errPage, poolErrData, poolErrPlaceholder, poolErrTotalPages]);
 
   const { data: groups = [], isLoading: groupsLoading } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
@@ -338,6 +478,21 @@ export function AdminAccountsPage({
     for (const g of groups) m.set(g.id, g.name);
     return m;
   }, [groups]);
+
+  const accountNameMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const a of accounts) m.set(a.id, a.name);
+    return m;
+  }, [accounts]);
+
+  const proxyNameMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const p of proxies) m.set(p.id, p.name);
+    return m;
+  }, [proxies]);
+
+  const hasGhostErrAccount =
+    Boolean(errAccountId) && !accounts.some((a) => String(a.id) === errAccountId);
 
   const filteredAccounts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -768,49 +923,140 @@ export function AdminAccountsPage({
 
   return (
     <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
           <h1 className="text-[22px] font-semibold tracking-tight">OpenAI 账号池管理</h1>
           <p
-            title="统一 OAuth PKCE 接入、实时 5h/7d 用量窗口、重置卡治理与代理防呆锁"
-            className="text-[13px] text-[var(--text-secondary)] mt-0.5 truncate"
+            title="统一 OAuth PKCE 接入、实时 5h/7d 用量窗口、重置卡治理与号池错误诊断"
+            className="text-[13px] text-[var(--text-secondary)] mt-0.5 text-pretty"
           >
-            统一 OAuth PKCE 接入、实时 5h/7d 用量窗口、重置卡治理与代理防呆锁
+            统一 OAuth PKCE 接入、实时 5h/7d 用量窗口、重置卡治理与号池错误诊断
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {refreshAllBusy ? (
+        <div className="flex flex-wrap items-center gap-2.5 max-w-full sm:shrink-0">
+          <div
+            role="tablist"
+            aria-label="账号池视图切换"
+            className="inline-flex items-center rounded-full bg-[var(--bg-surface-alt)] p-0.5 border border-[var(--border-hairline)] max-w-full overflow-x-auto"
+          >
             <button
-              key="stop-refresh"
+              ref={poolTabRef}
               type="button"
-              onClick={() => refreshAbortRef.current?.abort()}
-              className="g-btn-outline px-3.5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
+              role="tab"
+              id="admin-accounts-tab-pool"
+              tabIndex={poolTab === 'pool' ? 0 : -1}
+              aria-selected={poolTab === 'pool'}
+              aria-controls={poolTab === 'pool' ? 'admin-accounts-panel-pool' : undefined}
+              onClick={() => selectPoolTab('pool')}
+              onKeyDown={handlePoolTabKeyDown}
+              className={`px-3 sm:px-3.5 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                poolTab === 'pool'
+                  ? 'bg-[var(--bg-surface)] text-[var(--brand-primary)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
             >
-              <X className="w-4 h-4" /> 停止刷新
+              <span>账号池明细</span>
+              <span
+                title={accountsBadgeIsError ? '账号池列表加载失败，点击查看详情' : undefined}
+                className={`px-1.5 py-0.5 rounded-full text-[11px] font-mono-num ${
+                  accountsBadgeIsError
+                    ? 'bg-[var(--sem-red-bg)] text-[var(--sem-red)] font-semibold'
+                    : poolTab === 'pool'
+                      ? 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'
+                      : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)]'
+                }`}
+              >
+                {accountsBadgeLabel}
+              </span>
             </button>
+            <button
+              ref={poolErrorsTabRef}
+              type="button"
+              role="tab"
+              id="admin-accounts-tab-errors"
+              tabIndex={poolTab === 'errors' ? 0 : -1}
+              aria-selected={poolTab === 'errors'}
+              aria-controls={poolTab === 'errors' ? 'admin-accounts-panel-errors' : undefined}
+              onClick={() => selectPoolTab('errors')}
+              onKeyDown={handlePoolTabKeyDown}
+              className={`px-3 sm:px-3.5 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                poolTab === 'errors'
+                  ? 'bg-[var(--bg-surface)] text-[var(--sem-red)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <span>号池错误诊断</span>
+              <span
+                title={poolErrBadgeIsError ? '号池错误记录加载失败，点击查看详情' : undefined}
+                className={`px-1.5 py-0.5 rounded-full text-[11px] font-mono-num inline-flex items-center gap-1 ${
+                  poolErrBadgeIsAlert
+                    ? 'bg-[var(--sem-red-bg)] text-[var(--sem-red)] font-semibold'
+                    : poolTab === 'errors'
+                      ? 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'
+                      : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)]'
+                }`}
+              >
+                {poolErrBadgeHasCount && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--sem-red)]" aria-hidden />
+                )}
+                {poolErrBadgeLabel}
+              </span>
+            </button>
+          </div>
+          {poolTab === 'pool' ? (
+            <>
+              {refreshAllBusy ? (
+                <button
+                  key="stop-refresh"
+                  type="button"
+                  onClick={() => refreshAbortRef.current?.abort()}
+                  className="g-btn-outline px-3.5 py-1.5 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <X className="w-4 h-4" /> 停止刷新
+                </button>
+              ) : (
+                <button
+                  key="start-refresh"
+                  type="button"
+                  disabled={refreshableCount === 0}
+                  onClick={() => void refreshAllQuotas()}
+                  className="g-btn-outline px-3.5 py-1.5 text-[13px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  {hasActiveFilters ? `刷新筛选配额 (${refreshableCount})` : '刷新全部配额'}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={startingOAuth}
+                onClick={() => void startOAuth()}
+                className="g-btn-primary px-4 py-1.5 text-[13px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <ExternalLink className="w-4 h-4" /> {startingOAuth ? '生成链接中…' : 'OAuth PKCE 授权接入'}
+              </button>
+            </>
           ) : (
             <button
-              key="start-refresh"
               type="button"
-              disabled={refreshableCount === 0}
-              onClick={() => void refreshAllQuotas()}
-              className="g-btn-outline px-3.5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              onClick={handleRefreshPoolAndErrors}
+              className="g-btn-outline px-3.5 py-1.5 text-[12px] inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <RefreshCw className="w-4 h-4" />
-              {hasActiveFilters ? `刷新筛选配额 (${refreshableCount})` : '刷新全部配额'}
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${accountsFetching || poolErrFetching ? 'animate-spin' : ''}`}
+              />
+              刷新
             </button>
           )}
-          <button
-            type="button"
-            disabled={startingOAuth}
-            onClick={() => void startOAuth()}
-            className="g-btn-primary px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-          >
-            <ExternalLink className="w-4 h-4" /> {startingOAuth ? '生成链接中…' : 'OAuth PKCE 授权接入'}
-          </button>
         </div>
       </div>
 
+      {poolTab === 'pool' ? (
+        <div
+          role="tabpanel"
+          id="admin-accounts-panel-pool"
+          aria-labelledby="admin-accounts-tab-pool"
+          className="flex flex-col gap-5"
+        >
       {/* Compact Material 3 Pool Health Summary Strip */}
       {accounts.length > 0 && (
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
@@ -993,8 +1239,31 @@ export function AdminAccountsPage({
             重置筛选
           </button>
         )}
-        <div className="text-[12px] text-[var(--text-tertiary)] font-mono-num ml-auto">
-          {filteredAccounts.length} / {accounts.length} 个账号
+        <div className="flex flex-wrap items-center gap-2 ml-auto">
+          {poolErrBadgeHasCount && (
+            <button
+              type="button"
+              onClick={() => selectPoolTab('errors')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[var(--sem-red-bg)] text-[var(--sem-red)] hover:opacity-85 cursor-pointer"
+            >
+              <AlertCircle className="w-3 h-3" />
+              查看 {POOL_ERR_RANGE_LABELS[errRange]}
+              {hasPoolErrFilter ? '（已筛选）' : ''} {poolErrTotal} 条错误
+            </button>
+          )}
+          {poolErrBadgeIsError && (
+            <button
+              type="button"
+              onClick={() => selectPoolTab('errors')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[var(--sem-red-bg)] text-[var(--sem-red)] hover:opacity-85 cursor-pointer"
+            >
+              <AlertCircle className="w-3 h-3" />
+              查看号池错误异常
+            </button>
+          )}
+          <div className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
+            {filteredAccounts.length} / {accounts.length} 个账号
+          </div>
         </div>
       </div>
 
@@ -1157,7 +1426,7 @@ export function AdminAccountsPage({
                           {reasonText}
                         </div>
                       )}
-                      {a.rate_limit_reset_at && (
+                      {a.rate_limit_reset_at && isFutureIso(a.rate_limit_reset_at) && (
                         <div className="text-[11px] text-[var(--sem-amber)] mt-1">
                           限流恢复：<RelativeTime iso={a.rate_limit_reset_at} />
                         </div>
@@ -1479,6 +1748,254 @@ export function AdminAccountsPage({
           </tbody>
         </table>
       </div>
+        </div>
+      ) : (
+        <div
+          role="tabpanel"
+          id="admin-accounts-panel-errors"
+          aria-labelledby="admin-accounts-tab-errors"
+          className="flex flex-col gap-4"
+        >
+          {/* Pool Error Diagnostics Filter Toolbar */}
+          <div className="g-card p-4 flex flex-col gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                账号
+                <select
+                  value={errAccountId}
+                  onChange={(e) => {
+                    setErrAccountId(e.target.value);
+                    setErrPage(1);
+                  }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="">全部账号</option>
+                  {hasGhostErrAccount && (
+                    <option value={errAccountId}>已删除或不在列表中的账号 (#{errAccountId})</option>
+                  )}
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                状态码
+                <select
+                  value={errStatusCode}
+                  onChange={(e) => {
+                    setErrStatusCode(e.target.value);
+                    setErrPage(1);
+                  }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="">全部状态码</option>
+                  <option value="429">429 速率限流</option>
+                  <option value="503">503 上游过载</option>
+                  <option value="502">502 网关异常</option>
+                  <option value="401">401 鉴权失效</option>
+                  <option value="403">403 权限拒绝</option>
+                  <option value="500">500 内部错误</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                时间范围
+                <select
+                  value={errRange}
+                  onChange={(e) => {
+                    setErrRange(e.target.value as PoolErrRange);
+                    setErrPage(1);
+                  }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="24h">最近 24 小时</option>
+                  <option value="7d">最近 7 天</option>
+                  <option value="30d">最近 30 天</option>
+                  <option value="all">全部时间</option>
+                </select>
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
+                {hasPoolErrData
+                  ? `共 ${poolErrTotal} 条号池错误记录（${POOL_ERR_RANGE_LABELS[errRange]}）`
+                  : poolErrError
+                    ? '号池错误记录加载失败'
+                    : '号池错误记录加载中…'}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRefreshPoolAndErrors}
+                  className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${accountsFetching || poolErrFetching ? 'animate-spin' : ''}`}
+                  />
+                  刷新全部
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrAccountId('');
+                    setErrStatusCode('');
+                    setErrRange('7d');
+                    setErrPage(1);
+                  }}
+                  className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  重置
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="g-card overflow-x-auto">
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span>号池错误诊断</span>
+                <span className="text-[11px] font-normal text-[var(--text-tertiary)]">
+                  展示关联至 OpenAI 账号池的上游错误与内部诊断明细
+                </span>
+              </div>
+              <span className="text-[12px] font-normal font-mono-num text-[var(--text-tertiary)]">
+                {hasPoolErrData ? `共 ${poolErrTotal} 条` : poolErrError ? '加载失败' : '加载中…'}
+              </span>
+            </div>
+            <table aria-label="账号池错误诊断" className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">账号 / 代理</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">模型 / 端点</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">状态与阶段</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">诊断详情</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {poolErrError ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-[var(--sem-red)]">
+                      加载号池错误记录失败：{poolErrObj instanceof Error ? poolErrObj.message : '请重试'}{' '}
+                      <button
+                        type="button"
+                        onClick={() => void refetchPoolErrors()}
+                        className="underline ml-2 cursor-pointer"
+                      >
+                        重试
+                      </button>
+                    </td>
+                  </tr>
+                ) : poolErrLoading ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-[var(--text-secondary)]">
+                      加载号池错误记录中…
+                    </td>
+                  </tr>
+                ) : (poolErrData?.items ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={5}>
+                      <EmptyState
+                        icon={<CheckCircle2 className="w-5 h-5 text-[var(--sem-green)]" />}
+                        title="无号池错误记录"
+                        description="当前筛选范围内未检测到上游账号异常请求。"
+                      />
+                    </td>
+                  </tr>
+                ) : (
+                  (poolErrData?.items ?? []).map((e) => {
+                    const accLabel =
+                      e.account_name ||
+                      (e.account_id != null ? accountNameMap.get(e.account_id) || `#${e.account_id}` : '—');
+                    const proxyLabel =
+                      e.proxy_name ||
+                      (e.proxy_id != null ? proxyNameMap.get(e.proxy_id) || `代理 #${e.proxy_id}` : '直连');
+                    const detailText = e.internal_message || e.user_safe_message || e.message || '—';
+                    return (
+                      <tr key={e.id} className="hover:bg-[var(--bg-surface-hover)]">
+                        <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                          <RelativeTime iso={e.created_at} />
+                        </td>
+                        <td className="py-2.5 px-4 text-[12px] whitespace-nowrap">
+                          <div className="font-medium text-[var(--text-primary)]">{accLabel}</div>
+                          <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                            {proxyLabel}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
+                          <div className="flex flex-col gap-0.5">
+                            <span>{e.model || '—'}</span>
+                            {e.endpoint && (
+                              <span className="text-[11px] text-[var(--text-tertiary)]">{e.endpoint}</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          <div className="flex flex-col gap-1">
+                            <div className="inline-flex items-center gap-1.5">
+                              <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
+                                {e.status_code ?? '—'} · {e.error_category || e.category || 'error'}
+                              </span>
+                              {e.upstream_status_code != null && e.upstream_status_code !== e.status_code && (
+                                <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                                  上游 {e.upstream_status_code}
+                                </span>
+                              )}
+                            </div>
+                            <div className="inline-flex items-center gap-1.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                              <span>{e.error_phase || 'upstream'}</span>
+                              {typeof e.duration_ms === 'number' && e.duration_ms > 0 && (
+                                <span>· {formatDurationMs(e.duration_ms)}</span>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 min-w-[240px] break-words">
+                          <div className="text-[var(--text-primary)]">{detailText}</div>
+                          {(e.request_id || e.cf_ray) && (
+                            <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                              {[e.request_id, e.cf_ray ? `CF-Ray ${e.cf_ray}` : null]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+            {(poolErrTotalPages > 1 || errPage > 1) && (
+              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+                <span className="font-mono-num">
+                  第 {errPage} / {poolErrTotalPages} 页（共 {poolErrTotal} 条）
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={errPage <= 1 || poolErrPlaceholder}
+                    onClick={() => setErrPage((p) => Math.max(1, p - 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={errPage >= poolErrTotalPages || poolErrPlaceholder}
+                    onClick={() => setErrPage((p) => Math.min(poolErrTotalPages, p + 1))}
+                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                  >
+                    下一页 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Edit Account Modal */}
       <ModalDialog

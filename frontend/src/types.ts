@@ -407,7 +407,9 @@ export interface ErrorLogItem {
   api_key_id?: number | null;
   api_key_name?: string | null;
   account_id?: number | null;
+  account_name?: string | null;
   proxy_id?: number | null;
+  proxy_name?: string | null;
   model: string | null;
   endpoint: string;
   status_code: number;
