@@ -52,11 +52,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-          components: clippy
+          components: clippy, llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: backend -> target
-      - name: Clippy, Setup Script Check & Full Unit + E2E Tests
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-audit,cargo-llvm-cov
+      - name: RustSec cargo-audit
+        working-directory: backend
+        run: cargo audit
+      - name: Clippy, Setup Script Check & Full Unit + E2E Coverage Gate
         working-directory: backend
         env:
           TEST_DATABASE_URL: postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud
@@ -66,7 +72,79 @@ jobs:
           set -euo pipefail
           /bin/bash -n crates/apicloud-server/assets/codex-apicloud-setup.sh
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace -- --nocapture
+          cargo llvm-cov --locked --workspace --ignore-filename-regex '(/test_support\.rs$|/src/tests/)' --summary-only --json --output-path /tmp/backend-llvm-cov.json
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from collections import defaultdict
+
+          with open("/tmp/backend-llvm-cov.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          def pct(cov, tot):
+              return 100.0 if tot == 0 else (cov / tot) * 100.0
+
+          crate_stats = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
+          tot_l = [0, 0]
+          tot_f = [0, 0]
+          tot_r = [0, 0]
+          for entry in data.get("data", []):
+              for fobj in entry.get("files", []):
+                  fname = fobj.get("filename", "")
+                  summary = fobj.get("summary", {})
+                  lines = summary.get("lines", {})
+                  funcs = summary.get("functions", {})
+                  regs = summary.get("regions", {})
+                  crate = "other"
+                  if "/crates/" in fname:
+                      crate = fname.split("/crates/", 1)[1].split("/", 1)[0]
+                  s = crate_stats[crate]
+                  for i, (m, acc) in enumerate(((lines, tot_l), (funcs, tot_f), (regs, tot_r))):
+                      c = m.get("covered", 0)
+                      t = m.get("count", 0)
+                      s[i * 2] += c
+                      s[i * 2 + 1] += t
+                      acc[0] += c
+                      acc[1] += t
+
+          thresholds = [
+              ("Lines", pct(tot_l[0], tot_l[1]), tot_l[0], tot_l[1], 93.0),
+              ("Functions", pct(tot_f[0], tot_f[1]), tot_f[0], tot_f[1], 83.0),
+              ("Regions", pct(tot_r[0], tot_r[1]), tot_r[0], tot_r[1], 91.0),
+          ]
+
+          rows = [
+              "### Backend Coverage Summary (cargo-llvm-cov)",
+              "",
+              "| Crate | Lines | Functions | Regions |",
+              "| :--- | ---: | ---: | ---: |",
+          ]
+          for crate in sorted(crate_stats.keys()):
+              lc, lt, fc, ft, rc, rt = crate_stats[crate]
+              rows.append(
+                  f"| `{crate}` | {pct(lc, lt):.2f}% ({lc}/{lt}) | {pct(fc, ft):.2f}% ({fc}/{ft}) | {pct(rc, rt):.2f}% ({rc}/{rt}) |"
+              )
+          rows.append("")
+          rows.append("| Metric | Coverage | Covered / Total | Threshold | Status |")
+          rows.append("| :--- | ---: | ---: | ---: | :---: |")
+          failed = []
+          for label, p, c, t, min_pct in thresholds:
+              ok = p >= min_pct
+              if not ok:
+                  failed.append(f"{label}: {p:.2f}% < {min_pct:.1f}%")
+              rows.append(f"| {label} | {p:.2f}% | {c}/{t} | >= {min_pct:.1f}% | {'PASS' if ok else 'FAIL'} |")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(rows) + "\n")
+
+          print("\n".join(rows))
+          if failed:
+              print("Backend coverage regression detected: " + ", ".join(failed), file=sys.stderr)
+              sys.exit(1)
+          PY
       - name: Smoke-test deploy/Dockerfile.prebuilt runtime image
         if: inputs.smoke-prebuilt
         run: |

@@ -238,7 +238,7 @@ apicloud/
 ### 环境依赖
 
 - **Rust** `1.101+`（含 `clippy` 与 `rustfmt`）及原生编译链（`cmake`、`clang`、`make`、`perl`）
-- **Node.js** `24+` 与 **pnpm** `10+`
+- **Node.js** `26+` 与 **pnpm** `10+`
 - **Docker**（PostgreSQL 19 + Redis 8）
 
 ### 常用命令

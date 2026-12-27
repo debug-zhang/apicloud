@@ -58,10 +58,10 @@ jobs:
           fi
 
           if [ -n "${changed}" ]; then
-            if printf '%s\n' "${changed}" | grep -Eq '^(backend/|deploy/|\.dockerignore$|LICENSE$|THIRD_PARTY_NOTICES\.md$|\.github/workflows/)'; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(backend/|deploy/|\.dockerignore$|LICENSE$|THIRD_PARTY_NOTICES\.md$|\.github/workflows/|scripts/verify-cross-stack-contracts\.py$|scripts/coverage-report\.sh$)'; then
               backend="true"
             fi
-            if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|deploy/|\.dockerignore$|\.github/workflows/)'; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|deploy/|\.dockerignore$|\.github/workflows/|scripts/verify-cross-stack-contracts\.py$|scripts/coverage-report\.sh$)'; then
               frontend="true"
             fi
             if printf '%s\n' "${changed}" | grep -Eq '^(deploy/Dockerfile$|\.dockerignore$)'; then
@@ -87,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           forbidden="$(git ls-files \
-            | grep -E '(^|/)(AGENTS\.md|ops/|\.cloudflare/|\.env($|\.))|\.(pem|key|p12|pfx)$' \
+            | grep -E '(^|/)(AGENTS\.md|ops/|\.cloudflare/|\.env($|\.)|frontend/(coverage|dist)/|prebuilt/|(id_rsa|id_ed25519)(\.|$))|\.(pem|key|p12|pfx|dump|sql\.bak|sql\.gz)$' \
             | grep -Ev '(^|/)\.env\.example$' || true)"
           if [ -n "${forbidden}" ]; then
             echo "ERROR: Forbidden sensitive/local-only files tracked in git:" >&2
@@ -98,9 +98,11 @@ jobs:
         run: |
           set -euo pipefail
           shellcheck --version
-          shellcheck -S warning \
-            backend/crates/apicloud-server/assets/codex-apicloud-setup.sh \
-            scripts/coverage-report.sh
+          shopt -s nullglob
+          scripts=(backend/crates/apicloud-server/assets/codex-apicloud-setup.sh scripts/*.sh)
+          shellcheck -S warning "${scripts[@]}"
+      - name: Verify cross-stack contracts
+        run: python3 scripts/verify-cross-stack-contracts.py
       - name: Lint GitHub Actions workflows with actionlint
         run: |
           set -euo pipefail

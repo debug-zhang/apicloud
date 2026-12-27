@@ -33,6 +33,10 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
       TZ: ${TZ:-Asia/Shanghai}
       BODY_MEMORY_BUDGET_MB: ${BODY_MEMORY_BUDGET_MB:-512}
+      MAX_BODY_SIZE_BYTES: ${MAX_BODY_SIZE_BYTES:-268435456}
+      API_KEY_PREFIX: ${API_KEY_PREFIX:-sk-}
+      JWT_EXPIRE_HOUR: ${JWT_EXPIRE_HOUR:-24}
+      PARTITION_RETENTION_MONTHS: ${PARTITION_RETENTION_MONTHS:-12}
       _RJEM_MALLOC_CONF: dirty_decay_ms:1000,muzzy_decay_ms:1000
       RUST_LOG: ${RUST_LOG:-info}
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
@@ -64,6 +68,8 @@ services:
     image: postgres:19-alpine
     container_name: apicloud-postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ulimits:
       nofile:
         soft: 100000
@@ -95,6 +101,8 @@ services:
     image: redis:8-alpine
     container_name: apicloud-redis
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     ulimits:
       nofile:
         soft: 100000

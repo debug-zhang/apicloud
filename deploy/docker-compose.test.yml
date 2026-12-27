@@ -7,6 +7,7 @@ services:
     image: ${APICLOUD_IMAGE:-apicloud:test}
     container_name: apicloud-test
     restart: unless-stopped
+    stop_grace_period: 30s
     mem_limit: 192m
     cpus: 0.5
     cap_drop:
@@ -20,6 +21,7 @@ services:
       SERVER_PORT: 8080
       STATIC_DIR: /app/static
       DATABASE_URL: postgres://${POSTGRES_USER:-apicloud}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-apicloud_test}
+      # Intentionally pinned (overrides .env.example default) to fit the 512 MiB test stack cap.
       DATABASE_MAX_CONNECTIONS: 16
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
@@ -33,7 +35,12 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-}
       TZ: ${TZ:-Asia/Shanghai}
+      # Intentionally pinned (overrides default) to fit the 192 MiB apicloud container limit.
       BODY_MEMORY_BUDGET_MB: 48
+      MAX_BODY_SIZE_BYTES: ${MAX_BODY_SIZE_BYTES:-268435456}
+      API_KEY_PREFIX: ${API_KEY_PREFIX:-sk-}
+      JWT_EXPIRE_HOUR: ${JWT_EXPIRE_HOUR:-24}
+      PARTITION_RETENTION_MONTHS: ${PARTITION_RETENTION_MONTHS:-12}
       _RJEM_MALLOC_CONF: dirty_decay_ms:1000,muzzy_decay_ms:1000
       RUST_LOG: ${RUST_LOG:-info}
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
@@ -59,6 +66,8 @@ services:
     image: postgres:19-alpine
     container_name: apicloud-test-postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 224m
     cpus: 0.5
     ports:
@@ -71,6 +80,7 @@ services:
       -c effective_cache_size=128MB
       -c maintenance_work_mem=32MB
     environment:
+      # Preserved for compatibility with existing test environment volumes (do not change on live stacks).
       PGDATA: /var/lib/postgresql/data
       POSTGRES_USER: ${POSTGRES_USER:-apicloud}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
@@ -91,6 +101,8 @@ services:
     image: redis:8-alpine
     container_name: apicloud-test-redis
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     mem_limit: 96m
     cpus: 0.25
     ports:

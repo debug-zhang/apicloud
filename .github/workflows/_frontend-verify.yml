@@ -88,6 +88,7 @@ jobs:
               sys.exit(1)
           PY
           pnpm run build
+          python3 ../scripts/verify-cross-stack-contracts.py --check-frontend-dist dist
       - name: Pre-compress static assets (.gz/.br)
         if: inputs.upload-dist
         working-directory: frontend
@@ -95,6 +96,7 @@ jobs:
           set -euo pipefail
           find dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' -o -name '*.json' \) \
             -exec sh -c 'gzip -k -9 "$1" && brotli -k -9 "$1"' _ {} \;
+          python3 ../scripts/verify-cross-stack-contracts.py --check-frontend-dist dist --require-precompressed
       - name: Upload pre-compressed frontend dist artifact
         if: inputs.upload-dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

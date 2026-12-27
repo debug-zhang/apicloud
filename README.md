@@ -238,7 +238,7 @@ apicloud/
 ### Prerequisites
 
 - **Rust** `1.101+` (`clippy`, `rustfmt`) + native build tools (`cmake`, `clang`, `make`, `perl`)
-- **Node.js** `24+` & **pnpm** `10+`
+- **Node.js** `26+` & **pnpm** `10+`
 - **Docker** (PostgreSQL 19 + Redis 8)
 
 ### Local Commands

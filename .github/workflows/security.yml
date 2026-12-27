@@ -158,7 +158,7 @@ jobs:
           set -euo pipefail
           log_file="$(mktemp)"
           trap 'rm -f "${log_file}"' EXIT
-          ./scripts/coverage-report.sh | tee "${log_file}"
+          ./scripts/coverage-report.sh --enforce-thresholds | tee "${log_file}"
           {
             echo "### Unified Full-Stack Coverage Report"
             echo '```text'
