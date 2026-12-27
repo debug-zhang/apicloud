@@ -78,6 +78,7 @@ export function TeamPortalPage({
     queryKey: ['team-members', teamId],
     queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/members`, { signal }),
     enabled: hasToken && (tab === 'members' || tab === 'overview' || tab === 'logs'),
+    staleTime: 30_000,
   });
 
   const {
@@ -232,6 +233,7 @@ export function TeamPortalPage({
     queryKey: ['team-pools', teamId],
     queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/pools`, { signal }),
     enabled: hasToken && (tab === 'pools' || tab === 'overview'),
+    staleTime: 30_000,
   });
 
   const activeRankedMembers = useMemo(
@@ -892,8 +894,13 @@ export function TeamPortalPage({
           </div>
 
           <div className="g-card overflow-x-auto">
-            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold flex items-center justify-between gap-2">
-              <span>团队错误诊断</span>
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span>团队错误诊断</span>
+                <span className="text-[11px] font-normal text-[var(--text-tertiary)]">
+                  按上方「成员」与「时间范围」筛选
+                </span>
+              </div>
               <div className="flex items-center gap-2">
                 <span className="text-[12px] font-normal font-mono-num text-[var(--text-secondary)]">
                   共 {teamErrTotal} 条

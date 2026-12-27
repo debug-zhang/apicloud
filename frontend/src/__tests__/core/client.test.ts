@@ -60,6 +60,7 @@ describe('api/client: ApiError, session classification & query retry', () => {
       false,
     );
     expect(isSessionInvalidError(new ApiError(403, 'USER_DISABLED', 'disabled'))).toBe(true);
+    expect(isSessionInvalidError(new ApiError(403, 'ADMIN_INACTIVE', 'admin inactive'))).toBe(true);
     expect(isSessionInvalidError(new ApiError(403, 'ADMIN_REQUIRED', 'forbidden'))).toBe(false);
     expect(isSessionInvalidError(new ApiError(400, 'USER_DISABLED', 'target disabled'))).toBe(
       false,
@@ -93,6 +94,21 @@ describe('api/client: ApiError, session classification & query retry', () => {
     expect(ERROR_CODE_ZH.TEAM_CHANGED_CONCURRENTLY).toContain('团队归属');
     expect(ERROR_CODE_ZH.INVALID_RESPONSE_FORMAT).toContain('响应格式');
     expect(ERROR_CODE_ZH.BOUND_PROXY_UNAVAILABLE).toContain('代理');
+    // FE-10: all 10 control-plane error codes must have Chinese mappings
+    for (const code of [
+      'ADMIN_INACTIVE',
+      'AUTH_REQUIRED',
+      'INVALID_AUTH_SCHEME',
+      'INVALID_TOKEN',
+      'DATABASE_ERROR',
+      'REDIS_ERROR',
+      'INTERNAL_ERROR',
+      'NOT_FOUND',
+      'INVALID_CONTENT_TYPE',
+      'PAYLOAD_TOO_LARGE',
+    ]) {
+      expect(ERROR_CODE_ZH[code], `missing ERROR_CODE_ZH.${code}`).toBeTruthy();
+    }
     for (const key of keys) {
       expect(ERROR_CODE_ZH[key].trim().length).toBeGreaterThan(0);
     }
@@ -911,5 +927,30 @@ describe('api/client: snapshot persistence, validation & self-healing (R2-075, R
       removeItem: vi.fn(),
     });
     expect(loadMatchingAuthSnapshot()).toBeUndefined();
+  });
+
+  it('triggers session invalidation and unauthorized handler on 403 ADMIN_INACTIVE (FE-10)', async () => {
+    installFetchMock([
+      {
+        method: 'GET',
+        path: '/api/v1/admin/overview',
+        handler: () => apiErrorResponse(403, 'ADMIN_INACTIVE', 'admin account is not active'),
+      },
+    ]);
+    const onUnauthorized = vi.fn();
+    registerUnauthorizedHandler(onUnauthorized);
+    setStoredToken('tok-admin-inactive');
+
+    try {
+      await expect(apiFetch('/api/v1/admin/overview')).rejects.toMatchObject({
+        status: 403,
+        code: 'ADMIN_INACTIVE',
+        message: ERROR_CODE_ZH.ADMIN_INACTIVE,
+      });
+      expect(getStoredToken()).toBeNull();
+      expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    } finally {
+      registerUnauthorizedHandler(null);
+    }
   });
 });

@@ -16,5 +16,6 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src", "vite.config.ts", "vitest.config.ts"]
+  "include": ["src"],
+  "exclude": ["src/__tests__/core/vite_build_regression.test.ts"]
 }

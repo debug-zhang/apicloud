@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
@@ -41,111 +41,74 @@ import { META_STALE_TIME } from '../utils/prefetch';
 
 const PAGE_SIZE = 25;
 
+interface ConfirmActionState {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => Promise<void>;
+}
+
+function invalidateAllAdminCaches(qc: QueryClient) {
+  void qc.invalidateQueries({ queryKey: ['admin-keys'] });
+  void qc.invalidateQueries({ queryKey: ['admin-groups'] });
+  void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+  void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+  void qc.invalidateQueries({ queryKey: ['admin-teams'] });
+  void qc.invalidateQueries({ queryKey: ['admin-overview'] });
+}
+
+function useConfirmAction(toast: ReturnType<typeof useToast>) {
+  const [confirmState, setConfirmState] = useState<ConfirmActionState | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const confirmBusyRef = useRef(false);
+
+  const confirmDialogEl = (
+    <ConfirmDialog
+      open={Boolean(confirmState)}
+      title={confirmState?.title ?? ''}
+      description={confirmState?.description ?? ''}
+      confirmLabel={confirmState?.confirmLabel ?? '确认'}
+      danger={confirmState?.danger}
+      busy={confirmBusy}
+      onCancel={() => setConfirmState(null)}
+      onConfirm={async () => {
+        if (!confirmState || confirmBusyRef.current) return;
+        confirmBusyRef.current = true;
+        setConfirmBusy(true);
+        try {
+          await confirmState.onConfirm();
+          setConfirmState(null);
+        } catch (ex) {
+          toast.error(ex);
+        } finally {
+          confirmBusyRef.current = false;
+          setConfirmBusy(false);
+        }
+      }}
+    />
+  );
+
+  return { setConfirmState, confirmDialogEl };
+}
+
 export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' | 'proxies' }) {
+  if (mode === 'keys') return <AdminKeysView />;
+  if (mode === 'groups') return <AdminGroupsView />;
+  return <AdminProxiesView />;
+}
+
+function AdminKeysView() {
   const qc = useQueryClient();
   const toast = useToast();
   const hasToken = Boolean(getStoredToken());
+  const { setConfirmState, confirmDialogEl } = useConfirmAction(toast);
+  const invalidateAll = () => invalidateAllAdminCaches(qc);
 
   // Keys search/filter/pagination
   const [keySearch, setKeySearch] = useState('');
   const [keyStatusFilter, setKeyStatusFilter] = useState<'all' | 'active' | 'disabled'>('all');
   const [keyPage, setKeyPage] = useState(1);
-
-  // Groups create/edit/search/pagination
-  const [gName, setGName] = useState('');
-  const [gMult, setGMult] = useState('1.0');
-  const [creatingGroup, setCreatingGroup] = useState(false);
-  const creatingGroupRef = useRef(false);
-  const [groupSearch, setGroupSearch] = useState('');
-  const [groupPage, setGroupPage] = useState(1);
-
-  const [editGroup, setEditGroup] = useState<GroupItem | null>(null);
-  const [egName, setEgName] = useState('');
-  const [egDesc, setEgDesc] = useState('');
-  const [egMult, setEgMult] = useState('1');
-  const [egStatus, setEgStatus] = useState<'active' | 'disabled'>('active');
-  const [egRpm, setEgRpm] = useState('');
-  const [egModelAllowlist, setEgModelAllowlist] = useState('');
-  const [egAllowImageGen, setEgAllowImageGen] = useState(true);
-  const [egAllowAlphaSearch, setEgAllowAlphaSearch] = useState(false);
-  const [egRequireOAuthOnly, setEgRequireOAuthOnly] = useState(false);
-  const [egLongContextPricing, setEgLongContextPricing] = useState(false);
-  const [egAccountIds, setEgAccountIds] = useState<number[]>([]);
-  const [egAccSearch, setEgAccSearch] = useState('');
-  const [egSaving, setEgSaving] = useState(false);
-
-  // Proxies create/edit/search/pagination/probe
-  const [proxySearch, setProxySearch] = useState('');
-  const [proxyFilter, setProxyFilter] = useState<'all' | 'high_density' | 'unprobed'>('all');
-  const [proxyPage, setProxyPage] = useState(1);
-  const [proxyModalOpen, setProxyModalOpen] = useState(false);
-  const [proxyTab, setProxyTab] = useState<'quick' | 'standard'>('quick');
-  const [quickText, setQuickText] = useState('');
-  const [quickImporting, setQuickImporting] = useState(false);
-  const [pName, setPName] = useState('');
-  const [pProto, setPProto] = useState('http');
-  const [pHost, setPHost] = useState('');
-  const [pPort, setPPort] = useState('8080');
-  const [pUser, setPUser] = useState('');
-  const [pPass, setPPass] = useState('');
-  const [pMaxAccounts, setPMaxAccounts] = useState('5');
-  const [creatingProxy, setCreatingProxy] = useState(false);
-  const creatingProxyRef = useRef(false);
-
-  const [editProxy, setEditProxy] = useState<ProxyItem | null>(null);
-  const [eName, setEName] = useState('');
-  const [eProto, setEProto] = useState('http');
-  const [eHost, setEHost] = useState('');
-  const [ePort, setEPort] = useState('8080');
-  const [eUser, setEUser] = useState('');
-  const [ePass, setEPass] = useState('');
-  const [eClearPass, setEClearPass] = useState(false);
-  const [eMaxAccounts, setEMaxAccounts] = useState('5');
-  const [eFallbackMode, setEFallbackMode] = useState<'none' | 'proxy' | 'direct'>('none');
-  const [eBackupProxyId, setEBackupProxyId] = useState('');
-  const [eSaving, setESaving] = useState(false);
-
-  const [probingProxyIds, setProbingProxyIds] = useState<number[]>([]);
-  const [probeAllBusy, setProbeAllBusy] = useState(false);
-  const probeAbortRef = useRef<AbortController | null>(null);
-
-  const [confirmState, setConfirmState] = useState<{
-    title: string;
-    description: string;
-    confirmLabel: string;
-    danger?: boolean;
-    onConfirm: () => Promise<void>;
-  } | null>(null);
-  const [confirmBusy, setConfirmBusy] = useState(false);
-  const confirmBusyRef = useRef(false);
-
-  const parsedQuick = useMemo(() => parseQuickProxyLines(quickText), [quickText]);
-
-  useEffect(() => {
-    return () => {
-      probeAbortRef.current?.abort();
-    };
-  }, []);
-
-  const closeProxyCreateModal = () => {
-    setProxyModalOpen(false);
-    setPPass('');
-  };
-
-  const closeEditProxyModal = () => {
-    setEditProxy(null);
-    setEPass('');
-    setEClearPass(false);
-  };
-
-  const invalidateAll = () => {
-    void qc.invalidateQueries({ queryKey: ['admin-keys'] });
-    void qc.invalidateQueries({ queryKey: ['admin-groups'] });
-    void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
-    void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-    void qc.invalidateQueries({ queryKey: ['admin-teams'] });
-    void qc.invalidateQueries({ queryKey: ['admin-overview'] });
-  };
 
   const {
     data: rawKeys = [],
@@ -157,7 +120,7 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     queryKey: ['admin-keys'],
     queryFn: async ({ signal }) =>
       (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys', { signal })).keys ?? [],
-    enabled: hasToken && mode === 'keys',
+    enabled: hasToken,
     staleTime: 30_000,
   });
   const keys = useMemo(() => sortApiKeysByUsage(rawKeys), [rawKeys]);
@@ -181,102 +144,6 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
   const pagedKeys = useMemo(
     () => filteredKeys.slice((keyPage - 1) * PAGE_SIZE, keyPage * PAGE_SIZE),
     [filteredKeys, keyPage],
-  );
-
-  const {
-    data: groups = [],
-    isLoading: groupsLoading,
-    isError: groupsError,
-    error: groupsErrObj,
-    refetch: refetchGroups,
-  } = useQuery<GroupItem[]>({
-    queryKey: ['admin-groups'],
-    queryFn: async ({ signal }) =>
-      (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
-    enabled: hasToken && mode === 'groups',
-    staleTime: META_STALE_TIME,
-  });
-
-  const filteredGroups = useMemo(() => {
-    const q = groupSearch.trim().toLowerCase();
-    if (!q) return groups;
-    return groups.filter((g) =>
-      [g.name, g.description ?? ''].join(' ').toLowerCase().includes(q),
-    );
-  }, [groups, groupSearch]);
-  const groupTotalPages = Math.max(1, Math.ceil(filteredGroups.length / PAGE_SIZE));
-  useEffect(() => {
-    if (groupPage > groupTotalPages) setGroupPage(groupTotalPages);
-  }, [groupPage, groupTotalPages]);
-  const pagedGroups = useMemo(
-    () => filteredGroups.slice((groupPage - 1) * PAGE_SIZE, groupPage * PAGE_SIZE),
-    [filteredGroups, groupPage],
-  );
-
-  const {
-    data: accounts = [],
-    isLoading: accountsLoading,
-    isError: accountsError,
-    error: accountsErrObj,
-    refetch: refetchAccounts,
-  } = useQuery<AccountItem[]>({
-    queryKey: ['admin-accounts'],
-    queryFn: async ({ signal }) =>
-      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts', { signal })).accounts ?? [],
-    enabled: hasToken && mode === 'groups',
-    staleTime: 30_000,
-  });
-
-  const accountNameMap = useMemo(() => {
-    const m = new Map<number, AccountItem>();
-    for (const a of accounts) m.set(a.id, a);
-    return m;
-  }, [accounts]);
-
-  const filteredModalAccounts = useMemo(() => {
-    const q = egAccSearch.trim().toLowerCase();
-    if (!q) return accounts;
-    return accounts.filter((a) =>
-      [a.name, a.email ?? '', a.plan_type ?? '', a.proxy_name ?? ''].join(' ').toLowerCase().includes(q),
-    );
-  }, [accounts, egAccSearch]);
-
-  const {
-    data: proxies = [],
-    isLoading: proxiesLoading,
-    isError: proxiesError,
-    error: proxiesErrObj,
-    refetch: refetchProxies,
-  } = useQuery<ProxyItem[]>({
-    queryKey: ['admin-proxies'],
-    queryFn: async ({ signal }) =>
-      (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies', { signal })).proxies ?? [],
-    enabled: hasToken && mode === 'proxies',
-    staleTime: META_STALE_TIME,
-  });
-
-  const filteredProxies = useMemo(() => {
-    const q = proxySearch.trim().toLowerCase();
-    return proxies.filter((p) => {
-      if (proxyFilter === 'high_density' && (p.account_count ?? 0) <= (p.max_accounts ?? 5)) {
-        return false;
-      }
-      if (proxyFilter === 'unprobed' && p.last_quality_grade) return false;
-      if (!q) return true;
-      return [p.name, p.host, p.protocol, p.last_exit_ip ?? '', p.last_geo ?? '']
-        .join(' ')
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [proxies, proxySearch, proxyFilter]);
-
-  const proxyTotalPages = Math.max(1, Math.ceil(filteredProxies.length / PAGE_SIZE));
-  useEffect(() => {
-    if (proxyPage > proxyTotalPages) setProxyPage(proxyTotalPages);
-  }, [proxyPage, proxyTotalPages]);
-  const pagedProxies = useMemo(
-    () => filteredProxies.slice((proxyPage - 1) * PAGE_SIZE, proxyPage * PAGE_SIZE),
-    [filteredProxies, proxyPage],
   );
 
   const resetKey = (k: ApiKeyItem) => {
@@ -327,359 +194,8 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
     });
   };
 
-  const createGroup = async (e: FormEvent) => {
-    e.preventDefault();
-    if (creatingGroupRef.current) return;
-    const trimmed = gName.trim();
-    if (!trimmed) {
-      toast.error(new Error('分组名称不能为空'));
-      return;
-    }
-    const multNum = Number(gMult.trim() || '1.0');
-    if (!Number.isFinite(multNum) || multNum < 0.0001 || multNum > 1000) {
-      toast.error(new Error('计费倍率需在 0.0001 至 1000 之间'));
-      return;
-    }
-    creatingGroupRef.current = true;
-    setCreatingGroup(true);
-    try {
-      await apiFetch('/api/v1/admin/groups', {
-        method: 'POST',
-        body: JSON.stringify({ name: trimmed, rate_multiplier: gMult.trim() || '1.0' }),
-      });
-      setGName('');
-      invalidateAll();
-      toast.success('路由分组创建成功');
-    } catch (ex) {
-      toast.error(ex, '创建路由分组失败');
-    } finally {
-      creatingGroupRef.current = false;
-      setCreatingGroup(false);
-    }
-  };
-
-  const openEditGroupModal = (g: GroupItem) => {
-    setEditGroup(g);
-    setEgName(g.name);
-    setEgDesc(g.description ?? '');
-    setEgMult(String(Number(g.rate_multiplier)));
-    setEgStatus(g.status === 'disabled' ? 'disabled' : 'active');
-    setEgRpm(g.rpm_limit != null ? String(g.rpm_limit) : '');
-    setEgModelAllowlist(
-      g.model_allowlist?.enabled && Array.isArray(g.model_allowlist.models)
-        ? g.model_allowlist.models.join(', ')
-        : '',
-    );
-    setEgAllowImageGen(g.allow_image_generation ?? true);
-    setEgAllowAlphaSearch(g.allow_alpha_search ?? false);
-    setEgRequireOAuthOnly(g.require_oauth_only ?? false);
-    setEgLongContextPricing(g.long_context_pricing_enabled ?? false);
-    setEgAccountIds(g.account_ids ?? []);
-    setEgAccSearch('');
-  };
-
-  const toggleGroupAccount = (aid: number) => {
-    setEgAccountIds((prev) => (prev.includes(aid) ? prev.filter((id) => id !== aid) : [...prev, aid]));
-  };
-
-  // Select/clear ONLY accounts matching current filter (R2-172)
-  const selectFilteredAccounts = () => {
-    const visibleIds = filteredModalAccounts.map((a) => a.id);
-    setEgAccountIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
-  };
-  const clearFilteredAccounts = () => {
-    const visibleSet = new Set(filteredModalAccounts.map((a) => a.id));
-    setEgAccountIds((prev) => prev.filter((id) => !visibleSet.has(id)));
-  };
-
-  const handleUpdateGroup = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!editGroup || egSaving) return;
-    const trimmedName = egName.trim();
-    if (!trimmedName) {
-      toast.error(new Error('分组名称不能为空'));
-      return;
-    }
-    const multVal = Number(egMult.trim() || '1');
-    if (!Number.isFinite(multVal) || multVal < 0.0001 || multVal > 1000) {
-      toast.error(new Error('计费倍率需在 0.0001 至 1000 之间'));
-      return;
-    }
-    let parsedRpm: number | null = null;
-    if (egRpm.trim() !== '') {
-      const n = Number(egRpm.trim());
-      if (!Number.isInteger(n) || n < 1 || n > 100_000) {
-        toast.error(new Error('RPM 限流需为 1 至 100,000 的整数'));
-        return;
-      }
-      parsedRpm = n;
-    }
-    const allowlist = egModelAllowlist
-      .split(/[,;\n\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    setEgSaving(true);
-    try {
-      await apiFetch(`/api/v1/admin/groups/${editGroup.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          name: trimmedName,
-          description: egDesc.trim(),
-          status: egStatus,
-          rate_multiplier: egMult.trim() || '1',
-          rpm_limit: parsedRpm,
-          model_allowlist: { enabled: allowlist.length > 0, models: allowlist },
-          allow_image_generation: egAllowImageGen,
-          allow_alpha_search: egAllowAlphaSearch,
-          require_oauth_only: egRequireOAuthOnly,
-          long_context_pricing_enabled: egLongContextPricing,
-          account_ids: egAccountIds,
-        }),
-      });
-      setEditGroup(null);
-      invalidateAll();
-      toast.success(`已更新路由分组「${trimmedName}」（已绑定 ${egAccountIds.length} 个账号）`);
-    } catch (ex) {
-      toast.error(ex, '更新路由分组失败');
-    } finally {
-      setEgSaving(false);
-    }
-  };
-
-  const createProxy = async (e: FormEvent) => {
-    e.preventDefault();
-    if (creatingProxyRef.current) return;
-    const portNum = Number(pPort.trim());
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      toast.error(new Error('端口需为 1 至 65535 之间的整数'));
-      return;
-    }
-    const maxAccNum = Number(pMaxAccounts.trim());
-    if (!Number.isInteger(maxAccNum) || maxAccNum < 1 || maxAccNum > 100) {
-      toast.error(new Error('绑定账号密度上限需为 1 至 100 的整数'));
-      return;
-    }
-    creatingProxyRef.current = true;
-    setCreatingProxy(true);
-    try {
-      await apiFetch('/api/v1/admin/proxies', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: pName.trim(),
-          protocol: pProto,
-          host: pHost.trim(),
-          port: portNum,
-          username: pUser.trim() || null,
-          password: pPass || null,
-          max_accounts: maxAccNum,
-        }),
-      });
-      setPName('');
-      setPHost('');
-      setPUser('');
-      setPPass('');
-      setPMaxAccounts('5');
-      closeProxyCreateModal();
-      invalidateAll();
-      toast.success('静态出口代理已添加');
-    } catch (ex) {
-      toast.error(ex, '添加代理失败');
-    } finally {
-      creatingProxyRef.current = false;
-      setCreatingProxy(false);
-    }
-  };
-
-  const openEditProxyModal = (p: ProxyItem) => {
-    setEditProxy(p);
-    setEName(p.name);
-    setEProto(p.protocol);
-    setEHost(p.host);
-    setEPort(String(p.port));
-    setEUser(p.username ?? '');
-    setEPass('');
-    setEClearPass(false);
-    setEMaxAccounts(String(p.max_accounts ?? 5));
-    setEFallbackMode((p.fallback_mode as 'none' | 'proxy' | 'direct') || 'none');
-    setEBackupProxyId(p.backup_proxy_id ? String(p.backup_proxy_id) : '');
-  };
-
-  const handleUpdateProxy = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!editProxy || eSaving) return;
-    const portNum = Number(ePort.trim());
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      toast.error(new Error('端口需为 1 至 65535 之间的整数'));
-      return;
-    }
-    const maxAccNum = Number(eMaxAccounts.trim());
-    if (!Number.isInteger(maxAccNum) || maxAccNum < 1 || maxAccNum > 100) {
-      toast.error(new Error('绑定账号密度上限需为 1 至 100 的整数'));
-      return;
-    }
-    if (eFallbackMode === 'proxy' && !eBackupProxyId) {
-      toast.error(new Error('容灾回退模式选择「切换备用代理」时必须指定备用代理'));
-      return;
-    }
-    setESaving(true);
-    try {
-      await apiFetch(`/api/v1/admin/proxies/${editProxy.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          name: eName.trim(),
-          protocol: eProto,
-          host: eHost.trim(),
-          port: portNum,
-          username: eUser.trim() || null,
-          password: eClearPass ? '' : ePass || undefined,
-          max_accounts: maxAccNum,
-          fallback_mode: eFallbackMode,
-          backup_proxy_id: eFallbackMode === 'proxy' && eBackupProxyId ? Number(eBackupProxyId) : null,
-        }),
-      });
-      closeEditProxyModal();
-      invalidateAll();
-      toast.success(`已更新代理「${eName.trim()}」`);
-    } catch (ex) {
-      toast.error(ex, '更新代理失败');
-    } finally {
-      setESaving(false);
-    }
-  };
-
-  const probeSingleProxy = async (p: ProxyItem) => {
-    if (probingProxyIds.includes(p.id)) return;
-    setProbingProxyIds((prev) => [...prev, p.id]);
-    try {
-      const res = await apiFetch<{
-        last_quality_grade?: string;
-        last_latency_ms?: number;
-        last_geo?: string;
-      }>(`/api/v1/admin/proxies/${p.id}/probe`, { method: 'POST' });
-      void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
-      toast.success(
-        `代理「${p.name}」检测完成：等级 ${res.last_quality_grade ?? '—'} · ${res.last_latency_ms ?? 0}ms`,
-      );
-    } catch (ex) {
-      toast.error(ex, `检测代理「${p.name}」失败`);
-    } finally {
-      setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
-    }
-  };
-
-  // Sequential paced probe with AbortController + explicit 429 handling (R2-098)
-  const probeAllProxies = async () => {
-    if (probeAllBusy || filteredProxies.length === 0) return;
-    probeAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    probeAbortRef.current = ctrl;
-    setProbeAllBusy(true);
-    let okCount = 0;
-    let failCount = 0;
-    let rateLimited = false;
-    try {
-      for (const p of filteredProxies) {
-        if (ctrl.signal.aborted) break;
-        setProbingProxyIds((prev) => (prev.includes(p.id) ? prev : [...prev, p.id]));
-        try {
-          await apiFetch(`/api/v1/admin/proxies/${p.id}/probe`, {
-            method: 'POST',
-            signal: ctrl.signal,
-          });
-          okCount += 1;
-        } catch (ex) {
-          if (ctrl.signal.aborted) break;
-          if (ex instanceof ApiError && ex.status === 429) {
-            rateLimited = true;
-            const retryHint = ex.retryAfterSec ? `，请在 ${ex.retryAfterSec} 秒后重试` : '';
-            toast.error(new Error(`触发探测频率限制 (429)${retryHint}，已暂停后续批量探测`));
-            break;
-          }
-          failCount += 1;
-        } finally {
-          setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
-        }
-      }
-      void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
-      if (!ctrl.signal.aborted && !rateLimited) {
-        if (failCount === 0) {
-          toast.success(`已完成 ${okCount} 个代理的出口 IP 画像检测`);
-        } else {
-          toast.toast(`代理检测完成：成功 ${okCount} 个，失败 ${failCount} 个`, 'info');
-        }
-      }
-    } finally {
-      setProbeAllBusy(false);
-    }
-  };
-
-  const handleQuickImportProxies = async (e: FormEvent) => {
-    e.preventDefault();
-    if (quickImporting || parsedQuick.valid.length === 0) return;
-    setQuickImporting(true);
-    let okCount = 0;
-    const failReasons: string[] = [];
-    try {
-      for (const item of parsedQuick.valid) {
-        try {
-          await apiFetch('/api/v1/admin/proxies', {
-            method: 'POST',
-            body: JSON.stringify(item),
-          });
-          okCount += 1;
-        } catch (ex) {
-          const msg = ex instanceof Error ? ex.message : '导入失败';
-          failReasons.push(`${item.name}: ${msg}`);
-        }
-      }
-      invalidateAll();
-      if (okCount > 0 && failReasons.length === 0) {
-        toast.success(`已成功导入 ${okCount} 个出口代理`);
-        setQuickText('');
-        closeProxyCreateModal();
-      } else if (okCount > 0) {
-        toast.toast(
-          `已导入 ${okCount} 个代理，${failReasons.length} 个失败（${failReasons.slice(0, 2).join('；')}）`,
-          'info',
-        );
-      } else {
-        toast.error(new Error(failReasons[0] || '批量导入代理失败，请检查代理格式或名称是否重复'));
-      }
-    } finally {
-      setQuickImporting(false);
-    }
-  };
-
-  const confirmDialogEl = (
-    <ConfirmDialog
-      open={Boolean(confirmState)}
-      title={confirmState?.title ?? ''}
-      description={confirmState?.description ?? ''}
-      confirmLabel={confirmState?.confirmLabel ?? '确认'}
-      danger={confirmState?.danger}
-      busy={confirmBusy}
-      onCancel={() => setConfirmState(null)}
-      onConfirm={async () => {
-        if (!confirmState || confirmBusyRef.current) return;
-        confirmBusyRef.current = true;
-        setConfirmBusy(true);
-        try {
-          await confirmState.onConfirm();
-          setConfirmState(null);
-        } catch (ex) {
-          toast.error(ex);
-        } finally {
-          confirmBusyRef.current = false;
-          setConfirmBusy(false);
-        }
-      }}
-    />
-  );
-
-  if (mode === 'keys') {
-    return (
-      <div className="flex flex-col gap-5">
+  return (
+    <div className="flex flex-col gap-5">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">全局 API Key 治理</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
@@ -867,12 +383,222 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
         </div>
         {confirmDialogEl}
       </div>
-    );
-  }
+  );
+}
 
-  if (mode === 'groups') {
-    return (
-      <div className="flex flex-col gap-5">
+function AdminGroupsView() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const hasToken = Boolean(getStoredToken());
+  const { setConfirmState, confirmDialogEl } = useConfirmAction(toast);
+  const invalidateAll = () => invalidateAllAdminCaches(qc);
+
+  // Groups create/edit/search/pagination
+  const [gName, setGName] = useState('');
+  const [gMult, setGMult] = useState('1.0');
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const creatingGroupRef = useRef(false);
+  const [groupSearch, setGroupSearch] = useState('');
+  const [groupPage, setGroupPage] = useState(1);
+
+  const [editGroup, setEditGroup] = useState<GroupItem | null>(null);
+  const [egName, setEgName] = useState('');
+  const [egDesc, setEgDesc] = useState('');
+  const [egMult, setEgMult] = useState('1');
+  const [egStatus, setEgStatus] = useState<'active' | 'disabled'>('active');
+  const [egRpm, setEgRpm] = useState('');
+  const [egModelAllowlist, setEgModelAllowlist] = useState('');
+  const [egAllowImageGen, setEgAllowImageGen] = useState(true);
+  const [egAllowAlphaSearch, setEgAllowAlphaSearch] = useState(false);
+  const [egRequireOAuthOnly, setEgRequireOAuthOnly] = useState(false);
+  const [egLongContextPricing, setEgLongContextPricing] = useState(false);
+  const [egAccountIds, setEgAccountIds] = useState<number[]>([]);
+  const [egAccSearch, setEgAccSearch] = useState('');
+  const [egSaving, setEgSaving] = useState(false);
+  const egSavingRef = useRef(false);
+
+  const {
+    data: groups = [],
+    isLoading: groupsLoading,
+    isError: groupsError,
+    error: groupsErrObj,
+    refetch: refetchGroups,
+  } = useQuery<GroupItem[]>({
+    queryKey: ['admin-groups'],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
+    enabled: hasToken,
+    staleTime: META_STALE_TIME,
+  });
+
+  const filteredGroups = useMemo(() => {
+    const q = groupSearch.trim().toLowerCase();
+    if (!q) return groups;
+    return groups.filter((g) =>
+      [g.name, g.description ?? ''].join(' ').toLowerCase().includes(q),
+    );
+  }, [groups, groupSearch]);
+  const groupTotalPages = Math.max(1, Math.ceil(filteredGroups.length / PAGE_SIZE));
+  useEffect(() => {
+    if (groupPage > groupTotalPages) setGroupPage(groupTotalPages);
+  }, [groupPage, groupTotalPages]);
+  const pagedGroups = useMemo(
+    () => filteredGroups.slice((groupPage - 1) * PAGE_SIZE, groupPage * PAGE_SIZE),
+    [filteredGroups, groupPage],
+  );
+
+  const {
+    data: accounts = [],
+    isLoading: accountsLoading,
+    isError: accountsError,
+    error: accountsErrObj,
+    refetch: refetchAccounts,
+  } = useQuery<AccountItem[]>({
+    queryKey: ['admin-accounts'],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts', { signal })).accounts ?? [],
+    enabled: hasToken,
+    staleTime: 30_000,
+  });
+
+  const accountNameMap = useMemo(() => {
+    const m = new Map<number, AccountItem>();
+    for (const a of accounts) m.set(a.id, a);
+    return m;
+  }, [accounts]);
+
+  const filteredModalAccounts = useMemo(() => {
+    const q = egAccSearch.trim().toLowerCase();
+    if (!q) return accounts;
+    return accounts.filter((a) =>
+      [a.name, a.email ?? '', a.plan_type ?? '', a.proxy_name ?? ''].join(' ').toLowerCase().includes(q),
+    );
+  }, [accounts, egAccSearch]);
+
+  const createGroup = async (e: FormEvent) => {
+    e.preventDefault();
+    if (creatingGroupRef.current) return;
+    const trimmed = gName.trim();
+    if (!trimmed) {
+      toast.error(new Error('分组名称不能为空'));
+      return;
+    }
+    const multNum = Number(gMult.trim() || '1.0');
+    if (!Number.isFinite(multNum) || multNum < 0.0001 || multNum > 1000) {
+      toast.error(new Error('计费倍率需在 0.0001 至 1000 之间'));
+      return;
+    }
+    creatingGroupRef.current = true;
+    setCreatingGroup(true);
+    try {
+      await apiFetch('/api/v1/admin/groups', {
+        method: 'POST',
+        body: JSON.stringify({ name: trimmed, rate_multiplier: gMult.trim() || '1.0' }),
+      });
+      setGName('');
+      invalidateAll();
+      toast.success('路由分组创建成功');
+    } catch (ex) {
+      toast.error(ex, '创建路由分组失败');
+    } finally {
+      creatingGroupRef.current = false;
+      setCreatingGroup(false);
+    }
+  };
+
+  const openEditGroupModal = (g: GroupItem) => {
+    setEditGroup(g);
+    setEgName(g.name);
+    setEgDesc(g.description ?? '');
+    setEgMult(String(Number(g.rate_multiplier)));
+    setEgStatus(g.status === 'disabled' ? 'disabled' : 'active');
+    setEgRpm(g.rpm_limit != null ? String(g.rpm_limit) : '');
+    setEgModelAllowlist(
+      g.model_allowlist?.enabled && Array.isArray(g.model_allowlist.models)
+        ? g.model_allowlist.models.join(', ')
+        : '',
+    );
+    setEgAllowImageGen(g.allow_image_generation ?? true);
+    setEgAllowAlphaSearch(g.allow_alpha_search ?? false);
+    setEgRequireOAuthOnly(g.require_oauth_only ?? false);
+    setEgLongContextPricing(g.long_context_pricing_enabled ?? false);
+    setEgAccountIds(g.account_ids ?? []);
+    setEgAccSearch('');
+  };
+
+  const toggleGroupAccount = (aid: number) => {
+    setEgAccountIds((prev) => (prev.includes(aid) ? prev.filter((id) => id !== aid) : [...prev, aid]));
+  };
+
+  // Select/clear ONLY accounts matching current filter (R2-172)
+  const selectFilteredAccounts = () => {
+    const visibleIds = filteredModalAccounts.map((a) => a.id);
+    setEgAccountIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+  };
+  const clearFilteredAccounts = () => {
+    const visibleSet = new Set(filteredModalAccounts.map((a) => a.id));
+    setEgAccountIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+  };
+
+  const handleUpdateGroup = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editGroup || egSavingRef.current) return;
+    const trimmedName = egName.trim();
+    if (!trimmedName) {
+      toast.error(new Error('分组名称不能为空'));
+      return;
+    }
+    const multVal = Number(egMult.trim() || '1');
+    if (!Number.isFinite(multVal) || multVal < 0.0001 || multVal > 1000) {
+      toast.error(new Error('计费倍率需在 0.0001 至 1000 之间'));
+      return;
+    }
+    let parsedRpm: number | null = null;
+    if (egRpm.trim() !== '') {
+      const n = Number(egRpm.trim());
+      if (!Number.isInteger(n) || n < 1 || n > 100_000) {
+        toast.error(new Error('RPM 限流需为 1 至 100,000 的整数'));
+        return;
+      }
+      parsedRpm = n;
+    }
+    const allowlist = egModelAllowlist
+      .split(/[,;\n\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    egSavingRef.current = true;
+    setEgSaving(true);
+    try {
+      await apiFetch(`/api/v1/admin/groups/${editGroup.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: trimmedName,
+          description: egDesc.trim(),
+          status: egStatus,
+          rate_multiplier: egMult.trim() || '1',
+          rpm_limit: parsedRpm,
+          model_allowlist: { enabled: allowlist.length > 0, models: allowlist },
+          allow_image_generation: egAllowImageGen,
+          allow_alpha_search: egAllowAlphaSearch,
+          require_oauth_only: egRequireOAuthOnly,
+          long_context_pricing_enabled: egLongContextPricing,
+          account_ids: egAccountIds,
+        }),
+      });
+      setEditGroup(null);
+      invalidateAll();
+      toast.success(`已更新路由分组「${trimmedName}」（已绑定 ${egAccountIds.length} 个账号）`);
+    } catch (ex) {
+      toast.error(ex, '更新路由分组失败');
+    } finally {
+      egSavingRef.current = false;
+      setEgSaving(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">路由分组策略</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
@@ -1287,8 +1013,336 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
         </ModalDialog>
         {confirmDialogEl}
       </div>
-    );
-  }
+  );
+}
+
+function AdminProxiesView() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const hasToken = Boolean(getStoredToken());
+  const { setConfirmState, confirmDialogEl } = useConfirmAction(toast);
+  const invalidateAll = () => invalidateAllAdminCaches(qc);
+
+  // Proxies create/edit/search/pagination/probe
+  const [proxySearch, setProxySearch] = useState('');
+  const [proxyFilter, setProxyFilter] = useState<'all' | 'high_density' | 'unprobed'>('all');
+  const [proxyPage, setProxyPage] = useState(1);
+  const [proxyModalOpen, setProxyModalOpen] = useState(false);
+  const [proxyTab, setProxyTab] = useState<'quick' | 'standard'>('quick');
+  const [quickText, setQuickText] = useState('');
+  const [quickImporting, setQuickImporting] = useState(false);
+  const quickImportingRef = useRef(false);
+  const quickTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const prevProxyTabRef = useRef<'quick' | 'standard'>('quick');
+  const wasOpenRef = useRef(false);
+  const [pName, setPName] = useState('');
+  const [pProto, setPProto] = useState('http');
+  const [pHost, setPHost] = useState('');
+  const [pPort, setPPort] = useState('8080');
+  const [pUser, setPUser] = useState('');
+  const [pPass, setPPass] = useState('');
+  const [pMaxAccounts, setPMaxAccounts] = useState('5');
+  const [creatingProxy, setCreatingProxy] = useState(false);
+  const creatingProxyRef = useRef(false);
+
+  const [editProxy, setEditProxy] = useState<ProxyItem | null>(null);
+  const [eName, setEName] = useState('');
+  const [eProto, setEProto] = useState('http');
+  const [eHost, setEHost] = useState('');
+  const [ePort, setEPort] = useState('8080');
+  const [eUser, setEUser] = useState('');
+  const [ePass, setEPass] = useState('');
+  const [eClearPass, setEClearPass] = useState(false);
+  const [eMaxAccounts, setEMaxAccounts] = useState('5');
+  const [eFallbackMode, setEFallbackMode] = useState<'none' | 'proxy' | 'direct'>('none');
+  const [eBackupProxyId, setEBackupProxyId] = useState('');
+  const [eSaving, setESaving] = useState(false);
+  const eSavingRef = useRef(false);
+
+  const [probingProxyIds, setProbingProxyIds] = useState<number[]>([]);
+  const [probeAllBusy, setProbeAllBusy] = useState(false);
+  const probeAbortRef = useRef<AbortController | null>(null);
+
+  const parsedQuick = useMemo(() => parseQuickProxyLines(quickText), [quickText]);
+
+  useEffect(() => {
+    return () => {
+      probeAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Only re-focus quick textarea when switching tabs AFTER modal was already open (preserves ModalDialog prevActive focus restoration, FE-04)
+  useEffect(() => {
+    if (
+      wasOpenRef.current &&
+      proxyModalOpen &&
+      prevProxyTabRef.current !== 'quick' &&
+      proxyTab === 'quick'
+    ) {
+      quickTextareaRef.current?.focus();
+    }
+    wasOpenRef.current = proxyModalOpen;
+    prevProxyTabRef.current = proxyTab;
+  }, [proxyModalOpen, proxyTab]);
+
+  const closeProxyCreateModal = () => {
+    setProxyModalOpen(false);
+    setPPass('');
+  };
+
+  const closeEditProxyModal = () => {
+    setEditProxy(null);
+    setEPass('');
+    setEClearPass(false);
+  };
+
+  const {
+    data: proxies = [],
+    isLoading: proxiesLoading,
+    isError: proxiesError,
+    error: proxiesErrObj,
+    refetch: refetchProxies,
+  } = useQuery<ProxyItem[]>({
+    queryKey: ['admin-proxies'],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies', { signal })).proxies ?? [],
+    enabled: hasToken,
+    staleTime: META_STALE_TIME,
+  });
+
+  const filteredProxies = useMemo(() => {
+    const q = proxySearch.trim().toLowerCase();
+    return proxies.filter((p) => {
+      if (proxyFilter === 'high_density' && (p.account_count ?? 0) <= (p.max_accounts ?? 5)) {
+        return false;
+      }
+      if (proxyFilter === 'unprobed' && p.last_quality_grade) return false;
+      if (!q) return true;
+      return [p.name, p.host, p.protocol, p.last_exit_ip ?? '', p.last_geo ?? '']
+        .join(' ')
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [proxies, proxySearch, proxyFilter]);
+
+  const proxyTotalPages = Math.max(1, Math.ceil(filteredProxies.length / PAGE_SIZE));
+  useEffect(() => {
+    if (proxyPage > proxyTotalPages) setProxyPage(proxyTotalPages);
+  }, [proxyPage, proxyTotalPages]);
+  const pagedProxies = useMemo(
+    () => filteredProxies.slice((proxyPage - 1) * PAGE_SIZE, proxyPage * PAGE_SIZE),
+    [filteredProxies, proxyPage],
+  );
+
+  const createProxy = async (e: FormEvent) => {
+    e.preventDefault();
+    if (creatingProxyRef.current) return;
+    const portNum = Number(pPort.trim());
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      toast.error(new Error('端口需为 1 至 65535 之间的整数'));
+      return;
+    }
+    const maxAccNum = Number(pMaxAccounts.trim());
+    if (!Number.isInteger(maxAccNum) || maxAccNum < 1 || maxAccNum > 100) {
+      toast.error(new Error('绑定账号密度上限需为 1 至 100 的整数'));
+      return;
+    }
+    creatingProxyRef.current = true;
+    setCreatingProxy(true);
+    try {
+      await apiFetch('/api/v1/admin/proxies', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: pName.trim(),
+          protocol: pProto,
+          host: pHost.trim(),
+          port: portNum,
+          username: pUser.trim() || null,
+          password: pPass || null,
+          max_accounts: maxAccNum,
+        }),
+      });
+      setPName('');
+      setPHost('');
+      setPUser('');
+      setPPass('');
+      setPMaxAccounts('5');
+      closeProxyCreateModal();
+      invalidateAll();
+      toast.success('静态出口代理已添加');
+    } catch (ex) {
+      toast.error(ex, '添加代理失败');
+    } finally {
+      creatingProxyRef.current = false;
+      setCreatingProxy(false);
+    }
+  };
+
+  const openEditProxyModal = (p: ProxyItem) => {
+    setEditProxy(p);
+    setEName(p.name);
+    setEProto(p.protocol);
+    setEHost(p.host);
+    setEPort(String(p.port));
+    setEUser(p.username ?? '');
+    setEPass('');
+    setEClearPass(false);
+    setEMaxAccounts(String(p.max_accounts ?? 5));
+    setEFallbackMode((p.fallback_mode as 'none' | 'proxy' | 'direct') || 'none');
+    setEBackupProxyId(p.backup_proxy_id ? String(p.backup_proxy_id) : '');
+  };
+
+  const handleUpdateProxy = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editProxy || eSavingRef.current) return;
+    const portNum = Number(ePort.trim());
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      toast.error(new Error('端口需为 1 至 65535 之间的整数'));
+      return;
+    }
+    const maxAccNum = Number(eMaxAccounts.trim());
+    if (!Number.isInteger(maxAccNum) || maxAccNum < 1 || maxAccNum > 100) {
+      toast.error(new Error('绑定账号密度上限需为 1 至 100 的整数'));
+      return;
+    }
+    if (eFallbackMode === 'proxy' && !eBackupProxyId) {
+      toast.error(new Error('容灾回退模式选择「切换备用代理」时必须指定备用代理'));
+      return;
+    }
+    eSavingRef.current = true;
+    setESaving(true);
+    try {
+      await apiFetch(`/api/v1/admin/proxies/${editProxy.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: eName.trim(),
+          protocol: eProto,
+          host: eHost.trim(),
+          port: portNum,
+          username: eUser.trim() || null,
+          password: eClearPass ? '' : ePass || undefined,
+          max_accounts: maxAccNum,
+          fallback_mode: eFallbackMode,
+          backup_proxy_id: eFallbackMode === 'proxy' && eBackupProxyId ? Number(eBackupProxyId) : null,
+        }),
+      });
+      closeEditProxyModal();
+      invalidateAll();
+      toast.success(`已更新代理「${eName.trim()}」`);
+    } catch (ex) {
+      toast.error(ex, '更新代理失败');
+    } finally {
+      eSavingRef.current = false;
+      setESaving(false);
+    }
+  };
+
+  const probeSingleProxy = async (p: ProxyItem) => {
+    if (probingProxyIds.includes(p.id)) return;
+    setProbingProxyIds((prev) => [...prev, p.id]);
+    try {
+      const res = await apiFetch<{
+        last_quality_grade?: string;
+        last_latency_ms?: number;
+        last_geo?: string;
+      }>(`/api/v1/admin/proxies/${p.id}/probe`, { method: 'POST' });
+      void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+      toast.success(
+        `代理「${p.name}」检测完成：等级 ${res.last_quality_grade ?? '—'} · ${res.last_latency_ms ?? 0}ms`,
+      );
+    } catch (ex) {
+      toast.error(ex, `检测代理「${p.name}」失败`);
+    } finally {
+      setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
+    }
+  };
+
+  // Sequential paced probe with AbortController + explicit 429 handling (R2-098)
+  const probeAllProxies = async () => {
+    if (probeAllBusy || filteredProxies.length === 0) return;
+    probeAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    probeAbortRef.current = ctrl;
+    setProbeAllBusy(true);
+    let okCount = 0;
+    let failCount = 0;
+    let rateLimited = false;
+    try {
+      for (const p of filteredProxies) {
+        if (ctrl.signal.aborted) break;
+        setProbingProxyIds((prev) => (prev.includes(p.id) ? prev : [...prev, p.id]));
+        try {
+          await apiFetch(`/api/v1/admin/proxies/${p.id}/probe`, {
+            method: 'POST',
+            signal: ctrl.signal,
+          });
+          okCount += 1;
+        } catch (ex) {
+          if (ctrl.signal.aborted) break;
+          if (ex instanceof ApiError && ex.status === 429) {
+            rateLimited = true;
+            const retryHint = ex.retryAfterSec ? `，请在 ${ex.retryAfterSec} 秒后重试` : '';
+            toast.error(new Error(`触发探测频率限制 (429)${retryHint}，已暂停后续批量探测`));
+            break;
+          }
+          failCount += 1;
+        } finally {
+          setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
+        }
+      }
+      void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
+      if (!ctrl.signal.aborted && !rateLimited) {
+        if (failCount === 0) {
+          toast.success(`已完成 ${okCount} 个代理的出口 IP 画像检测`);
+        } else {
+          toast.toast(`代理检测完成：成功 ${okCount} 个，失败 ${failCount} 个`, 'info');
+        }
+      }
+    } finally {
+      setProbeAllBusy(false);
+    }
+  };
+
+  const handleQuickImportProxies = async (e: FormEvent) => {
+    e.preventDefault();
+    if (quickImportingRef.current || parsedQuick.valid.length === 0) return;
+    quickImportingRef.current = true;
+    setQuickImporting(true);
+    let okCount = 0;
+    const failReasons: string[] = [];
+    try {
+      for (const item of parsedQuick.valid) {
+        try {
+          await apiFetch('/api/v1/admin/proxies', {
+            method: 'POST',
+            body: JSON.stringify(item),
+          });
+          okCount += 1;
+        } catch (ex) {
+          const msg = ex instanceof Error ? ex.message : '导入失败';
+          failReasons.push(`${item.name}: ${msg}`);
+        }
+      }
+      invalidateAll();
+      if (okCount > 0 && failReasons.length === 0) {
+        toast.success(`已成功导入 ${okCount} 个出口代理`);
+        setQuickText('');
+        closeProxyCreateModal();
+      } else if (okCount > 0) {
+        toast.toast(
+          `已导入 ${okCount} 个代理，${failReasons.length} 个失败（${failReasons.slice(0, 2).join('；')}）`,
+          'info',
+        );
+      } else {
+        toast.error(new Error(failReasons[0] || '批量导入代理失败，请检查代理格式或名称是否重复'));
+      }
+    } finally {
+      quickImportingRef.current = false;
+      setQuickImporting(false);
+    }
+  };
+
+  const backupProxyOptions = proxies.filter((p) => p.id !== editProxy?.id);
 
   const openProxyModal = () => {
     setProxyTab('quick');
@@ -1638,8 +1692,8 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
             <label className="flex flex-col gap-1.5 text-[13px] font-medium text-[var(--text-primary)]">
               代理列表
               <textarea
+                ref={quickTextareaRef}
                 rows={7}
-                autoFocus
                 value={quickText}
                 onChange={(e) => setQuickText(e.target.value)}
                 placeholder={`每行输入一个公网出口代理，支持以下格式：\nsocks5://user:pass@jp-res-01.example.com:1080\nhttp://us-static.example.net:8080\nhttps://user:pass@proxy.example.org:443 #us-res-01`}
@@ -1827,13 +1881,17 @@ export function AdminKeysGroupsProxiesPage({ mode }: { mode: 'keys' | 'groups' |
                 className="g-input text-[13px]"
               >
                 <option value="">请选择备用代理…</option>
-                {proxies
-                  .filter((p) => p.id !== editProxy?.id)
-                  .map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.protocol}://{p.host}:{p.port})
+                {Boolean(eBackupProxyId) &&
+                  !backupProxyOptions.some((p) => String(p.id) === eBackupProxyId) && (
+                    <option value={eBackupProxyId}>
+                      #{eBackupProxyId}（已停用或已删除）
                     </option>
-                  ))}
+                  )}
+                {backupProxyOptions.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.protocol}://{p.host}:{p.port})
+                  </option>
+                ))}
               </select>
             </label>
           )}

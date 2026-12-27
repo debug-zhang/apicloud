@@ -1,5 +1,6 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadSnapshot, saveSnapshot } from '../../../api/client';
 import { AdminSettingsLogsPage } from '../../../pages/AdminSettingsLogsPage';
 import {
   apiErrorResponse,
@@ -292,6 +293,172 @@ describe('AdminSettingsLogsPage (settings mode)', () => {
     emptyGroups = true;
     await queryClient.invalidateQueries({ queryKey: ['admin-groups'] });
     expect(await screen.findByText('暂无可用路由池')).toBeInTheDocument();
+  });
+
+  it('FE-06: keeps newly saved registration/runtime values during slow refetch (no stale flash-back) and purges channel-monitor snapshots', async () => {
+    for (const r of ['3h', '12h', '24h', '3d']) {
+      saveSnapshot(`channel-monitor:${r}`, { range: r, cached: true });
+    }
+
+    let settingsCalls = 0;
+    let resolveSlowRegRefetch!: (res: Response) => void;
+    let resolveSlowRuntimeRefetch!: (res: Response) => void;
+
+    const { router } = installFetchMock([
+      {
+        method: 'GET',
+        path: '/api/v1/admin/settings',
+        handler: () => {
+          settingsCalls += 1;
+          if (settingsCalls === 1) return createSettingsPayload();
+          if (settingsCalls === 2) {
+            return new Promise<Response>((r) => {
+              resolveSlowRegRefetch = r;
+            });
+          }
+          return new Promise<Response>((r) => {
+            resolveSlowRuntimeRefetch = r;
+          });
+        },
+      },
+      { method: 'GET', path: '/api/v1/admin/groups', handler: { groups: [createGroupItem()] } },
+      { method: 'PUT', path: '/api/v1/admin/settings/registration', handler: { ok: true } },
+      { method: 'PUT', path: '/api/v1/admin/settings', handler: { ok: true } },
+    ]);
+
+    const { user } = renderWithProviders(<AdminSettingsLogsPage mode="settings" />, {
+      token: 'admin-token',
+    });
+
+    const domainsArea = (await screen.findByLabelText(/允许注册的邮箱域名列表/)) as HTMLTextAreaElement;
+    await waitFor(() => expect(domainsArea.value).toBe('example.com\ncorp.org'));
+
+    // 1. Registration save: while slow refetch is still pending, textarea must keep new value and NOT flash back to old value
+    fireEvent.change(domainsArea, { target: { value: 'fresh.corp.io' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存注册域名策略/ }));
+    await waitFor(() => expect(resolveSlowRegRefetch).toBeDefined());
+    // Double-submit while savingRegRef is locked must be ignored
+    fireEvent.submit(domainsArea.closest('form')!);
+    expect(router.callsFor('/api/v1/admin/settings/registration', 'PUT')).toHaveLength(1);
+    expect(domainsArea.value).toBe('fresh.corp.io');
+
+    await act(async () => {
+      resolveSlowRegRefetch(
+        new Response(
+          JSON.stringify(
+            createSettingsPayload({
+              registration: { enabled: true, allowed_email_domains: ['fresh.corp.io'] },
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+    expect(await screen.findByText(/企业邮箱注册域名白名单已持久化写入数据库/)).toBeInTheDocument();
+    expect(domainsArea.value).toBe('fresh.corp.io');
+
+    // 2. Runtime save: while slow refetch is pending, log_level stays 'debug' (no flash back to 'info') & all 4 snapshots are purged
+    const logLevelSelect = screen.getByLabelText(/运行时日志级别/) as HTMLSelectElement;
+    await user.selectOptions(logLevelSelect, 'debug');
+    fireEvent.click(screen.getByRole('button', { name: '保存并热生效' }));
+    await waitFor(() => expect(resolveSlowRuntimeRefetch).toBeDefined());
+    expect(logLevelSelect.value).toBe('debug');
+    for (const r of ['3h', '12h', '24h', '3d']) {
+      expect(loadSnapshot(`channel-monitor:${r}`)).toBeUndefined();
+    }
+
+    await act(async () => {
+      resolveSlowRuntimeRefetch(
+        new Response(JSON.stringify(createSettingsPayload({ log_level: 'debug' })), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    expect(await screen.findByText(/运行时设置已保存并热生效/)).toBeInTheDocument();
+    expect(logLevelSelect.value).toBe('debug');
+  });
+
+  it('FE-06 (CR Major-2): preserves new values if follow-up refetch fails and keeps in-flight edits after save starts', async () => {
+    let settingsMode: 'initial' | 'fail' | 'slow-stale' = 'initial';
+    let resolveSlowRefetch!: (res: Response) => void;
+
+    installFetchMock([
+      {
+        method: 'GET',
+        path: '/api/v1/admin/settings',
+        handler: () => {
+          if (settingsMode === 'initial') return createSettingsPayload();
+          if (settingsMode === 'fail') {
+            return apiErrorResponse(503, 'TEMP_UNAVAILABLE', 'refetch failed');
+          }
+          return new Promise<Response>((r) => {
+            resolveSlowRefetch = r;
+          });
+        },
+      },
+      { method: 'GET', path: '/api/v1/admin/groups', handler: { groups: [createGroupItem()] } },
+      { method: 'PUT', path: '/api/v1/admin/settings/registration', handler: { ok: true } },
+      { method: 'PUT', path: '/api/v1/admin/settings', handler: { ok: true } },
+    ]);
+
+    const { user } = renderWithProviders(<AdminSettingsLogsPage mode="settings" />, {
+      token: 'admin-token',
+    });
+
+    const domainsArea = (await screen.findByLabelText(/允许注册的邮箱域名列表/)) as HTMLTextAreaElement;
+    await waitFor(() => expect(domainsArea.value).toBe('example.com\ncorp.org'));
+    const logLevelSelect = screen.getByLabelText(/运行时日志级别/) as HTMLSelectElement;
+
+    // 1. PUT succeeds, follow-up refetch fails -> both registration and runtime must keep newly saved values
+    settingsMode = 'fail';
+    fireEvent.change(domainsArea, { target: { value: 'kept-on-refetch-fail.io' } });
+    await user.click(screen.getByRole('button', { name: /保存注册域名策略/ }));
+    expect(await screen.findByText(/企业邮箱注册域名白名单已持久化写入数据库/)).toBeInTheDocument();
+    expect(domainsArea.value).toBe('kept-on-refetch-fail.io');
+
+    await user.selectOptions(logLevelSelect, 'warn');
+    await user.click(screen.getByRole('button', { name: '保存并热生效' }));
+    expect(await screen.findByText(/运行时设置已保存并热生效/)).toBeInTheDocument();
+    expect(logLevelSelect.value).toBe('warn');
+
+    // 2. Edit happens while save/refetch is in-flight -> editSeq advances so refetch MUST NOT overwrite new edit
+    settingsMode = 'slow-stale';
+    fireEvent.change(domainsArea, { target: { value: 'v1.example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存注册域名策略/ }));
+    await waitFor(() => expect(resolveSlowRefetch).toBeDefined());
+
+    // User keeps typing a newer draft while refetch is in flight
+    fireEvent.change(domainsArea, { target: { value: 'v2-inflight-edit.example.com' } });
+    await act(async () => {
+      resolveSlowRefetch(
+        new Response(
+          JSON.stringify(
+            createSettingsPayload({
+              registration: { enabled: true, allowed_email_domains: ['v1.example.com'] },
+            }),
+          ),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+    expect(domainsArea.value).toBe('v2-inflight-edit.example.com');
+
+    // Same in-flight edit protection for runtime section
+    resolveSlowRefetch = undefined as unknown as (res: Response) => void;
+    await user.selectOptions(logLevelSelect, 'debug');
+    fireEvent.click(screen.getByRole('button', { name: '保存并热生效' }));
+    await waitFor(() => expect(resolveSlowRefetch).toBeDefined());
+    await user.selectOptions(logLevelSelect, 'error');
+    await act(async () => {
+      resolveSlowRefetch(
+        new Response(JSON.stringify(createSettingsPayload({ log_level: 'debug' })), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    expect(logLevelSelect.value).toBe('error');
   });
 });
 
@@ -745,5 +912,39 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
     auditMode = 'nonError';
     await queryClient.resetQueries({ queryKey: ['admin-audit'] });
     expect(await screen.findByText(/加载审计日志失败：请重试/)).toBeInTheDocument();
+  });
+
+  it('FE-09: debounces audit action filter input by 300ms so rapid typing fires only one request', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { router } = installFetchMock([
+        { method: 'GET', path: '/api/v1/admin/users', handler: { users: [] } },
+        { method: 'GET', path: '/api/v1/admin/keys', handler: { keys: [] } },
+        { method: 'GET', path: '/api/v1/admin/accounts', handler: { accounts: [] } },
+        { method: 'GET', path: '/api/v1/admin/groups', handler: { groups: [] } },
+        { method: 'GET', path: '/api/v1/admin/usage', handler: { items: [], total: 0 } },
+        { method: 'GET', path: '/api/v1/admin/audit-logs', handler: { items: [], total: 0 } },
+      ]);
+
+      renderWithProviders(<AdminSettingsLogsPage mode="logs" />, { token: 'admin-token' });
+      fireEvent.click(screen.getByRole('button', { name: '管理审计' }));
+      await waitFor(() => expect(router.callsFor('/api/v1/admin/audit-logs')).toHaveLength(1));
+
+      const input = screen.getByLabelText('按审计动作过滤');
+      // Type 5 consecutive characters within <300ms
+      for (const partial of ['u', 'us', 'use', 'user', 'user.']) {
+        fireEvent.change(input, { target: { value: partial } });
+        await vi.advanceTimersByTimeAsync(40);
+      }
+      // Still within debounce window -> zero extra requests fired
+      expect(router.callsFor('/api/v1/admin/audit-logs')).toHaveLength(1);
+
+      // Cross 300ms threshold -> fires exactly 1 debounced query with final value
+      await vi.advanceTimersByTimeAsync(310);
+      await waitFor(() => expect(router.callsFor('/api/v1/admin/audit-logs')).toHaveLength(2));
+      expect(router.lastCall('/api/v1/admin/audit-logs')?.searchParams.get('action')).toBe('user.');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

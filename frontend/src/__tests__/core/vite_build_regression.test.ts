@@ -1,4 +1,7 @@
 // @vitest-environment node
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { build } from 'vite';
 
@@ -54,6 +57,20 @@ describe('Vite production build and bundle chunk regression', () => {
       expect(htmlText).toMatch(/\/assets\/index-[^"']+\.js/);
       expect(htmlText).toMatch(/\/assets\/index-[^"']+\.css/);
 
+      // FE-03: theme-init.js must be content-hashed under /assets/ with zero inline <script>
+      const themeMatch = htmlText.match(/<script src="\/(assets\/theme-init-[0-9a-f]{8}\.js)"><\/script>/);
+      expect(themeMatch, 'missing content-hashed /assets/theme-init-<8hex>.js script tag').not.toBeNull();
+      expect(htmlText).not.toContain('src="/theme-init.js"');
+      // Every <script ...> in dist/index.html must carry a src attribute (strict CSP script-src 'self')
+      const scriptTags = htmlText.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [];
+      expect(scriptTags.length).toBeGreaterThanOrEqual(2);
+      for (const tag of scriptTags) {
+        expect(tag).toMatch(/<script\b[^>]*\bsrc="[^"]+"[^>]*><\/script>/i);
+      }
+      const themeAsset = outputs.find((o) => o.type === 'asset' && o.fileName === themeMatch![1]);
+      expect(themeAsset, 'missing emitted assets/theme-init-<8hex>.js asset').toBeDefined();
+      expect(decodeAssetText(themeAsset)).toContain('apicloud_theme_v1');
+
       // Tailwind v4 main CSS bundle must exist and be non-trivial
       const mainCss = outputs.find(
         (o) => o.type === 'asset' && /^assets\/index-.*\.css$/.test(o.fileName)
@@ -70,6 +87,8 @@ describe('Vite production build and bundle chunk regression', () => {
       expect(jsNames.some((n) => /^vendor-.*\.js$/.test(n))).toBe(true);
       expect(jsNames.some((n) => /^icons-.*\.js$/.test(n))).toBe(true);
       expect(jsNames.some((n) => /^ui-components-.*\.js$/.test(n))).toBe(true);
+      // FE-11: CodexConfigModal must be code-split into its own lazy chunk outside ui-components
+      expect(jsNames.some((n) => /^CodexConfigModal-.*\.js$/.test(n))).toBe(true);
 
       // Key lazy-loaded route chunks must exist
       for (const page of [
@@ -98,5 +117,39 @@ describe('Vite production build and bundle chunk regression', () => {
       expect(tinyJsChunks).toEqual([]);
     },
     30_000
+  );
+
+  it(
+    'writes hashed assets/theme-init-<8hex>.js on disk build and removes duplicate unhashed dist/theme-init.js (FE-03, CR Minor-1)',
+    async () => {
+      const frontendRoot = decodeURIComponent(new URL('../../..', import.meta.url).pathname);
+      const configFile = decodeURIComponent(
+        new URL('../../../vite.config.ts', import.meta.url).pathname,
+      );
+      const tmpOutDir = mkdtempSync(join(tmpdir(), 'apicloud-vite-dist-'));
+      try {
+        await build({
+          root: frontendRoot,
+          configFile,
+          logLevel: 'silent',
+          build: {
+            outDir: tmpOutDir,
+            emptyOutDir: true,
+            write: true,
+          },
+        });
+
+        const html = readFileSync(join(tmpOutDir, 'index.html'), 'utf-8');
+        const match = html.match(/<script src="\/(assets\/theme-init-[0-9a-f]{8}\.js)"><\/script>/);
+        expect(match, 'disk index.html must reference /assets/theme-init-<8hex>.js').not.toBeNull();
+        expect(html).not.toContain('src="/theme-init.js"');
+        expect(existsSync(join(tmpOutDir, 'theme-init.js'))).toBe(false);
+        expect(existsSync(join(tmpOutDir, match![1]))).toBe(true);
+        expect(readFileSync(join(tmpOutDir, match![1]), 'utf-8')).toContain('apicloud_theme_v1');
+      } finally {
+        rmSync(tmpOutDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
   );
 });

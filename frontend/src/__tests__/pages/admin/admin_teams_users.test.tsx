@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdminTeamsUsersPage } from '../../../pages/AdminTeamsUsersPage';
 import type { AdminUserItem, GroupItem, TeamItem } from '../../../types';
@@ -870,5 +870,112 @@ describe('AdminTeamsUsersPage (users mode)', () => {
     shrink = true;
     await queryClient.invalidateQueries({ queryKey: ['admin-users'] });
     expect(await screen.findByText('1 / 1 名用户')).toBeInTheDocument();
+  });
+
+  it('FE-07: resets stale defaultGroupId on create-team form and renders fallback options for missing group/team IDs', async () => {
+    let emptyGroups = false;
+    const deletedPoolTeam = createTeamItem({
+      id: 40,
+      name: 'Legacy Team',
+      default_group_id: 77,
+      default_group_name: 'Removed Pool',
+      group_ids: [77],
+    });
+    const unnamedPoolTeam = createTeamItem({
+      id: 41,
+      name: 'Unnamed Pool Team',
+      default_group_id: 78,
+      default_group_name: null,
+      group_ids: [78],
+    });
+
+    const { router } = installFetchMock([
+      {
+        method: 'GET',
+        path: '/api/v1/admin/teams',
+        handler: { teams: [deletedPoolTeam, unnamedPoolTeam] },
+      },
+      {
+        method: 'GET',
+        path: '/api/v1/admin/groups',
+        handler: () => ({
+          groups: emptyGroups ? [] : [createGroupItem({ id: 1, name: 'Active Pool' })],
+        }),
+      },
+    ]);
+
+    const { user, queryClient, unmount } = renderWithProviders(
+      <AdminTeamsUsersPage mode="teams" />,
+      { token: 'admin-token' },
+    );
+
+    const createGroupSelect = (await screen.findByLabelText('默认路由池')) as HTMLSelectElement;
+    await screen.findByRole('option', { name: 'Active Pool' });
+    await user.selectOptions(createGroupSelect, '1');
+    expect(createGroupSelect.value).toBe('1');
+
+    // Remove all groups -> create-team defaultGroupId auto-resets to ''
+    emptyGroups = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['admin-groups'] });
+    });
+    await waitFor(() => expect(createGroupSelect.value).toBe(''));
+
+    // Edit team with missing default_group_id (named & unnamed) -> fallback option preserves value
+    const legacyRow = screen.getByText('Legacy Team').closest('tr')!;
+    await user.click(within(legacyRow).getByRole('button', { name: '编辑 / 调额' }));
+    const editDlg1 = await screen.findByRole('dialog', { name: '调整团队额度' });
+    const editGroupSel1 = within(editDlg1).getByLabelText('默认路由池') as HTMLSelectElement;
+    expect(editGroupSel1.value).toBe('77');
+    expect(
+      within(editGroupSel1).getByRole('option', { name: 'Removed Pool（已停用/已删除）' }),
+    ).toBeInTheDocument();
+    await user.click(within(editDlg1).getByRole('button', { name: '取消' }));
+
+    const unnamedRow = screen.getByText('Unnamed Pool Team').closest('tr')!;
+    await user.click(within(unnamedRow).getByRole('button', { name: '编辑 / 调额' }));
+    const editDlg2 = await screen.findByRole('dialog', { name: '调整团队额度' });
+    const editGroupSel2 = within(editDlg2).getByLabelText('默认路由池') as HTMLSelectElement;
+    expect(editGroupSel2.value).toBe('78');
+    expect(
+      within(editGroupSel2).getByRole('option', { name: '#78（已停用/加载中）' }),
+    ).toBeInTheDocument();
+    unmount();
+
+    // Users mode: user bound to a team absent from teams list renders fallback option (named & unnamed)
+    router.get('/api/v1/admin/teams', { teams: [] });
+    router.get('/api/v1/admin/users', {
+      users: [
+        createAdminUserItem({
+          id: 501,
+          email: 'ghost-named@example.com',
+          team_id: 90,
+          team_name: 'Disabled Squad',
+        }),
+        createAdminUserItem({
+          id: 502,
+          email: 'ghost-unnamed@example.com',
+          team_id: 91,
+          team_name: null,
+        }),
+      ],
+    });
+
+    renderWithProviders(<AdminTeamsUsersPage mode="users" />, { token: 'admin-token' });
+    const sel1 = (await screen.findByLabelText(
+      '变更用户 ghost-named@example.com 所属团队',
+    )) as HTMLSelectElement;
+    expect(sel1.value).toBe('90');
+    expect(
+      within(sel1).getByRole('option', { name: 'Disabled Squad（已停用/加载中）' }),
+    ).toBeInTheDocument();
+
+    const sel2 = screen.getByLabelText(
+      '变更用户 ghost-unnamed@example.com 所属团队',
+    ) as HTMLSelectElement;
+    expect(sel2.value).toBe('91');
+    expect(
+      within(sel2).getByRole('option', { name: '#91（已停用/加载中）' }),
+    ).toBeInTheDocument();
   });
 });

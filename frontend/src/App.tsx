@@ -24,13 +24,20 @@ import {
   shouldRetryQuery,
   TOKEN_STORAGE_KEY,
 } from './api/client';
-import { CodexConfigModal } from './components/CodexConfigModal';
 import { PageSkeleton, type SkeletonVariant } from './components/PageSkeleton';
 import { ToastProvider } from './components/ToastProvider';
 import { I18nContext, loadStoredLocale, persistLocale, translate, type Locale } from './i18n';
 import { AppShell } from './layouts/AppShell';
 import type { UserProfile } from './types';
-import { pageLoaders, prefetchRouteData } from './utils/prefetch';
+import { abortAllPrefetches, pageLoaders, prefetchRouteData } from './utils/prefetch';
+
+export const modalLoaders = {
+  codexConfig: () => import('./components/CodexConfigModal'),
+};
+
+const CodexConfigModal = lazy(() =>
+  modalLoaders.codexConfig().then((m) => ({ default: m.CodexConfigModal })),
+);
 
 const StatusPage = lazy(() => pageLoaders.status().then((m) => ({ default: m.StatusPage })));
 const LoginPage = lazy(() => pageLoaders.login().then((m) => ({ default: m.LoginPage })));
@@ -130,6 +137,66 @@ class PageErrorBoundary extends Component<
             >
               刷新页面
             </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+class ModalErrorBoundary extends Component<
+  { children: ReactNode; onClose: () => void },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('ModalErrorBoundary caught modal render/load error:', error, info);
+  }
+
+  render() {
+    if (this.state.error) {
+      const chunkErr = isChunkLoadError(this.state.error);
+      return (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="接入配置弹窗加载失败"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        >
+          <div className="g-card p-6 max-w-md w-full flex flex-col items-center text-center gap-3">
+            <div className="text-[16px] font-semibold text-[var(--text-primary)]">
+              {chunkErr ? '检测到应用已发布新版本' : '加载接入配置弹窗失败'}
+            </div>
+            <div className="text-[13px] text-[var(--text-secondary)]">
+              {chunkErr
+                ? '弹窗资源已更新，请刷新浏览器加载最新资源（当前页面内容已保留）。'
+                : this.state.error.message || '请关闭弹窗后重试，或刷新页面。'}
+            </div>
+            <div className="flex items-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ error: null });
+                  this.props.onClose();
+                }}
+                className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="g-btn-primary px-4 py-1.5 text-[13px] cursor-pointer"
+              >
+                刷新页面
+              </button>
+            </div>
           </div>
         </div>
       );
@@ -253,6 +320,7 @@ function AppContent() {
   const [locale, setLocale] = useState<Locale>(() => loadStoredLocale());
   const [dark, setDark] = useState<boolean>(() => resolveInitialDark());
   const [codexModal, setCodexModal] = useState<{ open: boolean; keyHint?: string }>({ open: false });
+  const [hasToken, setHasToken] = useState<boolean>(() => Boolean(getStoredToken()));
 
   useEffect(() => {
     persistLocale(locale);
@@ -286,7 +354,8 @@ function AppContent() {
   }, []);
 
   const clearPrivateSessionCache = useCallback(() => {
-    setCodexModal({ open: false });
+    abortAllPrefetches();
+    setCodexModal((prev) => (prev.open ? { open: false } : prev));
     clearPrivateSnapshots();
     void qc.cancelQueries({
       predicate: (q) => q.queryKey[0] !== 'channel-monitor' && q.queryKey[0] !== 'public-settings',
@@ -313,11 +382,10 @@ function AppContent() {
     setRoute('login');
   }, []);
 
-  const hasToken = Boolean(getStoredToken());
-
-  // Global 401 handler: immediately clears auth cache, closes plaintext modal & stops polling storms
+  // Global 401/403-inactive handler: immediately clears auth cache, closes plaintext modal & stops polling storms
   useEffect(() => {
     registerUnauthorizedHandler(() => {
+      setHasToken(false);
       clearPrivateSessionCache();
       if (!PUBLIC_ROUTES.has(routeRef.current)) {
         redirectToLoginPreservingTarget();
@@ -336,11 +404,12 @@ function AppContent() {
     return () => registerPermissionChangedHandler(null);
   }, [qc]);
 
-  // Cross-tab auth synchronization via storage event (R2-077)
+  // Cross-tab auth synchronization via storage event (R2-077, FE-10)
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key !== null && e.key !== TOKEN_STORAGE_KEY) return;
       const nextToken = getStoredToken();
+      setHasToken(Boolean(nextToken));
       clearPrivateSessionCache();
       if (!nextToken) {
         if (!PUBLIC_ROUTES.has(routeRef.current)) {
@@ -378,9 +447,10 @@ function AppContent() {
         if (getStoredToken() !== reqToken) {
           return qc.getQueryData<UserProfile | null>(['auth-me']) ?? null;
         }
-        // Only invalidate session on explicit auth 401 codes; transient 5xx/network errors must NOT log the user out.
+        // Only invalidate session on explicit auth 401/403 codes; transient 5xx/network errors must NOT log the user out.
         if (isSessionInvalidError(err)) {
           setStoredToken(null);
+          setHasToken(false);
           clearPrivateSessionCache();
           return null;
         }
@@ -425,7 +495,9 @@ function AppContent() {
 
   const handleAuthSuccess = (profile: UserProfile) => {
     const activeToken = getStoredToken();
-    setCodexModal({ open: false });
+    abortAllPrefetches();
+    setHasToken(Boolean(activeToken));
+    setCodexModal((prev) => (prev.open ? { open: false } : prev));
     clearPrivateSnapshots();
     void qc.cancelQueries({
       predicate: (q) => q.queryKey[0] !== 'channel-monitor' && q.queryKey[0] !== 'public-settings',
@@ -478,6 +550,7 @@ function AppContent() {
       void apiFetch('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
     }
     setStoredToken(null);
+    setHasToken(false);
     clearPrivateSessionCache();
     navigate(targetRoute, { replace: true });
   };
@@ -604,15 +677,38 @@ function AppContent() {
       return (
         <OnboardingTeamPage
           user={user}
-          onJoined={async (updatedProfile) => {
+          onCheckApproval={async () => {
+            const reqToken = getStoredToken();
+            if (!reqToken) return;
+            const refreshed = await refetchMe();
+            if (getStoredToken() !== reqToken) return;
+            if (refreshed.data?.team?.join_status === 'active') {
+              await Promise.all([
+                qc.invalidateQueries({ queryKey: ['member-groups'] }),
+                qc.invalidateQueries({ queryKey: ['member-dashboard'] }),
+                qc.invalidateQueries({ queryKey: ['member-keys'] }),
+                qc.invalidateQueries({ queryKey: ['joinable-teams'] }),
+              ]);
+              if (
+                getStoredToken() === reqToken &&
+                (routeRef.current === 'onboarding' || routeRef.current === 'me-keys')
+              ) {
+                navigate('me-dashboard', { replace: true });
+              }
+            }
+          }}
+          onJoined={async (updatedProfile, reqToken) => {
+            const expectedToken = reqToken !== undefined ? reqToken : getStoredToken();
+            if (!expectedToken || getStoredToken() !== expectedToken) return;
             await Promise.all([
               qc.invalidateQueries({ queryKey: ['member-groups'] }),
               qc.invalidateQueries({ queryKey: ['member-dashboard'] }),
               qc.invalidateQueries({ queryKey: ['member-keys'] }),
               qc.invalidateQueries({ queryKey: ['joinable-teams'] }),
             ]);
+            if (getStoredToken() !== expectedToken) return;
             if (updatedProfile) {
-              saveMatchingAuthSnapshot(updatedProfile, getStoredToken());
+              saveMatchingAuthSnapshot(updatedProfile, expectedToken);
               qc.setQueryData(['auth-me'], updatedProfile);
               if (updatedProfile.team?.join_status === 'active') {
                 if (routeRef.current === 'onboarding' || routeRef.current === 'me-keys') {
@@ -623,6 +719,7 @@ function AppContent() {
             }
             const refreshed = await refetchMe();
             if (
+              getStoredToken() === expectedToken &&
               refreshed.data?.team?.join_status === 'active' &&
               (routeRef.current === 'onboarding' || routeRef.current === 'me-keys')
             ) {
@@ -699,11 +796,17 @@ function AppContent() {
           </Suspense>
         </PageErrorBoundary>
       </AppShell>
-      <CodexConfigModal
-        open={codexModal.open}
-        keyHint={codexModal.keyHint}
-        onClose={() => setCodexModal({ open: false })}
-      />
+      {codexModal.open && (
+        <ModalErrorBoundary onClose={() => setCodexModal({ open: false })}>
+          <Suspense fallback={null}>
+            <CodexConfigModal
+              open={codexModal.open}
+              keyHint={codexModal.keyHint}
+              onClose={() => setCodexModal({ open: false })}
+            />
+          </Suspense>
+        </ModalErrorBoundary>
+      )}
     </I18nContext.Provider>
   );
 }

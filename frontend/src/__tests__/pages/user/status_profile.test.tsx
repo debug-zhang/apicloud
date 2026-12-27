@@ -1,7 +1,14 @@
 import { QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getStoredToken, loadSnapshot, saveSnapshot } from '../../../api/client';
+import {
+  getStoredToken,
+  loadMatchingAuthSnapshot,
+  loadSnapshot,
+  saveMatchingAuthSnapshot,
+  saveSnapshot,
+  setStoredToken,
+} from '../../../api/client';
 import { ProfilePage } from '../../../pages/ProfilePage';
 import { StatusPage } from '../../../pages/StatusPage';
 import {
@@ -327,6 +334,73 @@ describe('StatusPage', () => {
       await Promise.resolve();
     });
     expect(loadSnapshot('channel-monitor:24h')).toBeUndefined();
+  });
+
+  it('FE-11: reuses sibling tab fresh (<25s) localStorage snapshot on 30s poll while manual refresh forces network fetch', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { router } = installFetchMock();
+    router.get('/api/v1/public/channel-monitor', () =>
+      jsonResponse(
+        createChannelMonitorResponse({
+          range: '3h',
+          models: [
+            {
+              ...createChannelMonitorResponse().models[0],
+              model: 'origin-model-v1',
+            },
+          ],
+          pricing: [],
+        }),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+    });
+    renderWithProviders(<StatusPage />, { queryClient: qc });
+    expect(await screen.findByText('origin-model-v1')).toBeInTheDocument();
+    expect(router.callsFor('/api/v1/public/channel-monitor')).toHaveLength(1);
+
+    // Advance 15s, then simulate a sibling tab writing a fresh snapshot for range=3h
+    await vi.advanceTimersByTimeAsync(15_000);
+    saveSnapshot(
+      'channel-monitor:3h',
+      createChannelMonitorResponse({
+        range: '3h',
+        models: [
+          {
+            ...createChannelMonitorResponse().models[0],
+            model: 'sibling-tab-model-v2',
+          },
+        ],
+        pricing: [],
+      }),
+    );
+
+    // Advance remaining 15.5s so StatusPage's 30s poll runs -> must reuse sibling snapshot without calling network
+    await vi.advanceTimersByTimeAsync(15_500);
+    expect(await screen.findByText('sibling-tab-model-v2')).toBeInTheDocument();
+    expect(router.callsFor('/api/v1/public/channel-monitor')).toHaveLength(1);
+
+    // Manual click on "刷新" bypasses sibling snapshot and forces origin fetch
+    router.once('GET', '/api/v1/public/channel-monitor', () =>
+      jsonResponse(
+        createChannelMonitorResponse({
+          range: '3h',
+          models: [
+            {
+              ...createChannelMonitorResponse().models[0],
+              model: 'manual-origin-model-v3',
+            },
+          ],
+          pricing: [],
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+    expect(await screen.findByText('manual-origin-model-v3')).toBeInTheDocument();
+    expect(router.callsFor('/api/v1/public/channel-monitor')).toHaveLength(2);
+    vi.useRealTimers();
   });
 });
 
@@ -733,5 +807,100 @@ describe('ProfilePage', () => {
     });
     const vErrTeams = renderWithProviders(<ProfilePage user={member} />, { token: 'tok-err-t' });
     expect(await vErrTeams.findByText(/加载团队列表失败：请重试/)).toBeInTheDocument();
+  });
+
+  it('FE-01: discards late profile/switch-team/password responses when cross-tab account switch changes token in-flight', async () => {
+    const userA = createMemberUser({ id: 10, email: 'a@example.com', username: 'UserA' });
+    const userB = createMemberUser({ id: 20, email: 'b@example.com', username: 'UserB' });
+    const otherTeam = createTeamItem({ id: 88, name: 'Other Team', join_policy: 'open' });
+
+    const { router } = installFetchMock();
+    router.get('/api/v1/teams/joinable', () => jsonResponse({ teams: [otherTeam] }));
+    router.get('/api/v1/me/keys', () => jsonResponse({ keys: [] }));
+
+    // 1. Update display name race
+    let resolveName!: (res: Response) => void;
+    router.once('PUT', '/api/v1/auth/profile', () => new Promise<Response>((r) => {
+      resolveName = r;
+    }));
+    const qc1 = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+    });
+    const v1 = renderWithProviders(<ProfilePage user={userA} />, {
+      token: 'token-A-1',
+      queryClient: qc1,
+    });
+    fireEvent.change(v1.getByLabelText('展示名称（1–64 个字符）'), { target: { value: 'UserA-New' } });
+    fireEvent.submit(v1.getByLabelText('展示名称（1–64 个字符）').closest('form')!);
+    await waitFor(() => expect(resolveName).toBeDefined());
+
+    setStoredToken('token-B-1');
+    saveMatchingAuthSnapshot(userB, 'token-B-1');
+    qc1.setQueryData(['auth-me'], userB);
+    await act(async () => {
+      resolveName(jsonResponse({ ...userA, username: 'UserA-New' }));
+      await Promise.resolve();
+    });
+    expect(qc1.getQueryData(['auth-me'])).toEqual(userB);
+    expect(loadMatchingAuthSnapshot()?.data).toEqual(userB);
+    v1.unmount();
+
+    // 2. Switch team race
+    let resolveSwitch!: (res: Response) => void;
+    router.once('POST', '/api/v1/me/switch-team', () => new Promise<Response>((r) => {
+      resolveSwitch = r;
+    }));
+    const qc2 = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+    });
+    const v2 = renderWithProviders(<ProfilePage user={userA} />, {
+      token: 'token-A-2',
+      queryClient: qc2,
+    });
+    await v2.findByRole('option', { name: 'Other Team（开放加入）' });
+    fireEvent.change(v2.getByLabelText('目标团队'), { target: { value: '88' } });
+    fireEvent.click(v2.getByRole('button', { name: '退出当前团队并切换' }));
+    fireEvent.click(v2.getByRole('button', { name: '确认切换' }));
+    await waitFor(() => expect(resolveSwitch).toBeDefined());
+
+    setStoredToken('token-B-2');
+    saveMatchingAuthSnapshot(userB, 'token-B-2');
+    qc2.setQueryData(['auth-me'], userB);
+    await act(async () => {
+      resolveSwitch(jsonResponse({ join_status: 'active', user: { ...userA, username: 'SwitchedA' } }));
+      await Promise.resolve();
+    });
+    expect(qc2.getQueryData(['auth-me'])).toEqual(userB);
+    expect(loadMatchingAuthSnapshot()?.data).toEqual(userB);
+    v2.unmount();
+
+    // 3. Password rotation race (must NOT overwrite token-B-3 with user A's rotated token!)
+    let resolvePw!: (res: Response) => void;
+    router.once('PUT', '/api/v1/auth/password', () => new Promise<Response>((r) => {
+      resolvePw = r;
+    }));
+    const qc3 = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+    });
+    const v3 = renderWithProviders(<ProfilePage user={userA} />, {
+      token: 'token-A-3',
+      queryClient: qc3,
+    });
+    fireEvent.change(v3.getByLabelText('当前密码'), { target: { value: 'OldPass123!' } });
+    fireEvent.change(v3.getByLabelText('新密码（至少 8 位）'), { target: { value: 'NewStrongPass!9' } });
+    fireEvent.submit(v3.getByLabelText('新密码（至少 8 位）').closest('form')!);
+    await waitFor(() => expect(resolvePw).toBeDefined());
+
+    setStoredToken('token-B-3');
+    saveMatchingAuthSnapshot(userB, 'token-B-3');
+    qc3.setQueryData(['auth-me'], userB);
+    await act(async () => {
+      resolvePw(jsonResponse({ updated: true, token: 'token-A-rotated-poison' }));
+      await Promise.resolve();
+    });
+    expect(getStoredToken()).toBe('token-B-3');
+    expect(qc3.getQueryData(['auth-me'])).toEqual(userB);
+    expect(loadMatchingAuthSnapshot()?.data).toEqual(userB);
+    v3.unmount();
   });
 });

@@ -431,4 +431,61 @@ describe('Switch, KpiCard, EmptyState, PageSkeleton & RelativeTime', () => {
     rerender(<RelativeTime iso="bad-ts" />);
     expect(screen.getByText('bad-ts').tagName).toBe('TIME');
   });
+
+  it('resets selectedSlot when range changes and syncs/clears selectedSlot on observed_at refresh (FE-12)', () => {
+    const baseData = createChannelMonitorResponse({
+      range: '3h',
+      observed_at: '2026-04-01T12:00:00.000Z',
+    });
+    const { rerender } = render(<PulseMatrix data={baseData} />);
+
+    // Select a timeline slot -> detail bar appears showing requests=45
+    const slotBtn = screen.getByRole('button', { name: /gpt-5\.3-codex .*请求 45/ });
+    fireEvent.click(slotBtn);
+    expect(screen.getByRole('status')).toHaveTextContent('请求 45，失败 0');
+
+    // Same range with new observed_at updates slot metrics in place
+    const updatedSameRange = createChannelMonitorResponse({
+      range: '3h',
+      observed_at: '2026-04-01T12:00:30.000Z',
+      models: [
+        {
+          ...baseData.models[0],
+          timeline: baseData.models[0].timeline.map((s, idx) =>
+            idx === 0 ? { ...s, requests: 99, errors: 1, success_rate: 0.99 } : s,
+          ),
+        },
+      ],
+    });
+    rerender(<PulseMatrix data={updatedSameRange} />);
+    expect(screen.getByRole('status')).toHaveTextContent('请求 99，失败 1');
+
+    // When selected slot rolls out of timeline window on next poll, selectedSlot clears
+    const rolledOutData = createChannelMonitorResponse({
+      range: '3h',
+      observed_at: '2026-04-01T12:05:00.000Z',
+      models: [
+        {
+          ...baseData.models[0],
+          timeline: [{ ...baseData.models[0].timeline[0], ts: '2026-04-01T12:05:00.000Z' }],
+        },
+      ],
+    });
+    rerender(<PulseMatrix data={rolledOutData} />);
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+    // Select new slot, then switch range 3h -> 3d -> selectedSlot resets immediately
+    fireEvent.click(screen.getByRole('button', { name: /gpt-5\.3-codex/ }));
+    expect(screen.getByRole('status')).toBeInTheDocument();
+
+    rerender(
+      <PulseMatrix
+        data={createChannelMonitorResponse({
+          range: '3d',
+          observed_at: '2026-04-01T12:05:00.000Z',
+        })}
+      />,
+    );
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
 });

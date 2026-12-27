@@ -11,7 +11,7 @@ const ERR_PAGE_SIZE = 30;
 
 function readInitialQuery() {
   if (typeof window === 'undefined') {
-    return { tab: 'usage' as const, range: '7d' as const, page: 1 };
+    return { tab: 'usage' as const, range: '7d' as const, page: 1, errPage: 1 };
   }
   const p = new URLSearchParams(window.location.search);
   const tab = p.get('tab') === 'errors' ? ('errors' as const) : ('usage' as const);
@@ -22,11 +22,13 @@ function readInitialQuery() {
       : ('7d' as const);
   const rawPage = Number(p.get('page'));
   const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
-  return { tab, range, page };
+  const rawErrPage = Number(p.get('err_page'));
+  const errPage = Number.isInteger(rawErrPage) && rawErrPage > 0 ? rawErrPage : 1;
+  return { tab, range, page, errPage };
 }
 
 export function MemberUsageErrorsPage() {
-  const init = readInitialQuery();
+  const [init] = useState(() => readInitialQuery());
   const [tab, setTab] = useState<'usage' | 'errors'>(init.tab);
 
   // Filter states for usage tab
@@ -36,19 +38,23 @@ export function MemberUsageErrorsPage() {
   const [stream, setStream] = useState<'all' | 'true' | 'false'>('all');
   const [range, setRange] = useState<'all' | '24h' | '7d' | '30d'>(init.range);
   const [page, setPage] = useState(init.page);
-  const [errPage, setErrPage] = useState(1);
+  const [errPage, setErrPage] = useState(init.errPage);
   const [cachedModels, setCachedModels] = useState<string[]>([]);
   const [cachedEndpoints, setCachedEndpoints] = useState<string[]>([]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const p = new URLSearchParams();
-    if (tab !== 'usage') p.set('tab', tab);
-    if (range !== '7d') p.set('range', range);
-    if (tab === 'usage' && page > 1) p.set('page', String(page));
+    if (tab === 'errors') {
+      p.set('tab', 'errors');
+      if (errPage > 1) p.set('err_page', String(errPage));
+    } else {
+      if (range !== '7d') p.set('range', range);
+      if (page > 1) p.set('page', String(page));
+    }
     const qs = p.toString();
     window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
-  }, [tab, range, page]);
+  }, [tab, range, page, errPage]);
 
   const hasToken = Boolean(getStoredToken());
 

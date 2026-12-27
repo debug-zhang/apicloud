@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Activity, AlertTriangle, Clock, DollarSign, KeyRound, Terminal, Zap } from 'lucide-react';
 import { apiFetch, getStoredToken, saveMatchingAuthSnapshot } from '../api/client';
@@ -291,18 +291,20 @@ export function MemberDashboardPage({
 
   const { data, isLoading, isError, error, refetch } = useQuery<DashboardResponse>({
     queryKey: ['member-dashboard'],
-    queryFn: ({ signal }) => apiFetch<DashboardResponse>('/api/v1/me/dashboard', { signal }),
+    queryFn: async ({ signal }) => {
+      const reqToken = getStoredToken();
+      const res = await apiFetch<DashboardResponse>('/api/v1/me/dashboard', { signal });
+      // Sync fresh profile ONLY if active session token has not changed while in-flight (FE-01)
+      if (reqToken && getStoredToken() === reqToken && res?.profile) {
+        saveMatchingAuthSnapshot(res.profile, reqToken);
+        qc.setQueryData(['auth-me'], res.profile);
+      }
+      return res;
+    },
     enabled: Boolean(getStoredToken()),
     refetchInterval: () => (getStoredToken() ? 60_000 : false),
     refetchIntervalInBackground: false,
   });
-
-  // Sync fresh profile from dashboard into auth-me cache so quota/role stay up-to-date (R2-097)
-  useEffect(() => {
-    if (!data?.profile || !getStoredToken()) return;
-    saveMatchingAuthSnapshot(data.profile, getStoredToken());
-    qc.setQueryData(['auth-me'], data.profile);
-  }, [data?.profile, qc]);
 
   if (isError && !data) {
     return (

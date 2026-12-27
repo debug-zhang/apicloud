@@ -13,6 +13,21 @@ import type {
 
 export const META_STALE_TIME = 3 * 60_000;
 
+const MONITOR_RANGES = new Set(['3h', '12h', '24h', '3d']);
+const USAGE_RANGES = new Set(['all', '24h', '7d', '30d']);
+
+/**
+ * Module-scoped abort controller for in-flight private prefetches.
+ * Aborted explicitly on session logout/account switch via abortAllPrefetches()
+ * instead of wiring TanStack Query's observer-driven cancel signal (FE-02).
+ */
+let prefetchSessionController = new AbortController();
+
+export function abortAllPrefetches(): void {
+  prefetchSessionController.abort();
+  prefetchSessionController = new AbortController();
+}
+
 export const pageLoaders = {
   status: () => import('../pages/StatusPage'),
   login: () => import('../pages/LoginPage'),
@@ -53,6 +68,63 @@ export function preloadRouteChunk(route: string): void {
   }
 }
 
+function prefetchPrivate<T>(
+  qc: QueryClient,
+  queryKey: readonly unknown[],
+  path: string,
+  staleTime: number,
+  select?: (raw: unknown) => T,
+): void {
+  const reqToken = getStoredToken();
+  if (!reqToken) return;
+  const sessionSignal = prefetchSessionController.signal;
+  void qc.prefetchQuery({
+    queryKey,
+    // Intentionally do not read TanStack Query's context.signal so unmounting sibling
+    // pages never aborts hover prefetches; session changes cancel via sessionSignal (FE-02).
+    queryFn: async () => {
+      const raw = await apiFetch<unknown>(path, { signal: sessionSignal });
+      if (sessionSignal.aborted || getStoredToken() !== reqToken) {
+        throw new DOMException('Prefetch discarded after session change', 'AbortError');
+      }
+      return select ? select(raw) : (raw as T);
+    },
+    staleTime,
+  });
+}
+
+function resolveStatusPrefetchRange(): string {
+  if (typeof window === 'undefined') return '3h';
+  const cleanPath = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (cleanPath !== '/' && cleanPath !== '/status') return '3h';
+  const r = new URLSearchParams(window.location.search).get('range');
+  return r && MONITOR_RANGES.has(r) ? r : '3h';
+}
+
+function resolveMemberUsagePrefetchParams(): {
+  tab: 'usage' | 'errors';
+  range: string;
+  page: number;
+  errPage: number;
+} {
+  if (typeof window === 'undefined') {
+    return { tab: 'usage', range: '7d', page: 1, errPage: 1 };
+  }
+  const cleanPath = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (cleanPath !== '/usage') {
+    return { tab: 'usage', range: '7d', page: 1, errPage: 1 };
+  }
+  const p = new URLSearchParams(window.location.search);
+  const tab = p.get('tab') === 'errors' ? 'errors' : 'usage';
+  const rawRange = p.get('range');
+  const range = rawRange && USAGE_RANGES.has(rawRange) ? rawRange : '7d';
+  const rawPage = Number(p.get('page'));
+  const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+  const rawErrPage = Number(p.get('err_page'));
+  const errPage = Number.isInteger(rawErrPage) && rawErrPage > 0 ? rawErrPage : 1;
+  return { tab, range, page, errPage };
+}
+
 export function prefetchRouteData(
   qc: QueryClient,
   route: string,
@@ -61,15 +133,16 @@ export function prefetchRouteData(
   preloadRouteChunk(route);
 
   if (route === 'status') {
+    const range = resolveStatusPrefetchRange();
     void qc.prefetchQuery({
-      queryKey: ['channel-monitor', '3h'],
-      queryFn: async ({ signal }) => {
+      queryKey: ['channel-monitor', range],
+      queryFn: async () => {
         const res = await apiFetch<ChannelMonitorResponse>(
-          '/api/v1/public/channel-monitor?range=3h',
-          { skipAuth: true, signal },
+          `/api/v1/public/channel-monitor?range=${range}`,
+          { skipAuth: true },
         );
         // Persist snapshot on cold-start prefetch too (R2-158)
-        saveSnapshot('channel-monitor:3h', res);
+        saveSnapshot(`channel-monitor:${range}`, res);
         return res;
       },
       staleTime: 15_000,
@@ -88,43 +161,52 @@ export function prefetchRouteData(
   }
 
   if (route === 'me-dashboard') {
-    void qc.prefetchQuery({
-      queryKey: ['member-dashboard'],
-      queryFn: ({ signal }) => apiFetch('/api/v1/me/dashboard', { signal }),
-      staleTime: 15_000,
-    });
+    prefetchPrivate(qc, ['member-dashboard'], '/api/v1/me/dashboard', 15_000);
     return;
   }
 
   if (route === 'me-keys') {
-    void qc.prefetchQuery({
-      queryKey: ['member-keys'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys', { signal })).keys ?? [],
-      staleTime: 15_000,
-    });
-    void qc.prefetchQuery({
-      queryKey: ['member-groups'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ groups: GroupItem[] }>('/api/v1/me/groups', { signal })).groups ?? [],
-      staleTime: META_STALE_TIME,
-    });
+    prefetchPrivate<ApiKeyItem[]>(
+      qc,
+      ['member-keys'],
+      '/api/v1/me/keys',
+      15_000,
+      (raw) => (raw as { keys?: ApiKeyItem[] }).keys ?? [],
+    );
+    prefetchPrivate<GroupItem[]>(
+      qc,
+      ['member-groups'],
+      '/api/v1/me/groups',
+      META_STALE_TIME,
+      (raw) => (raw as { groups?: GroupItem[] }).groups ?? [],
+    );
     return;
   }
 
   if (route === 'me-usage') {
-    void qc.prefetchQuery({
-      queryKey: ['member-keys'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys', { signal })).keys ?? [],
-      staleTime: 15_000,
-    });
-    void qc.prefetchQuery({
-      queryKey: ['member-usage', 1, '7d', '', '', '', 'all'],
-      queryFn: ({ signal }) =>
-        apiFetch('/api/v1/me/usage?page=1&page_size=30&range=7d', { signal }),
-      staleTime: 15_000,
-    });
+    const { tab, range, page, errPage } = resolveMemberUsagePrefetchParams();
+    if (tab === 'errors') {
+      prefetchPrivate(
+        qc,
+        ['member-errors', errPage],
+        `/api/v1/me/errors?page=${errPage}&page_size=30`,
+        15_000,
+      );
+      return;
+    }
+    prefetchPrivate<ApiKeyItem[]>(
+      qc,
+      ['member-keys'],
+      '/api/v1/me/keys',
+      15_000,
+      (raw) => (raw as { keys?: ApiKeyItem[] }).keys ?? [],
+    );
+    prefetchPrivate(
+      qc,
+      ['member-usage', page, range, '', '', '', 'all'],
+      `/api/v1/me/usage?page=${page}&page_size=30&range=${range}`,
+      15_000,
+    );
     return;
   }
 
@@ -137,51 +219,30 @@ export function prefetchRouteData(
     );
     if (!canTeam || !teamId) return;
     if (route === 'team-overview') {
-      void qc.prefetchQuery({
-        queryKey: ['team-overview', teamId],
-        queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/overview`, { signal }),
-        staleTime: 15_000,
-      });
-      void qc.prefetchQuery({
-        queryKey: ['team-members', teamId],
-        queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/members`, { signal }),
-        staleTime: 30_000,
-      });
+      prefetchPrivate(qc, ['team-overview', teamId], `/api/v1/team/${teamId}/overview`, 15_000);
+      prefetchPrivate(qc, ['team-members', teamId], `/api/v1/team/${teamId}/members`, 30_000);
+      prefetchPrivate(qc, ['team-pools', teamId], `/api/v1/team/${teamId}/pools`, 30_000);
     } else if (route === 'team-members') {
-      void qc.prefetchQuery({
-        queryKey: ['team-members', teamId],
-        queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/members`, { signal }),
-        staleTime: 30_000,
-      });
+      prefetchPrivate(qc, ['team-members', teamId], `/api/v1/team/${teamId}/members`, 30_000);
     } else if (route === 'team-keys') {
-      void qc.prefetchQuery({
-        queryKey: ['team-keys', teamId],
-        queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/keys`, { signal }),
-        staleTime: 15_000,
-      });
+      prefetchPrivate(qc, ['team-keys', teamId], `/api/v1/team/${teamId}/keys`, 15_000);
     } else if (route === 'team-pools') {
-      void qc.prefetchQuery({
-        queryKey: ['team-pools', teamId],
-        queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/pools`, { signal }),
-        staleTime: 30_000,
-      });
+      prefetchPrivate(qc, ['team-pools', teamId], `/api/v1/team/${teamId}/pools`, 30_000);
     } else if (route === 'team-logs') {
-      void qc.prefetchQuery({
-        queryKey: ['team-usage', teamId, 1, '7d', '', '', '', '', 'all'],
-        queryFn: ({ signal }) =>
-          apiFetch(`/api/v1/team/${teamId}/usage?page=1&page_size=30&range=7d`, { signal }),
-        staleTime: 15_000,
-      });
-      void qc.prefetchQuery({
-        queryKey: ['team-members', teamId],
-        queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/members`, { signal }),
-        staleTime: 30_000,
-      });
-      void qc.prefetchQuery({
-        queryKey: ['team-keys', teamId],
-        queryFn: ({ signal }) => apiFetch(`/api/v1/team/${teamId}/keys`, { signal }),
-        staleTime: 15_000,
-      });
+      prefetchPrivate(
+        qc,
+        ['team-usage', teamId, 1, '7d', '', '', '', '', 'all'],
+        `/api/v1/team/${teamId}/usage?page=1&page_size=30&range=7d`,
+        15_000,
+      );
+      prefetchPrivate(
+        qc,
+        ['team-errors', teamId, 1, '7d', ''],
+        `/api/v1/team/${teamId}/errors?page=1&page_size=30&range=7d`,
+        15_000,
+      );
+      prefetchPrivate(qc, ['team-members', teamId], `/api/v1/team/${teamId}/members`, 30_000);
+      prefetchPrivate(qc, ['team-keys', teamId], `/api/v1/team/${teamId}/keys`, 15_000);
     }
     return;
   }
@@ -189,118 +250,134 @@ export function prefetchRouteData(
   if (user?.role !== 'admin') return;
 
   if (route === 'admin-overview') {
-    void qc.prefetchQuery({
-      queryKey: ['admin-overview'],
-      queryFn: ({ signal }) => apiFetch('/api/v1/admin/overview', { signal }),
-      staleTime: 15_000,
-    });
+    prefetchPrivate(qc, ['admin-overview'], '/api/v1/admin/overview', 15_000);
   } else if (route === 'admin-teams') {
-    void qc.prefetchQuery({
-      queryKey: ['admin-teams'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ teams: TeamItem[] }>('/api/v1/admin/teams', { signal })).teams ?? [],
-      staleTime: META_STALE_TIME,
-    });
-    void qc.prefetchQuery({
-      queryKey: ['admin-groups'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
-      staleTime: META_STALE_TIME,
-    });
+    prefetchPrivate<TeamItem[]>(
+      qc,
+      ['admin-teams'],
+      '/api/v1/admin/teams',
+      META_STALE_TIME,
+      (raw) => (raw as { teams?: TeamItem[] }).teams ?? [],
+    );
+    prefetchPrivate<GroupItem[]>(
+      qc,
+      ['admin-groups'],
+      '/api/v1/admin/groups',
+      META_STALE_TIME,
+      (raw) => (raw as { groups?: GroupItem[] }).groups ?? [],
+    );
   } else if (route === 'admin-users') {
-    void qc.prefetchQuery({
-      queryKey: ['admin-users'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ users: AdminUserItem[] }>('/api/v1/admin/users', { signal })).users ?? [],
-      staleTime: 30_000,
-    });
-    void qc.prefetchQuery({
-      queryKey: ['admin-teams'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ teams: TeamItem[] }>('/api/v1/admin/teams', { signal })).teams ?? [],
-      staleTime: META_STALE_TIME,
-    });
+    prefetchPrivate<AdminUserItem[]>(
+      qc,
+      ['admin-users'],
+      '/api/v1/admin/users',
+      30_000,
+      (raw) => (raw as { users?: AdminUserItem[] }).users ?? [],
+    );
+    prefetchPrivate<TeamItem[]>(
+      qc,
+      ['admin-teams'],
+      '/api/v1/admin/teams',
+      META_STALE_TIME,
+      (raw) => (raw as { teams?: TeamItem[] }).teams ?? [],
+    );
   } else if (route === 'admin-keys') {
-    void qc.prefetchQuery({
-      queryKey: ['admin-keys'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys', { signal })).keys ?? [],
-      staleTime: 30_000,
-    });
+    prefetchPrivate<ApiKeyItem[]>(
+      qc,
+      ['admin-keys'],
+      '/api/v1/admin/keys',
+      30_000,
+      (raw) => (raw as { keys?: ApiKeyItem[] }).keys ?? [],
+    );
   } else if (route === 'admin-groups') {
-    void qc.prefetchQuery({
-      queryKey: ['admin-groups'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
-      staleTime: META_STALE_TIME,
-    });
-    void qc.prefetchQuery({
-      queryKey: ['admin-accounts'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts', { signal }))
-          .accounts ?? [],
-      staleTime: 30_000,
-    });
+    prefetchPrivate<GroupItem[]>(
+      qc,
+      ['admin-groups'],
+      '/api/v1/admin/groups',
+      META_STALE_TIME,
+      (raw) => (raw as { groups?: GroupItem[] }).groups ?? [],
+    );
+    prefetchPrivate<AccountItem[]>(
+      qc,
+      ['admin-accounts'],
+      '/api/v1/admin/accounts',
+      30_000,
+      (raw) => (raw as { accounts?: AccountItem[] }).accounts ?? [],
+    );
   } else if (route === 'admin-proxies') {
-    void qc.prefetchQuery({
-      queryKey: ['admin-proxies'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies', { signal })).proxies ??
-        [],
-      staleTime: META_STALE_TIME,
-    });
+    prefetchPrivate<ProxyItem[]>(
+      qc,
+      ['admin-proxies'],
+      '/api/v1/admin/proxies',
+      META_STALE_TIME,
+      (raw) => (raw as { proxies?: ProxyItem[] }).proxies ?? [],
+    );
   } else if (route === 'admin-accounts') {
-    void qc.prefetchQuery({
-      queryKey: ['admin-accounts'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts', { signal }))
-          .accounts ?? [],
-      staleTime: 30_000,
-    });
-    void qc.prefetchQuery({
-      queryKey: ['admin-groups'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
-      staleTime: META_STALE_TIME,
-    });
-    void qc.prefetchQuery({
-      queryKey: ['admin-proxies'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies', { signal })).proxies ??
-        [],
-      staleTime: META_STALE_TIME,
-    });
+    prefetchPrivate<AccountItem[]>(
+      qc,
+      ['admin-accounts'],
+      '/api/v1/admin/accounts',
+      30_000,
+      (raw) => (raw as { accounts?: AccountItem[] }).accounts ?? [],
+    );
+    prefetchPrivate<GroupItem[]>(
+      qc,
+      ['admin-groups'],
+      '/api/v1/admin/groups',
+      META_STALE_TIME,
+      (raw) => (raw as { groups?: GroupItem[] }).groups ?? [],
+    );
+    prefetchPrivate<ProxyItem[]>(
+      qc,
+      ['admin-proxies'],
+      '/api/v1/admin/proxies',
+      META_STALE_TIME,
+      (raw) => (raw as { proxies?: ProxyItem[] }).proxies ?? [],
+    );
   } else if (route === 'admin-settings') {
-    void qc.prefetchQuery({
-      queryKey: ['admin-settings'],
-      queryFn: ({ signal }) => apiFetch('/api/v1/admin/settings', { signal }),
-      staleTime: META_STALE_TIME,
-    });
-    void qc.prefetchQuery({
-      queryKey: ['admin-groups'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
-      staleTime: META_STALE_TIME,
-    });
+    prefetchPrivate(qc, ['admin-settings'], '/api/v1/admin/settings', META_STALE_TIME);
+    prefetchPrivate<GroupItem[]>(
+      qc,
+      ['admin-groups'],
+      '/api/v1/admin/groups',
+      META_STALE_TIME,
+      (raw) => (raw as { groups?: GroupItem[] }).groups ?? [],
+    );
   } else if (route === 'admin-logs') {
-    void qc.prefetchQuery({
-      queryKey: ['admin-usage', 1, '7d', '', '', '', '', '', '', 'all'],
-      queryFn: ({ signal }) =>
-        apiFetch('/api/v1/admin/usage?page=1&page_size=30&range=7d', { signal }),
-      staleTime: 15_000,
-    });
-    // Prefetch dropdown dictionaries used on mount by AdminSettingsLogsPage (R2-171)
-    void qc.prefetchQuery({
-      queryKey: ['admin-users'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ users: AdminUserItem[] }>('/api/v1/admin/users', { signal })).users ?? [],
-      staleTime: 30_000,
-    });
-    void qc.prefetchQuery({
-      queryKey: ['admin-groups'],
-      queryFn: async ({ signal }) =>
-        (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
-      staleTime: META_STALE_TIME,
-    });
+    prefetchPrivate(
+      qc,
+      ['admin-usage', 1, '7d', '', '', '', '', '', '', 'all'],
+      '/api/v1/admin/usage?page=1&page_size=30&range=7d',
+      15_000,
+    );
+    // Prefetch all dropdown dictionaries used on mount by AdminSettingsLogsPage (R2-171, FE-05)
+    prefetchPrivate<AdminUserItem[]>(
+      qc,
+      ['admin-users'],
+      '/api/v1/admin/users',
+      30_000,
+      (raw) => (raw as { users?: AdminUserItem[] }).users ?? [],
+    );
+    prefetchPrivate<GroupItem[]>(
+      qc,
+      ['admin-groups'],
+      '/api/v1/admin/groups',
+      META_STALE_TIME,
+      (raw) => (raw as { groups?: GroupItem[] }).groups ?? [],
+    );
+    prefetchPrivate<ApiKeyItem[]>(
+      qc,
+      ['admin-keys'],
+      '/api/v1/admin/keys',
+      30_000,
+      (raw) => (raw as { keys?: ApiKeyItem[] }).keys ?? [],
+    );
+    prefetchPrivate<AccountItem[]>(
+      qc,
+      ['admin-accounts'],
+      '/api/v1/admin/accounts',
+      30_000,
+      (raw) => (raw as { accounts?: AccountItem[] }).accounts ?? [],
+    );
   }
 }

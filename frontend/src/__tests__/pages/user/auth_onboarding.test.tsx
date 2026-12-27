@@ -615,7 +615,7 @@ describe('OnboardingTeamPage', () => {
     await act(async () => {
       resolveJoin(jsonResponse({ join_status: 'active', user: joinedProfile }));
     });
-    await waitFor(() => expect(onJoined).toHaveBeenCalledWith(joinedProfile));
+    await waitFor(() => expect(onJoined).toHaveBeenCalledWith(joinedProfile, 'tok-onboard'));
     expect(await screen.findByText('已成功加入团队「Open Squad」')).toBeInTheDocument();
 
     // Select Approval Squad -> returns pending toast
@@ -831,5 +831,63 @@ describe('OnboardingTeamPage', () => {
       { token: 'tok-abort-4' },
     );
     expect(await v4.findByText('服务暂时不可达，请重试')).toBeInTheDocument();
+  });
+
+  it('FE-01 & FE-09: ignores late join-team response after cross-tab token switch and uses dedicated onCheckApproval callback for 15s polling', async () => {
+    const team = createTeamItem({ id: 77, name: 'Race Squad', join_policy: 'open' });
+    let resolveJoin!: (res: Response) => void;
+    const { router } = installFetchMock();
+    router.get('/api/v1/teams/joinable', () => jsonResponse({ teams: [team] }));
+    router.post('/api/v1/me/join-team', () => new Promise<Response>((r) => {
+      resolveJoin = r;
+    }));
+
+    const onJoined = vi.fn();
+    const { unmount } = renderWithProviders(
+      <OnboardingTeamPage user={createOnboardingMemberUser()} onJoined={onJoined} />,
+      { token: 'token-A' },
+    );
+
+    await screen.findByText('Race Squad');
+    fireEvent.click(screen.getByRole('button', { name: /Race Squad/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认加入团队' }));
+    await waitFor(() => expect(resolveJoin).toBeDefined());
+
+    // Another tab logs into Account B while join-team is in-flight
+    setStoredToken('token-B');
+    await act(async () => {
+      resolveJoin(jsonResponse({ join_status: 'active', user: createMemberUser({ email: 'a@example.com' }) }));
+      await Promise.resolve();
+    });
+    expect(onJoined).not.toHaveBeenCalled();
+    unmount();
+
+    // FE-09: When onCheckApproval is passed, 15s polling & manual refresh invoke onCheckApproval instead of onJoined
+    vi.useFakeTimers();
+    const onJoined2 = vi.fn();
+    const onCheckApproval = vi.fn();
+    const pendingUser = createOnboardingMemberUser({
+      team: {
+        team_id: 77,
+        team_name: 'Race Squad',
+        team_slug: 'race-squad',
+        team_role: 'member',
+        join_status: 'pending',
+        default_group_id: 1,
+      },
+    });
+    renderWithProviders(
+      <OnboardingTeamPage user={pendingUser} onJoined={onJoined2} onCheckApproval={onCheckApproval} />,
+      { token: 'token-pending-fe09' },
+    );
+    fireEvent.click(screen.getByRole('button', { name: '刷新审批状态' }));
+    expect(onCheckApproval).toHaveBeenCalledTimes(1);
+    expect(onJoined2).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(onCheckApproval).toHaveBeenCalledTimes(2);
+    expect(onJoined2).not.toHaveBeenCalled();
   });
 });

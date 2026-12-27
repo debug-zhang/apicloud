@@ -45,7 +45,7 @@ export const PERMISSION_CHANGED_403_CODES = new Set([
 function isSessionInvalidStatusCode(status: number, code: string): boolean {
   return (
     (status === 401 && SESSION_INVALID_401_CODES.has(code)) ||
-    (status === 403 && code === 'USER_DISABLED')
+    (status === 403 && (code === 'USER_DISABLED' || code === 'ADMIN_INACTIVE'))
   );
 }
 
@@ -252,6 +252,16 @@ export const ERROR_CODE_ZH: Record<string, string> = {
   SMTP_NOT_CONFIGURED: '系统暂未配置发信服务，请联系管理员',
   SMTP_TIMEOUT: '邮件服务器连接超时，请稍后重试',
   INVALID_RESPONSE_FORMAT: '服务端返回了非预期的响应格式，请稍后重试',
+  ADMIN_INACTIVE: '当前管理员账号未处于活跃状态，已终止会话',
+  AUTH_REQUIRED: '请先登录后再访问此功能',
+  INVALID_AUTH_SCHEME: '认证请求头格式无效，请重新登录',
+  INVALID_TOKEN: '登录会话已过期或无效，请重新登录',
+  DATABASE_ERROR: '数据库服务暂时异常，请稍后重试',
+  REDIS_ERROR: '缓存服务暂时异常，请稍后重试',
+  INTERNAL_ERROR: '服务端内部错误，请稍后重试',
+  NOT_FOUND: '请求的资源不存在或已被删除',
+  INVALID_CONTENT_TYPE: '请求内容类型不受支持（需为 application/json）',
+  PAYLOAD_TOO_LARGE: '请求体体积超出服务端允许上限',
 };
 
 function sanitizeNonJsonErrorText(raw: string, status: number, statusText: string): string {
@@ -415,15 +425,17 @@ export async function apiFetch<T>(
   return payload as T;
 }
 
-export function saveSnapshot<T>(key: string, data: T): void {
+export function saveSnapshot<T>(key: string, data: T): number {
+  const ts = Date.now();
   try {
     localStorage.setItem(
       `${SNAP_PREFIX}${key}`,
-      JSON.stringify({ ts: Date.now(), data }),
+      JSON.stringify({ ts, data }),
     );
   } catch {
     // ignore quota errors
   }
+  return ts;
 }
 
 export function removeSnapshot(key: string): void {

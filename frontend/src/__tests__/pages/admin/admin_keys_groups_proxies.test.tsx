@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdminKeysGroupsProxiesPage } from '../../../pages/AdminKeysGroupsProxiesPage';
 import type { AccountItem, ApiKeyItem, GroupItem, ProxyItem } from '../../../types';
@@ -1000,5 +1000,86 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
       username: null,
       password: null,
     });
+  });
+
+  it('FE-04, FE-07 & FE-08: restores trigger focus on Add Proxy modal Escape without autoFocus, renders deleted backup proxy fallback, and guards quick-import double-submit', async () => {
+    const primaryWithDeletedBackup = createProxyItem({
+      id: 30,
+      name: 'edge-orphan-backup',
+      fallback_mode: 'proxy',
+      backup_proxy_id: 999,
+    });
+    let resolveQuickPost!: (res: Response) => void;
+    const { router } = installFetchMock([
+      {
+        method: 'GET',
+        path: '/api/v1/admin/proxies',
+        handler: { proxies: [primaryWithDeletedBackup] },
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/admin/proxies',
+        handler: () => new Promise<Response>((r) => {
+          resolveQuickPost = r;
+        }),
+      },
+    ]);
+
+    const { user } = renderWithProviders(<AdminKeysGroupsProxiesPage mode="proxies" />, {
+      token: 'admin-token',
+    });
+
+    expect(await screen.findByText('edge-orphan-backup')).toBeInTheDocument();
+
+    // 1. FE-04: Focus trigger button -> click to open modal -> textarea has NO autoFocus and receives focus -> switch tab and back -> Escape restores focus to trigger button
+    const addBtn = screen.getByRole('button', { name: /添加代理/ });
+    addBtn.focus();
+    expect(document.activeElement).toBe(addBtn);
+
+    fireEvent.click(addBtn);
+    const dlg = await screen.findByRole('dialog', { name: '添加代理' });
+    const textarea = within(dlg).getByLabelText('代理列表') as HTMLTextAreaElement;
+    expect(textarea.hasAttribute('autofocus')).toBe(false);
+    expect(document.activeElement).toBe(textarea);
+
+    // Switching to standard tab then back to quick tab refocuses textarea via ref effect
+    await user.click(within(dlg).getByRole('button', { name: /标准添加/ }));
+    await user.click(within(dlg).getByRole('button', { name: /快捷添加/ }));
+    const textareaAfterTab = within(dlg).getByLabelText('代理列表') as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(textareaAfterTab);
+
+    // Press Escape -> modal closes and focus is precisely restored to the trigger button
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '添加代理' })).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(addBtn);
+
+    // 2. FE-08: Synchronous double-submit on handleQuickImportProxies fires only 1 POST
+    fireEvent.click(addBtn);
+    const dlg2 = await screen.findByRole('dialog', { name: '添加代理' });
+    const ta2 = within(dlg2).getByLabelText('代理列表');
+    fireEvent.change(ta2, { target: { value: 'socks5://jp.example.com:1080 #jp-once' } });
+    const quickForm = ta2.closest('form')!;
+    fireEvent.submit(quickForm);
+    fireEvent.submit(quickForm);
+    await waitFor(() => expect(resolveQuickPost).toBeDefined());
+    expect(router.callsFor('/api/v1/admin/proxies', 'POST')).toHaveLength(1);
+    await act(async () => {
+      resolveQuickPost(
+        new Response(JSON.stringify({ id: 31 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    expect(await screen.findByText('已成功导入 1 个出口代理')).toBeInTheDocument();
+
+    // 3. FE-07: Edit proxy with deleted backup_proxy_id=999 renders fallback <option>
+    await user.click(screen.getByRole('button', { name: '编辑' }));
+    const editDlg = await screen.findByRole('dialog', { name: '编辑出口代理' });
+    const backupSelect = within(editDlg).getByLabelText('备用代理') as HTMLSelectElement;
+    expect(backupSelect.value).toBe('999');
+    expect(
+      within(backupSelect).getByRole('option', { name: '#999（已停用或已删除）' }),
+    ).toBeInTheDocument();
   });
 });

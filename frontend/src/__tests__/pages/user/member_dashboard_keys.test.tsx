@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { loadMatchingAuthSnapshot } from '../../../api/client';
+import { loadMatchingAuthSnapshot, saveMatchingAuthSnapshot, setStoredToken } from '../../../api/client';
 import { MemberDashboardPage } from '../../../pages/MemberDashboardPage';
 import { MemberKeysPage } from '../../../pages/MemberKeysPage';
 import {
@@ -834,5 +834,39 @@ describe('MemberKeysPage', () => {
 
     // Unmount while copyTimerRef is pending -> cleanly executes clearTimeout in cleanup effect
     unmount();
+  });
+
+  it('FE-01: does not poison auth-me cache or snapshot if cross-tab account switch occurs while dashboard fetch is in-flight', async () => {
+    const userA = createMemberUser({ id: 101, email: 'a@example.com', username: 'UserA' });
+    const userB = createMemberUser({ id: 202, email: 'b@example.com', username: 'UserB' });
+    let resolveDash!: (res: Response) => void;
+    const { router } = installFetchMock();
+    router.get('/api/v1/me/dashboard', () => new Promise<Response>((r) => {
+      resolveDash = r;
+    }));
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+    });
+    renderWithProviders(
+      <MemberDashboardPage onOpenCodexGuide={vi.fn()} onGoKeys={vi.fn()} />,
+      { token: 'token-A-dash', queryClient: qc },
+    );
+
+    await waitFor(() => expect(resolveDash).toBeDefined());
+
+    // Simulate Tab 2 switching to User B while Tab 1's /me/dashboard for User A is still in-flight
+    setStoredToken('token-B-dash');
+    saveMatchingAuthSnapshot(userB, 'token-B-dash');
+    qc.setQueryData(['auth-me'], userB);
+
+    await act(async () => {
+      resolveDash(jsonResponse(createDashboardPayload({ profile: userA })));
+      await Promise.resolve();
+    });
+
+    // auth-me cache and localStorage snapshot MUST still belong to User B (not poisoned by User A)
+    expect(qc.getQueryData(['auth-me'])).toEqual(userB);
+    expect(loadMatchingAuthSnapshot()?.data).toEqual(userB);
   });
 });

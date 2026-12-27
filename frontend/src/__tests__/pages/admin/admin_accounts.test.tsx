@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdminAccountsPage, parseOAuthCallback } from '../../../pages/AdminAccountsPage';
 import type { AccountItem, GroupItem, ProxyItem } from '../../../types';
@@ -896,5 +896,206 @@ describe('AdminAccountsPage', () => {
     });
     await user.click(within(oauthDialog2).getByRole('button', { name: /复制链接/ }));
     unmount();
+  });
+
+  it('FE-13: parseOAuthCallback supports scheme-less 127.0.0.1, [::1], relative /auth/callback, path?query, and rejects non-http(s)/protocol-relative schemes', () => {
+    expect(
+      parseOAuthCallback('127.0.0.1:1455/auth/callback?code=code_ip4&state=s1', 's1'),
+    ).toEqual({ code: 'code_ip4', error: null, stateMismatch: false });
+    expect(parseOAuthCallback('127.0.0.1:1455?code=ok')).toEqual({
+      code: 'ok',
+      error: null,
+      stateMismatch: false,
+    });
+    expect(
+      parseOAuthCallback('[::1]:1455/auth/callback?code=code_ip6&state=s2', 's2'),
+    ).toEqual({ code: 'code_ip6', error: null, stateMismatch: false });
+    expect(
+      parseOAuthCallback('/auth/callback?code=code_rel&state=s3', 's3'),
+    ).toEqual({ code: 'code_rel', error: null, stateMismatch: false });
+    expect(parseOAuthCallback('callback/path?code=code_q')).toEqual({
+      code: 'code_q',
+      error: null,
+      stateMismatch: false,
+    });
+
+    // Security protocol whitelist (CR Major-1)
+    for (const malicious of [
+      'javascript://alert(1)/?code=x',
+      'javascript:alert(1)?code=x',
+      'file:///auth/callback?code=x',
+      '//evil.com/auth/callback?code=x',
+    ]) {
+      expect(parseOAuthCallback(malicious), `expected ${malicious} rejected`).toEqual({
+        code: '',
+        error: '回调链接仅支持 http 或 https 协议',
+        stateMismatch: false,
+      });
+    }
+  });
+
+  it('FE-07 & FE-08: renders fallback select options, resets stale OAuth IDs, locks inline codex Switch & OAuth submit, and aborts refreshAllQuotas on 429', async () => {
+    let shrinkMeta = false;
+    const acc1 = createAccountItem({
+      id: 501,
+      name: 'acc-alpha',
+      auth_type: 'oauth',
+      codex_cli_only: false,
+      group_ids: [1],
+      proxy_id: 99,
+      proxy_name: 'deleted-jp-proxy',
+    });
+    const acc2 = createAccountItem({
+      id: 502,
+      name: 'acc-beta',
+      auth_type: 'oauth',
+      codex_cli_only: false,
+      group_ids: [1],
+      proxy_id: 98,
+      proxy_name: null,
+    });
+    const acc3 = createAccountItem({
+      id: 503,
+      name: 'acc-gamma',
+      auth_type: 'oauth',
+      codex_cli_only: false,
+      group_ids: [1],
+      proxy_id: null,
+      proxy_name: null,
+    });
+
+    let resolveSwitch!: (res: Response) => void;
+    let resolveExchange!: (res: Response) => void;
+
+    const { router } = installFetchMock([
+      { method: 'GET', path: '/api/v1/admin/accounts', handler: { accounts: [acc1, acc2, acc3] } },
+      {
+        method: 'GET',
+        path: '/api/v1/admin/groups',
+        handler: () => ({
+          groups: shrinkMeta ? [] : [createGroupItem({ id: 1, name: 'Pool One' })],
+        }),
+      },
+      {
+        method: 'GET',
+        path: '/api/v1/admin/proxies',
+        handler: () => ({
+          proxies: shrinkMeta ? [] : [createProxyItem({ id: 20, name: 'active-proxy' })],
+        }),
+      },
+      {
+        method: 'PUT',
+        path: '/api/v1/admin/accounts/501',
+        handler: () => new Promise<Response>((r) => {
+          resolveSwitch = r;
+        }),
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/admin/openai/oauth/url',
+        handler: { auth_url: 'https://auth.openai.com/oauth?state=st_lock', state: 'st_lock' },
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/admin/openai/oauth/exchange',
+        handler: () => new Promise<Response>((r) => {
+          resolveExchange = r;
+        }),
+      },
+      {
+        method: 'POST',
+        path: /^\/api\/v1\/admin\/accounts\/\d+\/quota\/refresh$/,
+        handler: () =>
+          apiErrorResponse(429, 'QUOTA_REFRESH_RATE_LIMITED', 'too fast', { 'retry-after': '12' }),
+      },
+    ]);
+
+    const { user, queryClient } = renderWithProviders(<AdminAccountsPage />, {
+      token: 'admin-token',
+    });
+
+    expect(await screen.findByText('acc-alpha')).toBeInTheDocument();
+
+    // 1. FE-07: Inline proxy select renders fallback option for deleted/missing proxy IDs (both named and unnamed)
+    const alphaProxySelect = screen.getByLabelText('账号 acc-alpha 出口代理') as HTMLSelectElement;
+    expect(alphaProxySelect.value).toBe('99');
+    expect(
+      within(alphaProxySelect).getByRole('option', { name: 'deleted-jp-proxy（已停用/加载中）' }),
+    ).toBeInTheDocument();
+
+    const betaProxySelect = screen.getByLabelText('账号 acc-beta 出口代理') as HTMLSelectElement;
+    expect(betaProxySelect.value).toBe('98');
+    expect(
+      within(betaProxySelect).getByRole('option', { name: '#98（已停用/加载中）' }),
+    ).toBeInTheDocument();
+
+    // 2. FE-07: groupFilter preserves fallback option + OAuth modal resets deleted groupId & proxyId
+    const groupFilterSelect = screen.getByLabelText('按路由分组筛选') as HTMLSelectElement;
+    await user.selectOptions(groupFilterSelect, '1');
+    expect(groupFilterSelect.value).toBe('1');
+
+    // Open OAuth modal and select group 1 & proxy 20, then shrink both lists
+    await user.click(screen.getByRole('button', { name: /OAuth PKCE 授权接入/ }));
+    const oauthDlg = await screen.findByRole('dialog', { name: 'OpenAI OAuth PKCE 授权接入' });
+    await user.selectOptions(within(oauthDlg).getByLabelText('绑定路由池'), '1');
+    await user.selectOptions(within(oauthDlg).getByLabelText('绑定出口代理'), '20');
+
+    shrinkMeta = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['admin-groups'] });
+      await queryClient.invalidateQueries({ queryKey: ['admin-proxies'] });
+    });
+
+    await waitFor(() => {
+      expect((within(oauthDlg).getByLabelText('绑定出口代理') as HTMLSelectElement).value).toBe('');
+      expect((within(oauthDlg).getByLabelText('绑定路由池') as HTMLSelectElement).value).toBe('');
+    });
+    expect(
+      within(groupFilterSelect).getByRole('option', { name: '路由分组 #1（已删除/加载中）' }),
+    ).toBeInTheDocument();
+
+    // 3. FE-08: Synchronous double-submit on completeOAuth sends only ONE exchange request
+    fireEvent.change(within(oauthDlg).getByLabelText(/授权回调链接或 Code/), {
+      target: { value: '127.0.0.1:1455/auth/callback?code=once_code&state=st_lock' },
+    });
+    fireEvent.change(within(oauthDlg).getByLabelText('账号别名'), { target: { value: 'once-acc' } });
+    const oauthForm = oauthDlg.querySelector('form')!;
+    fireEvent.submit(oauthForm);
+    fireEvent.submit(oauthForm);
+    await waitFor(() => expect(resolveExchange).toBeDefined());
+    expect(router.callsFor('/api/v1/admin/openai/oauth/exchange', 'POST')).toHaveLength(1);
+    await act(async () => {
+      resolveExchange(
+        new Response(JSON.stringify({ id: 999 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'OpenAI OAuth PKCE 授权接入' })).not.toBeInTheDocument(),
+    );
+
+    // 4. FE-08: Inline codex_cli_only Switch disables while toggling and blocks duplicate PUT
+    const codexSwitch = screen.getByRole('switch', { name: '仅允许 Codex 官方客户端 (acc-alpha)' });
+    fireEvent.click(codexSwitch);
+    await waitFor(() => expect(codexSwitch).toBeDisabled());
+    fireEvent.click(codexSwitch);
+    expect(router.callsFor('/api/v1/admin/accounts/501', 'PUT')).toHaveLength(1);
+    await act(async () => {
+      resolveSwitch(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    await waitFor(() => expect(codexSwitch).not.toBeDisabled());
+
+    // 5. FE-08: refreshAllQuotas immediately aborts queue on 429 and surfaces retryAfterSec hint
+    await user.click(screen.getByRole('button', { name: /刷新筛选配额|刷新全部配额/ }));
+    expect(
+      await screen.findByText('触发配额刷新频率限制 (429)（约 12 秒后可重试），已暂停后续批量刷新'),
+    ).toBeInTheDocument();
   });
 });

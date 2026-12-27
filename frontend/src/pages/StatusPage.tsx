@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Activity, Clock, Cpu, EyeOff, RefreshCw, Sparkles, Zap } from 'lucide-react';
 import {
@@ -37,13 +37,25 @@ function readInitialRange(): MonitorRange {
   return '3h';
 }
 
+const SNAPSHOT_MAX_AGE_MS = 120_000;
+const SIBLING_TAB_REUSE_WINDOW_MS = 25_000;
+
 export function StatusPage() {
   const [range, setRange] = useState<MonitorRange>(() => readInitialRange());
   const snapKey = `channel-monitor:${range}`;
   const snapMeta = useMemo(
-    () => loadSnapshotWithMeta<ChannelMonitorResponse>(snapKey, 120_000, isValidMonitorSnapshot),
+    () => loadSnapshotWithMeta<ChannelMonitorResponse>(snapKey, SNAPSHOT_MAX_AGE_MS, isValidMonitorSnapshot),
     [snapKey],
   );
+  const forceRefreshRef = useRef(false);
+  const initialSnapTsRef = useRef<Record<string, number>>({});
+  const lastOwnWriteTsRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    if (initialSnapTsRef.current[snapKey] === undefined) {
+      initialSnapTsRef.current[snapKey] = snapMeta?.ts ?? 0;
+    }
+  }, [snapKey, snapMeta?.ts]);
 
   const handleSelectRange = (next: MonitorRange) => {
     setRange(next);
@@ -60,12 +72,37 @@ export function StatusPage() {
   const { data, error, isFetching, refetch } = useQuery<ChannelMonitorResponse, Error>({
     queryKey: ['channel-monitor', range],
     queryFn: async ({ signal }) => {
+      const force = forceRefreshRef.current;
+      forceRefreshRef.current = false;
+      if (initialSnapTsRef.current[snapKey] === undefined) {
+        initialSnapTsRef.current[snapKey] = snapMeta?.ts ?? 0;
+      }
+      // On 30s background polls, reuse a sibling tab's fresh (<25s) localStorage snapshot to avoid redundant requests (FE-11)
+      if (!force) {
+        const freshSnap = loadSnapshotWithMeta<ChannelMonitorResponse>(
+          snapKey,
+          SNAPSHOT_MAX_AGE_MS,
+          isValidMonitorSnapshot,
+        );
+        const baselineTs = Math.max(
+          initialSnapTsRef.current[snapKey] ?? 0,
+          lastOwnWriteTsRef.current[snapKey] ?? 0,
+        );
+        if (
+          freshSnap &&
+          freshSnap.ts > baselineTs &&
+          Date.now() - freshSnap.ts < SIBLING_TAB_REUSE_WINDOW_MS
+        ) {
+          lastOwnWriteTsRef.current[snapKey] = freshSnap.ts;
+          return freshSnap.data;
+        }
+      }
       const res = await apiFetch<ChannelMonitorResponse>(
         `/api/v1/public/channel-monitor?range=${range}`,
         { skipAuth: true, signal },
       );
       if (!signal?.aborted) {
-        saveSnapshot(snapKey, res);
+        lastOwnWriteTsRef.current[snapKey] = saveSnapshot(snapKey, res);
       }
       return res;
     },
@@ -87,6 +124,11 @@ export function StatusPage() {
     },
     refetchIntervalInBackground: false,
   });
+
+  const handleManualRefresh = () => {
+    forceRefreshRef.current = true;
+    void refetch();
+  };
 
   const isPublicDisabled =
     error instanceof ApiError &&
@@ -114,7 +156,7 @@ export function StatusPage() {
         </p>
         <button
           type="button"
-          onClick={() => void refetch()}
+          onClick={handleManualRefresh}
           className="g-btn-outline px-4 py-1.5 text-[13px] mt-1 inline-flex items-center gap-1.5 cursor-pointer"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
@@ -169,7 +211,7 @@ export function StatusPage() {
           </div>
           <button
             type="button"
-            onClick={() => void refetch()}
+            onClick={handleManualRefresh}
             className="g-btn-outline px-3.5 py-1.5 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
@@ -222,7 +264,7 @@ export function StatusPage() {
         />
       </div>
 
-      <PulseMatrix data={data} error={error} isFetching={isFetching} onRetry={() => void refetch()} />
+      <PulseMatrix data={data} error={error} isFetching={isFetching} onRetry={handleManualRefresh} />
 
       <div className="g-card overflow-hidden">
         <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">

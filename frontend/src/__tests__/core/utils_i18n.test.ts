@@ -43,7 +43,12 @@ import {
   sortApiKeysByUsage,
   toNum,
 } from '../../utils/format';
-import { pageLoaders, prefetchRouteData, preloadRouteChunk } from '../../utils/prefetch';
+import {
+  abortAllPrefetches,
+  pageLoaders,
+  prefetchRouteData,
+  preloadRouteChunk,
+} from '../../utils/prefetch';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -722,8 +727,9 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
       expect(router.callsFor('/api/v1/team/10/overview')).toHaveLength(1);
       expect(router.callsFor('/api/v1/team/10/members').length).toBeGreaterThanOrEqual(3);
       expect(router.callsFor('/api/v1/team/10/keys').length).toBeGreaterThanOrEqual(2);
-      expect(router.callsFor('/api/v1/team/10/pools')).toHaveLength(1);
+      expect(router.callsFor('/api/v1/team/10/pools')).toHaveLength(2);
       expect(router.callsFor('/api/v1/team/10/usage')).toHaveLength(1);
+      expect(router.callsFor('/api/v1/team/10/errors')).toHaveLength(1);
     });
 
     // Pending TL: blocked from team routes
@@ -755,13 +761,136 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
       expect(router.callsFor('/api/v1/admin/overview')).toHaveLength(1);
       expect(router.callsFor('/api/v1/admin/teams')).toHaveLength(2);
       expect(router.callsFor('/api/v1/admin/users')).toHaveLength(2);
-      expect(router.callsFor('/api/v1/admin/keys')).toHaveLength(1);
+      expect(router.callsFor('/api/v1/admin/keys')).toHaveLength(2);
       expect(router.callsFor('/api/v1/admin/groups').length).toBeGreaterThanOrEqual(4);
-      expect(router.callsFor('/api/v1/admin/accounts')).toHaveLength(2);
+      expect(router.callsFor('/api/v1/admin/accounts')).toHaveLength(3);
       expect(router.callsFor('/api/v1/admin/proxies')).toHaveLength(2);
       expect(router.callsFor('/api/v1/admin/settings')).toHaveLength(1);
       expect(router.callsFor('/api/v1/admin/usage')).toHaveLength(1);
     });
+  });
+
+  it('aligns status & me-usage prefetches with URL query params and aborts/discards on session switch (FE-02, FE-05)', async () => {
+    const loaderKeys = Object.keys(pageLoaders) as Array<keyof typeof pageLoaders>;
+    for (const k of loaderKeys) {
+      vi.spyOn(pageLoaders, k).mockImplementation(() => Promise.resolve({} as never));
+    }
+
+    const { router } = installFetchMock([
+      {
+        method: 'GET',
+        path: '/api/v1/public/channel-monitor',
+        handler: (ctx) => createChannelMonitorResponse({ range: ctx.searchParams.get('range') ?? '3h' }),
+      },
+      { method: 'GET', path: '/api/v1/me/keys', handler: { keys: [] } },
+      { method: 'GET', path: '/api/v1/me/usage', handler: { items: [], total: 0 } },
+      { method: 'GET', path: '/api/v1/me/errors', handler: { items: [], total: 0 } },
+    ]);
+
+    // 1. status route with ?range=24h -> prefetches 24h instead of hardcoded 3h
+    window.history.replaceState(null, '', '/?range=24h');
+    const qcStatus = createPrefetchQc();
+    prefetchRouteData(qcStatus, 'status');
+    await vi.waitFor(() => {
+      expect(qcStatus.getQueryData(['channel-monitor', '24h'])).toBeDefined();
+    });
+    expect(router.lastCall('/api/v1/public/channel-monitor')?.searchParams.get('range')).toBe('24h');
+
+    // Invalid range falls back to 3h
+    window.history.replaceState(null, '', '/status?range=invalid');
+    const qcStatusFallback = createPrefetchQc();
+    prefetchRouteData(qcStatusFallback, 'status');
+    await vi.waitFor(() => {
+      expect(qcStatusFallback.getQueryData(['channel-monitor', '3h'])).toBeDefined();
+    });
+
+    // 2. me-usage with ?tab=errors&err_page=3 -> prefetches member-errors page 3 only
+    setStoredToken('tok-url-prefetch');
+    const member = createMemberUser();
+    window.history.replaceState(null, '', '/usage?tab=errors&err_page=3');
+    router.clearCalls();
+    const qcErr = createPrefetchQc();
+    prefetchRouteData(qcErr, 'me-usage', member);
+    await vi.waitFor(() => {
+      expect(qcErr.getQueryData(['member-errors', 3])).toBeDefined();
+    });
+    expect(router.callsFor('/api/v1/me/errors')).toHaveLength(1);
+    expect(router.lastCall('/api/v1/me/errors')?.searchParams.get('page')).toBe('3');
+    expect(router.callsFor('/api/v1/me/usage')).toHaveLength(0);
+
+    // 3. me-usage with ?range=30d&page=2 -> prefetches matching queryKey & URL
+    window.history.replaceState(null, '', '/usage?range=30d&page=2');
+    router.clearCalls();
+    const qcUsage = createPrefetchQc();
+    prefetchRouteData(qcUsage, 'me-usage', member);
+    await vi.waitFor(() => {
+      expect(qcUsage.getQueryData(['member-usage', 2, '30d', '', '', '', 'all'])).toBeDefined();
+    });
+    const lastUsage = router.lastCall('/api/v1/me/usage');
+    expect(lastUsage?.searchParams.get('range')).toBe('30d');
+    expect(lastUsage?.searchParams.get('page')).toBe('2');
+
+    // 4. FE-02: abortAllPrefetches() aborts in-flight private prefetch signal, and token switch discards late response
+    window.history.replaceState(null, '', '/');
+    let capturedSignal: AbortSignal | null | undefined;
+    let resolveInFlight!: (res: Response) => void;
+    router.get('/api/v1/admin/overview', (ctx) => {
+      capturedSignal = ctx.init?.signal;
+      return new Promise<Response>((r) => {
+        resolveInFlight = r;
+      });
+    });
+
+    const qcAbort = createPrefetchQc();
+    setStoredToken('tok-account-A');
+    prefetchRouteData(qcAbort, 'admin-overview', createAdminUser());
+    await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Simulate logout -> abortAllPrefetches aborts in-flight request
+    abortAllPrefetches();
+    expect(capturedSignal?.aborted).toBe(true);
+    resolveInFlight(
+      new Response(JSON.stringify({ stale: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(qcAbort.getQueryData(['admin-overview'])).toBeUndefined();
+
+    // CR Nit-2: New session prefetch after abortAllPrefetches() receives a fresh non-aborted signal and populates cache
+    let newSessionSignal: AbortSignal | null | undefined;
+    router.get('/api/v1/admin/overview', (ctx) => {
+      newSessionSignal = ctx.init?.signal;
+      return { freshSession: true };
+    });
+    const qcFresh = createPrefetchQc();
+    setStoredToken('tok-account-new-session');
+    prefetchRouteData(qcFresh, 'admin-overview', createAdminUser());
+    await vi.waitFor(() => {
+      expect(qcFresh.getQueryData(['admin-overview'])).toEqual({ freshSession: true });
+    });
+    expect(newSessionSignal?.aborted).toBe(false);
+
+    // Token switch without aborting signal still discards stale response before caching
+    let resolveSwitched!: (res: Response) => void;
+    router.get('/api/v1/admin/overview', () => new Promise<Response>((r) => {
+      resolveSwitched = r;
+    }));
+    const qcSwitch = createPrefetchQc();
+    setStoredToken('tok-account-A2');
+    prefetchRouteData(qcSwitch, 'admin-overview', createAdminUser());
+    await vi.waitFor(() => expect(resolveSwitched).toBeDefined());
+    setStoredToken('tok-account-B2');
+    resolveSwitched(
+      new Response(JSON.stringify({ poisoned: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(qcSwitch.getQueryData(['admin-overview'])).toBeUndefined();
   });
 
   it('swallows backend 500 errors during prefetch without throwing', async () => {

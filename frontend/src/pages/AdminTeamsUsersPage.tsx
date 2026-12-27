@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import {
   Ban,
   Check,
@@ -46,10 +46,66 @@ function parseConcurrency(raw: string, label: string): { ok: true; value: number
   return { ok: true, value: n };
 }
 
+interface ConfirmActionState {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => Promise<void>;
+}
+
+function invalidateGovernanceQueries(qc: QueryClient) {
+  void qc.invalidateQueries({ queryKey: ['admin-teams'] });
+  void qc.invalidateQueries({ queryKey: ['admin-users'] });
+  void qc.invalidateQueries({ queryKey: ['admin-keys'] });
+  void qc.invalidateQueries({ queryKey: ['admin-overview'] });
+  void qc.invalidateQueries({ queryKey: ['auth-me'] });
+  void qc.invalidateQueries({ queryKey: ['joinable-teams'] });
+}
+
+function useConfirmAction(toast: ReturnType<typeof useToast>) {
+  const [confirmState, setConfirmState] = useState<ConfirmActionState | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const confirmBusyRef = useRef(false);
+
+  const confirmDialogEl = (
+    <ConfirmDialog
+      open={Boolean(confirmState)}
+      title={confirmState?.title ?? ''}
+      description={confirmState?.description ?? ''}
+      confirmLabel={confirmState?.confirmLabel ?? '确认'}
+      danger={confirmState?.danger}
+      busy={confirmBusy}
+      onCancel={() => setConfirmState(null)}
+      onConfirm={async () => {
+        if (!confirmState || confirmBusyRef.current) return;
+        confirmBusyRef.current = true;
+        setConfirmBusy(true);
+        try {
+          await confirmState.onConfirm();
+          setConfirmState(null);
+        } catch (ex) {
+          toast.error(ex);
+        } finally {
+          confirmBusyRef.current = false;
+          setConfirmBusy(false);
+        }
+      }}
+    />
+  );
+
+  return { setConfirmState, confirmDialogEl };
+}
+
 export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
+  return mode === 'teams' ? <AdminTeamsView /> : <AdminUsersView />;
+}
+
+function AdminTeamsView() {
   const qc = useQueryClient();
   const toast = useToast();
   const hasToken = Boolean(getStoredToken());
+  const { setConfirmState, confirmDialogEl } = useConfirmAction(toast);
 
   // Team creation state
   const [teamName, setTeamName] = useState('');
@@ -65,19 +121,6 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const [teamSearch, setTeamSearch] = useState('');
   const [teamPolicyFilter, setTeamPolicyFilter] = useState<string>('all');
   const [teamPage, setTeamPage] = useState(1);
-
-  // Search / filter / pagination for Users
-  const [userSearch, setUserSearch] = useState('');
-  const [userStatusFilter, setUserStatusFilter] = useState<string>('all');
-  const [userPage, setUserPage] = useState(1);
-
-  // Inline user quota edit & row-level busy locks
-  const [editUserId, setEditUserId] = useState<number | null>(null);
-  const [q1, setQ1] = useState('');
-  const [q7, setQ7] = useState('');
-  const [conc, setConc] = useState('5');
-  const [busyUserIds, setBusyUserIds] = useState<number[]>([]);
-  const busyUserIdsRef = useRef<Set<number>>(new Set());
 
   // Edit Team modal state
   const [editTeam, setEditTeam] = useState<TeamItem | null>(null);
@@ -97,35 +140,7 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const [tSaving, setTSaving] = useState(false);
   const tSavingRef = useRef(false);
 
-  const [confirmState, setConfirmState] = useState<{
-    title: string;
-    description: string;
-    confirmLabel: string;
-    danger?: boolean;
-    onConfirm: () => Promise<void>;
-  } | null>(null);
-  const [confirmBusy, setConfirmBusy] = useState(false);
-  const confirmBusyRef = useRef(false);
-
-  const lockUserRow = (uid: number): boolean => {
-    if (busyUserIdsRef.current.has(uid)) return false;
-    busyUserIdsRef.current.add(uid);
-    setBusyUserIds(Array.from(busyUserIdsRef.current));
-    return true;
-  };
-  const unlockUserRow = (uid: number) => {
-    busyUserIdsRef.current.delete(uid);
-    setBusyUserIds(Array.from(busyUserIdsRef.current));
-  };
-
-  const invalidateGovernance = () => {
-    void qc.invalidateQueries({ queryKey: ['admin-teams'] });
-    void qc.invalidateQueries({ queryKey: ['admin-users'] });
-    void qc.invalidateQueries({ queryKey: ['admin-keys'] });
-    void qc.invalidateQueries({ queryKey: ['admin-overview'] });
-    void qc.invalidateQueries({ queryKey: ['auth-me'] });
-    void qc.invalidateQueries({ queryKey: ['joinable-teams'] });
-  };
+  const invalidateGovernance = () => invalidateGovernanceQueries(qc);
 
   const {
     data: teams = [],
@@ -145,23 +160,16 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
     queryKey: ['admin-groups'],
     queryFn: async ({ signal }) =>
       (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
-    enabled: hasToken && mode === 'teams',
+    enabled: hasToken,
     staleTime: META_STALE_TIME,
   });
 
-  const {
-    data: users = [],
-    isLoading: usersLoading,
-    isError: usersError,
-    error: usersErrObj,
-    refetch: refetchUsers,
-  } = useQuery<AdminUserItem[]>({
-    queryKey: ['admin-users'],
-    queryFn: async ({ signal }) =>
-      (await apiFetch<{ users: AdminUserItem[] }>('/api/v1/admin/users', { signal })).users ?? [],
-    enabled: hasToken && mode === 'users',
-    staleTime: 30_000,
-  });
+  // Reset stale defaultGroupId when groups list changes so deleted group ID is never submitted (FE-07)
+  useEffect(() => {
+    if (!groupsLoading && defaultGroupId && !groups.some((g) => String(g.id) === defaultGroupId)) {
+      setDefaultGroupId('');
+    }
+  }, [defaultGroupId, groups, groupsLoading]);
 
   // Filtered & paginated teams
   const filteredTeams = useMemo(() => {
@@ -190,29 +198,6 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
   const pagedTeams = useMemo(
     () => filteredTeams.slice((teamPage - 1) * TEAMS_PAGE_SIZE, teamPage * TEAMS_PAGE_SIZE),
     [filteredTeams, teamPage],
-  );
-
-  // Filtered & paginated users
-  const filteredUsers = useMemo(() => {
-    const q = userSearch.trim().toLowerCase();
-    return users.filter((u) => {
-      if (userStatusFilter === 'pending' && u.join_status !== 'pending') return false;
-      if (userStatusFilter === 'disabled' && u.status !== 'disabled') return false;
-      if (userStatusFilter === 'active' && u.status !== 'active') return false;
-      if (userStatusFilter === 'admin' && u.role !== 'admin') return false;
-      if (userStatusFilter === 'tl' && u.team_role !== 'tl') return false;
-      if (!q) return true;
-      return [u.username, u.email, u.team_name ?? ''].join(' ').toLowerCase().includes(q);
-    });
-  }, [users, userSearch, userStatusFilter]);
-
-  const userTotalPages = Math.max(1, Math.ceil(filteredUsers.length / USERS_PAGE_SIZE));
-  useEffect(() => {
-    if (userPage > userTotalPages) setUserPage(userTotalPages);
-  }, [userPage, userTotalPages]);
-  const pagedUsers = useMemo(
-    () => filteredUsers.slice((userPage - 1) * USERS_PAGE_SIZE, userPage * USERS_PAGE_SIZE),
-    [filteredUsers, userPage],
   );
 
   const createTeam = async (e: FormEvent) => {
@@ -388,200 +373,8 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
     });
   };
 
-  const approveMember = async (teamId: number, userId: number) => {
-    if (!lockUserRow(userId)) return;
-    try {
-      await apiFetch(`/api/v1/admin/teams/${teamId}/members/${userId}/approve`, { method: 'POST' });
-      invalidateGovernance();
-      toast.success('已批准成员入队');
-    } catch (ex) {
-      toast.error(ex, '审批入队失败');
-    } finally {
-      unlockUserRow(userId);
-    }
-  };
-
-  const toggleTl = async (teamId: number, userId: number, currentRole: string) => {
-    if (!lockUserRow(userId)) return;
-    try {
-      const nextRole = currentRole === 'tl' ? 'member' : 'tl';
-      await apiFetch(`/api/v1/admin/teams/${teamId}/members/${userId}/role`, {
-        method: 'PUT',
-        body: JSON.stringify({ team_role: nextRole }),
-      });
-      invalidateGovernance();
-      toast.success(nextRole === 'tl' ? '已指派为 Team TL（只读超管视角）' : '已撤销 Team TL 角色');
-    } catch (ex) {
-      toast.error(ex, '更新团队角色失败');
-    } finally {
-      unlockUserRow(userId);
-    }
-  };
-
-  const saveQuota = async (userId: number) => {
-    const q1Check = parseOptionalQuota(q1, '1d 日限额');
-    if (!q1Check.ok) {
-      toast.error(new Error(q1Check.error));
-      return;
-    }
-    const q7Check = parseOptionalQuota(q7, '7d 周限额');
-    if (!q7Check.ok) {
-      toast.error(new Error(q7Check.error));
-      return;
-    }
-    const concCheck = parseConcurrency(conc, '并发上限');
-    if (!concCheck.ok) {
-      toast.error(new Error(concCheck.error));
-      return;
-    }
-    if (!lockUserRow(userId)) return;
-    try {
-      await apiFetch(`/api/v1/admin/users/${userId}/quota`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          quota_limit_1d: q1Check.value,
-          quota_limit_7d: q7Check.value,
-          concurrency_limit: concCheck.value,
-        }),
-      });
-      setEditUserId(null);
-      invalidateGovernance();
-      toast.success('用户限额与并发上限已更新');
-    } catch (ex) {
-      toast.error(ex, '保存用户限额失败');
-    } finally {
-      unlockUserRow(userId);
-    }
-  };
-
-  const toggleUserStatus = (u: AdminUserItem) => {
-    const nextDisabled = u.status !== 'disabled';
-    const hasActiveTeam = Boolean(u.team_id && u.join_status === 'active');
-    const enableStatus = u.role === 'admin' || hasActiveTeam ? 'active' : 'pending_team';
-    setConfirmState({
-      title: nextDisabled ? '停用用户账号' : '启用用户账号',
-      description: nextDisabled
-        ? `确认停用用户「${u.email}」？停用后将立即吊销其登录态与数据面调用权限（保留历史记录与成员归属）。`
-        : enableStatus === 'pending_team'
-          ? `确认重新启用用户「${u.email}」？该成员当前无活跃团队，启用后将恢复为「待入队」状态，需入队审批后方可创建 API Key。`
-          : `确认重新启用用户「${u.email}」？启用后该用户可重新登录并发起请求。`,
-      confirmLabel: nextDisabled ? '确认停用' : '确认启用',
-      danger: nextDisabled,
-      onConfirm: async () => {
-        await apiFetch(`/api/v1/admin/users/${u.id}/quota`, {
-          method: 'PUT',
-          body: JSON.stringify({ status: nextDisabled ? 'disabled' : enableStatus }),
-        });
-        invalidateGovernance();
-        toast.success(nextDisabled ? `已停用用户「${u.email}」` : `已重新启用用户「${u.email}」`);
-      },
-    });
-  };
-
-  const toggleSystemAdmin = (userId: number, email: string, currentRole: string) => {
-    const promote = currentRole !== 'admin';
-    setConfirmState({
-      title: promote ? '授予超级管理员权限' : '撤销超级管理员权限',
-      description: promote
-        ? `确认将「${email}」设为超级管理员？授予后该用户将拥有全局团队、用户额度、OpenAI 账号池、代理与系统设置的完整读写权限。`
-        : `确认取消「${email}」的超级管理员权限？撤销后该用户将立即降级为普通成员（实时生效）。`,
-      confirmLabel: promote ? '确认设为超管' : '确认撤销超管',
-      danger: !promote,
-      onConfirm: async () => {
-        await apiFetch(`/api/v1/admin/users/${userId}/role`, {
-          method: 'PUT',
-          body: JSON.stringify({ role: promote ? 'admin' : 'member' }),
-        });
-        invalidateGovernance();
-        toast.success(promote ? `已将「${email}」设为超级管理员` : `已取消「${email}」的超级管理员权限`);
-      },
-    });
-  };
-
-  const resetUserQuota = (userId: number, email: string) => {
-    setConfirmState({
-      title: '原子清零周期用量',
-      description: `确认清零用户 ${email} 的 1d / 7d 当前周期用量？该操作通过 ABA 围栏实时生效，不影响历史账单与总限额。`,
-      confirmLabel: '确认清零',
-      danger: false,
-      onConfirm: async () => {
-        await apiFetch(`/api/v1/admin/users/${userId}/reset-quota`, { method: 'POST' });
-        invalidateGovernance();
-        toast.success(`已清零 ${email} 的 1d / 7d 周期用量`);
-      },
-    });
-  };
-
-  const deleteUser = (userId: number, email: string) => {
-    setConfirmState({
-      title: '删除用户账号',
-      description: `确认删除用户「${email}」？删除后将立即移出所属团队、吊销其名下全部 API Key 并阻止登录（历史调用记录与审计日志将保留）。`,
-      confirmLabel: '确认删除',
-      danger: true,
-      onConfirm: async () => {
-        await apiFetch(`/api/v1/admin/users/${userId}`, { method: 'DELETE' });
-        invalidateGovernance();
-        toast.success(`已删除用户「${email}」`);
-      },
-    });
-  };
-
-  const requestReassignTeam = (u: AdminUserItem, nextTeamIdStr: string) => {
-    const nextTid = nextTeamIdStr ? Number(nextTeamIdStr) : null;
-    if (nextTid === (u.team_id ?? null)) return;
-    const nextTeamName = nextTid
-      ? teams.find((t) => t.id === nextTid)?.name ?? `#${nextTid}`
-      : '未分配团队（移出当前团队）';
-    setConfirmState({
-      title: '确认变更用户所属团队',
-      description: `确认将用户「${u.email}」调配至「${nextTeamName}」？变更后该用户仅属于旧团队专属路由池的活跃 API Key 将被自动停用。`,
-      confirmLabel: '确认变更',
-      danger: nextTid === null,
-      onConfirm: async () => {
-        if (!lockUserRow(u.id)) return;
-        try {
-          await apiFetch(`/api/v1/admin/users/${u.id}/team`, {
-            method: 'PUT',
-            body: JSON.stringify({ team_id: nextTid }),
-          });
-          invalidateGovernance();
-          toast.success(`已将「${u.email}」变更至「${nextTeamName}」`);
-        } finally {
-          unlockUserRow(u.id);
-        }
-      },
-    });
-  };
-
-  const confirmDialogEl = (
-    <ConfirmDialog
-      open={Boolean(confirmState)}
-      title={confirmState?.title ?? ''}
-      description={confirmState?.description ?? ''}
-      confirmLabel={confirmState?.confirmLabel ?? '确认'}
-      danger={confirmState?.danger}
-      busy={confirmBusy}
-      onCancel={() => setConfirmState(null)}
-      onConfirm={async () => {
-        if (!confirmState || confirmBusyRef.current) return;
-        confirmBusyRef.current = true;
-        setConfirmBusy(true);
-        try {
-          await confirmState.onConfirm();
-          setConfirmState(null);
-        } catch (ex) {
-          toast.error(ex);
-        } finally {
-          confirmBusyRef.current = false;
-          setConfirmBusy(false);
-        }
-      }}
-    />
-  );
-
-  if (mode === 'teams') {
-    return (
-      <div className="flex flex-col gap-6">
+  return (
+    <div className="flex flex-col gap-6">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">团队与 Team TL 管理</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
@@ -880,6 +673,14 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                 ) : (
                   <>
                     <option value="">未指定</option>
+                    {Boolean(tDefaultGroupId) &&
+                      !groups.some((g) => String(g.id) === tDefaultGroupId) && (
+                        <option value={tDefaultGroupId}>
+                          {editTeam?.default_group_name
+                            ? `${editTeam.default_group_name}（已停用/已删除）`
+                            : `#${tDefaultGroupId}（已停用/加载中）`}
+                        </option>
+                      )}
                     {groups.map((g) => (
                       <option key={g.id} value={g.id}>
                         {g.name}
@@ -1035,8 +836,250 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
 
         {confirmDialogEl}
       </div>
-    );
-  }
+  );
+}
+
+function AdminUsersView() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const hasToken = Boolean(getStoredToken());
+  const { setConfirmState, confirmDialogEl } = useConfirmAction(toast);
+
+  // Search / filter / pagination for Users
+  const [userSearch, setUserSearch] = useState('');
+  const [userStatusFilter, setUserStatusFilter] = useState<string>('all');
+  const [userPage, setUserPage] = useState(1);
+
+  // Inline user quota edit & row-level busy locks
+  const [editUserId, setEditUserId] = useState<number | null>(null);
+  const [q1, setQ1] = useState('');
+  const [q7, setQ7] = useState('');
+  const [conc, setConc] = useState('5');
+  const [busyUserIds, setBusyUserIds] = useState<number[]>([]);
+  const busyUserIdsRef = useRef<Set<number>>(new Set());
+
+  const lockUserRow = (uid: number): boolean => {
+    if (busyUserIdsRef.current.has(uid)) return false;
+    busyUserIdsRef.current.add(uid);
+    setBusyUserIds(Array.from(busyUserIdsRef.current));
+    return true;
+  };
+  const unlockUserRow = (uid: number) => {
+    busyUserIdsRef.current.delete(uid);
+    setBusyUserIds(Array.from(busyUserIdsRef.current));
+  };
+
+  const invalidateGovernance = () => invalidateGovernanceQueries(qc);
+
+  const { data: teams = [] } = useQuery<TeamItem[]>({
+    queryKey: ['admin-teams'],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ teams: TeamItem[] }>('/api/v1/admin/teams', { signal })).teams ?? [],
+    enabled: hasToken,
+    staleTime: META_STALE_TIME,
+  });
+
+  const {
+    data: users = [],
+    isLoading: usersLoading,
+    isError: usersError,
+    error: usersErrObj,
+    refetch: refetchUsers,
+  } = useQuery<AdminUserItem[]>({
+    queryKey: ['admin-users'],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ users: AdminUserItem[] }>('/api/v1/admin/users', { signal })).users ?? [],
+    enabled: hasToken,
+    staleTime: 30_000,
+  });
+
+  // Filtered & paginated users
+  const filteredUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    return users.filter((u) => {
+      if (userStatusFilter === 'pending' && u.join_status !== 'pending') return false;
+      if (userStatusFilter === 'disabled' && u.status !== 'disabled') return false;
+      if (userStatusFilter === 'active' && u.status !== 'active') return false;
+      if (userStatusFilter === 'admin' && u.role !== 'admin') return false;
+      if (userStatusFilter === 'tl' && u.team_role !== 'tl') return false;
+      if (!q) return true;
+      return [u.username, u.email, u.team_name ?? ''].join(' ').toLowerCase().includes(q);
+    });
+  }, [users, userSearch, userStatusFilter]);
+
+  const userTotalPages = Math.max(1, Math.ceil(filteredUsers.length / USERS_PAGE_SIZE));
+  useEffect(() => {
+    if (userPage > userTotalPages) setUserPage(userTotalPages);
+  }, [userPage, userTotalPages]);
+  const pagedUsers = useMemo(
+    () => filteredUsers.slice((userPage - 1) * USERS_PAGE_SIZE, userPage * USERS_PAGE_SIZE),
+    [filteredUsers, userPage],
+  );
+
+  const approveMember = async (teamId: number, userId: number) => {
+    if (!lockUserRow(userId)) return;
+    try {
+      await apiFetch(`/api/v1/admin/teams/${teamId}/members/${userId}/approve`, { method: 'POST' });
+      invalidateGovernance();
+      toast.success('已批准成员入队');
+    } catch (ex) {
+      toast.error(ex, '审批入队失败');
+    } finally {
+      unlockUserRow(userId);
+    }
+  };
+
+  const toggleTl = async (teamId: number, userId: number, currentRole: string) => {
+    if (!lockUserRow(userId)) return;
+    try {
+      const nextRole = currentRole === 'tl' ? 'member' : 'tl';
+      await apiFetch(`/api/v1/admin/teams/${teamId}/members/${userId}/role`, {
+        method: 'PUT',
+        body: JSON.stringify({ team_role: nextRole }),
+      });
+      invalidateGovernance();
+      toast.success(nextRole === 'tl' ? '已指派为 Team TL（只读超管视角）' : '已撤销 Team TL 角色');
+    } catch (ex) {
+      toast.error(ex, '更新团队角色失败');
+    } finally {
+      unlockUserRow(userId);
+    }
+  };
+
+  const saveQuota = async (userId: number) => {
+    const q1Check = parseOptionalQuota(q1, '1d 日限额');
+    if (!q1Check.ok) {
+      toast.error(new Error(q1Check.error));
+      return;
+    }
+    const q7Check = parseOptionalQuota(q7, '7d 周限额');
+    if (!q7Check.ok) {
+      toast.error(new Error(q7Check.error));
+      return;
+    }
+    const concCheck = parseConcurrency(conc, '并发上限');
+    if (!concCheck.ok) {
+      toast.error(new Error(concCheck.error));
+      return;
+    }
+    if (!lockUserRow(userId)) return;
+    try {
+      await apiFetch(`/api/v1/admin/users/${userId}/quota`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          quota_limit_1d: q1Check.value,
+          quota_limit_7d: q7Check.value,
+          concurrency_limit: concCheck.value,
+        }),
+      });
+      setEditUserId(null);
+      invalidateGovernance();
+      toast.success('用户限额与并发上限已更新');
+    } catch (ex) {
+      toast.error(ex, '保存用户限额失败');
+    } finally {
+      unlockUserRow(userId);
+    }
+  };
+
+  const toggleUserStatus = (u: AdminUserItem) => {
+    const nextDisabled = u.status !== 'disabled';
+    const hasActiveTeam = Boolean(u.team_id && u.join_status === 'active');
+    const enableStatus = u.role === 'admin' || hasActiveTeam ? 'active' : 'pending_team';
+    setConfirmState({
+      title: nextDisabled ? '停用用户账号' : '启用用户账号',
+      description: nextDisabled
+        ? `确认停用用户「${u.email}」？停用后将立即吊销其登录态与数据面调用权限（保留历史记录与成员归属）。`
+        : enableStatus === 'pending_team'
+          ? `确认重新启用用户「${u.email}」？该成员当前无活跃团队，启用后将恢复为「待入队」状态，需入队审批后方可创建 API Key。`
+          : `确认重新启用用户「${u.email}」？启用后该用户可重新登录并发起请求。`,
+      confirmLabel: nextDisabled ? '确认停用' : '确认启用',
+      danger: nextDisabled,
+      onConfirm: async () => {
+        await apiFetch(`/api/v1/admin/users/${u.id}/quota`, {
+          method: 'PUT',
+          body: JSON.stringify({ status: nextDisabled ? 'disabled' : enableStatus }),
+        });
+        invalidateGovernance();
+        toast.success(nextDisabled ? `已停用用户「${u.email}」` : `已重新启用用户「${u.email}」`);
+      },
+    });
+  };
+
+  const toggleSystemAdmin = (userId: number, email: string, currentRole: string) => {
+    const promote = currentRole !== 'admin';
+    setConfirmState({
+      title: promote ? '授予超级管理员权限' : '撤销超级管理员权限',
+      description: promote
+        ? `确认将「${email}」设为超级管理员？授予后该用户将拥有全局团队、用户额度、OpenAI 账号池、代理与系统设置的完整读写权限。`
+        : `确认取消「${email}」的超级管理员权限？撤销后该用户将立即降级为普通成员（实时生效）。`,
+      confirmLabel: promote ? '确认设为超管' : '确认撤销超管',
+      danger: !promote,
+      onConfirm: async () => {
+        await apiFetch(`/api/v1/admin/users/${userId}/role`, {
+          method: 'PUT',
+          body: JSON.stringify({ role: promote ? 'admin' : 'member' }),
+        });
+        invalidateGovernance();
+        toast.success(promote ? `已将「${email}」设为超级管理员` : `已取消「${email}」的超级管理员权限`);
+      },
+    });
+  };
+
+  const resetUserQuota = (userId: number, email: string) => {
+    setConfirmState({
+      title: '原子清零周期用量',
+      description: `确认清零用户 ${email} 的 1d / 7d 当前周期用量？该操作通过 ABA 围栏实时生效，不影响历史账单与总限额。`,
+      confirmLabel: '确认清零',
+      danger: false,
+      onConfirm: async () => {
+        await apiFetch(`/api/v1/admin/users/${userId}/reset-quota`, { method: 'POST' });
+        invalidateGovernance();
+        toast.success(`已清零 ${email} 的 1d / 7d 周期用量`);
+      },
+    });
+  };
+
+  const deleteUser = (userId: number, email: string) => {
+    setConfirmState({
+      title: '删除用户账号',
+      description: `确认删除用户「${email}」？删除后将立即移出所属团队、吊销其名下全部 API Key 并阻止登录（历史调用记录与审计日志将保留）。`,
+      confirmLabel: '确认删除',
+      danger: true,
+      onConfirm: async () => {
+        await apiFetch(`/api/v1/admin/users/${userId}`, { method: 'DELETE' });
+        invalidateGovernance();
+        toast.success(`已删除用户「${email}」`);
+      },
+    });
+  };
+
+  const requestReassignTeam = (u: AdminUserItem, nextTeamIdStr: string) => {
+    const nextTid = nextTeamIdStr ? Number(nextTeamIdStr) : null;
+    if (nextTid === (u.team_id ?? null)) return;
+    const nextTeamName = nextTid
+      ? teams.find((t) => t.id === nextTid)?.name ?? `#${nextTid}`
+      : '未分配团队（移出当前团队）';
+    setConfirmState({
+      title: '确认变更用户所属团队',
+      description: `确认将用户「${u.email}」调配至「${nextTeamName}」？变更后该用户仅属于旧团队专属路由池的活跃 API Key 将被自动停用。`,
+      confirmLabel: '确认变更',
+      danger: nextTid === null,
+      onConfirm: async () => {
+        if (!lockUserRow(u.id)) return;
+        try {
+          await apiFetch(`/api/v1/admin/users/${u.id}/team`, {
+            method: 'PUT',
+            body: JSON.stringify({ team_id: nextTid }),
+          });
+          invalidateGovernance();
+          toast.success(`已将「${u.email}」变更至「${nextTeamName}」`);
+        } finally {
+          unlockUserRow(u.id);
+        }
+      },
+    });
+  };
 
   return (
     <div className="flex flex-col gap-6">
@@ -1162,6 +1205,13 @@ export function AdminTeamsUsersPage({ mode }: { mode: 'teams' | 'users' }) {
                           className="g-input py-1 px-2 text-[12px] disabled:opacity-50"
                         >
                           <option value="">未分配团队</option>
+                          {tid != null && !teams.some((t) => t.id === tid) && (
+                            <option value={String(tid)}>
+                              {u.team_name
+                                ? `${u.team_name}（已停用/加载中）`
+                                : `#${tid}（已停用/加载中）`}
+                            </option>
+                          )}
                           {teams.map((t) => (
                             <option key={t.id} value={t.id}>
                               {t.name}

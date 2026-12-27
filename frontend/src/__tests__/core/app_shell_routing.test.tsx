@@ -76,19 +76,24 @@ const StubRegisterPage = ({ onGoLogin }: { onSuccess: (p: UserProfile) => void; 
 const StubOnboardingTeamPage = ({
   user,
   onJoined,
+  onCheckApproval,
 }: {
   user: UserProfile;
-  onJoined: (updatedProfile?: UserProfile) => Promise<void> | void;
+  onJoined: (updatedProfile?: UserProfile, reqToken?: string | null) => Promise<void> | void;
+  onCheckApproval?: () => Promise<void> | void;
 }) => (
   <div data-testid="page-onboarding" data-user-id={user.id}>
     <button
       type="button"
       onClick={() =>
-        void onJoined({
-          ...user,
-          status: 'active',
-          team: createTeamMembership({ join_status: 'active' }),
-        })
+        void onJoined(
+          {
+            ...user,
+            status: 'active',
+            team: createTeamMembership({ join_status: 'active' }),
+          },
+          getStoredToken(),
+        )
       }
     >
       join-with-profile
@@ -96,17 +101,38 @@ const StubOnboardingTeamPage = ({
     <button
       type="button"
       onClick={() =>
-        void onJoined({
-          ...user,
-          status: 'pending_team',
-          team: createTeamMembership({ join_status: 'pending' }),
-        })
+        void onJoined(
+          {
+            ...user,
+            status: 'active',
+            team: createTeamMembership({ join_status: 'active' }),
+          },
+          'stale-different-token',
+        )
+      }
+    >
+      join-with-stale-token
+    </button>
+    <button
+      type="button"
+      onClick={() =>
+        void onJoined(
+          {
+            ...user,
+            status: 'pending_team',
+            team: createTeamMembership({ join_status: 'pending' }),
+          },
+          getStoredToken(),
+        )
       }
     >
       join-pending-profile
     </button>
     <button type="button" onClick={() => void onJoined()}>
       join-via-refetch
+    </button>
+    <button type="button" onClick={() => void onCheckApproval?.()}>
+      check-approval
     </button>
   </div>
 );
@@ -663,7 +689,7 @@ describe('App.tsx: routing, hash compat, theme init, auth guards, RBAC, storage 
 
     // Open CodexConfigModal from MemberKeysPage with plaintext key
     fireEvent.click(screen.getByRole('button', { name: 'keys-codex' }));
-    expect(screen.getByRole('dialog', { name: 'Codex CLI 接入指引' })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: 'Codex CLI 接入指引' })).toBeInTheDocument();
     expect(screen.getByText(/sk-live-secret-key/)).toBeInTheDocument();
 
     // Logout closes modal, calls /api/v1/auth/logout, clears private snapshot, keeps public snapshot, returns to /
@@ -747,9 +773,9 @@ describe('App.tsx: routing, hash compat, theme init, auth guards, RBAC, storage 
     permSpy.mockRestore();
     await waitFor(() => expect(screen.getByTestId('page-me-dashboard')).toBeInTheDocument());
 
-    // Dashboard callbacks: codex guide, keys, onboarding
+    // Dashboard callbacks: codex guide (lazy-loaded FE-11), keys, onboarding
     fireEvent.click(screen.getByRole('button', { name: 'dash-codex' }));
-    expect(screen.getByRole('dialog', { name: 'Codex CLI 接入指引' })).toBeInTheDocument();
+    expect(await screen.findByRole('dialog', { name: 'Codex CLI 接入指引' })).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'Escape' });
     fireEvent.click(screen.getByRole('button', { name: 'dash-onboarding' }));
     await waitFor(() => expect(screen.getByTestId('page-me-dashboard')).toBeInTheDocument());
@@ -1319,5 +1345,195 @@ describe('App.tsx: routing, hash compat, theme init, auth guards, RBAC, storage 
       expect(router.callsFor('/api/v1/auth/me').length).toBeGreaterThanOrEqual(1);
     });
     view.unmount();
+  });
+
+  it('FE-01/FE-09/FE-10: ignores stale-token onJoined, keeps onCheckApproval lightweight without joinable-teams refetch, and syncs reactive hasToken on public storage login', async () => {
+    const onboardingUser = createOnboardingMemberUser({
+      team: createTeamMembership({ join_status: 'pending' }),
+    });
+    const activeUser = createMemberUser();
+    const { router, setProfile } = installStandardBackendMock(onboardingUser);
+    router.get('/api/v1/teams/joinable', () => ({ teams: [] }));
+
+    // 1. Start unauthenticated on public route '/' (codexModal closed -> verifies explicit setHasToken(true) on storage login, FE-10)
+    window.history.replaceState(null, '', '/');
+    const app = mountApp();
+    await waitFor(() => expect(screen.getByTestId('page-status')).toBeInTheDocument());
+    expect(router.callsFor('/api/v1/auth/me')).toHaveLength(0);
+
+    // Another tab logs in and writes token to localStorage -> storage event must flip reactive hasToken=true and fetch /auth/me
+    setStoredToken('tok-cross-tab-login');
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', { key: TOKEN_STORAGE_KEY, newValue: 'tok-cross-tab-login' }),
+      );
+    });
+    await waitFor(() => expect(router.callsFor('/api/v1/auth/me').length).toBeGreaterThanOrEqual(1));
+
+    // Navigate to /onboarding as pending user
+    act(() => {
+      window.history.pushState(null, '', '/onboarding');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await waitFor(() => expect(screen.getByTestId('page-onboarding')).toBeInTheDocument());
+
+    // 2. FE-01: onJoined with stale reqToken must be ignored (stays on /onboarding, does not navigate)
+    fireEvent.click(screen.getByRole('button', { name: 'join-with-stale-token' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId('page-onboarding')).toBeInTheDocument();
+
+    // 3. FE-09: onCheckApproval while still pending only calls /auth/me and never refetches joinable-teams
+    router.clearCalls();
+    fireEvent.click(screen.getByRole('button', { name: 'check-approval' }));
+    await waitFor(() => expect(router.callsFor('/api/v1/auth/me')).toHaveLength(1));
+    expect(router.callsFor('/api/v1/teams/joinable')).toHaveLength(0);
+    expect(screen.getByTestId('page-onboarding')).toBeInTheDocument();
+
+    // When backend approves user, onCheckApproval navigates to /dashboard
+    setProfile(activeUser);
+    fireEvent.click(screen.getByRole('button', { name: 'check-approval' }));
+    await waitFor(() => expect(screen.getByTestId('page-me-dashboard')).toBeInTheDocument());
+
+    app.cleanUnmount();
+  });
+
+  it('FE-02: hover prefetching admin-teams while on admin-users does not abort when switching mode="users" -> mode="teams"', async () => {
+    const { QueryClient, QueryClientProvider } = await import('@tanstack/react-query');
+    const { ToastProvider } = await import('../../components/ToastProvider');
+    const { AdminTeamsUsersPage } = await import('../../pages/AdminTeamsUsersPage');
+    const { prefetchRouteData } = await import('../../utils/prefetch');
+
+    let groupsCalls = 0;
+    let groupsAborted = 0;
+    let resolveGroups!: (res: Response) => void;
+
+    const { router } = installFetchMock([
+      { method: 'GET', path: '/api/v1/admin/users', handler: { users: [] } },
+      { method: 'GET', path: '/api/v1/admin/teams', handler: { teams: [] } },
+      {
+        method: 'GET',
+        path: '/api/v1/admin/groups',
+        handler: (ctx) => {
+          groupsCalls += 1;
+          ctx.init?.signal?.addEventListener('abort', () => {
+            groupsAborted += 1;
+          });
+          return new Promise<Response>((r) => {
+            resolveGroups = r;
+          });
+        },
+      },
+    ]);
+
+    setStoredToken('tok-hover-admin');
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <AdminTeamsUsersPage key="users" mode="users" />
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(router.callsFor('/api/v1/admin/users')).toHaveLength(1));
+
+    // Hover "团队与 TL 管理" triggers prefetch for admin-teams (in-flight GET /admin/groups)
+    prefetchRouteData(qc, 'admin-teams', createAdminUser());
+    await waitFor(() => expect(groupsCalls).toBe(1));
+    expect(groupsAborted).toBe(0);
+
+    // Immediately click to switch to mode="teams" (unmounting old mode="users" instance via key)
+    view.rerender(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <AdminTeamsUsersPage key="teams" mode="teams" />
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+
+    // Must NOT abort in-flight prefetch and must NOT fire a duplicate request
+    expect(groupsAborted).toBe(0);
+    expect(groupsCalls).toBe(1);
+
+    await act(async () => {
+      resolveGroups(
+        new Response(JSON.stringify({ groups: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(groupsCalls).toBe(1);
+    expect(groupsAborted).toBe(0);
+    view.unmount();
+  });
+
+  it('FE-11 (CR Major-3): isolates lazy CodexConfigModal ChunkLoadError in local ModalErrorBoundary without unmounting underlying page', async () => {
+    const consoleErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      // Case 1: ChunkLoadError shows update prompt, preserves underlying MemberKeysPage, and allows closing modal
+      vi.resetModules();
+      const freshClient = await import('../../api/client');
+      const freshPrefetch = await import('../../utils/prefetch');
+      vi.spyOn(freshPrefetch.pageLoaders, 'memberKeys').mockImplementation(
+        () => Promise.resolve({ MemberKeysPage: StubMemberKeysPage }) as never,
+      );
+      vi.spyOn(freshPrefetch.pageLoaders, 'status').mockImplementation(
+        () => Promise.resolve({ StatusPage: StubStatusPage }) as never,
+      );
+      const freshAppMod = await import('../../App');
+      vi.spyOn(freshAppMod.modalLoaders, 'codexConfig').mockRejectedValueOnce(
+        new Error('Failed to fetch dynamically imported module: CodexConfigModal.js'),
+      );
+
+      const member = createMemberUser();
+      installStandardBackendMock(member);
+      freshClient.setStoredToken('tok-modal-chunk-err');
+      freshClient.saveMatchingAuthSnapshot(member, 'tok-modal-chunk-err');
+      window.history.replaceState(null, '', '/keys');
+
+      const v1 = render(<freshAppMod.App />);
+      await waitFor(() => expect(screen.getByTestId('page-me-keys')).toBeInTheDocument());
+
+      fireEvent.click(screen.getByRole('button', { name: 'keys-codex' }));
+      const errDialog = await screen.findByRole('dialog', { name: '接入配置弹窗加载失败' });
+      expect(errDialog).toHaveTextContent('检测到应用已发布新版本');
+      // Underlying MemberKeysPage MUST stay mounted so newly generated plaintext API key is never lost
+      expect(screen.getByTestId('page-me-keys')).toBeInTheDocument();
+      fireEvent.click(within(errDialog).getByRole('button', { name: '刷新页面' }));
+      fireEvent.click(within(errDialog).getByRole('button', { name: '关闭' }));
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '接入配置弹窗加载失败' })).not.toBeInTheDocument(),
+      );
+      expect(screen.getByTestId('page-me-keys')).toBeInTheDocument();
+      v1.unmount();
+
+      // Case 2: Non-chunk modal error with empty message renders generic fallback text
+      vi.resetModules();
+      const freshClient2 = await import('../../api/client');
+      const freshPrefetch2 = await import('../../utils/prefetch');
+      vi.spyOn(freshPrefetch2.pageLoaders, 'memberKeys').mockImplementation(
+        () => Promise.resolve({ MemberKeysPage: StubMemberKeysPage }) as never,
+      );
+      const freshAppMod2 = await import('../../App');
+      vi.spyOn(freshAppMod2.modalLoaders, 'codexConfig').mockRejectedValueOnce(new Error(''));
+      installStandardBackendMock(member);
+      freshClient2.setStoredToken('tok-modal-generic-err');
+      freshClient2.saveMatchingAuthSnapshot(member, 'tok-modal-generic-err');
+      window.history.replaceState(null, '', '/keys');
+
+      const v2 = render(<freshAppMod2.App />);
+      await waitFor(() => expect(screen.getByTestId('page-me-keys')).toBeInTheDocument());
+      fireEvent.click(screen.getByRole('button', { name: 'keys-codex' }));
+      const errDialog2 = await screen.findByRole('dialog', { name: '接入配置弹窗加载失败' });
+      expect(errDialog2).toHaveTextContent('加载接入配置弹窗失败');
+      expect(errDialog2).toHaveTextContent('请关闭弹窗后重试，或刷新页面。');
+      v2.unmount();
+    } finally {
+      consoleErrSpy.mockRestore();
+    }
   });
 });

@@ -7,10 +7,15 @@ import type { TeamItem, UserProfile } from '../types';
 
 interface OnboardingTeamPageProps {
   user: UserProfile;
-  onJoined: (profile?: UserProfile) => void | Promise<void>;
+  onJoined: (profile?: UserProfile, reqToken?: string | null) => void | Promise<void>;
+  onCheckApproval?: () => void | Promise<void>;
 }
 
-export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) {
+export function OnboardingTeamPage({
+  user,
+  onJoined,
+  onCheckApproval,
+}: OnboardingTeamPageProps) {
   const toast = useToast();
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [joinCode, setJoinCode] = useState('');
@@ -21,8 +26,8 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
   const mountedRef = useRef(true);
   const submittingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
-  const onJoinedRef = useRef(onJoined);
-  onJoinedRef.current = onJoined;
+  const onCheckApprovalRef = useRef<() => void | Promise<void>>(onCheckApproval ?? onJoined);
+  onCheckApprovalRef.current = onCheckApproval ?? onJoined;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -34,7 +39,7 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
 
   const isPending = user.team?.join_status === 'pending';
 
-  // Periodically check approval status while pending (pauses in background tabs, stable timer ref, R2-169)
+  // Periodically check approval status while pending (pauses in background tabs, stable timer ref, R2-169, FE-09)
   useEffect(() => {
     if (!isPending || !getStoredToken()) return;
     const timer = setInterval(() => {
@@ -43,7 +48,7 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
         !submittingRef.current &&
         mountedRef.current
       ) {
-        void onJoinedRef.current();
+        void onCheckApprovalRef.current();
       }
     }, 15_000);
     return () => clearInterval(timer);
@@ -62,7 +67,7 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
     if (checkingStatus) return;
     setCheckingStatus(true);
     try {
-      await onJoined();
+      await onCheckApprovalRef.current();
     } finally {
       if (mountedRef.current) setCheckingStatus(false);
     }
@@ -73,6 +78,7 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
     submittingRef.current = true;
     setSubmitting(true);
     setError(null);
+    const reqToken = getStoredToken();
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -85,15 +91,17 @@ export function OnboardingTeamPage({ user, onJoined }: OnboardingTeamPageProps) 
           join_code: team.join_policy === 'join_code' ? joinCode.trim() : undefined,
         }),
       });
-      if (!mountedRef.current || ctrl.signal.aborted) return;
+      if (!mountedRef.current || ctrl.signal.aborted || !reqToken || getStoredToken() !== reqToken) {
+        return;
+      }
       if (res.join_status === 'active') {
         toast.success(`已成功加入团队「${team.name}」`);
       } else {
         toast.success(`已提交「${team.name}」入队申请，请等待管理员审批`);
       }
-      await onJoined(res.user);
+      await onJoined(res.user, reqToken);
     } catch (err) {
-      if (!mountedRef.current || ctrl.signal.aborted) return;
+      if (!mountedRef.current || ctrl.signal.aborted || getStoredToken() !== reqToken) return;
       setError(err instanceof Error ? err.message : '加入团队失败');
     } finally {
       submittingRef.current = false;

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertTriangle, RefreshCw, ShieldAlert } from 'lucide-react';
 import type { ChannelMonitorResponse, ChannelTimelineSlot } from '../types';
 import {
@@ -43,6 +43,29 @@ export function PulseMatrix({ data, error, isFetching, onRetry }: PulseMatrixPro
   const [selectedSlot, setSelectedSlot] = useState<{ model: string; slot: ChannelTimelineSlot } | null>(null);
   const viewState = deriveErrorViewState(Boolean(data), error);
   const isAvgTtft = data?.ttft_metric_kind === 'avg' || data?.range === '3d';
+
+  // Reset slot/model selection when monitor window range changes (FE-12)
+  useEffect(() => {
+    setSelectedModel(null);
+    setSelectedSlot(null);
+  }, [data?.range]);
+
+  // Synchronize selected slot with latest polled observation or clear if slot rotated out (FE-12)
+  useEffect(() => {
+    if (!data) return;
+    setSelectedSlot((prev) => {
+      if (!prev) return null;
+      const modelItem = Array.isArray(data.models)
+        ? data.models.find((m) => m.model === prev.model)
+        : undefined;
+      const fresh = Array.isArray(modelItem?.timeline)
+        ? modelItem.timeline.find((s) => s.ts === prev.slot.ts)
+        : undefined;
+      if (!fresh) return null;
+      if (fresh === prev.slot) return prev;
+      return { model: prev.model, slot: fresh };
+    });
+  }, [data?.observed_at, data?.models]);
 
   if (viewState === 'empty_error') {
     return (

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ChevronLeft,
@@ -11,7 +11,7 @@ import {
   Save,
   Sliders,
 } from 'lucide-react';
-import { apiFetch, getStoredToken } from '../api/client';
+import { apiFetch, getStoredToken, removeSnapshot } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
 import { RelativeTime } from '../components/RelativeTime';
 import { Switch } from '../components/Switch';
@@ -37,8 +37,13 @@ interface SimAccount {
 
 const USAGE_PAGE_SIZE = 30;
 const LOG_PAGE_SIZE = 50;
+const MONITOR_RANGES = ['3h', '12h', '24h', '3d'] as const;
 
 export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
+  return mode === 'settings' ? <AdminSettingsView /> : <AdminLogsView />;
+}
+
+function AdminSettingsView() {
   const qc = useQueryClient();
   const toast = useToast();
   const hasToken = Boolean(getStoredToken());
@@ -47,6 +52,11 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [domainsText, setDomainsText] = useState('');
   const [regEnabled, setRegEnabled] = useState(true);
   const [regDirty, setRegDirty] = useState(false);
+  const regEditSeqRef = useRef(0);
+  const markRegDirty = () => {
+    regEditSeqRef.current += 1;
+    setRegDirty(true);
+  };
 
   // Runtime section draft + dirty tracking
   const [logLevel, setLogLevel] = useState('info');
@@ -62,34 +72,19 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   const [weightPriority, setWeightPriority] = useState('3.0');
   const [weightLoad, setWeightLoad] = useState('2.0');
   const [runtimeDirty, setRuntimeDirty] = useState(false);
+  const runtimeEditSeqRef = useRef(0);
+  const markRuntimeDirty = () => {
+    runtimeEditSeqRef.current += 1;
+    setRuntimeDirty(true);
+  };
 
   const [simGroupId, setSimGroupId] = useState<string>('');
   const [simResult, setSimResult] = useState<SimAccount[] | null>(null);
   const [simBusy, setSimBusy] = useState(false);
   const [savingReg, setSavingReg] = useState(false);
+  const savingRegRef = useRef(false);
   const [savingRuntime, setSavingRuntime] = useState(false);
-
-  // Logs tab & filters
-  const [logTab, setLogTab] = useState<'usage' | 'errors' | 'audit'>('usage');
-  const [fUserId, setFUserId] = useState('');
-  const [fKeyId, setFKeyId] = useState('');
-  const [fModel, setFModel] = useState('');
-  const [fAccountId, setFAccountId] = useState('');
-  const [fGroupId, setFGroupId] = useState('');
-  const [fEndpoint, setFEndpoint] = useState('');
-  const [fStream, setFStream] = useState<'all' | 'true' | 'false'>('all');
-  const [fRange, setFRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
-  const [fPage, setFPage] = useState(1);
-
-  const [errPage, setErrPage] = useState(1);
-  const [errStatusFilter, setErrStatusFilter] = useState('');
-  const [errRange, setErrRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
-
-  const [auditPage, setAuditPage] = useState(1);
-  const [auditActionFilter, setAuditActionFilter] = useState('');
-
-  const [cachedAdminModels, setCachedAdminModels] = useState<string[]>([]);
-  const [cachedAdminEndpoints, setCachedAdminEndpoints] = useState<string[]>([]);
+  const savingRuntimeRef = useRef(false);
 
   const {
     data: settings,
@@ -99,7 +94,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   } = useQuery<Record<string, unknown>>({
     queryKey: ['admin-settings'],
     queryFn: ({ signal }) => apiFetch('/api/v1/admin/settings', { signal }),
-    enabled: hasToken && mode === 'settings',
+    enabled: hasToken,
     staleTime: META_STALE_TIME,
   });
 
@@ -107,7 +102,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     queryKey: ['admin-groups'],
     queryFn: async ({ signal }) =>
       (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
-    enabled: hasToken && (mode === 'settings' || (mode === 'logs' && logTab === 'usage')),
+    enabled: hasToken,
     staleTime: META_STALE_TIME,
   });
 
@@ -125,35 +120,6 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
       setSimResult(null);
     }
   }, [groups, simGroupId]);
-
-  const { data: adminUsers = [] } = useQuery<Array<{ id: number; email: string; username: string }>>({
-    queryKey: ['admin-users'],
-    queryFn: async ({ signal }) =>
-      (
-        await apiFetch<{ users: Array<{ id: number; email: string; username: string }> }>(
-          '/api/v1/admin/users',
-          { signal },
-        )
-      ).users ?? [],
-    enabled: hasToken && mode === 'logs' && logTab === 'usage',
-    staleTime: 30_000,
-  });
-
-  const { data: adminKeys = [] } = useQuery<ApiKeyItem[]>({
-    queryKey: ['admin-keys'],
-    queryFn: async ({ signal }) =>
-      (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys', { signal })).keys ?? [],
-    enabled: hasToken && mode === 'logs' && logTab === 'usage',
-    staleTime: 30_000,
-  });
-
-  const { data: adminAccounts = [] } = useQuery<AccountItem[]>({
-    queryKey: ['admin-accounts'],
-    queryFn: async ({ signal }) =>
-      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts', { signal })).accounts ?? [],
-    enabled: hasToken && mode === 'logs' && logTab === 'usage',
-    staleTime: 30_000,
-  });
 
   // Hydrate each section independently so saving one form never overwrites the other's unsaved draft (R2-100)
   useEffect(() => {
@@ -197,145 +163,11 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     }
   }, [regDirty, runtimeDirty, settings]);
 
-  const buildAdminUsageParams = () => {
-    const p = new URLSearchParams();
-    p.set('page', String(fPage));
-    p.set('page_size', String(USAGE_PAGE_SIZE));
-    p.set('range', fRange);
-    if (fUserId) p.set('user_id', fUserId);
-    if (fKeyId) p.set('api_key_id', fKeyId);
-    if (fModel) p.set('model', fModel);
-    if (fAccountId) p.set('account_id', fAccountId);
-    if (fGroupId) p.set('group_id', fGroupId);
-    if (fEndpoint) p.set('endpoint', fEndpoint);
-    if (fStream !== 'all') p.set('stream', fStream);
-    return p.toString();
-  };
-
-  const {
-    data: usageLogs,
-    isLoading: usageLoading,
-    isFetching: usageFetching,
-    isPlaceholderData: usagePlaceholder,
-    isError: usageError,
-    error: usageErrObj,
-    refetch: refetchAdminUsage,
-  } = useQuery<{
-    items: UsageLogItem[];
-    total?: number;
-    filter_options?: { models?: string[]; endpoints?: string[] };
-  }>({
-    queryKey: [
-      'admin-usage',
-      fPage,
-      fRange,
-      fUserId,
-      fKeyId,
-      fModel,
-      fAccountId,
-      fGroupId,
-      fEndpoint,
-      fStream,
-    ],
-    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/usage?${buildAdminUsageParams()}`, { signal }),
-    enabled: hasToken && mode === 'logs' && logTab === 'usage',
-    placeholderData: keepPreviousData,
-  });
-
-  useEffect(() => {
-    if (usageLogs?.filter_options?.models) setCachedAdminModels(usageLogs.filter_options.models);
-    if (usageLogs?.filter_options?.endpoints) setCachedAdminEndpoints(usageLogs.filter_options.endpoints);
-  }, [usageLogs?.filter_options]);
-
-  const rawAdminModelOptions = usageLogs?.filter_options?.models ?? cachedAdminModels;
-  const rawAdminEndpointOptions = usageLogs?.filter_options?.endpoints ?? cachedAdminEndpoints;
-  const adminModelOptions =
-    fModel && !rawAdminModelOptions.includes(fModel) ? [fModel, ...rawAdminModelOptions] : rawAdminModelOptions;
-  const adminEndpointOptions =
-    fEndpoint && !rawAdminEndpointOptions.includes(fEndpoint)
-      ? [fEndpoint, ...rawAdminEndpointOptions]
-      : rawAdminEndpointOptions;
-
-  // Ghost value preservation for dynamic entity selects (R2-091, R2-103)
-  const hasGhostUser = Boolean(fUserId) && !adminUsers.some((u) => String(u.id) === fUserId);
-  const hasGhostKey = Boolean(fKeyId) && !adminKeys.some((k) => String(k.id) === fKeyId);
-  const hasGhostAcc = Boolean(fAccountId) && !adminAccounts.some((a) => String(a.id) === fAccountId);
-  const hasGhostGroup = Boolean(fGroupId) && !groups.some((g) => String(g.id) === fGroupId);
-
-  const buildErrorParams = () => {
-    const p = new URLSearchParams();
-    p.set('page', String(errPage));
-    p.set('page_size', String(LOG_PAGE_SIZE));
-    p.set('range', errRange);
-    if (errStatusFilter) p.set('status_code', errStatusFilter);
-    return p.toString();
-  };
-
-  const {
-    data: errLogs,
-    isLoading: errLoading,
-    isFetching: errFetching,
-    isPlaceholderData: errPlaceholder,
-    isError: errError,
-    error: errErrObj,
-    refetch: refetchErrLogs,
-  } = useQuery<{
-    items: ErrorLogItem[];
-    total?: number;
-  }>({
-    queryKey: ['admin-errors', errPage, errRange, errStatusFilter],
-    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/errors?${buildErrorParams()}`, { signal }),
-    enabled: hasToken && mode === 'logs' && logTab === 'errors',
-    placeholderData: keepPreviousData,
-  });
-
-  const buildAuditParams = () => {
-    const p = new URLSearchParams();
-    p.set('page', String(auditPage));
-    p.set('page_size', String(LOG_PAGE_SIZE));
-    if (auditActionFilter.trim()) p.set('action', auditActionFilter.trim());
-    return p.toString();
-  };
-
-  const {
-    data: auditLogs,
-    isLoading: auditLoading,
-    isFetching: auditFetching,
-    isPlaceholderData: auditPlaceholder,
-    isError: auditError,
-    error: auditErrObj,
-    refetch: refetchAuditLogs,
-  } = useQuery<{
-    items: AuditLogItem[];
-    total?: number;
-  }>({
-    queryKey: ['admin-audit', auditPage, auditActionFilter],
-    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/audit-logs?${buildAuditParams()}`, { signal }),
-    enabled: hasToken && mode === 'logs' && logTab === 'audit',
-    placeholderData: keepPreviousData,
-  });
-
-  const adminTotal = usageLogs?.total ?? (usageLogs?.items?.length ?? 0);
-  const adminPages = Math.max(1, Math.ceil(adminTotal / USAGE_PAGE_SIZE));
-  const errTotal = errLogs?.total ?? (errLogs?.items?.length ?? 0);
-  const errTotalPages = Math.max(1, Math.ceil(errTotal / LOG_PAGE_SIZE));
-  const auditTotal = auditLogs?.total ?? (auditLogs?.items?.length ?? 0);
-  const auditTotalPages = Math.max(1, Math.ceil(auditTotal / LOG_PAGE_SIZE));
-
-  // Auto-clamp pages when filtered results shrink
-  useEffect(() => {
-    if (!usagePlaceholder && usageLogs && fPage > adminPages) setFPage(adminPages);
-  }, [adminPages, fPage, usageLogs, usagePlaceholder]);
-  useEffect(() => {
-    if (!errPlaceholder && errLogs && errPage > errTotalPages) setErrPage(errTotalPages);
-  }, [errLogs, errPage, errPlaceholder, errTotalPages]);
-  useEffect(() => {
-    if (!auditPlaceholder && auditLogs && auditPage > auditTotalPages) setAuditPage(auditTotalPages);
-  }, [auditLogs, auditPage, auditPlaceholder, auditTotalPages]);
-
   const saveRegistrationDomains = async (e: FormEvent) => {
     e.preventDefault();
-    if (savingReg) return;
+    if (savingRegRef.current) return;
+    const savedSeq = regEditSeqRef.current;
+    savingRegRef.current = true;
     setSavingReg(true);
     try {
       const domains = domainsText
@@ -346,20 +178,30 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         method: 'PUT',
         body: JSON.stringify({ enabled: regEnabled, allowed_email_domains: domains }),
       });
-      setRegDirty(false);
-      void qc.invalidateQueries({ queryKey: ['admin-settings'] });
+      // Await fresh settings cache before clearing dirty flag; keep dirty if refetch fails or user edited in-flight (FE-06)
+      let refetched = false;
+      try {
+        await qc.refetchQueries({ queryKey: ['admin-settings'] }, { throwOnError: true });
+        refetched = true;
+      } catch {
+        // Keep form values intact when follow-up refetch fails
+      }
+      if (refetched && regEditSeqRef.current === savedSeq) {
+        setRegDirty(false);
+      }
       void qc.invalidateQueries({ queryKey: ['public-settings'] });
       void qc.invalidateQueries({ queryKey: ['admin-overview'] });
       toast.success('企业邮箱注册域名白名单已持久化写入数据库并实时生效');
     } catch (ex) {
       toast.error(ex, '保存注册域名策略失败');
     } finally {
+      savingRegRef.current = false;
       setSavingReg(false);
     }
   };
 
   const saveRuntimeSettings = async () => {
-    if (!settings || savingRuntime) return;
+    if (!settings || savingRuntimeRef.current) return;
     const p5 = defaultPause5h.trim() === '' ? Number.NaN : Number(defaultPause5h);
     const p7 = defaultPause7d.trim() === '' ? Number.NaN : Number(defaultPause7d);
     if (!Number.isFinite(p5) || p5 < 0 || p5 > 100 || !Number.isFinite(p7) || p7 < 0 || p7 > 100) {
@@ -377,6 +219,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const savedSeq = runtimeEditSeqRef.current;
+    savingRuntimeRef.current = true;
     setSavingRuntime(true);
     try {
       const patch = {
@@ -400,8 +244,20 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
         },
       };
       await apiFetch('/api/v1/admin/settings', { method: 'PUT', body: JSON.stringify(patch) });
-      setRuntimeDirty(false);
-      void qc.invalidateQueries({ queryKey: ['admin-settings'] });
+      // Purge stale channel-monitor local snapshots & await fresh settings before clearing dirty (FE-06)
+      for (const r of MONITOR_RANGES) {
+        removeSnapshot(`channel-monitor:${r}`);
+      }
+      let refetched = false;
+      try {
+        await qc.refetchQueries({ queryKey: ['admin-settings'] }, { throwOnError: true });
+        refetched = true;
+      } catch {
+        // Keep form values intact when follow-up refetch fails
+      }
+      if (refetched && runtimeEditSeqRef.current === savedSeq) {
+        setRuntimeDirty(false);
+      }
       void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
       void qc.invalidateQueries({ queryKey: ['admin-overview'] });
       void qc.invalidateQueries({ queryKey: ['public-settings'] });
@@ -410,6 +266,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     } catch (ex) {
       toast.error(ex, '保存运行时设置失败');
     } finally {
+      savingRuntimeRef.current = false;
       setSavingRuntime(false);
     }
   };
@@ -448,9 +305,8 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
     }
   };
 
-  if (mode === 'settings') {
-    return (
-      <div className="flex flex-col gap-6 max-w-4xl">
+  return (
+    <div className="flex flex-col gap-6 max-w-4xl">
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">系统设置与调度</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
@@ -484,7 +340,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               checked={regEnabled}
               onChange={(v) => {
                 setRegEnabled(v);
-                setRegDirty(true);
+                markRegDirty();
               }}
               ariaLabel="开启企业邮箱自助注册"
             />
@@ -496,7 +352,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               value={domainsText}
               onChange={(e) => {
                 setDomainsText(e.target.value);
-                setRegDirty(true);
+                markRegDirty();
               }}
               placeholder={`每行一个或逗号分隔，例如：\ncompany.com\ncorp.example.org`}
               className="g-input font-mono-num text-[13px] resize-y"
@@ -527,7 +383,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 value={weightPriority}
                 onChange={(e) => {
                   setWeightPriority(e.target.value);
-                  setRuntimeDirty(true);
+                  markRuntimeDirty();
                 }}
                 className="g-input font-mono-num text-[13px]"
               />
@@ -542,7 +398,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 value={weightLoad}
                 onChange={(e) => {
                   setWeightLoad(e.target.value);
-                  setRuntimeDirty(true);
+                  markRuntimeDirty();
                 }}
                 className="g-input font-mono-num text-[13px]"
               />
@@ -553,7 +409,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 value={logLevel}
                 onChange={(e) => {
                   setLogLevel(e.target.value);
-                  setRuntimeDirty(true);
+                  markRuntimeDirty();
                 }}
                 className="g-input text-[13px]"
               >
@@ -570,7 +426,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               checked={weightedEnabled}
               onChange={(v) => {
                 setWeightedEnabled(v);
-                setRuntimeDirty(true);
+                markRuntimeDirty();
               }}
               ariaLabel="启用平滑加权调度"
             />
@@ -586,7 +442,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
               checked={adaptiveConcurrency}
               onChange={(v) => {
                 setAdaptiveConcurrency(v);
-                setRuntimeDirty(true);
+                markRuntimeDirty();
               }}
               ariaLabel="503 / 高报错账号自适应软降并发"
             />
@@ -606,7 +462,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 checked={publicStatusEnabled}
                 onChange={(v) => {
                   setPublicStatusEnabled(v);
-                  setRuntimeDirty(true);
+                  markRuntimeDirty();
                 }}
                 ariaLabel="开放未登录公共通道状态页"
               />
@@ -617,7 +473,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 value={curatedModelsText}
                 onChange={(e) => {
                   setCuratedModelsText(e.target.value);
-                  setRuntimeDirty(true);
+                  markRuntimeDirty();
                 }}
                 placeholder="例如：gpt-6.3-astra, gpt-6.2-sol, gpt-5.4"
                 className="g-input font-mono-num text-[13px]"
@@ -638,7 +494,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 checked={enforceAllowedClients}
                 onChange={(v) => {
                   setEnforceAllowedClients(v);
-                  setRuntimeDirty(true);
+                  markRuntimeDirty();
                 }}
                 ariaLabel="仅允许 Codex CLI / OpenAI SDK 访问"
               />
@@ -654,7 +510,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 checked={enforceCodexCliOnly}
                 onChange={(v) => {
                   setEnforceCodexCliOnly(v);
-                  setRuntimeDirty(true);
+                  markRuntimeDirty();
                 }}
                 ariaLabel="严格模式：全局仅允许 Codex 官方客户端"
               />
@@ -667,7 +523,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                 value={defaultFingerprintMode}
                 onChange={(e) => {
                   setDefaultFingerprintMode(e.target.value);
-                  setRuntimeDirty(true);
+                  markRuntimeDirty();
                 }}
                 className="g-input text-[13px] mt-0.5"
               >
@@ -697,7 +553,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                   value={defaultPause5h}
                   onChange={(e) => {
                     setDefaultPause5h(e.target.value);
-                    setRuntimeDirty(true);
+                    markRuntimeDirty();
                   }}
                   className="g-input font-mono-num text-[13px]"
                 />
@@ -712,7 +568,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
                   value={defaultPause7d}
                   onChange={(e) => {
                     setDefaultPause7d(e.target.value);
-                    setRuntimeDirty(true);
+                    markRuntimeDirty();
                   }}
                   className="g-input font-mono-num text-[13px]"
                 />
@@ -784,8 +640,218 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
           )}
         </div>
       </div>
-    );
-  }
+  );
+}
+
+function AdminLogsView() {
+  const hasToken = Boolean(getStoredToken());
+
+  // Logs tab & filters
+  const [logTab, setLogTab] = useState<'usage' | 'errors' | 'audit'>('usage');
+  const [fUserId, setFUserId] = useState('');
+  const [fKeyId, setFKeyId] = useState('');
+  const [fModel, setFModel] = useState('');
+  const [fAccountId, setFAccountId] = useState('');
+  const [fGroupId, setFGroupId] = useState('');
+  const [fEndpoint, setFEndpoint] = useState('');
+  const [fStream, setFStream] = useState<'all' | 'true' | 'false'>('all');
+  const [fRange, setFRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
+  const [fPage, setFPage] = useState(1);
+
+  const [errPage, setErrPage] = useState(1);
+  const [errStatusFilter, setErrStatusFilter] = useState('');
+  const [errRange, setErrRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
+
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditActionFilter, setAuditActionFilter] = useState('');
+  const [debouncedAuditAction, setDebouncedAuditAction] = useState('');
+
+  const [cachedAdminModels, setCachedAdminModels] = useState<string[]>([]);
+  const [cachedAdminEndpoints, setCachedAdminEndpoints] = useState<string[]>([]);
+
+  // 300ms debounce for audit action filter input (FE-09)
+  useEffect(() => {
+    const trimmed = auditActionFilter.trim();
+    if (trimmed === debouncedAuditAction) return;
+    const timer = setTimeout(() => {
+      setDebouncedAuditAction(trimmed);
+      setAuditPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [auditActionFilter, debouncedAuditAction]);
+
+  const { data: groups = [] } = useQuery<GroupItem[]>({
+    queryKey: ['admin-groups'],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
+    enabled: hasToken && logTab === 'usage',
+    staleTime: META_STALE_TIME,
+  });
+
+  const { data: adminUsers = [] } = useQuery<Array<{ id: number; email: string; username: string }>>({
+    queryKey: ['admin-users'],
+    queryFn: async ({ signal }) =>
+      (
+        await apiFetch<{ users: Array<{ id: number; email: string; username: string }> }>(
+          '/api/v1/admin/users',
+          { signal },
+        )
+      ).users ?? [],
+    enabled: hasToken && logTab === 'usage',
+    staleTime: 30_000,
+  });
+
+  const { data: adminKeys = [] } = useQuery<ApiKeyItem[]>({
+    queryKey: ['admin-keys'],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/admin/keys', { signal })).keys ?? [],
+    enabled: hasToken && logTab === 'usage',
+    staleTime: 30_000,
+  });
+
+  const { data: adminAccounts = [] } = useQuery<AccountItem[]>({
+    queryKey: ['admin-accounts'],
+    queryFn: async ({ signal }) =>
+      (await apiFetch<{ accounts: AccountItem[] }>('/api/v1/admin/accounts', { signal })).accounts ?? [],
+    enabled: hasToken && logTab === 'usage',
+    staleTime: 30_000,
+  });
+
+  const buildAdminUsageParams = () => {
+    const p = new URLSearchParams();
+    p.set('page', String(fPage));
+    p.set('page_size', String(USAGE_PAGE_SIZE));
+    p.set('range', fRange);
+    if (fUserId) p.set('user_id', fUserId);
+    if (fKeyId) p.set('api_key_id', fKeyId);
+    if (fModel) p.set('model', fModel);
+    if (fAccountId) p.set('account_id', fAccountId);
+    if (fGroupId) p.set('group_id', fGroupId);
+    if (fEndpoint) p.set('endpoint', fEndpoint);
+    if (fStream !== 'all') p.set('stream', fStream);
+    return p.toString();
+  };
+
+  const {
+    data: usageLogs,
+    isLoading: usageLoading,
+    isFetching: usageFetching,
+    isPlaceholderData: usagePlaceholder,
+    isError: usageError,
+    error: usageErrObj,
+    refetch: refetchAdminUsage,
+  } = useQuery<{
+    items: UsageLogItem[];
+    total?: number;
+    filter_options?: { models?: string[]; endpoints?: string[] };
+  }>({
+    queryKey: [
+      'admin-usage',
+      fPage,
+      fRange,
+      fUserId,
+      fKeyId,
+      fModel,
+      fAccountId,
+      fGroupId,
+      fEndpoint,
+      fStream,
+    ],
+    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/usage?${buildAdminUsageParams()}`, { signal }),
+    enabled: hasToken && logTab === 'usage',
+    placeholderData: keepPreviousData,
+  });
+
+  useEffect(() => {
+    if (usageLogs?.filter_options?.models) setCachedAdminModels(usageLogs.filter_options.models);
+    if (usageLogs?.filter_options?.endpoints) setCachedAdminEndpoints(usageLogs.filter_options.endpoints);
+  }, [usageLogs?.filter_options]);
+
+  const rawAdminModelOptions = usageLogs?.filter_options?.models ?? cachedAdminModels;
+  const rawAdminEndpointOptions = usageLogs?.filter_options?.endpoints ?? cachedAdminEndpoints;
+  const adminModelOptions =
+    fModel && !rawAdminModelOptions.includes(fModel) ? [fModel, ...rawAdminModelOptions] : rawAdminModelOptions;
+  const adminEndpointOptions =
+    fEndpoint && !rawAdminEndpointOptions.includes(fEndpoint)
+      ? [fEndpoint, ...rawAdminEndpointOptions]
+      : rawAdminEndpointOptions;
+
+  // Ghost value preservation for dynamic entity selects (R2-091, R2-103)
+  const hasGhostUser = Boolean(fUserId) && !adminUsers.some((u) => String(u.id) === fUserId);
+  const hasGhostKey = Boolean(fKeyId) && !adminKeys.some((k) => String(k.id) === fKeyId);
+  const hasGhostAcc = Boolean(fAccountId) && !adminAccounts.some((a) => String(a.id) === fAccountId);
+  const hasGhostGroup = Boolean(fGroupId) && !groups.some((g) => String(g.id) === fGroupId);
+
+  const buildErrorParams = () => {
+    const p = new URLSearchParams();
+    p.set('page', String(errPage));
+    p.set('page_size', String(LOG_PAGE_SIZE));
+    p.set('range', errRange);
+    if (errStatusFilter) p.set('status_code', errStatusFilter);
+    return p.toString();
+  };
+
+  const {
+    data: errLogs,
+    isLoading: errLoading,
+    isFetching: errFetching,
+    isPlaceholderData: errPlaceholder,
+    isError: errError,
+    error: errErrObj,
+    refetch: refetchErrLogs,
+  } = useQuery<{
+    items: ErrorLogItem[];
+    total?: number;
+  }>({
+    queryKey: ['admin-errors', errPage, errRange, errStatusFilter],
+    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/errors?${buildErrorParams()}`, { signal }),
+    enabled: hasToken && logTab === 'errors',
+    placeholderData: keepPreviousData,
+  });
+
+  const buildAuditParams = () => {
+    const p = new URLSearchParams();
+    p.set('page', String(auditPage));
+    p.set('page_size', String(LOG_PAGE_SIZE));
+    if (debouncedAuditAction) p.set('action', debouncedAuditAction);
+    return p.toString();
+  };
+
+  const {
+    data: auditLogs,
+    isLoading: auditLoading,
+    isFetching: auditFetching,
+    isPlaceholderData: auditPlaceholder,
+    isError: auditError,
+    error: auditErrObj,
+    refetch: refetchAuditLogs,
+  } = useQuery<{
+    items: AuditLogItem[];
+    total?: number;
+  }>({
+    queryKey: ['admin-audit', auditPage, debouncedAuditAction],
+    queryFn: ({ signal }) => apiFetch(`/api/v1/admin/audit-logs?${buildAuditParams()}`, { signal }),
+    enabled: hasToken && logTab === 'audit',
+    placeholderData: keepPreviousData,
+  });
+
+  const adminTotal = usageLogs?.total ?? (usageLogs?.items?.length ?? 0);
+  const adminPages = Math.max(1, Math.ceil(adminTotal / USAGE_PAGE_SIZE));
+  const errTotal = errLogs?.total ?? (errLogs?.items?.length ?? 0);
+  const errTotalPages = Math.max(1, Math.ceil(errTotal / LOG_PAGE_SIZE));
+  const auditTotal = auditLogs?.total ?? (auditLogs?.items?.length ?? 0);
+  const auditTotalPages = Math.max(1, Math.ceil(auditTotal / LOG_PAGE_SIZE));
+
+  // Auto-clamp pages when filtered results shrink
+  useEffect(() => {
+    if (!usagePlaceholder && usageLogs && fPage > adminPages) setFPage(adminPages);
+  }, [adminPages, fPage, usageLogs, usagePlaceholder]);
+  useEffect(() => {
+    if (!errPlaceholder && errLogs && errPage > errTotalPages) setErrPage(errTotalPages);
+  }, [errLogs, errPage, errPlaceholder, errTotalPages]);
+  useEffect(() => {
+    if (!auditPlaceholder && auditLogs && auditPage > auditTotalPages) setAuditPage(auditTotalPages);
+  }, [auditLogs, auditPage, auditPlaceholder, auditTotalPages]);
 
   return (
     <div className="flex flex-col gap-5">
@@ -1019,7 +1085,7 @@ export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
             <input
               aria-label="按审计动作过滤"
               value={auditActionFilter}
-              onChange={(e) => { setAuditActionFilter(e.target.value); setAuditPage(1); }}
+              onChange={(e) => setAuditActionFilter(e.target.value)}
               placeholder="按动作过滤（如 settings.update / user.delete）…"
               className="g-input py-1.5 px-3 text-[13px] min-w-[240px] flex-1 max-w-sm"
             />

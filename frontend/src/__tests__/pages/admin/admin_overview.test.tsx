@@ -70,7 +70,7 @@ describe('AdminOverviewPage', () => {
         handler: () => {
           attempt += 1;
           if (attempt === 1) {
-            return apiErrorResponse(500, 'INTERNAL_ERROR', '数据库连接池耗尽');
+            return apiErrorResponse(500, 'DB_POOL_EXHAUSTED', '数据库连接池耗尽');
           }
           return createOverviewPayload();
         },

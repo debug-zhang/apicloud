@@ -36,12 +36,19 @@ export function ProfilePage({
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const mountedRef = useRef(true);
+  const savingNameRef = useRef(false);
+  const switchingTeamRef = useRef(false);
+  const savingPwRef = useRef(false);
+  const nameAbortRef = useRef<AbortController | null>(null);
+  const switchAbortRef = useRef<AbortController | null>(null);
   const pwAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      nameAbortRef.current?.abort();
+      switchAbortRef.current?.abort();
       pwAbortRef.current?.abort();
     };
   }, []);
@@ -80,36 +87,52 @@ export function ProfilePage({
 
   const handleUpdateName = async (e: FormEvent) => {
     e.preventDefault();
-    if (savingName) return;
+    if (savingNameRef.current) return;
     const trimmed = username.trim();
     if (!trimmed) {
       setNameMsg({ type: 'err', text: '展示名称不能为空' });
       return;
     }
+    const reqToken = getStoredToken();
+    nameAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    nameAbortRef.current = ctrl;
+    savingNameRef.current = true;
     setSavingName(true);
     setNameMsg(null);
     try {
       const updated = await apiFetch<UserProfile>('/api/v1/auth/profile', {
         method: 'PUT',
+        signal: ctrl.signal,
         body: JSON.stringify({ username: trimmed }),
       });
-      if (!mountedRef.current) return;
-      saveMatchingAuthSnapshot(updated, getStoredToken());
+      if (!mountedRef.current || ctrl.signal.aborted || !reqToken || getStoredToken() !== reqToken) {
+        return;
+      }
+      saveMatchingAuthSnapshot(updated, reqToken);
       qc.setQueryData(['auth-me'], updated);
       void qc.invalidateQueries({ queryKey: ['auth-me'] });
       void qc.invalidateQueries({ queryKey: ['team-members'] });
       void qc.invalidateQueries({ queryKey: ['admin-users'] });
       setNameMsg({ type: 'ok', text: '展示名已更新成功' });
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || ctrl.signal.aborted || getStoredToken() !== reqToken) return;
       setNameMsg({ type: 'err', text: err instanceof Error ? err.message : '修改展示名失败' });
     } finally {
-      if (mountedRef.current) setSavingName(false);
+      if (nameAbortRef.current === ctrl) {
+        savingNameRef.current = false;
+        if (mountedRef.current) setSavingName(false);
+      }
     }
   };
 
   const executeSwitchTeam = async () => {
-    if (!selectedTeam || switchingTeam) return;
+    if (!selectedTeam || switchingTeamRef.current) return;
+    const reqToken = getStoredToken();
+    switchAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    switchAbortRef.current = ctrl;
+    switchingTeamRef.current = true;
     setSwitchingTeam(true);
     try {
       const res = await apiFetch<{
@@ -118,14 +141,17 @@ export function ProfilePage({
         user?: UserProfile;
       }>('/api/v1/me/switch-team', {
         method: 'POST',
+        signal: ctrl.signal,
         body: JSON.stringify({
           team_id: selectedTeam.id,
           join_code: selectedTeam.join_policy === 'join_code' ? joinCode.trim() : undefined,
         }),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || ctrl.signal.aborted || !reqToken || getStoredToken() !== reqToken) {
+        return;
+      }
       if (res.user) {
-        saveMatchingAuthSnapshot(res.user, getStoredToken());
+        saveMatchingAuthSnapshot(res.user, reqToken);
         qc.setQueryData(['auth-me'], res.user);
       }
       // Clear stale Team TL caches from previous team (R2-092)
@@ -153,23 +179,30 @@ export function ProfilePage({
         onGoOnboarding?.();
       }
     } catch (ex) {
-      if (mountedRef.current) toast.error(ex, '切换团队失败');
+      if (mountedRef.current && !ctrl.signal.aborted && getStoredToken() === reqToken) {
+        toast.error(ex, '切换团队失败');
+      }
     } finally {
-      if (mountedRef.current) setSwitchingTeam(false);
+      if (switchAbortRef.current === ctrl) {
+        switchingTeamRef.current = false;
+        if (mountedRef.current) setSwitchingTeam(false);
+      }
     }
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (saving) return;
+    if (savingPwRef.current) return;
     const pwLen = [...newPassword].length;
     if (pwLen < 8 || pwLen > 128) {
       setMsg({ type: 'err', text: '新密码长度需为 8 至 128 个字符' });
       return;
     }
+    const reqToken = getStoredToken();
     pwAbortRef.current?.abort();
     const ctrl = new AbortController();
     pwAbortRef.current = ctrl;
+    savingPwRef.current = true;
     setSaving(true);
     setMsg(null);
     try {
@@ -181,23 +214,28 @@ export function ProfilePage({
           new_password: newPassword,
         }),
       });
-      if (!mountedRef.current || ctrl.signal.aborted) return;
+      if (!mountedRef.current || ctrl.signal.aborted || !reqToken || getStoredToken() !== reqToken) {
+        return;
+      }
       const updatedUser: UserProfile = { ...user, must_change_password: false };
       if (res.token) {
         setStoredToken(res.token);
         saveMatchingAuthSnapshot(updatedUser, res.token);
       } else {
-        saveMatchingAuthSnapshot(updatedUser, getStoredToken());
+        saveMatchingAuthSnapshot(updatedUser, reqToken);
       }
       qc.setQueryData(['auth-me'], updatedUser);
       setCurrentPassword('');
       setNewPassword('');
       setMsg({ type: 'ok', text: '密码已更新成功，其他设备的旧会话已自动失效' });
     } catch (err) {
-      if (!mountedRef.current || ctrl.signal.aborted) return;
+      if (!mountedRef.current || ctrl.signal.aborted || getStoredToken() !== reqToken) return;
       setMsg({ type: 'err', text: err instanceof Error ? err.message : '修改密码失败' });
     } finally {
-      if (mountedRef.current) setSaving(false);
+      if (pwAbortRef.current === ctrl) {
+        savingPwRef.current = false;
+        if (mountedRef.current) setSaving(false);
+      }
     }
   };
 

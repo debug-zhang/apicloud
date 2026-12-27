@@ -336,4 +336,36 @@ describe('MemberUsageErrorsPage', () => {
     await v2.user.click(v2.getByRole('button', { name: '错误诊断' }));
     expect(await v2.findByText(/加载错误记录失败：请重试/)).toBeInTheDocument();
   });
+
+  it('FE-14: initializes err_page from URL, syncs err_page without unrelated range on errors tab', async () => {
+    const { router } = installFetchMock();
+    router.get('/api/v1/me/keys', () => jsonResponse({ keys: [] }));
+    router.get('/api/v1/me/usage', () => jsonResponse({ items: [], total: 0 }));
+    router.get('/api/v1/me/errors', (ctx) => {
+      const p = Number(ctx.searchParams.get('page') ?? '1');
+      return jsonResponse({
+        items: [createErrorLogItem({ id: `err-p-${p}`, message: `Err page ${p}` })],
+        total: 60,
+      });
+    });
+
+    const { user } = renderWithProviders(<MemberUsageErrorsPage />, {
+      token: 'tok-fe14',
+      initialPath: '/usage?tab=errors&range=30d&err_page=2',
+    });
+
+    // Starts on errors tab page 2, and URL omits unrelated range param
+    expect(await screen.findByText('Err page 2')).toBeInTheDocument();
+    expect(router.lastCall('/api/v1/me/errors')?.searchParams.get('page')).toBe('2');
+    expect(window.location.search).toBe('?tab=errors&err_page=2');
+
+    // Navigate back to error page 1 -> removes err_page=1 from URL
+    await user.click(screen.getByRole('button', { name: /上一页/ }));
+    expect(await screen.findByText('Err page 1')).toBeInTheDocument();
+    expect(window.location.search).toBe('?tab=errors');
+
+    // Switch to usage tab -> restores usage range (30d) without tab/err_page
+    await user.click(screen.getByRole('button', { name: '调用明细' }));
+    await waitFor(() => expect(window.location.search).toBe('?range=30d'));
+  });
 });

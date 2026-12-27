@@ -717,4 +717,15 @@ describe('TeamPortalPage (TL Strictly Read-Only)', () => {
     expect(await ovSubErr.findByText(/加载成员失败：请重试/)).toBeInTheDocument();
     expect(await ovSubErr.findByText(/加载号池失败：请重试/)).toBeInTheDocument();
   });
+
+  it('FE-14: displays filter scope hint on team error diagnostics header', async () => {
+    const { router } = installFetchMock();
+    router.get('/api/v1/team/10/members', () => jsonResponse({ members: [] }));
+    router.get('/api/v1/team/10/keys', () => jsonResponse({ keys: [] }));
+    router.get('/api/v1/team/10/usage', () => jsonResponse({ items: [], total: 0 }));
+    router.get('/api/v1/team/10/errors', () => jsonResponse({ items: [], total: 0 }));
+
+    renderWithProviders(<TeamPortalPage teamId={10} tab="logs" />, { token: 'tok-tl-scope' });
+    expect(await screen.findByText('按上方「成员」与「时间范围」筛选')).toBeInTheDocument();
+  });
 });

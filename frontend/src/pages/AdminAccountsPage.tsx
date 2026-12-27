@@ -14,7 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { apiFetch, getStoredToken } from '../api/client';
+import { ApiError, apiFetch, getStoredToken } from '../api/client';
 import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
@@ -44,21 +44,42 @@ export function parseOAuthCallback(raw: string, expectedState?: string): ParsedO
   if (!trimmed) {
     return { code: '', error: null, stateMismatch: false };
   }
+  const PROTOCOL_ERROR = '回调链接仅支持 http 或 https 协议';
+  if (trimmed.startsWith('//')) {
+    return { code: '', error: PROTOCOL_ERROR, stateMismatch: false };
+  }
+  const isLoopbackWithoutScheme = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|\?)/i.test(trimmed);
+  if (
+    !isLoopbackWithoutScheme &&
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) &&
+    !/^https?:\/\//i.test(trimmed)
+  ) {
+    return { code: '', error: PROTOCOL_ERROR, stateMismatch: false };
+  }
+  const isRelativePath = trimmed.startsWith('/');
   const looksLikeUrlOrQuery =
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ||
-    /^localhost(?::\d+)?\//i.test(trimmed) ||
+    /^https?:\/\//i.test(trimmed) ||
+    isLoopbackWithoutScheme ||
+    isRelativePath ||
     trimmed.includes('code=') ||
     trimmed.includes('error=');
 
   if (looksLikeUrlOrQuery) {
     try {
       let normalized = trimmed;
-      if (/^localhost(?::\d+)?\//i.test(normalized)) {
+      if (isLoopbackWithoutScheme) {
         normalized = `http://${normalized}`;
-      } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
-        normalized = `https://localhost/?${normalized.replace(/^\?/, '')}`;
+      } else if (isRelativePath) {
+        normalized = `http://localhost${normalized}`;
+      } else if (!/^https?:\/\//i.test(normalized)) {
+        const qIdx = normalized.indexOf('?');
+        const query = qIdx >= 0 ? normalized.slice(qIdx + 1) : normalized;
+        normalized = `https://localhost/?${query}`;
       }
       const url = new URL(normalized);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return { code: '', error: PROTOCOL_ERROR, stateMismatch: false };
+      }
       const oauthErr = url.searchParams.get('error');
       const oauthErrDesc = url.searchParams.get('error_description');
       if (oauthErr) {
@@ -160,6 +181,7 @@ export function AdminAccountsPage({
   const [startingOAuth, setStartingOAuth] = useState(false);
   const startingOAuthRef = useRef(false);
   const [oauthBusy, setOauthBusy] = useState(false);
+  const oauthBusyRef = useRef(false);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -169,6 +191,8 @@ export function AdminAccountsPage({
   const [groupFilter, setGroupFilter] = useState('');
   const [refreshAllBusy, setRefreshAllBusy] = useState(false);
   const [refreshingIds, setRefreshingIds] = useState<number[]>([]);
+  const [togglingCodexIds, setTogglingCodexIds] = useState<number[]>([]);
+  const togglingCodexIdsRef = useRef<Set<number>>(new Set());
   const refreshAbortRef = useRef<AbortController | null>(null);
 
   // Edit account modal state
@@ -185,6 +209,7 @@ export function AdminAccountsPage({
   const [editPause7d, setEditPause7d] = useState('');
   const [editFingerprintMode, setEditFingerprintMode] = useState('');
   const [editBusy, setEditBusy] = useState(false);
+  const editBusyRef = useRef(false);
 
   // Confirm dialog state
   const [confirmState, setConfirmState] = useState<{
@@ -226,7 +251,7 @@ export function AdminAccountsPage({
   });
   const accounts = useMemo(() => sortAccountsByHealth(rawAccounts), [rawAccounts]);
 
-  const { data: groups = [] } = useQuery<GroupItem[]>({
+  const { data: groups = [], isLoading: groupsLoading } = useQuery<GroupItem[]>({
     queryKey: ['admin-groups'],
     queryFn: async ({ signal }) =>
       (await apiFetch<{ groups: GroupItem[] }>('/api/v1/admin/groups', { signal })).groups ?? [],
@@ -234,13 +259,26 @@ export function AdminAccountsPage({
     staleTime: META_STALE_TIME,
   });
 
-  const { data: proxies = [] } = useQuery<ProxyItem[]>({
+  const { data: proxies = [], isLoading: proxiesLoading } = useQuery<ProxyItem[]>({
     queryKey: ['admin-proxies'],
     queryFn: async ({ signal }) =>
       (await apiFetch<{ proxies: ProxyItem[] }>('/api/v1/admin/proxies', { signal })).proxies ?? [],
     enabled: hasToken,
     staleTime: META_STALE_TIME,
   });
+
+  // Reset stale groupId / proxyId in OAuth creation form when backing lists shrink (FE-07)
+  useEffect(() => {
+    if (!groupsLoading && groupId && !groups.some((g) => String(g.id) === groupId)) {
+      setGroupId('');
+    }
+  }, [groupId, groups, groupsLoading]);
+
+  useEffect(() => {
+    if (!proxiesLoading && proxyId && !proxies.some((p) => String(p.id) === proxyId)) {
+      setProxyId('');
+    }
+  }, [proxies, proxiesLoading, proxyId]);
 
   const groupNameMap = useMemo(() => {
     const m = new Map<number, string>();
@@ -308,7 +346,7 @@ export function AdminAccountsPage({
 
   const saveAccountEdit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!editAcc || editBusy) return;
+    if (!editAcc || editBusyRef.current) return;
     const trimmedName = editName.trim();
     if (!trimmedName) {
       toast.error(new Error('账号名称不能为空'));
@@ -340,6 +378,7 @@ export function AdminAccountsPage({
       return;
     }
 
+    editBusyRef.current = true;
     setEditBusy(true);
     try {
       const payload: Record<string, unknown> = {
@@ -367,7 +406,27 @@ export function AdminAccountsPage({
     } catch (ex) {
       toast.error(ex, '更新账号配置失败');
     } finally {
+      editBusyRef.current = false;
       setEditBusy(false);
+    }
+  };
+
+  const toggleCodexOnly = async (a: AccountItem, next: boolean) => {
+    if (togglingCodexIdsRef.current.has(a.id)) return;
+    togglingCodexIdsRef.current.add(a.id);
+    setTogglingCodexIds(Array.from(togglingCodexIdsRef.current));
+    try {
+      await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ codex_cli_only: next }),
+      });
+      invalidateAccountDependents();
+      toast.success(`账号「${a.name}」已${next ? '开启' : '关闭'}「仅允许 Codex 官方客户端」`);
+    } catch (ex) {
+      toast.error(ex, '更新客户端开关失败');
+    } finally {
+      togglingCodexIdsRef.current.delete(a.id);
+      setTogglingCodexIds(Array.from(togglingCodexIdsRef.current));
     }
   };
 
@@ -398,6 +457,7 @@ export function AdminAccountsPage({
     setRefreshAllBusy(true);
     let okCount = 0;
     let failCount = 0;
+    let rateLimited = false;
     try {
       const queue = [...targets];
       const workers = Math.min(2, queue.length);
@@ -413,8 +473,20 @@ export function AdminAccountsPage({
                 signal: ctrl.signal,
               });
               okCount += 1;
-            } catch {
-              if (!ctrl.signal.aborted) failCount += 1;
+            } catch (ex) {
+              if (ctrl.signal.aborted) break;
+              if (ex instanceof ApiError && ex.status === 429) {
+                rateLimited = true;
+                ctrl.abort();
+                const retryHint = ex.retryAfterSec
+                  ? `（约 ${ex.retryAfterSec} 秒后可重试）`
+                  : '';
+                toast.error(
+                  new Error(`触发配额刷新频率限制 (429)${retryHint}，已暂停后续批量刷新`),
+                );
+                break;
+              }
+              failCount += 1;
             } finally {
               setRefreshingIds((prev) => prev.filter((id) => id !== acc.id));
             }
@@ -422,7 +494,7 @@ export function AdminAccountsPage({
         }),
       );
       void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
-      if (!ctrl.signal.aborted) {
+      if (!ctrl.signal.aborted && !rateLimited) {
         if (failCount === 0) {
           toast.success(`已刷新 ${okCount} 个账号的配额快照`);
         } else {
@@ -470,7 +542,7 @@ export function AdminAccountsPage({
 
   const completeOAuth = async (e: FormEvent) => {
     e.preventDefault();
-    if (!oauthModal || oauthBusy) return;
+    if (!oauthModal || oauthBusyRef.current) return;
     const parsed = parseOAuthCallback(oauthCode, oauthModal.state);
     if (parsed.error || !parsed.code) {
       toast.error(new Error(parsed.error || '请粘贴有效的授权回调链接或 Code'));
@@ -486,6 +558,7 @@ export function AdminAccountsPage({
       toast.error(new Error('并发上限需为 1 至 500 之间的整数'));
       return;
     }
+    oauthBusyRef.current = true;
     setOauthBusy(true);
     try {
       const gid = groupId ? Number(groupId) : groups[0]?.id;
@@ -507,6 +580,7 @@ export function AdminAccountsPage({
     } catch (ex) {
       toast.error(ex, 'OAuth 换取 Token 失败');
     } finally {
+      oauthBusyRef.current = false;
       setOauthBusy(false);
     }
   };
@@ -619,6 +693,9 @@ export function AdminAccountsPage({
           className="g-input py-1.5 px-3 text-[13px]"
         >
           <option value="">全部路由分组</option>
+          {Boolean(groupFilter) && !groups.some((g) => String(g.id) === groupFilter) && (
+            <option value={groupFilter}>路由分组 #{groupFilter}（已删除/加载中）</option>
+          )}
           {groups.map((g) => (
             <option key={g.id} value={g.id}>
               {g.name}
@@ -834,18 +911,10 @@ export function AdminAccountsPage({
                       {['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type) ? (
                         <Switch
                           checked={Boolean(a.codex_cli_only)}
+                          disabled={togglingCodexIds.includes(a.id)}
                           ariaLabel={`仅允许 Codex 官方客户端 (${a.name})`}
-                          onChange={async (next) => {
-                            try {
-                              await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
-                                method: 'PUT',
-                                body: JSON.stringify({ codex_cli_only: next }),
-                              });
-                              invalidateAccountDependents();
-                              toast.success(`账号「${a.name}」已${next ? '开启' : '关闭'}「仅允许 Codex 官方客户端」`);
-                            } catch (ex) {
-                              toast.error(ex, '更新客户端开关失败');
-                            }
+                          onChange={(next) => {
+                            void toggleCodexOnly(a, next);
                           }}
                         />
                       ) : (
@@ -860,6 +929,13 @@ export function AdminAccountsPage({
                         className="g-input py-1 px-2 text-[12px] min-w-[185px]"
                       >
                         <option value="">直连</option>
+                        {a.proxy_id != null && !proxies.some((p) => p.id === a.proxy_id) && (
+                          <option value={String(a.proxy_id)}>
+                            {a.proxy_name
+                              ? `${a.proxy_name}（已停用/加载中）`
+                              : `#${a.proxy_id}（已停用/加载中）`}
+                          </option>
+                        )}
                         {proxies.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.name}
