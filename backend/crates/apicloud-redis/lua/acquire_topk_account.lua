@@ -35,8 +35,11 @@ for i = 3, #ARGV, 2 do
         redis.call('ZREMRANGEBYSCORE', conc_key, '-inf', now_sec)
         local dead = redis.call('ZRANGEBYSCORE', wait_lease, '-inf', now_ms)
         if #dead > 0 then
-            redis.call('ZREM', wait_lease, unpack(dead))
-            redis.call('ZREM', wait_order, unpack(dead))
+            for idx = 1, #dead, 500 do
+                local j = math.min(idx + 499, #dead)
+                redis.call('ZREM', wait_lease, unpack(dead, idx, j))
+                redis.call('ZREM', wait_order, unpack(dead, idx, j))
+            end
         end
 
         -- Purge orphaned wait_order heads lacking wait_lease (R2-256)

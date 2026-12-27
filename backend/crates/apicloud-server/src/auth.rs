@@ -339,6 +339,38 @@ fn is_loopback_or_private_peer(ip: IpAddr) -> bool {
     }
 }
 
+/// Shared trusted-proxy peer check (BE-08, Nit-4):
+/// Reused by both `extract_real_ip_with_peer`, CORS forwarded-header handling, and setup script origin resolution.
+pub fn peer_is_trusted_proxy(trust_proxy_headers: bool, peer: Option<SocketAddr>) -> bool {
+    let (trusted_cidrs, _) = cached_trusted_proxy_config();
+    peer_is_trusted_proxy_with_cidrs(trust_proxy_headers, peer, trusted_cidrs)
+}
+
+pub(crate) fn peer_is_trusted_proxy_with_cidrs(
+    trust_proxy_headers: bool,
+    peer: Option<SocketAddr>,
+    trusted_cidrs: &[String],
+) -> bool {
+    if !trust_proxy_headers {
+        return false;
+    }
+    match peer {
+        Some(addr) => {
+            let canon = canonicalize_ip(addr.ip());
+            if trusted_cidrs.is_empty() {
+                is_loopback_or_private_peer(canon)
+            } else {
+                let peer_ip = canon.to_string();
+                trusted_cidrs
+                    .iter()
+                    .any(|cidr| ip_matches_acl_entry(&peer_ip, cidr))
+            }
+        }
+        // Without peer ConnectInfo (oneshot tests), allow header when trust_proxy_headers is enabled.
+        None => true,
+    }
+}
+
 /// Extract trusted client IP (R2-002, R2-003):
 /// - When `trust_proxy` is true:
 ///   * If `TRUSTED_PROXY_CIDRS` is set, TCP peer must match one of those CIDRs/IPs.
@@ -353,23 +385,7 @@ pub fn extract_real_ip_with_peer(
     peer: Option<SocketAddr>,
 ) -> String {
     let (trusted_cidrs, configured_hdr) = cached_trusted_proxy_config();
-    let peer_is_trusted = match peer {
-        Some(addr) => {
-            let canon = canonicalize_ip(addr.ip());
-            if trusted_cidrs.is_empty() {
-                is_loopback_or_private_peer(canon)
-            } else {
-                let peer_ip = canon.to_string();
-                trusted_cidrs
-                    .iter()
-                    .any(|cidr| ip_matches_acl_entry(&peer_ip, cidr))
-            }
-        }
-        // Without peer ConnectInfo (oneshot tests), allow header when trust_proxy is enabled
-        None => true,
-    };
-
-    if trust_proxy && peer_is_trusted {
+    if peer_is_trusted_proxy_with_cidrs(trust_proxy, peer, trusted_cidrs) {
         if let Some(single_hdr) = configured_hdr.as_deref() {
             if let Some(v) = headers.get(single_hdr).and_then(|h| h.to_str().ok()) {
                 let candidate = v.split(',').next().unwrap_or("").trim();

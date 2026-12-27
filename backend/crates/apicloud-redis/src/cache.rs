@@ -194,11 +194,30 @@ where
         Duration::from_secs(30),
         Duration::from_secs(5),
         Duration::from_secs(1),
+        None,
     )
 }
 
 type InvalidationCallback = Box<dyn Fn(InvalidationEvent) + Send + Sync>;
 type ReconnectCallback = Box<dyn Fn() + Send + Sync>;
+
+/// Validate a Redis Pub/Sub heartbeat `PING` response across both RESP2 and RESP3 (BE-01).
+/// - RESP2 subscribed connection replies with 2-element Array `["pong", ""]` (case-insensitive)
+/// - RESP3 / non-subscribed replies with SimpleString or BulkString `"PONG"`
+fn is_valid_pubsub_pong(v: &redis::Value) -> bool {
+    match v {
+        redis::Value::SimpleString(s) => s.eq_ignore_ascii_case("pong"),
+        redis::Value::BulkString(b) => b.eq_ignore_ascii_case(b"pong"),
+        redis::Value::Array(items) if !items.is_empty() => matches!(
+            &items[0],
+            redis::Value::BulkString(b) if b.eq_ignore_ascii_case(b"pong")
+        ) || matches!(
+            &items[0],
+            redis::Value::SimpleString(s) if s.eq_ignore_ascii_case("pong")
+        ),
+        _ => false,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_pubsub_listener_with_timings(
@@ -212,6 +231,7 @@ fn spawn_pubsub_listener_with_timings(
     heartbeat_interval: Duration,
     heartbeat_timeout: Duration,
     retry_delay: Duration,
+    heartbeat_ok_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ever_connected = false;
@@ -319,9 +339,17 @@ fn spawn_pubsub_listener_with_timings(
                                 }
                             }
                             _ = hb.tick() => {
-                                // Active heartbeat PING to detect half-open TCP connections (R2-192)
-                                match tokio::time::timeout(heartbeat_timeout, sink.ping::<String>()).await {
-                                    Ok(Ok(_)) => {}
+                                // Active heartbeat PING to detect half-open TCP connections (R2-192, BE-01)
+                                match tokio::time::timeout(heartbeat_timeout, sink.ping::<redis::Value>()).await {
+                                    Ok(Ok(ref v)) if is_valid_pubsub_pong(v) => {
+                                        if let Some(ref c) = heartbeat_ok_counter {
+                                            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                    }
+                                    Ok(Ok(v)) => {
+                                        warn!("Redis Pub/Sub heartbeat PING returned unexpected value: {v:?}, reconnecting...");
+                                        break;
+                                    }
                                     Ok(Err(e)) => {
                                         warn!("Redis Pub/Sub heartbeat PING failed: {e}, reconnecting...");
                                         break;
@@ -789,6 +817,7 @@ mod tests {
             Duration::from_secs(10),
             Duration::from_millis(80),
             Duration::from_millis(20),
+            None,
         );
         for _ in 0..100 {
             if psub_hits.load(Ordering::SeqCst) >= 1 {
@@ -826,6 +855,7 @@ mod tests {
             Duration::from_secs(10),
             Duration::from_millis(50),
             Duration::from_millis(20),
+            None,
         );
         for _ in 0..100 {
             if psub_to_hits.load(Ordering::SeqCst) >= 2 {
@@ -869,6 +899,7 @@ mod tests {
             Duration::from_secs(10),
             Duration::from_millis(50),
             Duration::from_millis(20),
+            None,
         );
         for _ in 0..100 {
             if sub_hits.load(Ordering::SeqCst) >= 3 {
@@ -900,9 +931,10 @@ mod tests {
             "PING" => {
                 let n = pc.fetch_add(1, Ordering::SeqCst);
                 match n {
-                    0 => Some(b"+PONG\r\n".to_vec()),            // heartbeat Ok
-                    1 => Some(b"-ERR ping_broken\r\n".to_vec()), // heartbeat Err -> reconnect
-                    _ => Some(Vec::new()),                       // heartbeat Timeout -> reconnect
+                    0 => Some(b"*2\r\n$4\r\npong\r\n$0\r\n\r\n".to_vec()), // real RESP2 subscribed PING reply (BE-01)
+                    1 => Some(b"+UNEXPECTED\r\n".to_vec()),                 // unexpected reply -> reconnect
+                    2 => Some(b"-ERR ping_broken\r\n".to_vec()),            // heartbeat Err -> reconnect
+                    _ => Some(Vec::new()),                                  // heartbeat Timeout -> reconnect
                 }
             }
             _ => Some(b"+OK\r\n".to_vec()),
@@ -922,17 +954,18 @@ mod tests {
             Duration::from_millis(30),
             Duration::from_millis(50),
             Duration::from_millis(20),
+            None,
         );
-        for _ in 0..120 {
-            if hb_reconnects.load(Ordering::SeqCst) >= 2 && ping_count.load(Ordering::SeqCst) >= 3
+        for _ in 0..150 {
+            if hb_reconnects.load(Ordering::SeqCst) >= 3 && ping_count.load(Ordering::SeqCst) >= 4
             {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            ping_count.load(Ordering::SeqCst) >= 3 && hb_reconnects.load(Ordering::SeqCst) >= 2,
-            "expected heartbeat ok + err + timeout reconnects, got pings={} reconnects={}",
+            ping_count.load(Ordering::SeqCst) >= 4 && hb_reconnects.load(Ordering::SeqCst) >= 3,
+            "expected heartbeat ok + unexpected + err + timeout reconnects, got pings={} reconnects={}",
             ping_count.load(Ordering::SeqCst),
             hb_reconnects.load(Ordering::SeqCst)
         );
@@ -969,6 +1002,7 @@ mod tests {
             Duration::from_secs(10),
             Duration::from_millis(80),
             Duration::from_millis(20),
+            None,
         );
         for _ in 0..100 {
             if conn_drop_hits.load(Ordering::SeqCst) >= 2 {
@@ -1013,6 +1047,7 @@ mod tests {
             Duration::from_secs(10),
             Duration::from_millis(50),
             Duration::from_millis(20),
+            None,
         );
         for _ in 0..100 {
             if conn_to_hits.load(Ordering::SeqCst) >= 2 {
@@ -1029,5 +1064,131 @@ mod tests {
         // 6. Backward-compatible wrapper spawn_pubsub_listener smoke
         let real_pool = Arc::new(connect_test_redis().await);
         spawn_pubsub_listener(real_pool, Arc::new(GatewayCaches::new()), |_| {});
+    }
+
+    #[test]
+    fn test_is_valid_pubsub_pong_resp2_and_resp3_variants_be01() {
+        assert!(is_valid_pubsub_pong(&redis::Value::SimpleString("PONG".into())));
+        assert!(is_valid_pubsub_pong(&redis::Value::SimpleString("pong".into())));
+        assert!(is_valid_pubsub_pong(&redis::Value::BulkString(b"PONG".to_vec())));
+        assert!(is_valid_pubsub_pong(&redis::Value::BulkString(b"pong".to_vec())));
+        assert!(is_valid_pubsub_pong(&redis::Value::Array(vec![
+            redis::Value::BulkString(b"pong".to_vec()),
+            redis::Value::BulkString(Vec::new()),
+        ])));
+        assert!(is_valid_pubsub_pong(&redis::Value::Array(vec![
+            redis::Value::SimpleString("PONG".into()),
+            redis::Value::SimpleString(String::new()),
+        ])));
+
+        assert!(!is_valid_pubsub_pong(&redis::Value::SimpleString("OK".into())));
+        assert!(!is_valid_pubsub_pong(&redis::Value::BulkString(b"PING".to_vec())));
+        assert!(!is_valid_pubsub_pong(&redis::Value::Array(vec![])));
+        assert!(!is_valid_pubsub_pong(&redis::Value::Array(vec![
+            redis::Value::BulkString(b"message".to_vec()),
+        ])));
+        assert!(!is_valid_pubsub_pong(&redis::Value::Int(1)));
+        assert!(!is_valid_pubsub_pong(&redis::Value::Nil));
+    }
+
+    #[tokio::test]
+    async fn test_pubsub_real_redis_heartbeat_survives_multiple_cycles_zero_reconnects_be01() {
+        let _guard = global_redis_lock().lock().await;
+        let sub_redis = Arc::new(connect_test_redis().await);
+        let pub_redis = connect_test_redis().await;
+        let caches = Arc::new(GatewayCaches::new());
+
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reconnects = Arc::new(AtomicUsize::new(0));
+        let hb_ok = Arc::new(AtomicUsize::new(0));
+        let rec_c = received.clone();
+        let reconn_c = reconnects.clone();
+
+        let node_id = format!("node-hb-real-{}", unique_id());
+        let handle = spawn_pubsub_listener_with_timings(
+            sub_redis,
+            caches,
+            node_id,
+            Box::new(move |ev| {
+                let rec_c = rec_c.clone();
+                tokio::spawn(async move {
+                    rec_c
+                        .lock()
+                        .await
+                        .push(serde_json::to_string(&ev).unwrap());
+                });
+            }),
+            Box::new(move || {
+                reconn_c.fetch_add(1, Ordering::SeqCst);
+            }),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            Some(hb_ok.clone()),
+        );
+
+        // Wait deterministically for subscription readiness
+        let mut conn = pub_redis.manager();
+        let mut sub_ready = false;
+        for _ in 0..100 {
+            let res: Vec<redis::Value> = redis::cmd("PUBSUB")
+                .arg("NUMSUB")
+                .arg(INVALIDATE_CHANNEL)
+                .query_async(&mut conn)
+                .await
+                .unwrap_or_default();
+            if let Some(redis::Value::Int(cnt)) = res.get(1)
+                && *cnt >= 1
+            {
+                sub_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(sub_ready, "Pub/Sub listener failed to subscribe in time");
+
+        // Wait deterministically for at least 3 real RESP2 heartbeat PING/PONG cycles
+        let mut cycles_done = false;
+        for _ in 0..200 {
+            if hb_ok.load(Ordering::SeqCst) >= 3 {
+                cycles_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            cycles_done,
+            "expected >= 3 successful real Redis heartbeat cycles, got {}",
+            hb_ok.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            reconnects.load(Ordering::SeqCst),
+            0,
+            "real Redis RESP2 Pub/Sub heartbeat must not trigger reconnects"
+        );
+
+        // Verify Pub/Sub event delivery still works cleanly after >= 3 heartbeats
+        publish_invalidation(&pub_redis, &InvalidationEvent::PricingOverrides)
+            .await
+            .unwrap();
+        let mut delivered = false;
+        for _ in 0..100 {
+            if received
+                .lock()
+                .await
+                .iter()
+                .any(|s| s.contains("pricing_overrides"))
+            {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(delivered, "Pub/Sub message must be delivered after heartbeat cycles");
+        assert_eq!(reconnects.load(Ordering::SeqCst), 0);
+
+        handle.abort();
     }
 }

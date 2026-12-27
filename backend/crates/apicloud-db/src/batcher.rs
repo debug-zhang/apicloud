@@ -1000,6 +1000,7 @@ async fn commit_error_batch(
     let mut uas: Vec<Option<&str>> = Vec::with_capacity(errs.len());
     let mut rays: Vec<Option<&str>> = Vec::with_capacity(errs.len());
     let mut created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(errs.len());
+    let mut count_in_slas: Vec<bool> = Vec::with_capacity(errs.len());
 
     let mut err_rollups: BTreeMap<(DateTime<Utc>, i64, i64, String), i64> = BTreeMap::new();
 
@@ -1026,6 +1027,7 @@ async fn commit_error_batch(
         uas.push(ev.user_agent.as_deref());
         rays.push(ev.cf_ray.as_deref());
         created_ats.push(ev.created_at);
+        count_in_slas.push(ev.count_in_sla);
     }
 
     let mut inserted_ids: HashSet<Uuid> = sqlx::query_scalar(
@@ -1034,13 +1036,13 @@ async fn commit_error_batch(
             id, request_id, user_id, team_id, api_key_id, group_id, account_id, proxy_id,
             model, endpoint, status_code, upstream_status_code,
             error_phase, error_category, user_safe_category, user_safe_message, internal_message,
-            duration_ms, client_ip, user_agent, cf_ray, created_at
+            duration_ms, client_ip, user_agent, cf_ray, created_at, count_in_sla
         )
         SELECT * FROM UNNEST(
             $1::uuid[], $2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[], $8::bigint[],
             $9::text[], $10::text[], $11::int[], $12::int[],
             $13::text[], $14::text[], $15::text[], $16::text[], $17::text[],
-            $18::int[], $19::text[], $20::text[], $21::text[], $22::timestamptz[]
+            $18::int[], $19::text[], $20::text[], $21::text[], $22::timestamptz[], $23::bool[]
         )
         ON CONFLICT (id, created_at) DO NOTHING
         RETURNING id
@@ -1068,6 +1070,7 @@ async fn commit_error_batch(
     .bind(&uas)
     .bind(&rays)
     .bind(&created_ats)
+    .bind(&count_in_slas)
     .fetch_all(&mut *tx)
     .await?
     .into_iter()
@@ -1075,6 +1078,9 @@ async fn commit_error_batch(
 
     for ev in errs {
         if !inserted_ids.remove(&ev.id) {
+            continue;
+        }
+        if !ev.count_in_sla {
             continue;
         }
         if let (Some(gid), Some(model)) = (ev.group_id, &ev.model) {
@@ -1228,6 +1234,7 @@ mod tests {
             user_agent: Some("codex_cli_rs/0.177.3".into()),
             cf_ray: Some("ray-123".into()),
             created_at,
+            count_in_sla: true,
         }
     }
 
@@ -1886,5 +1893,104 @@ mod tests {
         assert!(a2_rx.await.unwrap().is_ok());
         assert!(s_rx.await.unwrap().is_ok());
         loop_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_error_batch_count_in_sla_false_writes_log_without_rollup_pollution_be15() {
+        let pool = test_db_pool().await;
+        let tag = unique_tag("be15");
+        let seed = seed_basic_entities(&pool, &tag).await;
+        let (batcher, handle) = SettlementBatcher::spawn_with_handle(pool.clone());
+
+        let now = Utc::now();
+        let model_skip = format!("gpt-be15-skip-{tag}");
+        let model_mixed = format!("gpt-be15-mixed-{tag}");
+
+        // 1. Only count_in_sla = false -> writes ops_error_logs, creates NO usage_rollups_hourly row
+        let mut hop_only = make_error_event(
+            Some(seed.user_id),
+            Some(seed.team_id),
+            Some(seed.api_key_id),
+            Some(seed.group_id),
+            Some(seed.account_id),
+            Some(model_skip.clone()),
+            format!("req_hop_only_{tag}"),
+            now,
+        );
+        hop_only.count_in_sla = false;
+        batcher.try_enqueue_error(hop_only);
+
+        // 2. Mixed: one count_in_sla = false + one count_in_sla = true -> 2 ops_error_logs, rollup = (1, 1)
+        let mut hop_mixed = make_error_event(
+            Some(seed.user_id),
+            Some(seed.team_id),
+            Some(seed.api_key_id),
+            Some(seed.group_id),
+            Some(seed.account_id),
+            Some(model_mixed.clone()),
+            format!("req_hop_mixed_{tag}"),
+            now,
+        );
+        hop_mixed.count_in_sla = false;
+        let terminal_mixed = make_error_event(
+            Some(seed.user_id),
+            Some(seed.team_id),
+            Some(seed.api_key_id),
+            Some(seed.group_id),
+            Some(seed.account_id),
+            Some(model_mixed.clone()),
+            format!("req_term_mixed_{tag}"),
+            now,
+        );
+        batcher.try_enqueue_error(hop_mixed);
+        batcher.try_enqueue_error(terminal_mixed);
+
+        batcher.flush_now().await.unwrap();
+        batcher.shutdown().await;
+        handle.await.unwrap();
+
+        let skip_log_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ops_error_logs WHERE group_id = $1 AND model = $2",
+        )
+        .bind(seed.group_id)
+        .bind(&model_skip)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(skip_log_cnt, 1, "count_in_sla=false must still persist to ops_error_logs");
+
+        let skip_rollup_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM usage_rollups_hourly WHERE group_id = $1 AND model = $2",
+        )
+        .bind(seed.group_id)
+        .bind(&model_skip)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            skip_rollup_cnt, 0,
+            "count_in_sla=false must NOT insert or increment usage_rollups_hourly"
+        );
+
+        let mixed_log_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ops_error_logs WHERE group_id = $1 AND model = $2",
+        )
+        .bind(seed.group_id)
+        .bind(&model_mixed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(mixed_log_cnt, 2);
+
+        let mixed_rollup: (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(request_count), 0)::bigint, COALESCE(SUM(error_count), 0)::bigint \
+             FROM usage_rollups_hourly WHERE group_id = $1 AND model = $2",
+        )
+        .bind(seed.group_id)
+        .bind(&model_mixed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(mixed_rollup, (1, 1), "only count_in_sla=true may increment hourly SLA rollup");
     }
 }

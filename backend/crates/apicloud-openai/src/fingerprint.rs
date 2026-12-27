@@ -94,6 +94,48 @@ pub fn ensure_seed_in_extra(extra: &mut Map<String, Value>) -> Option<String> {
     Some(seed)
 }
 
+/// Persist the deterministic legacy fallback UUID seed into `extra.codex_fingerprint_seed` for existing
+/// OAuth accounts that already have `chatgpt_user_id` / `chatgpt_account_id` but lack an explicit seed (BE-23).
+///
+/// Guarantees zero device-fingerprint mutation when backfilling live accounts. Returns `true` if `extra`
+/// was modified (a seed was written or normalized), `false` otherwise. Newly onboarded accounts should
+/// continue using `ensure_seed_in_extra` to generate fresh random UUIDv4 seeds.
+pub fn ensure_legacy_stable_seed_in_extra(
+    extra: &mut Value,
+    user_id: Option<&str>,
+    account_id: Option<&str>,
+) -> bool {
+    if extra.is_null() {
+        *extra = Value::Object(Map::new());
+    }
+    let Some(obj) = extra.as_object_mut() else {
+        return false;
+    };
+    if let Some(raw_existing) = obj
+        .get(CODEX_FINGERPRINT_SEED_KEY)
+        .and_then(|v| v.as_str())
+        && let Some(canonical) = validate_canonical_uuid(raw_existing)
+    {
+        if raw_existing != canonical {
+            obj.insert(CODEX_FINGERPRINT_SEED_KEY.into(), Value::String(canonical));
+            return true;
+        }
+        return false;
+    }
+
+    let uid = user_id.map(str::trim).unwrap_or("");
+    let aid = account_id.map(str::trim).unwrap_or("");
+    if uid.is_empty() && aid.is_empty() {
+        return false;
+    }
+    let legacy_seed = derive_stable_uuid_v4(&format!("apicloud:codex-fallback-seed:v1:{uid}:{aid}"));
+    obj.insert(
+        CODEX_FINGERPRINT_SEED_KEY.into(),
+        Value::String(legacy_seed),
+    );
+    true
+}
+
 pub fn effective_fingerprint_mode(
     account: &AccountSnapshot,
     global_default: &str,
@@ -495,6 +537,118 @@ mod tests {
         let acc = mk_oauth_account(2, "off", &seed);
         let hdrs = http::HeaderMap::new();
         assert!(resolve_codex_fingerprint_ids(&acc, &hdrs, "session").is_none());
+    }
+
+    #[test]
+    fn test_ensure_legacy_stable_seed_preserves_exact_device_fingerprint_be23() {
+        let mut client_hdrs = http::HeaderMap::new();
+        client_hdrs.insert("session-id", "client-sess-legacy".parse().unwrap());
+
+        for mode in ["device", "session", "full"] {
+            let mut legacy_acc = AccountSnapshot {
+                id: 2,
+                name: "legacy-oauth".into(),
+                auth_type: AccountAuthType::Oauth,
+                status: "active".into(),
+                error_message: None,
+                credentials: serde_json::json!({
+                    "chatgpt_user_id": "user-legacy-001",
+                    "chatgpt_account_id": "acct-legacy-002",
+                }),
+                extra: serde_json::json!({
+                    CODEX_FINGERPRINT_MODE_KEY: mode,
+                }),
+                proxy_id: None,
+                priority: 1,
+                concurrency: 3,
+                load_factor: Decimal::ONE,
+                rate_multiplier: Decimal::ONE,
+                schedulable: true,
+                expires_at: None,
+                auto_pause_on_expired: true,
+                rate_limit_reset_at: None,
+                overload_until: None,
+                temp_unschedulable_until: None,
+                temp_unschedulable_reason: None,
+                parent_account_id: None,
+                quota_dimension: "global".into(),
+                group_ids: vec![1],
+                credential_error: None,
+            };
+
+            let before = resolve_codex_fingerprint_ids(&legacy_acc, &client_hdrs, "off").unwrap();
+            let changed = ensure_legacy_stable_seed_in_extra(
+                &mut legacy_acc.extra,
+                Some("user-legacy-001"),
+                Some("acct-legacy-002"),
+            );
+            assert!(changed, "must write legacy seed for mode={mode}");
+            let persisted = legacy_acc
+                .extra
+                .get(CODEX_FINGERPRINT_SEED_KEY)
+                .and_then(|v| v.as_str())
+                .unwrap();
+            assert!(validate_canonical_uuid(persisted).is_some());
+
+            // Calling again is a no-op
+            assert!(!ensure_legacy_stable_seed_in_extra(
+                &mut legacy_acc.extra,
+                Some("user-legacy-001"),
+                Some("acct-legacy-002"),
+            ));
+
+            // Resolved device/session/thread/window fingerprint MUST be 100% identical before & after
+            let after = resolve_codex_fingerprint_ids(&legacy_acc, &client_hdrs, "off").unwrap();
+            assert_eq!(before.installation_id, after.installation_id);
+            assert_eq!(before.session_id, after.session_id);
+            assert_eq!(before.thread_id, after.thread_id);
+            assert_eq!(before.window_id, after.window_id);
+        }
+
+        // Preserves existing random UUIDv4 seed without overwriting
+        let existing_random = generate_fingerprint_seed();
+        let mut with_seed = serde_json::json!({ CODEX_FINGERPRINT_SEED_KEY: existing_random });
+        assert!(!ensure_legacy_stable_seed_in_extra(
+            &mut with_seed,
+            Some("user-legacy-001"),
+            Some("acct-legacy-002"),
+        ));
+        assert_eq!(with_seed[CODEX_FINGERPRINT_SEED_KEY], existing_random);
+
+        // Trims surrounding whitespace on existing canonical seed and reports changed=true
+        let mut padded_seed =
+            serde_json::json!({ CODEX_FINGERPRINT_SEED_KEY: format!("  {existing_random}  ") });
+        assert!(ensure_legacy_stable_seed_in_extra(
+            &mut padded_seed,
+            Some("user-legacy-001"),
+            None,
+        ));
+        assert_eq!(padded_seed[CODEX_FINGERPRINT_SEED_KEY], existing_random);
+
+        // Missing both user_id and account_id -> does not invent a random seed
+        let mut no_ids = serde_json::json!({});
+        assert!(!ensure_legacy_stable_seed_in_extra(
+            &mut no_ids,
+            Some("   "),
+            None,
+        ));
+        assert!(no_ids.get(CODEX_FINGERPRINT_SEED_KEY).is_none());
+
+        // Null extra is upgraded to object; non-object extra safely returns false
+        let mut null_extra = Value::Null;
+        assert!(ensure_legacy_stable_seed_in_extra(
+            &mut null_extra,
+            None,
+            Some("acct-only"),
+        ));
+        assert!(null_extra.get(CODEX_FINGERPRINT_SEED_KEY).is_some());
+
+        let mut bad_extra = serde_json::json!(["not-an-object"]);
+        assert!(!ensure_legacy_stable_seed_in_extra(
+            &mut bad_extra,
+            Some("u"),
+            Some("a"),
+        ));
     }
 }
 

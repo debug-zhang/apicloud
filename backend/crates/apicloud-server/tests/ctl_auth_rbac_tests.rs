@@ -2821,3 +2821,127 @@ async fn test_round2_lib_background_tasks_pubsub_readyz_cors_smtp_and_auth_rate_
     let (st, _) = h_rl.req(Method::GET, "/api/v1/auth/me", Some(&u_tok), None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn test_login_fail_orphan_ttl_self_heal_and_inactive_admin_rejected_be21() {
+    let h = CtlHarness::new().await;
+
+    // 1. Orphan login-fail Redis key with NO TTL (`TTL == -1`) must self-heal to <= 300s on next failure
+    let peer = SocketAddr::from(([198, 51, 100, 77], 50_000));
+    let fail_key = "ratelimit:login_fail:198.51.100.77:orphan@example.com";
+    {
+        let mut conn = h.state.redis.manager();
+        let _: () = redis::cmd("SET")
+            .arg(fail_key)
+            .arg(2_i64)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let ttl_before: i64 = redis::cmd("TTL")
+            .arg(fail_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(ttl_before, -1, "precondition: orphan key has no TTL");
+    }
+
+    let (st, v) = h
+        .req_with_peer(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({
+                "email": "orphan@example.com",
+                "password": "WrongPassword123!"
+            })),
+            Some(peer),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(v["error"]["code"], "INVALID_CREDENTIALS");
+
+    {
+        let mut conn = h.state.redis.manager();
+        let count_after: i64 = redis::cmd("GET")
+            .arg(fail_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let ttl_after: i64 = redis::cmd("TTL")
+            .arg(fail_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(count_after, 3);
+        assert!(
+            (1..=300).contains(&ttl_after),
+            "BE-21: orphan login_fail key must self-heal TTL into 1..=300s, got {ttl_after}"
+        );
+    }
+
+    // 2. Non-active administrator (`status = 'pending_team'`) must be rejected at login with 403 ADMIN_INACTIVE
+    let admin_pw = fixture_pw();
+    let pw_hash = apicloud_server::auth::hash_password(&admin_pw).unwrap();
+    let pending_admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, username, password_hash, role, status) VALUES ('pending-admin@test.local', 'PendingAdmin', $1, 'admin', 'pending_team') RETURNING id",
+    )
+    .bind(&pw_hash)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+
+    let (st, v) = h
+        .req(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({
+                "email": "pending-admin@test.local",
+                "password": admin_pw
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "BE-21 expected 403 ADMIN_INACTIVE: {v}");
+    assert_eq!(v["error"]["code"], "ADMIN_INACTIVE");
+    assert!(v.get("token").is_none());
+
+    // Disabled administrator continues to receive 403 USER_DISABLED
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(pending_admin_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let (st, v) = h
+        .req(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({
+                "email": "pending-admin@test.local",
+                "password": admin_pw
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(v["error"]["code"], "USER_DISABLED");
+
+    // Once activated, login succeeds normally
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(pending_admin_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let (st, v) = h
+        .req(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            Some(json!({
+                "email": "pending-admin@test.local",
+                "password": admin_pw
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "activated admin login failed: {v}");
+    assert!(v["token"].as_str().is_some_and(|t| !t.is_empty()));
+}

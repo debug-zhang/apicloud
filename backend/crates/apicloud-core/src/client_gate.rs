@@ -23,6 +23,8 @@ const OFFICIAL_CODEX_ORIGINATORS: &[&str] = &[
     "codex_atlas",
     "codex_exec",
     "codex_sdk_ts",
+    "codex-browser-use",
+    "codex_browser_use",
 ];
 
 const OFFICIAL_CODEX_UA_PREFIXES: &[&str] = &[
@@ -35,6 +37,8 @@ const OFFICIAL_CODEX_UA_PREFIXES: &[&str] = &[
     "codex_atlas/",
     "codex_exec/",
     "codex_sdk_ts/",
+    "codex-browser-use/",
+    "codex_browser_use/",
     "codex ",
 ];
 
@@ -445,6 +449,63 @@ mod tests {
         assert_eq!(
             classify_inbound_client(Some("openai-go/0.1.0"), None, false),
             InboundClientKind::OpenAiSdk
+        );
+
+        // BE-07: Official Codex Desktop codex-browser-use sub-component is allowed,
+        // while any Anthropic/Claude token in UA or originator remains hard-blocked.
+        assert_eq!(
+            classify_inbound_client(
+                Some("codex-browser-use/0.180.0-alpha.5.1 (Mac OS 26.5.1; arm64) unknown (codex-browser-use; 0.1.0)"),
+                None,
+                false
+            ),
+            InboundClientKind::CodexOfficial
+        );
+        assert_eq!(
+            classify_inbound_client(
+                Some("codex_browser_use/0.180.0"),
+                Some("codex_browser_use"),
+                false
+            ),
+            InboundClientKind::CodexOfficial
+        );
+        assert_eq!(
+            classify_inbound_client(
+                Some("codex-browser-use/0.180.0-alpha.5.1 claude-code/1.0"),
+                None,
+                false
+            ),
+            InboundClientKind::Other
+        );
+        assert_eq!(
+            classify_inbound_client(
+                Some("codex-browser-use/0.180.0-alpha.5.1"),
+                Some("anthropic-ai"),
+                false
+            ),
+            InboundClientKind::Other
+        );
+        let policy_be07 = crate::config::RuntimeSettings::default().codex_client;
+        assert_eq!(
+            enforce_gateway_client_allowlist(
+                Some("codex-browser-use/0.180.0-alpha.5.1 (Mac OS 26.5.1; arm64) unknown (codex-browser-use; 0.1.0)"),
+                None,
+                false,
+                &policy_be07
+            )
+            .unwrap(),
+            InboundClientKind::CodexOfficial
+        );
+        assert_eq!(
+            enforce_gateway_client_allowlist(
+                Some("codex-browser-use/0.180.0-alpha.5.1 (Claude-Agent/1.0)"),
+                None,
+                false,
+                &policy_be07
+            )
+            .unwrap_err()
+            .status_code(),
+            403
         );
 
         // Rejected clients: Claude Code, browsers, curl, spoofed browser UA containing "codex"

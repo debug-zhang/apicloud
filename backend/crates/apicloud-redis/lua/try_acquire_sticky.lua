@@ -43,8 +43,11 @@ redis.call('ZREMRANGEBYSCORE', conc_key, '-inf', now_sec)
 -- 2. Purge dead waiters whose short lease expired
 local dead = redis.call('ZRANGEBYSCORE', wait_lease, '-inf', now_ms)
 if #dead > 0 then
-    redis.call('ZREM', wait_lease, unpack(dead))
-    redis.call('ZREM', wait_order, unpack(dead))
+    for i = 1, #dead, 500 do
+        local j = math.min(i + 499, #dead)
+        redis.call('ZREM', wait_lease, unpack(dead, i, j))
+        redis.call('ZREM', wait_order, unpack(dead, i, j))
+    end
 end
 
 -- 2b. Purge orphaned wait_order heads that lack a wait_lease entry (R2-256)

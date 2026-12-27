@@ -769,6 +769,7 @@ pub async fn rebuild_hourly_rollups(
             FROM ops_error_logs
             WHERE created_at >= $1 AND created_at < $2
               AND group_id IS NOT NULL AND model IS NOT NULL
+              AND count_in_sla = TRUE
             GROUP BY 1, 2, 3, 4
         ),
         merged AS (

@@ -1240,7 +1240,9 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
         assert_eq!(v["error"]["code"], "NOT_FOUND");
     }
 
-    // 3. SPA Security Headers (R2-118, R2-026, R2-126): CSP / XFO / nosniff / Referrer-Policy / X-Request-Id!
+    // 3. SPA Security Headers (R2-118, R2-026, R2-126, BE-06, BE-10, BE-11):
+    //    CSP (with object-src 'none') / Permissions-Policy / HSTS / XFO / nosniff / Referrer-Policy / X-Request-Id,
+    //    and NO `Vary: origin` on static assets or SPA HTML!
     for spa_path in ["/", "/admin/users", "/assets/bundle-abc.js", "/favicon.svg"] {
         let resp = h
             .app
@@ -1249,6 +1251,7 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
                 Request::builder()
                     .uri(spa_path)
                     .header("x-request-id", "req-trace-123")
+                    .header(header::ORIGIN, "https://console.apicloud.test")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1259,30 +1262,93 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
         assert_eq!(hdrs.get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
         assert_eq!(hdrs.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
         assert_eq!(hdrs.get(header::REFERRER_POLICY).unwrap(), "strict-origin-when-cross-origin");
-        assert!(
-            hdrs.get(header::CONTENT_SECURITY_POLICY)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .contains("frame-ancestors 'none'")
+        assert_eq!(
+            hdrs.get("permissions-policy").unwrap(),
+            "camera=(), microphone=(), geolocation=()"
+        );
+        let csp = hdrs
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("object-src 'none'"));
+        // BE-11: PUBLIC_BASE_URL is https://api.apicloud.test -> HSTS emitted from app layer
+        assert_eq!(
+            hdrs.get(header::STRICT_TRANSPORT_SECURITY).unwrap(),
+            "max-age=31536000; includeSubDomains"
         );
         assert_eq!(hdrs.get("x-request-id").unwrap(), "req-trace-123");
+        let vary_tokens: Vec<String> = hdrs
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .map(|v| v.trim().to_ascii_lowercase())
+            .collect();
         assert!(
-            hdrs.get_all(header::VARY)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|s| s.split(','))
-                .any(|v| v.trim().eq_ignore_ascii_case("accept-encoding"))
+            vary_tokens.iter().any(|v| v == "accept-encoding"),
+            "{spa_path} must emit Vary: Accept-Encoding, got {vary_tokens:?}"
+        );
+        assert!(
+            !vary_tokens.iter().any(|v| v == "origin"),
+            "BE-06: {spa_path} must NOT emit Vary: origin, got {vary_tokens:?}"
         );
     }
-    // Precompressed .gz direct download blocked (R2-126)
-    let resp_gz = h
+    // Precompressed .gz direct download blocked (R2-126) & BE-10 two-phase SPA 404 scanner defense
+    for blocked_path in [
+        "/index.html.gz",
+        "/.git/config",
+        "/.env",
+        "//xmlrpc.php",
+        "//wp-includes/wlwmanifest.xml",
+        "/js/missing.js",
+    ] {
+        let resp_blocked = h
+            .app
+            .clone()
+            .oneshot(Request::builder().uri(blocked_path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_blocked.status(),
+            StatusCode::NOT_FOUND,
+            "BE-10: expected 404 for {blocked_path}"
+        );
+    }
+    // `/.well-known/tdmrep.json` remains 200 OK
+    let resp_tdm = h
         .app
         .clone()
-        .oneshot(Request::builder().uri("/index.html.gz").body(Body::empty()).unwrap())
+        .oneshot(Request::builder().uri("/.well-known/tdmrep.json").body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(resp_gz.status(), StatusCode::NOT_FOUND);
+    assert_eq!(resp_tdm.status(), StatusCode::OK);
+
+    // BE-11: Non-gateway routes reject Anthropic protocol headers with 451
+    for (hdr_name, hdr_val) in [
+        ("anthropic-version", "2023-06-01"),
+        ("anthropic-beta", "prompt-caching-2024-07-31"),
+    ] {
+        let resp_451 = h
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/settings/public")
+                    .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                    .header(hdr_name, hdr_val)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_451.status(),
+            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            "BE-11: {hdr_name} must return 451 on non-gateway routes"
+        );
+    }
 
     // 4. CORS allowlist enforcement (F-039)
     let cors_ok = h
@@ -1408,10 +1474,19 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
         assert!(!v.to_string().contains("secret_internal"));
         assert!(!v.to_string().contains(&h.cfg.admin_email));
     }
-    // Hit L1 cache on repeat 3h request
+    // Hit L1 cache on repeat 3h request, and verify BE-06 selective L1 retention on unrelated settings reload
     let (st, cached_3h) = h.req(Method::GET, "/api/v1/public/channel-monitor?range=3h", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cached_3h["range"], "3h");
+    let before_obs = cached_3h["observed_at"].as_str().unwrap().to_string();
+    h.state.reload_runtime_settings().await;
+    let (st, after_reload_3h) = h.req(Method::GET, "/api/v1/public/channel-monitor?range=3h", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        after_reload_3h["observed_at"].as_str().unwrap(),
+        before_obs,
+        "BE-06: unrelated reload_runtime_settings must preserve channel_monitor_l1 cache"
+    );
 
     // F-031 regression: range=3d uses hourly rollups with ttft_metric_kind="avg" & NULL p50/p90!
     let (st, cm3d) = h.req(Method::GET, "/api/v1/public/channel-monitor?range=3d", None, None).await;
@@ -1422,6 +1497,254 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
     assert!(cm3d["models"][0]["ttft_p90_ms"].is_null());
     assert_eq!(cm3d["kpis"]["success_count"], 8);
     assert_eq!(cm3d["kpis"]["error_count"], 2);
+
+    // BE-06 (CR Minor-5 & R2 Minor-1): Verify PG19 EXPLAIN prunes `+2 months` future monthly partitions
+    // (always created by `ensure_partitions(&db, 2)` and >=28 days past `now_utc + 60s`, eliminating month-end flakiness).
+    {
+        use chrono::Datelike;
+        let now_utc = Utc::now();
+        let total_m = now_utc.year() * 12 + (now_utc.month() as i32 - 1) + 2;
+        let (future_y, future_m) = (total_m.div_euclid(12), (total_m.rem_euclid(12) + 1) as u32);
+        let future_usage_part = format!("usage_logs_{future_y:04}_{future_m:02}");
+        let future_err_part = format!("ops_error_logs_{future_y:04}_{future_m:02}");
+        // Confirm ensure_partitions created the +2 month child partitions
+        let future_parts_exist: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM pg_class WHERE relname IN ($1, $2)",
+        )
+        .bind(&future_usage_part)
+        .bind(&future_err_part)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            future_parts_exist, 2,
+            "expected future monthly partitions {future_usage_part} & {future_err_part} to exist"
+        );
+
+        let since_ts = now_utc - Duration::hours(3);
+        let upper_ts = now_utc + Duration::seconds(60);
+        let curated_vec = vec!["gpt-5.4".to_string(), "gpt-5.4-mini".to_string()];
+
+        let usage_plan_lines: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN (FORMAT TEXT) SELECT COUNT(*) FROM usage_logs WHERE created_at >= $1 AND created_at <= $2 AND model = ANY($3)",
+        )
+        .bind(since_ts)
+        .bind(upper_ts)
+        .bind(&curated_vec)
+        .fetch_all(&h.state.db)
+        .await
+        .unwrap();
+        let usage_plan = usage_plan_lines.join("\n");
+        assert!(
+            !usage_plan.contains(&future_usage_part),
+            "BE-06: EXPLAIN must prune future partition {future_usage_part}:\n{usage_plan}"
+        );
+
+        let err_plan_lines: Vec<String> = sqlx::query_scalar(
+            "EXPLAIN (FORMAT TEXT) SELECT COUNT(*) FROM ops_error_logs WHERE created_at >= $1 AND created_at <= $2 AND model = ANY($3) AND count_in_sla = TRUE",
+        )
+        .bind(since_ts)
+        .bind(upper_ts)
+        .bind(&curated_vec)
+        .fetch_all(&h.state.db)
+        .await
+        .unwrap();
+        let err_plan = err_plan_lines.join("\n");
+        assert!(
+            !err_plan.contains(&future_err_part),
+            "BE-06: EXPLAIN must prune future partition {future_err_part}:\n{err_plan}"
+        );
+    }
+
+    // BE-23 (CR Minor-6): Startup idempotent backfill of legacy deterministic codex_fingerprint_seed
+    // without mutating existing device fingerprint or unrelated `extra` keys!
+    {
+        let legacy_creds = json!({
+            "access_token": "tok-legacy-startup",
+            "chatgpt_user_id": "user-legacy-startup-42",
+            "chatgpt_account_id": "org-legacy-startup-42"
+        });
+        let enc_creds =
+            apicloud_core::crypto::encrypt_secret(h.state.aes_key_ref(), &legacy_creds.to_string())
+                .unwrap();
+        let legacy_aid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO accounts (name, auth_type, status, credentials_encrypted, extra, priority, concurrency, schedulable)
+            VALUES ('LegacyOAuthStartup', 'oauth', 'active', $1, '{"custom_flag": true}'::jsonb, 1, 5, TRUE)
+            RETURNING id
+            "#,
+        )
+        .bind(&enc_creds)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+
+        // Compute pre-backfill device fingerprint (via legacy fallback derivation)
+        let before_snap = apicloud_core::domain::AccountSnapshot {
+            id: legacy_aid,
+            name: "LegacyOAuthStartup".into(),
+            auth_type: apicloud_core::domain::AccountAuthType::Oauth,
+            status: "active".into(),
+            error_message: None,
+            credentials: legacy_creds.clone(),
+            extra: json!({"custom_flag": true}),
+            proxy_id: None,
+            priority: 1,
+            concurrency: 5,
+            load_factor: Decimal::ONE,
+            rate_multiplier: Decimal::ONE,
+            schedulable: true,
+            expires_at: None,
+            auto_pause_on_expired: true,
+            rate_limit_reset_at: None,
+            overload_until: None,
+            temp_unschedulable_until: None,
+            temp_unschedulable_reason: None,
+            parent_account_id: None,
+            quota_dimension: "global".into(),
+            group_ids: vec![1],
+            credential_error: None,
+        };
+        let empty_hdrs = axum::http::HeaderMap::new();
+        let before_fp =
+            apicloud_openai::fingerprint::resolve_codex_fingerprint_ids(&before_snap, &empty_hdrs, "device")
+                .expect("legacy fallback fingerprint before backfill");
+
+        // Run startup initialization once -> must persist deterministic seed & refresh memory snapshot
+        let st1 = init_app_state(h.cfg.clone(), Arc::new(|_| {}), false)
+            .await
+            .expect("init_app_state backfill run 1");
+        let (extra_after_1, updated_at_1): (Value, chrono::DateTime<Utc>) = sqlx::query_as(
+            "SELECT extra, updated_at FROM accounts WHERE id = $1",
+        )
+        .bind(legacy_aid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+        let seed_1 = extra_after_1
+            .get("codex_fingerprint_seed")
+            .and_then(|v| v.as_str())
+            .expect("BE-23: startup must backfill codex_fingerprint_seed into DB")
+            .to_string();
+        assert_eq!(
+            extra_after_1["custom_flag"], true,
+            "BE-23: startup backfill must preserve unrelated extra keys"
+        );
+        let snap_after_1 = st1
+            .snapshots
+            .load()
+            .by_id
+            .get(&legacy_aid)
+            .expect("account in startup snapshot")
+            .clone();
+        assert_eq!(
+            snap_after_1.extra["codex_fingerprint_seed"], seed_1,
+            "BE-23: startup snapshot must include backfilled seed"
+        );
+        let after_fp =
+            apicloud_openai::fingerprint::resolve_codex_fingerprint_ids(&snap_after_1, &empty_hdrs, "device")
+                .expect("fingerprint after backfill");
+        assert_eq!(
+            after_fp.installation_id, before_fp.installation_id,
+            "BE-23: backfilled seed must produce 100% identical device installation_id"
+        );
+        st1.batcher.shutdown().await;
+
+        // Second startup run must be strictly idempotent (no seed mutation, no unnecessary DB write)
+        let st2 = init_app_state(h.cfg.clone(), Arc::new(|_| {}), false)
+            .await
+            .expect("init_app_state backfill run 2");
+        let (extra_after_2, updated_at_2): (Value, chrono::DateTime<Utc>) = sqlx::query_as(
+            "SELECT extra, updated_at FROM accounts WHERE id = $1",
+        )
+        .bind(legacy_aid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+        assert_eq!(extra_after_2["codex_fingerprint_seed"], seed_1);
+        assert_eq!(
+            updated_at_2, updated_at_1,
+            "BE-23: second startup run must be a no-op for already-seeded accounts"
+        );
+        st2.batcher.shutdown().await;
+
+        sqlx::query("DELETE FROM accounts WHERE id = $1")
+            .bind(legacy_aid)
+            .execute(&h.state.db)
+            .await
+            .unwrap();
+
+        // CR R2 Nit-1: JSON `'null'::jsonb` extra must safely backfill into a JSON object (never an array),
+        // and an account already holding a valid canonical UUID seed must never be overwritten!
+        let null_extra_aid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO accounts (name, auth_type, status, credentials_encrypted, extra, priority, concurrency, schedulable)
+            VALUES ('LegacyOAuthJsonNull', 'oauth', 'active', $1, 'null'::jsonb, 1, 5, TRUE)
+            RETURNING id
+            "#,
+        )
+        .bind(&enc_creds)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+        let existing_seed = "11111111-2222-4333-8444-555555555555";
+        let seeded_aid: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO accounts (name, auth_type, status, credentials_encrypted, extra, priority, concurrency, schedulable)
+            VALUES ('OAuthAlreadySeeded', 'oauth', 'active', $1, jsonb_build_object('codex_fingerprint_seed', $2::text), 1, 5, TRUE)
+            RETURNING id
+            "#,
+        )
+        .bind(&enc_creds)
+        .bind(existing_seed)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+        let seeded_updated_before: chrono::DateTime<Utc> =
+            sqlx::query_scalar("SELECT updated_at FROM accounts WHERE id = $1")
+                .bind(seeded_aid)
+                .fetch_one(&h.state.db)
+                .await
+                .unwrap();
+
+        let st3 = init_app_state(h.cfg.clone(), Arc::new(|_| {}), false)
+            .await
+            .expect("init_app_state jsonb null & existing seed test");
+        let (null_extra_type, null_extra_val): (String, Value) = sqlx::query_as(
+            "SELECT jsonb_typeof(extra), extra FROM accounts WHERE id = $1",
+        )
+        .bind(null_extra_aid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            null_extra_type, "object",
+            "BE-23 Nit-1: JSON 'null'::jsonb must backfill into a JSON object, got {null_extra_val}"
+        );
+        assert_eq!(
+            null_extra_val["codex_fingerprint_seed"], seed_1,
+            "BE-23 Nit-1: JSON 'null'::jsonb account must receive deterministic legacy seed"
+        );
+        let (seeded_extra_after, seeded_updated_after): (Value, chrono::DateTime<Utc>) =
+            sqlx::query_as("SELECT extra, updated_at FROM accounts WHERE id = $1")
+                .bind(seeded_aid)
+                .fetch_one(&h.state.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            seeded_extra_after["codex_fingerprint_seed"], existing_seed,
+            "BE-23 Nit-1: existing valid canonical UUID seed must never be overwritten"
+        );
+        assert_eq!(seeded_updated_after, seeded_updated_before);
+        st3.batcher.shutdown().await;
+
+        sqlx::query("DELETE FROM accounts WHERE id IN ($1, $2)")
+            .bind(null_extra_aid)
+            .bind(seeded_aid)
+            .execute(&h.state.db)
+            .await
+            .unwrap();
+    }
 
     // 6. Public Key Lookup (Cache-Control: private, no-store R2-265; NO user_quota SEC-20; rate limit)
     let lookup_resp = h
@@ -1578,7 +1901,38 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
     .unwrap();
     assert!(txt_bad.contains("http://localhost:8080"));
 
-    // Default (empty) cors_allowed_origins: allows localhost dev origin & exact same-origin host, rejects cross-site
+    // BE-08: Untrusted public TCP peer spoofing X-Forwarded-Host / X-Forwarded-Proto on /codex-apicloud-setup.sh MUST be ignored!
+    let mut untrusted_script_req = Request::builder()
+        .uri("/codex-apicloud-setup.sh")
+        .header(header::HOST, "relay.corp.dev")
+        .header("x-forwarded-host", "evil.spoof.invalid")
+        .header("x-forwarded-proto", "http")
+        .body(Body::empty())
+        .unwrap();
+    untrusted_script_req
+        .extensions_mut()
+        .insert(ConnectInfo("203.0.113.55:12345".parse::<SocketAddr>().unwrap()));
+    let resp_untrusted = h2.app.clone().oneshot(untrusted_script_req).await.unwrap();
+    let txt_untrusted = String::from_utf8(
+        axum::body::to_bytes(resp_untrusted.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        txt_untrusted.contains("https://relay.corp.dev"),
+        "BE-08: untrusted peer must fall back to request Host header"
+    );
+    assert!(
+        !txt_untrusted.contains("evil.spoof.invalid"),
+        "BE-08: untrusted peer must NOT trust spoofed X-Forwarded-Host"
+    );
+
+    // Default (empty) cors_allowed_origins (BE-08):
+    // - Allows localhost dev origin ONLY when target Host is loopback;
+    // - Rejects localhost dev origin when target Host is a public domain or spoofed by untrusted peer;
+    // - Allows exact same-origin host, rejects cross-site.
     let cors_local = h2
         .app
         .clone()
@@ -1586,6 +1940,7 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
             Request::builder()
                 .method(Method::OPTIONS)
                 .uri("/api/v1/settings/public")
+                .header(header::HOST, "localhost:8080")
                 .header(header::ORIGIN, "http://localhost:5173")
                 .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
                 .body(Body::empty())
@@ -1596,6 +1951,48 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
     assert_eq!(
         cors_local.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
         Some(&HeaderValue::from_static("http://localhost:5173"))
+    );
+    let cors_local_on_public_host = h2
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/v1/settings/public")
+                .header(header::HOST, "api.example.com")
+                .header(header::ORIGIN, "http://localhost:3000")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cors_local_on_public_host
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "BE-08: public Host must reject http://localhost:3000"
+    );
+    let mut cors_spoofed_peer = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/api/v1/settings/public")
+        .header(header::HOST, "api.example.com")
+        .header("x-forwarded-host", "localhost:8080")
+        .header(header::ORIGIN, "http://localhost:3000")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .body(Body::empty())
+        .unwrap();
+    cors_spoofed_peer
+        .extensions_mut()
+        .insert(ConnectInfo("203.0.113.55:44321".parse::<SocketAddr>().unwrap()));
+    let cors_spoof_resp = h2.app.clone().oneshot(cors_spoofed_peer).await.unwrap();
+    assert!(
+        cors_spoof_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "BE-08: untrusted public peer must not spoof X-Forwarded-Host for CORS"
     );
     let cors_same = h2
         .app

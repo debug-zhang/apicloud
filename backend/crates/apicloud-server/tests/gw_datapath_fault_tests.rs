@@ -4160,9 +4160,12 @@ async fn test_quota_exhaustion_concurrency_cap_and_sticky_escape() {
         "R2-190: High error rate on pinned account MUST trigger Sticky Escape to healthy account!"
     );
 
-    // Inject high EWMA TTFT on the newly pinned account -> MUST escape back!
+    // Inject high EWMA TTFT on the newly pinned account -> MUST escape back when peer has healthy samples (BE-02)!
     let other_aid = if pinned_aid == aid1 { aid2 } else { aid1 };
     env.state.ewma.reset_account(pinned_aid);
+    for _ in 0..3 {
+        env.state.ewma.record_success(pinned_aid, 500.0);
+    }
     for _ in 0..10 {
         env.state.ewma.record_success(other_aid, 50_000.0); // 50s TTFT >> sticky_escape_ttft_ms
     }
@@ -7189,4 +7192,1185 @@ async fn test_sse_staging_read_error_disconnect_shutdown_embeddings_transport_an
     release_end.notify_one();
     env_sd.assert_zero_slots(uid_sd, kid_sd, &[aid_sd]).await;
     env_sd.shutdown().await;
+}
+
+// =============================================================================
+// Test 16 (Wave 2B): BE-02, BE-03, BE-05, BE-11, BE-15, BE-16 Regressions
+// =============================================================================
+
+#[tokio::test]
+async fn test_wave2b_be02_be03_be05_be11_be15_be16_regressions() {
+    use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
+    use futures_util::StreamExt;
+    use wreq::ws::message::Message as WreqWsMsg;
+
+    let _lock = TEST_MUTEX.lock().await;
+
+    // -------------------------------------------------------------------------
+    // Part A: BE-03 (SWR STALE + background refresh, gzip compression, skip 3 ineligible accounts -> probe 4th)
+    // -------------------------------------------------------------------------
+    let large_models_v2: Vec<Value> = (0..40)
+        .map(|i| {
+            json!({
+                "slug": format!("gpt-5.4-v2-{i}"),
+                "display_name": format!("GPT 5.4 V2 Model {i} with compressible description text repeated repeated repeated"),
+                "visibility": "list"
+            })
+        })
+        .collect();
+    let v2_manifest_json = json!({ "models": large_models_v2 });
+    let (models_mock_url, models_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: v2_manifest_json.clone(),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let env_m = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_models_url: Some(format!("{models_mock_url}/backend-api/codex/models")),
+        ..Default::default()
+    })
+    .await;
+    let gid_m = env_m.create_group("models-swr-pool", GroupOpts::default()).await;
+    let tid_m = env_m.create_team("ModelsTeam", "models-team", &[gid_m]).await;
+    let uid_m = env_m
+        .create_user(
+            "models@corp.test",
+            tid_m,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let key_m = "sk-w2b-models-1111111111111111111";
+    let _kid_m = env_m
+        .create_api_key(uid_m, gid_m, key_m, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth_m = format!("Bearer {key_m}");
+
+    // Seed 3 ineligible accounts (priority 1..3) + 1 healthy paid OAuth account (priority 4):
+    // #1: apikey (not OAuth), #2: free-plan OAuth, #3: OAuth bound to disabled proxy, #4: valid paid OAuth.
+    let disabled_px = env_m
+        .create_proxy("disabled-px-m", "127.0.0.1", 19999, "disabled", "none", None)
+        .await;
+    let _acc_m1 = env_m
+        .create_account(
+            "m-apikey",
+            "apikey",
+            json!({"api_key": "sk-not-oauth", "base_url": models_mock_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid_m],
+        )
+        .await;
+    let _acc_m2 = env_m
+        .create_account(
+            "m-free",
+            "oauth",
+            json!({"access_token": "tok-free", "plan_type": "free"}),
+            json!({"plan_type": "free"}),
+            2,
+            5,
+            None,
+            &[gid_m],
+        )
+        .await;
+    let _acc_m3 = env_m
+        .create_account(
+            "m-deadpx",
+            "oauth",
+            json!({"access_token": "tok-deadpx", "plan_type": "plus"}),
+            json!({"plan_type": "plus"}),
+            3,
+            5,
+            Some(disabled_px),
+            &[gid_m],
+        )
+        .await;
+    let _acc_m4 = env_m
+        .create_account(
+            "m-valid-4th",
+            "oauth",
+            json!({"access_token": "tok-valid-4", "plan_type": "plus", "chatgpt_account_id": "org_4"}),
+            json!({"plan_type": "plus"}),
+            4,
+            5,
+            None,
+            &[gid_m],
+        )
+        .await;
+
+    // A1. First 3 ineligible accounts are filtered out BEFORE counting `probed < 3` -> probes 4th account and returns MISS + gzip!
+    let (st_gz, hdr_gz, raw_gz) = send_req(
+        &env_m.app,
+        Method::GET,
+        "/v1/models?client_version=0.181.0",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_m),
+            ("accept-encoding", "gzip"),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_gz, StatusCode::OK);
+    assert_eq!(
+        hdr_gz.get("x-cache-status").and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_eq!(
+        hdr_gz.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+        Some("gzip"),
+        "BE-03: /v1/models must be gzip-compressed when client accepts gzip"
+    );
+    assert!(
+        raw_gz.starts_with(&[0x1f, 0x8b]),
+        "BE-03: /v1/models gzip response must have gzip magic header"
+    );
+    assert_eq!(models_mock.hit_count(), 1);
+
+    // A2. SWR STALE immediate return + singleflight background refresh
+    let snap_m = apicloud_server::auth::authenticate_api_key(&env_m.state, key_m, "127.0.0.1", true)
+        .await
+        .unwrap();
+    let swr_key =
+        apicloud_openai::catalog::codex_manifest_cache_key(&snap_m.group, "0.182.0", "codex");
+    let v1_stale_body = json!({
+        "models": [
+            { "slug": "gpt-5.4-stale-v1", "display_name": "Stale V1", "visibility": "list" }
+        ]
+    })
+    .to_string();
+    let v1_etag = apicloud_openai::catalog::compute_etag(v1_stale_body.as_bytes());
+    let now_ep = Utc::now().timestamp();
+    let stale_envelope = format!(
+        "__APICLOUD_MODELS_ENV_V1__:{}:{}:1:{v1_etag}\n{v1_stale_body}",
+        now_ep - 10,
+        now_ep + 300
+    );
+    set_models_manifest_cache(&env_m.state.redis, &swr_key, &stale_envelope, 300)
+        .await
+        .unwrap();
+    env_m.state.models_l1.invalidate_all();
+
+    let hits_before_swr = models_mock.hit_count();
+    let (st_stale, hdr_stale, body_stale) = send_json(
+        &env_m.app,
+        Method::GET,
+        "/v1/models?client_version=0.182.0",
+        &[("user-agent", CODEX_UA), ("authorization", &auth_m)],
+        None,
+    )
+    .await;
+    assert_eq!(st_stale, StatusCode::OK, "{body_stale}");
+    assert_eq!(
+        hdr_stale.get("x-cache-status").and_then(|v| v.to_str().ok()),
+        Some("STALE"),
+        "BE-03: stale window must immediately return X-Cache-Status: STALE"
+    );
+    assert_eq!(body_stale["models"][0]["slug"], "gpt-5.4-stale-v1");
+
+    // Deterministically wait for background SWR refresh to hit upstream and update L1
+    let swr_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if models_mock.hit_count() > hits_before_swr {
+            let (st_fresh, hdr_fresh, body_fresh) = send_json(
+                &env_m.app,
+                Method::GET,
+                "/v1/models?client_version=0.182.0",
+                &[("user-agent", CODEX_UA), ("authorization", &auth_m)],
+                None,
+            )
+            .await;
+            assert_eq!(st_fresh, StatusCode::OK);
+            if hdr_fresh.get("x-cache-status").and_then(|v| v.to_str().ok()) == Some("HIT-L1")
+                && body_fresh["models"][0]["slug"] == "gpt-5.4-v2-0"
+            {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < swr_deadline,
+            "BE-03: background SWR refresh did not populate fresh L1 within 5s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // A3. BE-11: Spoofed Codex UA with anthropic-version / anthropic-beta headers -> 403 CLIENT_NOT_ALLOWED
+    for (hname, hval) in [
+        ("anthropic-version", "2023-06-01"),
+        ("anthropic-beta", "prompt-caching-2024-07-31"),
+    ] {
+        let (st_blk, _, v_blk) = send_json(
+            &env_m.app,
+            Method::GET,
+            "/v1/models",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", &auth_m),
+                (hname, hval),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(st_blk, StatusCode::FORBIDDEN, "{v_blk}");
+        assert_eq!(v_blk["error"]["code"], "CLIENT_NOT_ALLOWED");
+    }
+
+    env_m.shutdown().await;
+
+    // -------------------------------------------------------------------------
+    // Part B: BE-02 (High-reasoning EWMA decoupling & 4 MiB staging first_token_ms),
+    //         BE-05 (SSE post-commit no double-write), BE-15 (429/502 failover non-SLA ops_error_logs)
+    // -------------------------------------------------------------------------
+    let (up_b1_url, up_b1) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_b1", "gpt-5.4", 200, 50, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (up_b2_url, _up_b2) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_b2", "gpt-5.4", 200, 50, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let env_b = TestEnv::setup().await;
+    {
+        let mut s = (**env_b.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env_b.state.settings.store(Arc::new(s));
+    }
+    let gid_b = env_b.create_group("w2b-http-pool", GroupOpts::default()).await;
+    let tid_b = env_b.create_team("W2BHttpTeam", "w2b-http-team", &[gid_b]).await;
+    let uid_b = env_b
+        .create_user(
+            "w2bhttp@corp.test",
+            tid_b,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let key_b = "sk-w2b-http-222222222222222222222";
+    let kid_b = env_b
+        .create_api_key(uid_b, gid_b, key_b, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth_b = format!("Bearer {key_b}");
+
+    let aid_b1 = env_b
+        .create_account(
+            "b-acc-1",
+            "apikey",
+            json!({"api_key": "sk-b1", "base_url": up_b1_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid_b],
+        )
+        .await;
+    let aid_b2 = env_b
+        .create_account(
+            "b-acc-2",
+            "apikey",
+            json!({"api_key": "sk-b2", "base_url": up_b2_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[gid_b],
+        )
+        .await;
+
+    // B1. BE-02: High-reasoning SSE decouples EWMA latency (uses header_latency_ms) from true semantic first_token_ms,
+    //     and SSE /v1/responses is NOT gzip-compressed even with Accept-Encoding: gzip!
+    up_b1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![
+                (
+                    0,
+                    Bytes::from_static(
+                        b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hr_1\",\"model\":\"gpt-5.4\"}}\n\n",
+                    ),
+                ),
+                (
+                    180,
+                    Bytes::from_static(
+                        b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Thought done\"}\n\n",
+                    ),
+                ),
+                (
+                    0,
+                    Bytes::from_static(
+                        b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_hr_1\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}}\n\n",
+                    ),
+                ),
+            ],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st_hr, hdr_hr, raw_hr) = send_req(
+        &env_b.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_b),
+            ("content-type", "application/json"),
+            ("accept-encoding", "gzip"),
+        ],
+        Bytes::from(
+            json!({
+                "model": "gpt-5.4",
+                "stream": true,
+                "reasoning": { "effort": "high" },
+                "input": "deep think"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st_hr, StatusCode::OK);
+    assert!(
+        hdr_hr.get(header::CONTENT_ENCODING).is_none(),
+        "BE-03: SSE /v1/responses must NEVER be wrapped by CompressionLayer"
+    );
+    assert!(String::from_utf8_lossy(&raw_hr).contains("Thought done"));
+    env_b.state.batcher.flush_now().await.unwrap();
+
+    let logged_ft: Option<i32> = sqlx::query_scalar(
+        "SELECT first_token_ms FROM usage_logs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(uid_b)
+    .fetch_one(&env_b.state.db)
+    .await
+    .unwrap();
+    assert!(
+        logged_ft.unwrap_or(0) >= 140,
+        "BE-02: usage_logs.first_token_ms must reflect true semantic TTFT (~180ms), got {logged_ft:?}"
+    );
+    let ewma_b1 = env_b.state.ewma.get(aid_b1);
+    assert!(
+        ewma_b1.samples >= 1 && ewma_b1.ttft_ms < 120.0,
+        "BE-02: high-reasoning EWMA must use fast header_latency_ms (<120ms), got {:?}",
+        ewma_b1
+    );
+
+    // B2. BE-02: Staging 4 MiB cap exit still captures first_token_ms when semantic delta arrives post-staging
+    sqlx::query("TRUNCATE usage_logs, ops_error_logs, usage_rollups_hourly, usage_billing_dedup")
+        .execute(&env_b.state.db)
+        .await
+        .unwrap();
+    let big_pad = "x".repeat(4 * 1024 * 1024 + 1024);
+    let big_in_progress = format!(
+        "event: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"pad\":\"{big_pad}\"}}\n\n"
+    );
+    up_b1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![
+                (0, Bytes::from(big_in_progress)),
+                (
+                    10,
+                    Bytes::from_static(
+                        b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"PostCap\"}\n\n",
+                    ),
+                ),
+                (
+                    0,
+                    Bytes::from_static(
+                        b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_cap_1\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}}\n\n",
+                    ),
+                ),
+            ],
+            abort_after_chunks: false,
+        })
+        .await;
+    let (st_cap, _, raw_cap) = send_req(
+        &env_b.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_b),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "stage cap"}).to_string()),
+    )
+    .await;
+    assert_eq!(st_cap, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&raw_cap).contains("PostCap"));
+    env_b.state.batcher.flush_now().await.unwrap();
+    let cap_ft: Option<i32> = sqlx::query_scalar("SELECT first_token_ms FROM usage_logs LIMIT 1")
+        .fetch_one(&env_b.state.db)
+        .await
+        .unwrap();
+    assert!(
+        cap_ft.is_some(),
+        "BE-02: first_token_ms must be recorded after 4 MiB staging cap exit"
+    );
+
+    // B3. BE-05: SSE post-commit failure writes ops_error_logs=1, usage_logs=0, rollup request_count=1 && error_count=1,
+    //     and settles partial cost into users.usage_total & api_keys.quota_used!
+    sqlx::query("TRUNCATE usage_logs, ops_error_logs, usage_rollups_hourly, usage_billing_dedup")
+        .execute(&env_b.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET usage_total = 0 WHERE id = $1")
+        .bind(uid_b)
+        .execute(&env_b.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE api_keys SET quota_used = 0 WHERE id = $1")
+        .bind(kid_b)
+        .execute(&env_b.state.db)
+        .await
+        .unwrap();
+    up_b1
+        .push(MockAction::Sse {
+            headers: vec![],
+            chunks: vec![
+                (
+                    0,
+                    Bytes::from_static(
+                        b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_be05_sse\"}}\n\n",
+                    ),
+                ),
+                (
+                    5,
+                    Bytes::from_static(
+                        b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial content before post-commit abort\"}\n\n",
+                    ),
+                ),
+            ],
+            abort_after_chunks: true,
+        })
+        .await;
+    let (st_be05, _, raw_be05) = send_req(
+        &env_b.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth_b),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(
+            json!({"model": "gpt-5.4", "stream": true, "input": "prompt long enough for non-zero partial fallback cost"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st_be05, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&raw_be05).contains("Partial content"));
+    env_b.assert_zero_slots(uid_b, kid_b, &[aid_b1, aid_b2]).await;
+    env_b.state.batcher.flush_now().await.unwrap();
+
+    let sse_err_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM ops_error_logs")
+        .fetch_one(&env_b.state.db)
+        .await
+        .unwrap();
+    let sse_usage_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usage_logs")
+        .fetch_one(&env_b.state.db)
+        .await
+        .unwrap();
+    let (sse_rc, sse_ec): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(request_count), 0)::bigint, COALESCE(SUM(error_count), 0)::bigint FROM usage_rollups_hourly",
+    )
+    .fetch_one(&env_b.state.db)
+    .await
+    .unwrap();
+    let user_tot_after: Decimal = sqlx::query_scalar("SELECT usage_total FROM users WHERE id = $1")
+        .bind(uid_b)
+        .fetch_one(&env_b.state.db)
+        .await
+        .unwrap();
+    let key_used_after: Decimal =
+        sqlx::query_scalar("SELECT quota_used FROM api_keys WHERE id = $1")
+            .bind(kid_b)
+            .fetch_one(&env_b.state.db)
+            .await
+            .unwrap();
+    assert_eq!(sse_err_cnt, 1, "BE-05 SSE: ops_error_logs must == 1");
+    assert_eq!(sse_usage_cnt, 0, "BE-05 SSE: usage_logs must == 0");
+    assert_eq!(
+        (sse_rc, sse_ec),
+        (1, 1),
+        "BE-05 SSE: usage_rollups_hourly must have request_count==1 && error_count==1"
+    );
+    assert!(
+        user_tot_after > Decimal::ZERO && key_used_after > Decimal::ZERO,
+        "BE-05 SSE: partial failed-stream cost must update PG user/key totals ({user_tot_after}/{key_used_after})"
+    );
+
+    // B4. BE-15: First attempt 429 or 502 fails over to aid_b2 and succeeds ->
+    //     ops_error_logs == 1, usage_logs == 1, usage_rollups_hourly.error_count == 0 && request_count == 1
+    for (fault_status, fault_body) in [
+        (429u16, br#"{"error":{"code":"rate_limit_exceeded","message":"too fast"}}"#.as_slice()),
+        (502u16, b"bad gateway".as_slice()),
+    ] {
+        sqlx::query("TRUNCATE usage_logs, ops_error_logs, usage_rollups_hourly, usage_billing_dedup")
+            .execute(&env_b.state.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE accounts SET status='active', schedulable=TRUE, rate_limit_reset_at=NULL, overload_until=NULL, temp_unschedulable_until=NULL WHERE id = $1")
+            .bind(aid_b1)
+            .execute(&env_b.state.db)
+            .await
+            .unwrap();
+        env_b.state.ewma.reset_account(aid_b1);
+        env_b.state.reload_scheduler_snapshot().await;
+        up_b1.clear_queue().await;
+        up_b1
+            .push(MockAction::Raw {
+                status: fault_status,
+                headers: vec![("retry-after".into(), "30".into())],
+                body: Bytes::copy_from_slice(fault_body),
+                delay_ms: 0,
+            })
+            .await;
+
+        let (st_ok, _, v_ok) = send_json(
+            &env_b.app,
+            Method::POST,
+            "/v1/responses",
+            &[("user-agent", CODEX_UA), ("authorization", &auth_b)],
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": format!("be15-{fault_status}")})),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "BE-15 {fault_status} must failover to acc2: {v_ok}");
+        env_b.assert_zero_slots(uid_b, kid_b, &[aid_b1, aid_b2]).await;
+        env_b.state.batcher.flush_now().await.unwrap();
+
+        let err_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM ops_error_logs")
+            .fetch_one(&env_b.state.db)
+            .await
+            .unwrap();
+        let non_sla_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM ops_error_logs WHERE count_in_sla = FALSE",
+        )
+        .fetch_one(&env_b.state.db)
+        .await
+        .unwrap();
+        let use_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usage_logs")
+            .fetch_one(&env_b.state.db)
+            .await
+            .unwrap();
+        let (rc, ec): (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(request_count), 0)::bigint, COALESCE(SUM(error_count), 0)::bigint FROM usage_rollups_hourly",
+        )
+        .fetch_one(&env_b.state.db)
+        .await
+        .unwrap();
+        assert_eq!(err_cnt, 1, "BE-15 ({fault_status}): ops_error_logs must == 1");
+        assert_eq!(
+            non_sla_cnt, 1,
+            "BE-15 ({fault_status}): persisted ops_error_logs row must have count_in_sla = FALSE"
+        );
+        assert_eq!(use_cnt, 1, "BE-15 ({fault_status}): usage_logs must == 1");
+        assert_eq!(
+            (rc, ec),
+            (1, 0),
+            "BE-15 ({fault_status}): usage_rollups_hourly must have request_count==1 && error_count==0"
+        );
+
+        // CR Major-1: Verify channel-monitor?range=3h, /v1/usage/errors, and rebuild_hourly_rollups
+        // are completely unpolluted by non-SLA failover retry rows!
+        {
+            let mut s = (**env_b.state.settings.load()).clone();
+            s.public_status_enabled = true;
+            s.curated_monitor_models = vec!["gpt-5.4".to_string()];
+            env_b.state.settings.store(Arc::new(s));
+            env_b.state.channel_monitor_l1.invalidate_all();
+
+            let (st_cm, _, v_cm) = send_json(
+                &env_b.app,
+                Method::GET,
+                "/api/v1/public/channel-monitor?range=3h",
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(st_cm, StatusCode::OK, "{v_cm}");
+            assert_eq!(
+                v_cm["kpis"]["error_count"], 0,
+                "BE-15 Major-1 ({fault_status}): channel-monitor must exclude count_in_sla=FALSE rows: {v_cm}"
+            );
+            assert_eq!(v_cm["kpis"]["success_count"], 1);
+            assert_eq!(v_cm["errors"].as_array().unwrap().len(), 0);
+
+            let (st_ue, _, v_ue) = send_json(
+                &env_b.app,
+                Method::GET,
+                "/v1/usage/errors?range=24h",
+                &[("user-agent", CODEX_UA), ("authorization", &auth_b)],
+                None,
+            )
+            .await;
+            assert_eq!(st_ue, StatusCode::OK, "{v_ue}");
+            assert_eq!(
+                v_ue["items"].as_array().unwrap().len(),
+                0,
+                "BE-15 Major-1 ({fault_status}): /v1/usage/errors must exclude count_in_sla=FALSE rows: {v_ue}"
+            );
+
+            apicloud_db::repos::rebuild_hourly_rollups(
+                &env_b.state.db,
+                Utc::now() - Duration::hours(2),
+                Utc::now() + Duration::hours(1),
+            )
+            .await
+            .unwrap();
+            let (rc_rb, ec_rb): (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(SUM(request_count), 0)::bigint, COALESCE(SUM(error_count), 0)::bigint FROM usage_rollups_hourly",
+            )
+            .fetch_one(&env_b.state.db)
+            .await
+            .unwrap();
+            assert_eq!(
+                (rc_rb, ec_rb),
+                (1, 0),
+                "BE-15 Major-1 ({fault_status}): rebuild_hourly_rollups must exclude count_in_sla=FALSE rows"
+            );
+        }
+    }
+
+    env_b.shutdown().await;
+
+    // -------------------------------------------------------------------------
+    // Part C: BE-05 (WS post-commit failure) & BE-16 (WS preflight disabled proxy 426,
+    //         WS backup/direct fallback, images_edits fallback + timeout cooldown + multipart model mapping)
+    // -------------------------------------------------------------------------
+    let ws_mode = Arc::new(Mutex::new(VecDeque::<&'static str>::new()));
+    let ws_mode_srv = ws_mode.clone();
+    let ws_reject_400 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ws_reject_400_srv = ws_reject_400.clone();
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_up_addr = ws_listener.local_addr().unwrap();
+    let ws_up_base = format!("http://{ws_up_addr}");
+    let ws_app = Router::new().route(
+        "/v1/responses",
+        axum::routing::get(move |ws: WebSocketUpgrade| {
+            let mode_q = ws_mode_srv.clone();
+            let rej_400 = ws_reject_400_srv.clone();
+            async move {
+                if rej_400.swap(false, Ordering::SeqCst) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":{"message":"invalid ws request param"}}"#,
+                    )
+                        .into_response();
+                }
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(AxumWsMsg::Text(_))) = socket.recv().await {
+                        let mode = mode_q.lock().await.pop_front().unwrap_or("ok");
+                        if mode == "post_commit_fail" {
+                            let _ = socket
+                                .send(AxumWsMsg::Text(
+                                    json!({
+                                        "type": "response.output_text.delta",
+                                        "delta": "Partial WS text"
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            let _ = socket
+                                .send(AxumWsMsg::Text(
+                                    json!({
+                                        "type": "response.failed",
+                                        "response": {
+                                            "error": {
+                                                "code": "server_is_overloaded",
+                                                "message": "ws post commit fail"
+                                            },
+                                            "usage": {
+                                                "input_tokens": 200,
+                                                "output_tokens": 40
+                                            }
+                                        }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            break;
+                        } else {
+                            let _ = socket
+                                .send(AxumWsMsg::Text(
+                                    json!({
+                                        "type": "response.output_text.delta",
+                                        "delta": "WS Fallback OK"
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                            let _ = socket
+                                .send(AxumWsMsg::Text(
+                                    json!({
+                                        "type": "response.completed",
+                                        "response": {
+                                            "id": "resp_ws_fb_ok",
+                                            "model": "gpt-5.4",
+                                            "usage": {
+                                                "input_tokens": 100,
+                                                "output_tokens": 25
+                                            }
+                                        }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await;
+                        }
+                    }
+                })
+            }
+        }),
+    );
+    let ws_srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(ws_listener, ws_app).await;
+    });
+
+    // Spawn mock HTTP upstream for images/edits (supports slow timeout + normal OK)
+    let (img_ok_url, img_ok_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({
+            "created": 1735689600,
+            "data": [{"b64_json": "AAAA"}]
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (img_slow_url, _img_slow_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({"created": 1735689600, "data": [{"b64_json": "SLOW"}]}),
+        headers: vec![],
+        delay_ms: 500,
+    })
+    .await;
+
+    // Allocate a closed loopback port for dead primary proxy testing (`fallback_mode = 'direct'`)
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port() as i32
+    };
+
+    let env_c = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        apikey_endpoint_timeout_ms: Some(120),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env_c.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env_c.state.settings.store(Arc::new(s));
+    }
+
+    let g_ws_dis = env_c.create_group("ws-dis-px", GroupOpts::default()).await;
+    let g_ws_fb = env_c.create_group("ws-fb-px", GroupOpts::default()).await;
+    let g_img = env_c
+        .create_group(
+            "img-edits-pool",
+            GroupOpts {
+                allow_image_generation: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid_c = env_c
+        .create_team("W2BCTeam", "w2bc-team", &[g_ws_dis, g_ws_fb, g_img])
+        .await;
+    let uid_c = env_c
+        .create_user(
+            "w2bc@corp.test",
+            tid_c,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let k_ws_dis = "sk-w2b-wsdis-33333333333333333333";
+    let k_ws_fb = "sk-w2b-wsfb-444444444444444444444";
+    let k_img = "sk-w2b-img-5555555555555555555555";
+    let _kid_ws_dis = env_c
+        .create_api_key(uid_c, g_ws_dis, k_ws_dis, "active", None, None, json!([]), json!([]))
+        .await;
+    let kid_ws_fb = env_c
+        .create_api_key(uid_c, g_ws_fb, k_ws_fb, "active", None, None, json!([]), json!([]))
+        .await;
+    let kid_img = env_c
+        .create_api_key(uid_c, g_img, k_img, "active", None, None, json!([]), json!([]))
+        .await;
+
+    // C1. BE-16: WS handshake preflight rejects disabled proxy pool with 426 UPGRADE_REQUIRED
+    let px_disabled_c = env_c
+        .create_proxy("ws-px-disabled", "127.0.0.1", dead_port, "disabled", "none", None)
+        .await;
+    let _aid_ws_dis = env_c
+        .create_account(
+            "ws-dis-acc",
+            "apikey",
+            json!({"api_key": "sk-ws-dis", "base_url": ws_up_base}),
+            json!({}),
+            1,
+            5,
+            Some(px_disabled_c),
+            &[g_ws_dis],
+        )
+        .await;
+    let ws_client = wreq::Client::builder().no_proxy().build().unwrap();
+    let gw_ws_url = format!("ws://{}/v1/responses", env_c.server_addr);
+    let dis_upgrade = ws_client
+        .websocket(&gw_ws_url)
+        .header("User-Agent", CODEX_UA)
+        .header("Authorization", format!("Bearer {k_ws_dis}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        dis_upgrade.status(),
+        wreq::StatusCode::UPGRADE_REQUIRED,
+        "BE-16: WS preflight must return 426 when only account's proxy is disabled"
+    );
+
+    // C2. BE-16 (WS backup/direct proxy fallback) + BE-05 (WS post-commit failure no double-write)
+    let px_dead_direct = env_c
+        .create_proxy("ws-px-dead-direct", "127.0.0.1", dead_port, "active", "direct", None)
+        .await;
+    let aid_ws_fb = env_c
+        .create_account(
+            "ws-fb-acc",
+            "apikey",
+            json!({"api_key": "sk-ws-fb", "base_url": ws_up_base}),
+            json!({}),
+            1,
+            5,
+            Some(px_dead_direct),
+            &[g_ws_fb],
+        )
+        .await;
+
+    // C2a: WS falls back from dead primary proxy to direct upstream and succeeds
+    ws_mode.lock().await.push_back("ok");
+    {
+        let mut ws = ws_client
+            .websocket(&gw_ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {k_ws_fb}"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "ws fallback test"})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        let mut saw_completed = false;
+        while let Some(Ok(WreqWsMsg::Text(txt))) = ws.next().await {
+            let v: Value = serde_json::from_str(txt.as_str()).unwrap();
+            if v["type"] == "response.completed" {
+                saw_completed = true;
+                break;
+            }
+        }
+        assert!(saw_completed, "BE-16: WS must fall back from dead proxy to direct upstream");
+    }
+    // Deterministically drain C2a's background WS settlement & micro-batch before TRUNCATE for C2b!
+    env_c.assert_zero_slots(uid_c, kid_ws_fb, &[aid_ws_fb]).await;
+    let c2a_drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        env_c.state.batcher.flush_now().await.unwrap();
+        let c2a_logged: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usage_logs")
+            .fetch_one(&env_c.state.db)
+            .await
+            .unwrap();
+        if c2a_logged >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < c2a_drain_deadline,
+            "BE-16 C2a WS turn usage was not flushed within 5s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // C2b: BE-05 WS post-commit failure -> ops_error_logs==1, usage_logs==0, rollup (1,1), PG user/key totals > 0
+    sqlx::query("TRUNCATE usage_logs, ops_error_logs, usage_rollups_hourly, usage_billing_dedup")
+        .execute(&env_c.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET usage_total = 0 WHERE id = $1")
+        .bind(uid_c)
+        .execute(&env_c.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE api_keys SET quota_used = 0 WHERE id = $1")
+        .bind(kid_ws_fb)
+        .execute(&env_c.state.db)
+        .await
+        .unwrap();
+    ws_mode.lock().await.push_back("post_commit_fail");
+    {
+        let mut ws = ws_client
+            .websocket(&gw_ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {k_ws_fb}"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "ws post fail"})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        let mut saw_failed = false;
+        while let Some(Ok(WreqWsMsg::Text(txt))) = ws.next().await {
+            let v: Value = serde_json::from_str(txt.as_str()).unwrap();
+            if v["type"] == "response.failed" {
+                saw_failed = true;
+                break;
+            }
+        }
+        assert!(saw_failed);
+    }
+    // Wait deterministically for WS turn task settlement (zero slots + ops_error_logs + partial PG total update)
+    env_c.assert_zero_slots(uid_c, kid_ws_fb, &[aid_ws_fb]).await;
+    let ws_settle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        env_c.state.batcher.flush_now().await.unwrap();
+        let ec: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM ops_error_logs")
+            .fetch_one(&env_c.state.db)
+            .await
+            .unwrap();
+        let u_tot: Decimal = sqlx::query_scalar("SELECT usage_total FROM users WHERE id = $1")
+            .bind(uid_c)
+            .fetch_one(&env_c.state.db)
+            .await
+            .unwrap();
+        let k_used: Decimal = sqlx::query_scalar("SELECT quota_used FROM api_keys WHERE id = $1")
+            .bind(kid_ws_fb)
+            .fetch_one(&env_c.state.db)
+            .await
+            .unwrap();
+        if ec >= 1 && u_tot > Decimal::ZERO && k_used > Decimal::ZERO {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ws_settle_deadline,
+            "BE-05 WS: settlement did not complete within 5s (ec={ec}, u_tot={u_tot}, k_used={k_used})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let ws_err_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM ops_error_logs")
+        .fetch_one(&env_c.state.db)
+        .await
+        .unwrap();
+    let ws_usage_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usage_logs")
+        .fetch_one(&env_c.state.db)
+        .await
+        .unwrap();
+    let (ws_rc, ws_ec): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(request_count), 0)::bigint, COALESCE(SUM(error_count), 0)::bigint FROM usage_rollups_hourly",
+    )
+    .fetch_one(&env_c.state.db)
+    .await
+    .unwrap();
+    let ws_user_tot: Decimal = sqlx::query_scalar("SELECT usage_total FROM users WHERE id = $1")
+        .bind(uid_c)
+        .fetch_one(&env_c.state.db)
+        .await
+        .unwrap();
+    let ws_key_used: Decimal = sqlx::query_scalar("SELECT quota_used FROM api_keys WHERE id = $1")
+        .bind(kid_ws_fb)
+        .fetch_one(&env_c.state.db)
+        .await
+        .unwrap();
+    assert_eq!(ws_err_cnt, 1, "BE-05 WS: ops_error_logs must == 1");
+    assert_eq!(ws_usage_cnt, 0, "BE-05 WS: usage_logs must == 0");
+    assert_eq!(
+        (ws_rc, ws_ec),
+        (1, 1),
+        "BE-05 WS: usage_rollups_hourly must have request_count==1 && error_count==1"
+    );
+    assert!(
+        ws_user_tot > Decimal::ZERO && ws_key_used > Decimal::ZERO,
+        "BE-05 WS: partial failed turn cost must update PG user/key totals ({ws_user_tot}/{ws_key_used})"
+    );
+
+    // C2c. CR Minor-2: WS handshake HTTP 400 (ClientOrPolicyError) must write ops_error_logs EXACTLY ONCE (not twice!)
+    sqlx::query("TRUNCATE usage_logs, ops_error_logs, usage_rollups_hourly, usage_billing_dedup")
+        .execute(&env_c.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET status='active', schedulable=TRUE, overload_until=NULL, rate_limit_reset_at=NULL WHERE id = $1")
+        .bind(aid_ws_fb)
+        .execute(&env_c.state.db)
+        .await
+        .unwrap();
+    env_c.state.ws_pool.evict_account(aid_ws_fb);
+    env_c.state.ewma.reset_account(aid_ws_fb);
+    env_c.state.reload_scheduler_snapshot().await;
+    ws_reject_400.store(true, Ordering::SeqCst);
+    {
+        let mut ws = ws_client
+            .websocket(&gw_ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {k_ws_fb}"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "ws hs 400 single log"})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        let mut saw_err = false;
+        while let Some(Ok(WreqWsMsg::Text(txt))) = ws.next().await {
+            let v: Value = serde_json::from_str(txt.as_str()).unwrap();
+            if v["type"] == "error" && v["error"]["code"] == "UPSTREAM_WS_ERROR" {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err);
+    }
+    env_c.assert_zero_slots(uid_c, kid_ws_fb, &[aid_ws_fb]).await;
+    let ws_400_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        env_c.state.batcher.flush_now().await.unwrap();
+        let ec: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM ops_error_logs")
+            .fetch_one(&env_c.state.db)
+            .await
+            .unwrap();
+        if ec >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ws_400_deadline,
+            "CR Minor-2: WS 400 error was not flushed within 5s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let ws_400_err_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM ops_error_logs")
+        .fetch_one(&env_c.state.db)
+        .await
+        .unwrap();
+    let (ws_400_rc, ws_400_ec): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(request_count), 0)::bigint, COALESCE(SUM(error_count), 0)::bigint FROM usage_rollups_hourly",
+    )
+    .fetch_one(&env_c.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        ws_400_err_cnt, 1,
+        "CR Minor-2: WS 400 ClientOrPolicyError must record ops_error_logs exactly once"
+    );
+    assert_eq!(
+        (ws_400_rc, ws_400_ec),
+        (1, 1),
+        "CR Minor-2: WS 400 ClientOrPolicyError must increment rollup error_count exactly once"
+    );
+
+    // C3. BE-16: images_edits timeout sets temp_unschedulable on acc1, fails over to acc2 (which uses
+    //     dead primary proxy + direct fallback AND maps multipart `model` field via extra.model_mapping!)
+    let aid_img_slow = env_c
+        .create_account(
+            "img-slow-1",
+            "apikey",
+            json!({"api_key": "sk-img-slow", "base_url": img_slow_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_img],
+        )
+        .await;
+    let aid_img_ok = env_c
+        .create_account(
+            "img-ok-2",
+            "apikey",
+            json!({"api_key": "sk-img-ok", "base_url": img_ok_url}),
+            json!({"model_mapping": {"gpt-image-1": "gpt-image-1-upstream-mapped"}}),
+            10,
+            5,
+            Some(px_dead_direct),
+            &[g_img],
+        )
+        .await;
+
+    let mp_boundary = "test-img-edits-boundary";
+    let mp_body = format!(
+        "--{mp_boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-1\r\n--{mp_boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nenhance photo\r\n--{mp_boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--{mp_boundary}--\r\n"
+    );
+    let (st_img, _, raw_img) = send_req(
+        &env_c.app,
+        Method::POST,
+        "/v1/images/edits",
+        &[
+            ("user-agent", OPENAI_PY_UA),
+            ("authorization", format!("Bearer {k_img}").as_str()),
+            ("content-type", format!("multipart/form-data; boundary={mp_boundary}").as_str()),
+        ],
+        Bytes::from(mp_body),
+    )
+    .await;
+    assert_eq!(
+        st_img,
+        StatusCode::OK,
+        "BE-16: images_edits must cool down slow acc1 and succeed via acc2 fallback: {}",
+        String::from_utf8_lossy(&raw_img)
+    );
+    let slow_reason: Option<String> =
+        sqlx::query_scalar("SELECT temp_unschedulable_reason FROM accounts WHERE id = $1")
+            .bind(aid_img_slow)
+            .fetch_one(&env_c.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        slow_reason.as_deref(),
+        Some("upstream_timeout"),
+        "BE-16: images_edits timeout must call set_account_temp_unschedulable"
+    );
+    let img_reqs = img_ok_mock.recorded_requests().await;
+    assert_eq!(img_reqs.len(), 1);
+    let rec_body = String::from_utf8_lossy(&img_reqs[0].body);
+    assert!(
+        rec_body.contains("gpt-image-1-upstream-mapped"),
+        "BE-16: images_edits multipart must map model field via acc.map_model, got: {rec_body}"
+    );
+    assert!(
+        rec_body.contains("PNGDATA"),
+        "BE-16: images_edits multipart must preserve binary image bytes"
+    );
+
+    ws_srv_handle.abort();
+    env_c.assert_zero_slots(uid_c, kid_img, &[aid_ws_fb, aid_img_slow, aid_img_ok]).await;
+    env_c.shutdown().await;
 }

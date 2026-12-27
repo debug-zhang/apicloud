@@ -457,6 +457,22 @@ impl RuntimeSettings {
     /// Prevents Instant overflow panics (`h2_fallback_ttl_seconds = u64::MAX`), Redis `SET EX 0` errors
     /// (`sticky_session_ttl_seconds = 0`), inverted cooldowns, non-finite weights, or duplicate monitor models.
     pub fn sanitize_clamped(&mut self) {
+        // Normalize, drop invalid entries, deduplicate preserving order, and cap to 200 domains (BE-12).
+        let mut seen_domains = std::collections::HashSet::new();
+        let mut clean_domains =
+            Vec::with_capacity(self.registration.allowed_email_domains.len().min(200));
+        for d in &self.registration.allowed_email_domains {
+            if let Ok(clean) = crate::validation::normalize_and_validate_domain(d)
+                && seen_domains.insert(clean.clone())
+            {
+                clean_domains.push(clean);
+                if clean_domains.len() >= 200 {
+                    break;
+                }
+            }
+        }
+        self.registration.allowed_email_domains = clean_domains;
+
         let clamp_weight = |w: f64| if w.is_finite() { w.clamp(0.0, 100.0) } else { 0.0 };
         self.scheduler.weight_priority = clamp_weight(self.scheduler.weight_priority);
         self.scheduler.weight_load = clamp_weight(self.scheduler.weight_load);
@@ -488,6 +504,23 @@ impl RuntimeSettings {
         self.scheduler.response_id_ttl_seconds =
             self.scheduler.response_id_ttl_seconds.clamp(60, 604_800);
 
+        self.quota_auto_pause.default_threshold_5h =
+            if self.quota_auto_pause.default_threshold_5h.is_finite() {
+                self.quota_auto_pause.default_threshold_5h.clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+        self.quota_auto_pause.default_threshold_7d =
+            if self.quota_auto_pause.default_threshold_7d.is_finite() {
+                self.quota_auto_pause.default_threshold_7d.clamp(0.0, 100.0)
+            } else {
+                80.0
+            };
+        self.quota_auto_pause.stale_snapshot_seconds = self
+            .quota_auto_pause
+            .stale_snapshot_seconds
+            .clamp(60, 86_400);
+
         self.cooldowns.retry_after_max_seconds =
             self.cooldowns.retry_after_max_seconds.clamp(1, 86_400);
         self.cooldowns.reachability_cooldown_seconds =
@@ -501,10 +534,45 @@ impl RuntimeSettings {
         self.cooldowns.h2_fallback_error_threshold =
             self.cooldowns.h2_fallback_error_threshold.clamp(1, 100);
         self.cooldowns.h2_fallback_window_seconds =
-            self.cooldowns.h2_fallback_window_seconds.clamp(5, 3600);
+            self.cooldowns.h2_fallback_window_seconds.clamp(10, 3600);
         self.cooldowns.h2_fallback_ttl_seconds =
             self.cooldowns.h2_fallback_ttl_seconds.clamp(10, 86_400);
 
+        let fp_mode = self.codex_client.default_fingerprint_mode.trim();
+        self.codex_client.default_fingerprint_mode = match fp_mode {
+            "off" | "device" | "session" | "full" => fp_mode.to_string(),
+            _ => default_fingerprint_mode(),
+        };
+        let sanitize_text_with_default = |raw: &str, max_chars: usize, fallback: &str| -> String {
+            let cleaned: String = raw
+                .replace('\0', "")
+                .trim()
+                .chars()
+                .take(max_chars)
+                .collect();
+            let final_trimmed = cleaned.trim();
+            if final_trimmed.is_empty() {
+                fallback.to_string()
+            } else {
+                final_trimmed.to_string()
+            }
+        };
+        let codex_defaults = CodexClientPolicy::default();
+        self.codex_client.canonical_client_version = sanitize_text_with_default(
+            &self.codex_client.canonical_client_version,
+            64,
+            &codex_defaults.canonical_client_version,
+        );
+        self.codex_client.canonical_originator = sanitize_text_with_default(
+            &self.codex_client.canonical_originator,
+            64,
+            &codex_defaults.canonical_originator,
+        );
+        self.codex_client.compact_fallback_model = sanitize_text_with_default(
+            &self.codex_client.compact_fallback_model,
+            128,
+            &codex_defaults.compact_fallback_model,
+        );
         self.codex_client.first_output_timeout_seconds =
             self.codex_client.first_output_timeout_seconds.clamp(5, 900);
         self.codex_client.high_reasoning_first_output_timeout_seconds = self
@@ -521,12 +589,33 @@ impl RuntimeSettings {
         self.models_cache.min_visible_codex_models =
             self.models_cache.min_visible_codex_models.clamp(1, 100);
 
-        // Deduplicate curated_monitor_models preserving order (R2-259)
+        // Trim, strip NULs, clamp each entry to 128 chars, deduplicate case-insensitively,
+        // and cap to 64 models preserving order (BE-12 / R2-259).
         let mut seen = std::collections::HashSet::new();
-        self.curated_monitor_models.retain(|m| {
-            let t = m.trim();
-            !t.is_empty() && seen.insert(t.to_ascii_lowercase())
-        });
+        let mut clean_curated = Vec::with_capacity(self.curated_monitor_models.len().min(64));
+        for m in &self.curated_monitor_models {
+            let no_nul = m.replace('\0', "");
+            let trimmed: String = no_nul.trim().chars().take(128).collect();
+            let final_m = trimmed.trim();
+            if final_m.is_empty() {
+                continue;
+            }
+            if seen.insert(final_m.to_ascii_lowercase()) {
+                clean_curated.push(final_m.to_string());
+                if clean_curated.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        self.curated_monitor_models = clean_curated;
+
+        self.site_name = sanitize_text_with_default(&self.site_name, 64, "APICloud");
+        let lvl = self.log_level.trim().to_ascii_lowercase();
+        self.log_level = if matches!(lvl.as_str(), "trace" | "debug" | "info" | "warn" | "error") {
+            lvl
+        } else {
+            "info".to_string()
+        };
     }
 }
 
@@ -773,7 +862,7 @@ mod tests {
         assert_eq!(lo.cooldowns.rate_limit_429_default_seconds, 1);
         assert_eq!(lo.cooldowns.overload_529_default_seconds, 1);
         assert_eq!(lo.cooldowns.h2_fallback_error_threshold, 1);
-        assert_eq!(lo.cooldowns.h2_fallback_window_seconds, 5);
+        assert_eq!(lo.cooldowns.h2_fallback_window_seconds, 10);
         assert_eq!(lo.cooldowns.h2_fallback_ttl_seconds, 10);
         assert_eq!(lo.codex_client.first_output_timeout_seconds, 5);
         assert_eq!(lo.codex_client.high_reasoning_first_output_timeout_seconds, 10);
@@ -783,7 +872,7 @@ mod tests {
         assert_eq!(lo.models_cache.min_visible_codex_models, 1);
         assert_eq!(
             lo.curated_monitor_models,
-            vec!["gpt-6.3-astra", " gpt-5.4 ", "gpt-5.2"]
+            vec!["gpt-6.3-astra", "gpt-5.4", "gpt-5.2"]
         );
 
         let mut hi = RuntimeSettings::default();
@@ -847,5 +936,113 @@ mod tests {
         hi.sanitize_clamped();
         assert_eq!(hi.scheduler.sticky_escape_ttft_ms, 0.0);
         assert_eq!(hi.scheduler.sticky_escape_error_rate, 0.0);
+    }
+
+    #[test]
+    fn test_sanitize_clamped_dirty_matrix_be12() {
+        // 1. Quota auto-pause thresholds (NaN, Inf, negative, >100) and stale_snapshot_seconds
+        let mut s = RuntimeSettings::default();
+        s.quota_auto_pause.default_threshold_5h = f64::NAN;
+        s.quota_auto_pause.default_threshold_7d = f64::INFINITY;
+        s.quota_auto_pause.stale_snapshot_seconds = 0;
+        s.cooldowns.h2_fallback_window_seconds = 5;
+        s.codex_client.default_fingerprint_mode = "invalid_mode".into();
+        s.codex_client.canonical_client_version = "  \0  ".into();
+        s.codex_client.canonical_originator = "a".repeat(100);
+        s.codex_client.compact_fallback_model = "模".repeat(200);
+        s.site_name = "\0  ".into();
+        s.log_level = "VERBOSE".into();
+        s.sanitize_clamped();
+
+        assert_eq!(s.quota_auto_pause.default_threshold_5h, 0.0);
+        assert_eq!(s.quota_auto_pause.default_threshold_7d, 80.0);
+        assert_eq!(s.quota_auto_pause.stale_snapshot_seconds, 60);
+        assert_eq!(s.cooldowns.h2_fallback_window_seconds, 10);
+        assert_eq!(s.codex_client.default_fingerprint_mode, "off");
+        assert_eq!(s.codex_client.canonical_client_version, "0.177.3");
+        assert_eq!(s.codex_client.canonical_originator.chars().count(), 64);
+        assert_eq!(s.codex_client.compact_fallback_model.chars().count(), 128);
+        assert_eq!(s.site_name, "APICloud");
+        assert_eq!(s.log_level, "info");
+
+        // Negative / >100 quota thresholds + upper bound stale_snapshot_seconds
+        s.quota_auto_pause.default_threshold_5h = -15.0;
+        s.quota_auto_pause.default_threshold_7d = 150.5;
+        s.quota_auto_pause.stale_snapshot_seconds = u64::MAX;
+        s.codex_client.default_fingerprint_mode = "  session  ".into();
+        s.log_level = "  DEBUG ".into();
+        s.site_name = "中".repeat(80);
+        s.sanitize_clamped();
+
+        assert_eq!(s.quota_auto_pause.default_threshold_5h, 0.0);
+        assert_eq!(s.quota_auto_pause.default_threshold_7d, 100.0);
+        assert_eq!(s.quota_auto_pause.stale_snapshot_seconds, 86_400);
+        assert_eq!(s.codex_client.default_fingerprint_mode, "session");
+        assert_eq!(s.log_level, "debug");
+        assert_eq!(s.site_name.chars().count(), 64);
+
+        // Valid fingerprint modes preserved, uppercase/unknown fall back to "off" (matching CodexFingerprintMode::parse)
+        for valid in ["off", "device", "session", "full"] {
+            s.codex_client.default_fingerprint_mode = format!("  {valid}  ");
+            s.sanitize_clamped();
+            assert_eq!(s.codex_client.default_fingerprint_mode, valid);
+        }
+        for invalid in ["OFF", "DEVICE", "strict", ""] {
+            s.codex_client.default_fingerprint_mode = invalid.into();
+            s.sanitize_clamped();
+            assert_eq!(s.codex_client.default_fingerprint_mode, "off", "invalid={invalid:?}");
+        }
+
+        // 2. curated_monitor_models: trim written back, NUL stripped, 128-char UTF-8 safe truncation, dedup, 64-entry cap
+        let mut dirty_models = vec![
+            "   ".to_string(),
+            "\0".to_string(),
+            "  gpt-6.3-astra\0  ".to_string(),
+            "GPT-6.3-ASTRA".to_string(),
+            format!("  {}  ", "模".repeat(150)),
+        ];
+        for i in 0..80 {
+            dirty_models.push(format!("  model-{i}  "));
+        }
+        s.curated_monitor_models = dirty_models;
+        s.sanitize_clamped();
+
+        assert_eq!(s.curated_monitor_models.len(), 64);
+        assert_eq!(s.curated_monitor_models[0], "gpt-6.3-astra");
+        assert_eq!(s.curated_monitor_models[1].chars().count(), 128);
+        assert_eq!(s.curated_monitor_models[2], "model-0");
+        assert!(s.curated_monitor_models.iter().all(|m| {
+            !m.is_empty()
+                && !m.contains('\0')
+                && m == m.trim()
+                && m.chars().count() <= 128
+        }));
+
+        // 3. registration.allowed_email_domains: filter invalid, lowercase normalize, dedup preserving order, cap 200
+        let mut dirty_domains = vec![
+            "".to_string(),
+            "   ".to_string(),
+            "not-a-domain".to_string(),
+            "bad domain.com".to_string(),
+            "bad\0.example.com".to_string(),
+            "  Example.COM ".to_string(),
+            "@example.com".to_string(),
+            "EXAMPLE.com".to_string(),
+            "Team.Example.Org".to_string(),
+        ];
+        for i in 0..210 {
+            dirty_domains.push(format!("  D{i}.Example.Net  "));
+        }
+        s.registration.allowed_email_domains = dirty_domains;
+        s.sanitize_clamped();
+
+        assert_eq!(s.registration.allowed_email_domains.len(), 200);
+        assert_eq!(s.registration.allowed_email_domains[0], "example.com");
+        assert_eq!(s.registration.allowed_email_domains[1], "team.example.org");
+        assert_eq!(s.registration.allowed_email_domains[2], "d0.example.net");
+        assert_eq!(s.registration.allowed_email_domains[199], "d197.example.net");
+        assert!(s.registration.allowed_email_domains.iter().all(|d| {
+            crate::validation::normalize_and_validate_domain(d).ok().as_deref() == Some(d.as_str())
+        }));
     }
 }

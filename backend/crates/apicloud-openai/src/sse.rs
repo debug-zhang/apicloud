@@ -251,12 +251,17 @@ impl SseFrameInspector {
             return;
         }
 
-        // R2-037: Inspect exact top-level `"type"` string without building a full Value DOM on every delta frame.
+        // R2-037 / BE-02: Inspect exact top-level `"type"` string without building a full Value DOM on every delta frame.
+        // Only true content/tool-call delta & active output progress events mark `saw_semantic_output = true`;
+        // lifecycle events (`response.created`, `response.in_progress`, empty reasoning placeholders) remain
+        // pre-commit so in-stream rate-limit / overload failover stays intact.
         if let Some(ev_type) = extract_json_string_field_fast(payload, b"\"type\"") {
             let is_delta_type = matches!(
                 ev_type,
                 "response.output_text.delta"
                     | "response.function_call_arguments.delta"
+                    | "response.custom_tool_call_input.delta"
+                    | "response.mcp_call_arguments.delta"
                     | "response.reasoning_summary_text.delta"
                     | "response.reasoning_text.delta"
                     | "response.refusal.delta"
@@ -278,7 +283,14 @@ impl SseFrameInspector {
                 {
                     return;
                 }
-            } else if ev_type == "response.content_part.added" {
+            } else if matches!(
+                ev_type,
+                "response.content_part.added"
+                    | "response.reasoning_summary_part.added"
+                    | "response.web_search_call.in_progress"
+                    | "response.file_search_call.in_progress"
+                    | "response.image_generation_call.partial_image"
+            ) {
                 self.saw_semantic_output = true;
                 if !contains_subslice(payload, b"\"usage\"")
                     && !contains_subslice(payload, b"\"error\"")
@@ -1223,6 +1235,64 @@ mod tests {
         assert!(cap.telemetry.in_stream_overload);
         assert_eq!(cap.telemetry.usage.input_tokens, 300);
         assert_eq!(cap.telemetry.usage.output_tokens, 20);
+    }
+
+    #[test]
+    fn test_sse_inspector_be02_semantic_tool_events_and_precommit_failover_guard() {
+        // 1. All 6 newly recognized semantic output / tool delta events mark saw_semantic_output = true
+        for (ev, expect_bytes) in [
+            (
+                r#"{"type":"response.custom_tool_call_input.delta","delta":"*** Begin Patch\n"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.mcp_call_arguments.delta","delta":"{\"q\":\"rust\"}"}"#,
+                true,
+            ),
+            (
+                r#"{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.web_search_call.in_progress","item_id":"ws_1"}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.file_search_call.in_progress","item_id":"fs_1"}"#,
+                false,
+            ),
+            (
+                r#"{"type":"response.image_generation_call.partial_image","partial_image_b64":"AAAA"}"#,
+                false,
+            ),
+        ] {
+            let mut insp = SseFrameInspector::new();
+            insp.feed(format!("data: {ev}\n\n").as_bytes());
+            assert!(
+                insp.saw_semantic_output,
+                "BE-02: event must mark saw_semantic_output=true: {ev}"
+            );
+            if expect_bytes {
+                assert!(
+                    insp.telemetry.streamed_output_bytes > 0,
+                    "BE-02: delta event must accumulate streamed_output_bytes: {ev}"
+                );
+            }
+        }
+
+        // 2. Lifecycle & empty reasoning placeholders MUST stay saw_semantic_output = false
+        //    so pre-commit in-stream rate-limit / overload failover continues to work!
+        let mut insp = SseFrameInspector::new();
+        insp.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_guard\"}}\n\n");
+        insp.feed(b"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_guard\",\"status\":\"in_progress\"}}\n\n");
+        insp.feed(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n");
+        assert!(
+            !insp.saw_semantic_output,
+            "BE-02: created/in_progress/empty reasoning placeholder must NOT commit stream before failover"
+        );
+        insp.feed(b"data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}}\n\n");
+        assert!(!insp.saw_semantic_output);
+        assert!(insp.telemetry.in_stream_overload);
     }
 }
 

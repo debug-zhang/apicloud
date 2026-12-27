@@ -76,7 +76,7 @@ pub async fn team_overview(
     .fetch_one(&state.db);
 
     let errors_fut = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM ops_error_logs WHERE team_id = $1 AND created_at >= now() - interval '24 hours'",
+        "SELECT COUNT(*) FROM ops_error_logs WHERE team_id = $1 AND created_at >= now() - interval '24 hours' AND count_in_sla = TRUE",
     )
     .bind(team_id)
     .fetch_one(&state.db);
@@ -666,7 +666,7 @@ pub async fn team_error_logs(
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
             LEFT JOIN api_keys k ON k.id = e.api_key_id
-            WHERE e.team_id = $1 AND e.created_at >= $2
+            WHERE e.team_id = $1 AND e.created_at >= $2 AND e.count_in_sla = TRUE
               AND ($3::bigint IS NULL OR e.user_id = $3)
               AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
               AND ($5::bigint IS NULL OR e.api_key_id = $5)
@@ -693,7 +693,7 @@ pub async fn team_error_logs(
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
             LEFT JOIN api_keys k ON k.id = e.api_key_id
-            WHERE e.team_id = $1 AND e.created_at >= $2
+            WHERE e.team_id = $1 AND e.created_at >= $2 AND e.count_in_sla = TRUE
               AND ($3::bigint IS NULL OR e.user_id = $3)
               AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
               AND ($5::bigint IS NULL OR e.api_key_id = $5)
@@ -723,7 +723,7 @@ pub async fn team_error_logs(
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
             LEFT JOIN api_keys k ON k.id = e.api_key_id
-            WHERE e.team_id = $1
+            WHERE e.team_id = $1 AND e.count_in_sla = TRUE
               AND ($2::bigint IS NULL OR e.user_id = $2)
               AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
               AND ($4::bigint IS NULL OR e.api_key_id = $4)
@@ -749,7 +749,7 @@ pub async fn team_error_logs(
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
             LEFT JOIN api_keys k ON k.id = e.api_key_id
-            WHERE e.team_id = $1
+            WHERE e.team_id = $1 AND e.count_in_sla = TRUE
               AND ($2::bigint IS NULL OR e.user_id = $2)
               AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
               AND ($4::bigint IS NULL OR e.api_key_id = $4)
@@ -769,11 +769,8 @@ pub async fn team_error_logs(
         .bind(&endpoint_exact)
         .bind(limit)
         .bind(offset)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()));
-        let total = count_fut.await.map_err(|e| AppError::Database(e.to_string()))?;
-        (total, rows_fut?)
+        .fetch_all(&state.db);
+        tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
     };
 
     let items: Vec<serde_json::Value> = rows

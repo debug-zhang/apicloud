@@ -258,6 +258,43 @@ impl AccountScheduler {
         (eligible, codex_cli_only_filtered, skipped_summary)
     }
 
+    /// Evaluate Sticky Escape for a pinned account (BE-02).
+    /// - Hard degradation (`overload_streak >= 1` or `error_rate > sticky_escape_error_rate`) escapes unconditionally.
+    /// - Pure TTFT escape (`overload_streak == 0 && error_rate <= threshold`) requires a meaningfully healthier
+    ///   schedulable alternative in the same eligible pool (`alt.samples >= 3`, `alt.ttft_ms < target.ttft_ms * 0.7`,
+    ///   `alt.ttft_ms <= sticky_escape_ttft_ms`, not overloaded/error-degraded) to prevent full-pool ping-pong escapes.
+    fn should_sticky_escape(
+        &self,
+        target_id: i64,
+        ewma: &crate::ewma::AccountHealthTelemetry,
+        eligible: &[Arc<AccountSnapshot>],
+        sched_cfg: &SchedulerSettings,
+    ) -> bool {
+        if !sched_cfg.sticky_escape_enabled {
+            return false;
+        }
+        if ewma.overload_streak >= 1
+            || (ewma.samples >= 3 && ewma.error_rate > sched_cfg.sticky_escape_error_rate)
+        {
+            return true;
+        }
+        if ewma.samples >= 3 && ewma.ttft_ms > sched_cfg.sticky_escape_ttft_ms {
+            let max_alt_ttft = ewma.ttft_ms * 0.7;
+            return eligible.iter().any(|alt| {
+                if alt.id == target_id {
+                    return false;
+                }
+                let alt_ewma = self.ewma.get(alt.id);
+                alt_ewma.samples >= 3
+                    && alt_ewma.overload_streak == 0
+                    && alt_ewma.error_rate <= sched_cfg.sticky_escape_error_rate
+                    && alt_ewma.ttft_ms < max_alt_ttft
+                    && alt_ewma.ttft_ms <= sched_cfg.sticky_escape_ttft_ms
+            });
+        }
+        false
+    }
+
     pub async fn select_and_acquire(
         &self,
         req: &ScheduleRequest,
@@ -317,11 +354,7 @@ impl AccountScheduler {
         if let Some(target) = preferred_target {
             let target_id = target.id;
             let ewma = self.ewma.get(target_id);
-            let escaped = sched_cfg.sticky_escape_enabled
-                && (ewma.overload_streak >= 1
-                    || (ewma.samples >= 3
-                        && (ewma.ttft_ms > sched_cfg.sticky_escape_ttft_ms
-                            || ewma.error_rate > sched_cfg.sticky_escape_error_rate)));
+            let escaped = self.should_sticky_escape(target_id, &ewma, &eligible, sched_cfg);
 
             if escaped {
                 escaped_account_id = Some(target_id);
@@ -570,12 +603,20 @@ impl AccountScheduler {
             }
             if wait_guard.is_some() {
                 let ewma = self.ewma.get(live_acc.id);
-                if sched_cfg.sticky_escape_enabled
+                let hard_escape = sched_cfg.sticky_escape_enabled
                     && (ewma.overload_streak >= 1
                         || (ewma.samples >= 3
-                            && (ewma.ttft_ms > sched_cfg.sticky_escape_ttft_ms
-                                || ewma.error_rate > sched_cfg.sticky_escape_error_rate)))
-                {
+                            && ewma.error_rate > sched_cfg.sticky_escape_error_rate));
+                let ttft_escape = !hard_escape
+                    && sched_cfg.sticky_escape_enabled
+                    && ewma.samples >= 3
+                    && ewma.ttft_ms > sched_cfg.sticky_escape_ttft_ms
+                    && {
+                        let (live_eligible, _, _) =
+                            Self::filter_eligible(&live_snap, req, quota_cfg, now);
+                        self.should_sticky_escape(live_acc.id, &ewma, &live_eligible, sched_cfg)
+                    };
+                if hard_escape || ttft_escape {
                     escaped_during_wait = true;
                     break;
                 }
@@ -744,11 +785,12 @@ impl AccountScheduler {
     }
 
     /// Preview accurate selection probabilities aligned with live scheduling:
-    /// respects `weighted_enabled`, saturated filtering, `lb_top_k` truncation, and real wait queues (R2-070).
+    /// respects `weighted_enabled`, saturated filtering, `lb_top_k` truncation, and real wait queues (R2-070, BE-19).
     pub fn preview_group_probabilities(
         &self,
         group_id: i64,
         conc_map: &HashMap<i64, i64>,
+        wait_map: &HashMap<i64, i64>,
         cfg: &SchedulerSettings,
         quota_cfg: &QuotaAutoPauseDefaults,
     ) -> Vec<ScoredAccountPreview> {
@@ -834,7 +876,7 @@ impl AccountScheduler {
         let mut scored = compute_pool_scores_with_waits(
             active_pool,
             conc_map,
-            &HashMap::new(),
+            wait_map,
             &self.ewma,
             cfg,
             quota_cfg,
@@ -1537,7 +1579,8 @@ mod tests {
         assert_eq!(ranked_unw[2].id, 1);
 
         // preview_group_probabilities: empty group -> []
-        assert!(sched.preview_group_probabilities(999, &HashMap::new(), &cfg, &quota_cfg).is_empty());
+        let empty_waits = HashMap::new();
+        assert!(sched.preview_group_probabilities(999, &HashMap::new(), &empty_waits, &cfg, &quota_cfg).is_empty());
 
         // Populate snapshot with 10 accounts (3 priority=1, 7 priority=2)
         let mut raw_accs: Vec<AccountSnapshot> = (1..=3).map(|i| (*mk_acc(i, 1)).clone()).collect();
@@ -1546,7 +1589,7 @@ mod tests {
 
         // Weighted preview with lb_top_k=4 truncates probabilities to top 4
         let top4_cfg = SchedulerSettings { lb_top_k: 4, ..cfg.clone() };
-        let prev_w = sched.preview_group_probabilities(1, &HashMap::new(), &top4_cfg, &quota_cfg);
+        let prev_w = sched.preview_group_probabilities(1, &HashMap::new(), &empty_waits, &top4_cfg, &quota_cfg);
         assert_eq!(prev_w.len(), 10);
         let top_sum: f64 = prev_w.iter().take(4).map(|p| p.probability).sum();
         assert!((top_sum - 1.0).abs() < 1e-9);
@@ -1555,8 +1598,33 @@ mod tests {
             assert_eq!(tail.probability, 0.0);
         }
 
+        // BE-19: Non-zero wait_map lowers base_score and probability of queued account
+        let mut wait_map_preview = HashMap::new();
+        wait_map_preview.insert(1, 5);
+        let prev_with_wait = sched.preview_group_probabilities(
+            1,
+            &HashMap::new(),
+            &wait_map_preview,
+            &top4_cfg,
+            &quota_cfg,
+        );
+        let p_queued = prev_with_wait.iter().find(|p| p.account_id == 1).unwrap();
+        let p_free = prev_with_wait.iter().find(|p| p.account_id == 2).unwrap();
+        assert!(
+            p_queued.base_score < p_free.base_score,
+            "BE-19: queued account base_score ({}) must be lower than idle peer ({})",
+            p_queued.base_score,
+            p_free.base_score
+        );
+        assert!(
+            p_queued.probability < p_free.probability,
+            "BE-19: queued account probability ({}) must be lower than idle peer ({})",
+            p_queued.probability,
+            p_free.probability
+        );
+
         // Unweighted preview shares 100% evenly among lowest-priority + lowest-load winners
-        let prev_unw = sched.preview_group_probabilities(1, &HashMap::new(), &unweighted_cfg, &quota_cfg);
+        let prev_unw = sched.preview_group_probabilities(1, &HashMap::new(), &empty_waits, &unweighted_cfg, &quota_cfg);
         let winners: Vec<_> = prev_unw.iter().filter(|p| p.probability > 0.0).collect();
         assert_eq!(winners.len(), 3);
         for w in winners {
@@ -1568,10 +1636,10 @@ mod tests {
         for id in 1..=10 {
             all_sat.insert(id, 6);
         }
-        let prev_all_sat = sched.preview_group_probabilities(1, &all_sat, &top4_cfg, &quota_cfg);
+        let prev_all_sat = sched.preview_group_probabilities(1, &all_sat, &empty_waits, &top4_cfg, &quota_cfg);
         assert_eq!(prev_all_sat.len(), 10);
         all_sat.insert(1, 0); // only account 1 unsaturated
-        let prev_one_free = sched.preview_group_probabilities(1, &all_sat, &top4_cfg, &quota_cfg);
+        let prev_one_free = sched.preview_group_probabilities(1, &all_sat, &empty_waits, &top4_cfg, &quota_cfg);
         assert_eq!(prev_one_free.len(), 1);
         assert_eq!(prev_one_free[0].account_id, 1);
         assert!((prev_one_free[0].probability - 1.0).abs() < 1e-9);
@@ -1717,10 +1785,56 @@ mod tests {
             drop(got);
             wait_until_redis_slots_zero(&redis, &[picked_id]).await;
         }
-        // High TTFT (>=3 samples) also triggers Sticky Escape
+        // BE-02: Pure TTFT Sticky Escape requires a meaningfully healthier peer (samples>=3, <0.7*target, <=threshold).
+        // (a) When no peer has >=3 samples, do NOT ping-pong escape.
         ewma.reset_account(aid1);
+        ewma.reset_account(aid2);
+        ewma.reset_account(aid3);
         for _ in 0..3 {
             ewma.record_success(aid1, 25_000.0);
+        }
+        let mut req_no_peer_samples = base_req(1, unique_req("no-esc-cold-peers"));
+        req_no_peer_samples.sticky_account_id = Some(aid1);
+        let got_cold = sched.select_and_acquire(&req_no_peer_samples, &cfg, &quota_cfg).await.unwrap();
+        assert!(got_cold.via_sticky, "BE-02: must not pure-TTFT escape when peers have <3 samples");
+        assert_eq!(got_cold.account.id, aid1);
+        drop(got_cold);
+        wait_until_redis_slots_zero(&redis, &[aid1]).await;
+
+        // (b) When ALL peers also have high TTFT (e.g. high-reasoning workload), forbid ping-pong escape!
+        for _ in 0..3 {
+            ewma.record_success(aid2, 22_000.0);
+            ewma.record_success(aid3, 19_000.0);
+        }
+        let mut req_all_high = base_req(1, unique_req("no-esc-all-high"));
+        req_all_high.sticky_account_id = Some(aid1);
+        let got_all_high = sched.select_and_acquire(&req_all_high, &cfg, &quota_cfg).await.unwrap();
+        assert!(got_all_high.via_sticky, "BE-02: full-pool high TTFT must NOT trigger ping-pong escape");
+        assert_eq!(got_all_high.account.id, aid1);
+        drop(got_all_high);
+        wait_until_redis_slots_zero(&redis, &[aid1]).await;
+
+        // (c) When a peer is within 0.7x boundary (e.g. 14_000 vs 18_000 -> 14k >= 12.6k), still stay sticky
+        ewma.reset_account(aid1);
+        ewma.reset_account(aid2);
+        for _ in 0..3 {
+            ewma.record_success(aid1, 18_000.0);
+            ewma.record_success(aid2, 14_000.0);
+        }
+        let mut req_close = base_req(1, unique_req("no-esc-marginal"));
+        req_close.sticky_account_id = Some(aid1);
+        let got_close = sched.select_and_acquire(&req_close, &cfg, &quota_cfg).await.unwrap();
+        assert!(got_close.via_sticky, "BE-02: peer not <0.7*target must not trigger pure-TTFT escape");
+        assert_eq!(got_close.account.id, aid1);
+        drop(got_close);
+        wait_until_redis_slots_zero(&redis, &[aid1]).await;
+
+        // (d) Single degraded account (25s) while peer aid2 is healthy (2s < 17.5s and <= 15s) -> escapes normally!
+        ewma.reset_account(aid1);
+        ewma.reset_account(aid2);
+        for _ in 0..3 {
+            ewma.record_success(aid1, 25_000.0);
+            ewma.record_success(aid2, 2_000.0);
         }
         let mut req_ttft = base_req(1, unique_req("esc-ttft"));
         req_ttft.sticky_account_id = Some(aid1);
@@ -1730,6 +1844,8 @@ mod tests {
         let ttft_picked = got_ttft.account.id;
         drop(got_ttft);
         wait_until_redis_slots_zero(&redis, &[ttft_picked]).await;
+        ewma.reset_account(aid2);
+        ewma.reset_account(aid3);
 
         // High error_rate (>=3 samples) also triggers Sticky Escape
         ewma.reset_account(aid1);

@@ -1,7 +1,7 @@
 use apicloud_core::config::TransportCooldownSettings;
 use apicloud_core::domain::ProxySnapshot;
 use apicloud_core::error::{AppError, AppResult, ErrorPhase};
-use apicloud_core::validation::{allow_private_upstream_for_tests, is_forbidden_outbound_ip};
+use apicloud_core::validation::is_forbidden_outbound_ip;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use futures_util::StreamExt;
@@ -91,7 +91,6 @@ impl Resolve for SsrfSafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let allow_private = allow_private_upstream_for_tests();
             let resolved = match tokio::time::timeout(
                 Duration::from_secs(5),
                 tokio::net::lookup_host((host.as_str(), 0)),
@@ -113,7 +112,7 @@ impl Resolve for SsrfSafeDnsResolver {
 
             let mut safe_addrs: Vec<SocketAddr> = Vec::new();
             for addr in resolved {
-                if !allow_private && is_forbidden_outbound_ip(addr.ip()) {
+                if is_forbidden_outbound_ip(addr.ip()) {
                     let err: Box<dyn std::error::Error + Send + Sync> =
                         Box::new(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,

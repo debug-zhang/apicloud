@@ -1,10 +1,15 @@
 use apicloud_core::config::{BootstrapConfig, EmailVerificationMode};
 use apicloud_core::crypto::{derive_hmac_subkey, encrypt_secret, hmac_sha256};
+use apicloud_core::domain::{OpsErrorLogEvent, ProxySnapshot, UsageSettlementEvent};
+use apicloud_openai::fingerprint::{
+    CODEX_FINGERPRINT_SEED_KEY, resolve_codex_fingerprint_ids, validate_canonical_uuid,
+};
 use apicloud_redis::lua::{QuotaHydration, api_key_quota_key, hydrate_quota_cache, user_quota_key};
 use apicloud_redis::state::{
     acquire_oauth_refresh_lock, consume_oauth_pkce_state, peek_oauth_pkce_state,
     release_oauth_refresh_lock,
 };
+use apicloud_scheduler::snapshot::SchedulerPoolSnapshot;
 use apicloud_server::state::{OAuthRefreshOutcome, TestUpstreamOverrides};
 use apicloud_server::{bootstrap_initial_admin_and_group, build_router, init_app_state};
 use axum::Router;
@@ -796,7 +801,6 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
                 "long_context_pricing_enabled": false,
                 "allow_image_generation": true,
                 "allow_alpha_search": true,
-                "allow_messages_dispatch": false,
                 "require_oauth_only": true,
                 "model_allowlist": {
                     "enabled": true,
@@ -825,6 +829,10 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
     let pro = gl["groups"].as_array().unwrap().iter().find(|g| g["id"] == gid).unwrap();
     assert_eq!(pro["allow_image_generation"], true);
     assert_eq!(pro["allow_alpha_search"], true);
+    assert!(
+        pro.get("allow_messages_dispatch").is_none(),
+        "BE-18: legacy allow_messages_dispatch must not be exposed on admin group responses"
+    );
     assert_eq!(pro["require_oauth_only"], true);
     assert_eq!(pro["long_context_pricing_enabled"], false);
     assert_eq!(pro["model_allowlist"]["models"], json!(["gpt-5.4", "gpt-5.4-mini"]));
@@ -3875,4 +3883,691 @@ async fn test_admin_round2_pure_local_validation_and_edge_branches() {
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(v["error"]["code"], "TOO_MANY_DOMAINS");
+}
+
+#[tokio::test]
+async fn test_admin_control_plane_be09_be12_be13_be14_be18_be19_be20_be22_be23() {
+    let h = AdminHarness::new().await.with_overrides(TestUpstreamOverrides {
+        allow_loopback_proxy_probe: true,
+        ..Default::default()
+    });
+    let (admin_tok, admin_id) = h.admin_login().await;
+
+    // -------------------------------------------------------------------------
+    // BE-09: `probe_proxy` invalid proxy URL error must NEVER leak username/password/URL
+    // -------------------------------------------------------------------------
+    let mut bad_proxies = HashMap::new();
+    bad_proxies.insert(
+        77_777,
+        ProxySnapshot {
+            id: 77_777,
+            name: "BadPortProxy".into(),
+            protocol: "http".into(),
+            host: "127.0.0.1".into(),
+            port: -1,
+            username: Some("probe_secret_user".into()),
+            password_plain: Some("ProbeSuperSecretPass99!".into()),
+            status: "active".into(),
+            fallback_mode: "none".into(),
+            backup_proxy_id: None,
+        },
+    );
+    h.state
+        .snapshots
+        .swap(SchedulerPoolSnapshot::build(Vec::new(), bad_proxies));
+
+    let (st, v) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/proxies/77777/probe",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "BE-09 expected 400: {v}");
+    assert_eq!(v["error"]["code"], "INVALID_PROXY_URL");
+    assert_eq!(v["error"]["message"], "Invalid proxy URL configuration");
+    let raw_err = v.to_string();
+    for forbidden in [
+        "probe_secret_user",
+        "ProbeSuperSecretPass99",
+        "127.0.0.1",
+        ":-1",
+        "http://",
+    ] {
+        assert!(
+            !raw_err.contains(forbidden),
+            "BE-09 violation: probe error response leaked sensitive token {forbidden:?}: {raw_err}"
+        );
+    }
+    h.state.reload_scheduler_snapshot().await;
+
+    // -------------------------------------------------------------------------
+    // BE-12: `validate_runtime_settings` clamps `h2_fallback_window_seconds` floor to 10
+    // -------------------------------------------------------------------------
+    let (st, updated_settings) = h
+        .req(
+            Method::PUT,
+            "/api/v1/admin/settings",
+            Some(&admin_tok),
+            Some(json!({ "cooldowns": { "h2_fallback_window_seconds": 5 } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "BE-12 settings update failed: {updated_settings}");
+    assert_eq!(updated_settings["cooldowns"]["h2_fallback_window_seconds"], 10);
+    let (st, persisted_settings) = h
+        .req(Method::GET, "/api/v1/admin/settings", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(persisted_settings["cooldowns"]["h2_fallback_window_seconds"], 10);
+
+    // -------------------------------------------------------------------------
+    // BE-18: Legacy `allow_messages_dispatch` hidden from admin groups API (DB stays false)
+    // -------------------------------------------------------------------------
+    let (st, g_created) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/groups",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "Be18Group",
+                "allow_messages_dispatch": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create group failed: {g_created}");
+    let g_be18_id = g_created["id"].as_i64().unwrap();
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/groups/{g_be18_id}"),
+            Some(&admin_tok),
+            Some(json!({ "allow_messages_dispatch": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, g_list) = h
+        .req(Method::GET, "/api/v1/admin/groups", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let g_dto = g_list["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == g_be18_id)
+        .unwrap();
+    assert!(g_dto.get("allow_messages_dispatch").is_none());
+    let db_allow_msg: bool =
+        sqlx::query_scalar("SELECT allow_messages_dispatch FROM groups WHERE id = $1")
+            .bind(g_be18_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert!(!db_allow_msg, "BE-18: DB column must remain false");
+
+    // -------------------------------------------------------------------------
+    // BE-13: `credentials.model_mapping` enforces identical validation (<=200 entries, <=128 chars)
+    // -------------------------------------------------------------------------
+    let mut oversize_cred_map = serde_json::Map::new();
+    for i in 0..201 {
+        oversize_cred_map.insert(format!("model-{i}"), json!("gpt-5.4"));
+    }
+    for bad_creds_mm in [
+        json!("not-an-object"),
+        json!({ "": "gpt-5.4" }),
+        json!({ "gpt-5": "" }),
+        json!({ "k".repeat(129): "gpt-5.4" }),
+        json!({ "gpt-5": "v".repeat(129) }),
+        Value::Object(oversize_cred_map),
+    ] {
+        let (st, v) = h
+            .req(
+                Method::POST,
+                "/api/v1/admin/accounts",
+                Some(&admin_tok),
+                Some(json!({
+                    "name": "BadCredMapAcc",
+                    "auth_type": "apikey",
+                    "credentials": { "api_key": "sk-test", "model_mapping": bad_creds_mm }
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "BE-13 must reject invalid credentials.model_mapping: {v}");
+        assert_eq!(v["error"]["code"], "INVALID_MODEL_MAPPING");
+    }
+
+    let (st, mm_acc) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "ModelMapPriorityAcc",
+                "auth_type": "apikey",
+                "credentials": {
+                    "api_key": "sk-test-mm",
+                    "model_mapping": {
+                        "gpt-5": "gpt-5.4-from-creds"
+                    }
+                },
+                "extra": {
+                    "model_mapping": {
+                        "gpt-5": "gpt-5.4-from-extra"
+                    }
+                },
+                "group_ids": [1]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "BE-13 valid account creation failed: {mm_acc}");
+    let mm_acc_id = mm_acc["id"].as_i64().unwrap();
+
+    let (st, cred_only_acc) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "ModelMapCredsFallbackAcc",
+                "auth_type": "apikey",
+                "credentials": {
+                    "api_key": "sk-test-mm-cred",
+                    "model_mapping": {
+                        "gpt-5-mini": "gpt-5.4-mini-from-creds"
+                    }
+                },
+                "group_ids": [1]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "BE-13 cred-fallback account creation failed: {cred_only_acc}");
+    let cred_only_acc_id = cred_only_acc["id"].as_i64().unwrap();
+    h.state.reload_scheduler_snapshot().await;
+    {
+        let snap = h.state.snapshots.load();
+        let acc = snap.by_id.get(&mm_acc_id).expect("mm account in snapshot");
+        assert_eq!(acc.map_model("gpt-5"), "gpt-5.4-from-extra");
+        let cred_acc = snap
+            .by_id
+            .get(&cred_only_acc_id)
+            .expect("cred fallback account in snapshot");
+        assert_eq!(cred_acc.map_model("gpt-5-mini"), "gpt-5.4-mini-from-creds");
+    }
+
+    // -------------------------------------------------------------------------
+    // BE-19: `list_accounts` returns `ttft_ms: null` when samples == 0, rounded value after sample
+    // -------------------------------------------------------------------------
+    let (st, accs_before) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let mm_dto_0 = accs_before["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == mm_acc_id)
+        .unwrap();
+    assert_eq!(mm_dto_0["health_metrics"]["samples"], 0);
+    assert!(
+        mm_dto_0["health_metrics"]["ttft_ms"].is_null(),
+        "BE-19: zero-sample account must report ttft_ms = null, got {}",
+        mm_dto_0["health_metrics"]["ttft_ms"]
+    );
+
+    h.state.ewma.record_success(mm_acc_id, 420.6);
+    let (st, accs_after) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let mm_dto_1 = accs_after["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == mm_acc_id)
+        .unwrap();
+    assert_eq!(mm_dto_1["health_metrics"]["samples"], 1);
+    assert_eq!(mm_dto_1["health_metrics"]["ttft_ms"], 421);
+
+    // -------------------------------------------------------------------------
+    // BE-14: `reset_account_status` synchronously reloads snapshot before computing `quota_paused`
+    // -------------------------------------------------------------------------
+    let now = Utc::now();
+    let qp_creds_enc = encrypt_secret(
+        h.state.aes_key_ref(),
+        &json!({ "access_token": "tok-qp", "email": "qp@test.local" }).to_string(),
+    )
+    .unwrap();
+    let qp_extra = json!({
+        "auto_pause_5h_threshold": 80.0,
+        "codex_5h_used_percent": 95.0,
+        "codex_5h_reset_at": (now + Duration::hours(2)).to_rfc3339(),
+        "codex_usage_updated_at": now.to_rfc3339(),
+    });
+    let qp_acc_id: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (name, auth_type, status, error_message, credentials_encrypted, extra) VALUES ('QuotaPausedErrAcc', 'oauth', 'error', 'upstream 500', $1, $2) RETURNING id",
+    )
+    .bind(&qp_creds_enc)
+    .bind(&qp_extra)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    // Load snapshot while account is still in `error` state to reproduce the pre-BE-14 stale-read bug
+    h.state.reload_scheduler_snapshot().await;
+    let (st, reset_res) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{qp_acc_id}/reset-status"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "BE-14 reset_status failed: {reset_res}");
+    assert_eq!(reset_res["reset"], true);
+    assert_eq!(
+        reset_res["quota_paused"], true,
+        "BE-14: reset_account_status must report quota_paused=true after synchronous snapshot reload"
+    );
+
+    // -------------------------------------------------------------------------
+    // BE-23: `update_account` backfills deterministic legacy seed with ZERO fingerprint mutation,
+    //        while newly created OAuth accounts continue receiving distinct random UUIDv4 seeds
+    // -------------------------------------------------------------------------
+    let legacy_creds_enc = encrypt_secret(
+        h.state.aes_key_ref(),
+        &json!({
+            "access_token": "tok-legacy",
+            "chatgpt_user_id": "usr-legacy-be23",
+            "chatgpt_account_id": "acct-legacy-be23"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let legacy_acc_id: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (name, auth_type, status, credentials_encrypted, extra) VALUES ('LegacyOAuthBe23', 'oauth', 'active', $1, $2) RETURNING id",
+    )
+    .bind(&legacy_creds_enc)
+    .bind(json!({ "codex_fingerprint_mode": "device" }))
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    h.state.reload_scheduler_snapshot().await;
+    let fp_before = {
+        let snap = h.state.snapshots.load();
+        let acc = snap.by_id.get(&legacy_acc_id).unwrap();
+        assert!(acc.extra.get(CODEX_FINGERPRINT_SEED_KEY).is_none());
+        resolve_codex_fingerprint_ids(acc, &axum::http::HeaderMap::new(), "off").unwrap()
+    };
+
+    // Ordinary account update backfills legacy stable seed without mutating installation_id
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/accounts/{legacy_acc_id}"),
+            Some(&admin_tok),
+            Some(json!({ "priority": 5 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let legacy_extra_after: Value =
+        sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(legacy_acc_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    let persisted_seed = legacy_extra_after[CODEX_FINGERPRINT_SEED_KEY]
+        .as_str()
+        .expect("BE-23: update_account must persist codex_fingerprint_seed for legacy OAuth account")
+        .to_string();
+    assert!(validate_canonical_uuid(&persisted_seed).is_some());
+
+    h.state.reload_scheduler_snapshot().await;
+    let fp_after = {
+        let snap = h.state.snapshots.load();
+        let acc = snap.by_id.get(&legacy_acc_id).unwrap();
+        resolve_codex_fingerprint_ids(acc, &axum::http::HeaderMap::new(), "off").unwrap()
+    };
+    assert_eq!(
+        fp_before.installation_id, fp_after.installation_id,
+        "BE-23: backfilling legacy seed must cause ZERO device fingerprint mutation"
+    );
+
+    // Changing fingerprint mode on the backfilled account keeps the exact same persisted seed
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/accounts/{legacy_acc_id}"),
+            Some(&admin_tok),
+            Some(json!({ "codex_fingerprint_mode": "session" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let legacy_extra_session: Value =
+        sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(legacy_acc_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(legacy_extra_session[CODEX_FINGERPRINT_SEED_KEY], persisted_seed);
+
+    // Newly onboarded OAuth accounts still get distinct random UUIDv4 seeds (never legacy fallback)
+    let mut new_seeds = Vec::new();
+    for idx in 1..=2 {
+        let (st, res) = h
+            .req(
+                Method::POST,
+                "/api/v1/admin/accounts",
+                Some(&admin_tok),
+                Some(json!({
+                    "name": format!("FreshOAuthBe23-{idx}"),
+                    "auth_type": "oauth",
+                    "credentials": {
+                        "access_token": format!("tok-fresh-{idx}"),
+                        "chatgpt_user_id": "usr-legacy-be23",
+                        "chatgpt_account_id": "acct-legacy-be23"
+                    }
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "create fresh oauth account failed: {res}");
+        let aid = res["id"].as_i64().unwrap();
+        let ex: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+        let seed = ex[CODEX_FINGERPRINT_SEED_KEY].as_str().unwrap().to_string();
+        assert!(validate_canonical_uuid(&seed).is_some());
+        assert_ne!(seed, persisted_seed);
+        new_seeds.push(seed);
+    }
+    assert_ne!(new_seeds[0], new_seeds[1]);
+
+    // -------------------------------------------------------------------------
+    // BE-20: Singleflight DashMap pruning (>256) + `team_error_logs` range=all parallel query
+    // -------------------------------------------------------------------------
+    let kept_quota_sf = Arc::new(tokio::sync::Mutex::new(()));
+    h.state
+        .account_quota_refresh_sf
+        .insert(999_001, kept_quota_sf.clone());
+    for i in 100_000..100_270 {
+        h.state
+            .account_quota_refresh_sf
+            .insert(i, Arc::new(tokio::sync::Mutex::new(())));
+    }
+    assert!(h.state.account_quota_refresh_sf.len() > 256);
+    let (st, _) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{mm_acc_id}/quota/refresh"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(
+        h.state.account_quota_refresh_sf.len() <= 2,
+        "BE-20: idle account_quota_refresh_sf entries must be pruned, got len={}",
+        h.state.account_quota_refresh_sf.len()
+    );
+    assert!(h.state.account_quota_refresh_sf.contains_key(&999_001));
+    drop(kept_quota_sf);
+
+    let kept_filter_sf = Arc::new(tokio::sync::Mutex::new(()));
+    h.state
+        .filter_options_sf
+        .insert("active:in-flight".into(), kept_filter_sf.clone());
+    for i in 0..270 {
+        h.state
+            .filter_options_sf
+            .insert(format!("idle:{i}"), Arc::new(tokio::sync::Mutex::new(())));
+    }
+    h.state.filter_options_l1.invalidate_all();
+    assert!(h.state.filter_options_sf.len() > 256);
+    let (st, _) = h
+        .req(Method::GET, "/api/v1/admin/usage?page=1", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        h.state.filter_options_sf.len() <= 2,
+        "BE-20: idle filter_options_sf entries must be pruned, got len={}",
+        h.state.filter_options_sf.len()
+    );
+    assert!(h.state.filter_options_sf.contains_key("active:in-flight"));
+    drop(kept_filter_sf);
+
+    // -------------------------------------------------------------------------
+    // BE-20 (`team_error_logs` range=all) & BE-22 (`0006_usage_rollups_team_idx.sql` + rollup parity)
+    // -------------------------------------------------------------------------
+    let idx_def: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE tablename = 'usage_rollups_hourly' AND indexname = 'idx_usage_rollups_hourly_team'",
+    )
+    .fetch_optional(&h.state.db)
+    .await
+    .unwrap();
+    let idx_def = idx_def.expect("BE-22: migration 0006 idx_usage_rollups_hourly_team must exist");
+    assert!(
+        idx_def.contains("team_id") && idx_def.contains("hour_bucket DESC"),
+        "BE-22: unexpected index definition: {idx_def}"
+    );
+
+    let (st, t_res) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/teams",
+            Some(&admin_tok),
+            Some(json!({ "name": "Be22Team", "default_group_id": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create team failed: {t_res}");
+    let tid = t_res["id"].as_i64().unwrap();
+    let (st, k_res) = h
+        .req(
+            Method::POST,
+            "/api/v1/me/keys",
+            Some(&admin_tok),
+            Some(json!({ "name": "Be22Key", "group_id": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create key failed: {k_res}");
+    let kid = k_res["id"].as_i64().unwrap();
+
+    let recent_ts = Utc::now() - Duration::hours(1);
+    let old_ts = Utc::now() - Duration::days(40);
+    let run_nonce = uuid::Uuid::new_v4();
+    for (req_id, ts, in_tok, out_tok, cost) in [
+        (format!("be22-req-recent-{run_nonce}"), recent_ts, 120, 30, Decimal::new(25, 2)),
+        (format!("be22-req-old-{run_nonce}"), old_ts, 200, 50, Decimal::new(50, 2)),
+    ] {
+        h.state
+            .batcher
+            .enqueue_usage(UsageSettlementEvent {
+                id: uuid::Uuid::now_v7(),
+                request_id: req_id,
+                upstream_request_id: None,
+                session_id: None,
+                user_id: admin_id,
+                team_id: Some(tid),
+                api_key_id: kid,
+                account_id: mm_acc_id,
+                group_id: 1,
+                model: "gpt-5.4".into(),
+                requested_model: "gpt-5.4".into(),
+                upstream_model: "gpt-5.4".into(),
+                inbound_endpoint: "/v1/responses".into(),
+                upstream_endpoint: "/backend-api/codex/responses".into(),
+                stream: true,
+                openai_ws_mode: None,
+                service_tier: None,
+                reasoning_effort: None,
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                input_cost: cost,
+                output_cost: Decimal::ZERO,
+                cache_read_cost: Decimal::ZERO,
+                cache_creation_cost: Decimal::ZERO,
+                total_cost: cost,
+                actual_cost: cost,
+                account_cost: cost,
+                rate_multiplier: Decimal::ONE,
+                long_context_applied: false,
+                duration_ms: 450,
+                first_token_ms: Some(120),
+                user_agent: None,
+                ip_address: None,
+                admitted_at: Some(ts),
+                settled_at: ts,
+                today_midnight_epoch: 0,
+                week_monday_midnight_epoch: 0,
+            })
+            .await;
+    }
+    let retry_hop_req_id = format!("be15-retry-hop-{run_nonce}");
+    for (req_id, ts, count_in_sla) in [
+        (format!("be20-err-recent-{run_nonce}"), recent_ts, true),
+        (format!("be20-err-old-{run_nonce}"), old_ts, true),
+        (retry_hop_req_id.clone(), recent_ts, false),
+    ] {
+        h.state.batcher.try_enqueue_error(OpsErrorLogEvent {
+            id: uuid::Uuid::now_v7(),
+            request_id: req_id,
+            user_id: Some(admin_id),
+            team_id: Some(tid),
+            api_key_id: Some(kid),
+            group_id: Some(1),
+            account_id: Some(mm_acc_id),
+            proxy_id: None,
+            model: Some("gpt-5.4".into()),
+            endpoint: "/v1/responses".into(),
+            status_code: 502,
+            upstream_status_code: Some(502),
+            error_phase: "upstream".into(),
+            error_category: "upstream_5xx".into(),
+            user_safe_category: "upstream_error".into(),
+            user_safe_message: "Upstream error".into(),
+            internal_message: "mock error".into(),
+            duration_ms: 100,
+            client_ip: None,
+            user_agent: None,
+            cf_ray: None,
+            created_at: ts,
+            count_in_sla,
+        });
+    }
+    h.state.batcher.flush_now().await.unwrap();
+
+    // BE-20 / BE-15: `team_error_logs` filters `count_in_sla = TRUE` on both unbounded (`range=all`) and ranged queries
+    let (st, team_errs) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/team/{tid}/errors?range=all"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "BE-20 team_error_logs range=all failed: {team_errs}");
+    assert_eq!(team_errs["total"], 2);
+    assert_eq!(team_errs["items"].as_array().unwrap().len(), 2);
+    assert!(
+        !team_errs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["request_id"] == retry_hop_req_id),
+        "BE-15: team_error_logs(range=all) must exclude count_in_sla=false retry hops"
+    );
+
+    let (st, team_errs_7d) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/team/{tid}/errors?range=7d"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(team_errs_7d["total"], 1);
+    assert_eq!(team_errs_7d["items"].as_array().unwrap().len(), 1);
+
+    // BE-15: `list_member_errors` filters `count_in_sla = TRUE` on both `range=all` and `range=7d`
+    let (st, me_errs_all) = h
+        .req(Method::GET, "/api/v1/me/errors?range=all", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me_errs_all["total"], 2);
+    assert!(
+        !me_errs_all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["request_id"] == retry_hop_req_id),
+        "BE-15: list_member_errors(range=all) must exclude count_in_sla=false retry hops"
+    );
+
+    let (st, me_errs_7d) = h
+        .req(Method::GET, "/api/v1/me/errors?range=7d", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me_errs_7d["total"], 1);
+
+    // BE-15: `list_admin_errors` retains full visibility AND exposes `count_in_sla`
+    let (st, adm_errs_all) = h
+        .req(Method::GET, "/api/v1/admin/errors?range=all", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(adm_errs_all["total"], 3);
+    let adm_items = adm_errs_all["items"].as_array().unwrap();
+    let retry_row = adm_items
+        .iter()
+        .find(|item| item["request_id"] == retry_hop_req_id)
+        .expect("BE-15: list_admin_errors must retain visibility of count_in_sla=false retry hops");
+    assert_eq!(retry_row["count_in_sla"], false);
+    assert_eq!(
+        adm_items.iter().filter(|item| item["count_in_sla"] == true).count(),
+        2
+    );
+
+    // BE-22: Team rollup aggregation matches raw usage_logs + SLA ops_error_logs totals exactly
+    let (rollup_reqs, rollup_errs, rollup_tokens, rollup_cost): (i64, i64, i64, Decimal) =
+        sqlx::query_as(
+            r#"
+            SELECT COALESCE(SUM(request_count), 0)::bigint,
+                   COALESCE(SUM(error_count), 0)::bigint,
+                   COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0)::bigint,
+                   COALESCE(SUM(actual_cost), 0)
+            FROM usage_rollups_hourly
+            WHERE team_id = $1
+            "#,
+        )
+        .bind(tid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(rollup_reqs, 4, "2 usage + 2 SLA errors in usage_rollups_hourly");
+    assert_eq!(rollup_errs, 2);
+    assert_eq!(rollup_tokens, 400);
+    assert_eq!(rollup_cost, Decimal::new(75, 2));
+
+    // BE-22 / BE-15: Rolling exact 24h overview endpoints count ONLY recent SLA records (excluding retry hop)
+    let (st, adm_ov) = h
+        .req(Method::GET, "/api/v1/admin/overview", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(adm_ov["last_24h"]["requests"], 1);
+    assert_eq!(adm_ov["last_24h"]["errors"], 1);
+    assert_eq!(adm_ov["last_24h"]["total_tokens"], 150);
+
+    let (st, team_ov) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/team/{tid}/overview"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(team_ov["last_24h"]["requests"], 1);
+    assert_eq!(team_ov["last_24h"]["errors"], 1);
+    assert_eq!(team_ov["last_24h"]["total_tokens"], 150);
 }

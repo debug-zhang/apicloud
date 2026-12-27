@@ -94,8 +94,11 @@ end
 local function sum_active_inflight(zkey, hkey)
     local expired = redis.call('ZRANGEBYSCORE', zkey, '-inf', now_sec)
     if #expired > 0 then
-        redis.call('ZREM', zkey, unpack(expired))
-        redis.call('HDEL', hkey, unpack(expired))
+        for i = 1, #expired, 500 do
+            local j = math.min(i + 499, #expired)
+            redis.call('ZREM', zkey, unpack(expired, i, j))
+            redis.call('HDEL', hkey, unpack(expired, i, j))
+        end
     end
     local vals = redis.call('HVALS', hkey)
     local total = 0

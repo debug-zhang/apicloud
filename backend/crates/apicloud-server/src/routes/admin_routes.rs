@@ -1,5 +1,7 @@
 use apicloud_core::config::{RegistrationPolicy, RuntimeSettings, SchedulerSettings};
-use apicloud_core::crypto::{derive_hmac_subkey, encrypt_secret, hmac_sha256, mask_api_key};
+use apicloud_core::crypto::{
+    decrypt_secret, derive_hmac_subkey, encrypt_secret, hmac_sha256, mask_api_key,
+};
 use apicloud_core::domain::{AccountAuthType, ModelAllowlist};
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
@@ -10,8 +12,8 @@ use apicloud_core::validation::{
 use apicloud_db::repos::{record_audit_log, update_account_codex_extra};
 use apicloud_openai::fingerprint::{
     CODEX_FINGERPRINT_MODE_KEY, CODEX_FINGERPRINT_SEED_KEY, CodexFingerprintMode,
-    effective_fingerprint_mode, ensure_seed_in_extra, generate_fingerprint_seed,
-    validate_safe_device_id,
+    effective_fingerprint_mode, ensure_legacy_stable_seed_in_extra, ensure_seed_in_extra,
+    generate_fingerprint_seed, validate_canonical_uuid, validate_safe_device_id,
 };
 use apicloud_openai::oauth::{
     clamp_oauth_expires_in, exchange_oauth_code, exchange_oauth_code_at, fetch_subscription_expiry,
@@ -204,7 +206,7 @@ pub async fn admin_overview(
     .fetch_one(&state.db);
 
     let errors_fut = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM ops_error_logs WHERE created_at >= $1",
+        "SELECT COUNT(*) FROM ops_error_logs WHERE created_at >= $1 AND count_in_sla = TRUE",
     )
     .bind(since_24h)
     .fetch_one(&state.db);
@@ -2565,7 +2567,7 @@ pub async fn list_groups(
         SELECT g.id, g.name, g.description, g.status, g.sort_order,
                g.rate_multiplier, g.peak_rate_enabled, g.peak_start, g.peak_end, g.peak_rate_multiplier,
                g.rpm_limit, g.long_context_pricing_enabled, g.model_allowlist,
-               g.allow_image_generation, g.allow_alpha_search, g.allow_messages_dispatch,
+               g.allow_image_generation, g.allow_alpha_search,
                g.force_openai_fast, g.force_openai_ultrafast, g.free_openai_fast,
                g.require_oauth_only, g.policy_rev, g.created_at,
                COALESCE(ag_agg.account_count, 0)::bigint AS account_count,
@@ -2607,7 +2609,6 @@ pub async fn list_groups(
                 "model_allowlist": r.get::<serde_json::Value, _>("model_allowlist"),
                 "allow_image_generation": r.get::<bool, _>("allow_image_generation"),
                 "allow_alpha_search": r.get::<bool, _>("allow_alpha_search"),
-                "allow_messages_dispatch": r.get::<bool, _>("allow_messages_dispatch"),
                 "force_openai_fast": r.get::<bool, _>("force_openai_fast"),
                 "force_openai_ultrafast": r.get::<bool, _>("force_openai_ultrafast"),
                 "free_openai_fast": r.get::<bool, _>("free_openai_fast"),
@@ -2631,7 +2632,6 @@ pub struct UpsertGroupReq {
     pub long_context_pricing_enabled: Option<bool>,
     pub allow_image_generation: Option<bool>,
     pub allow_alpha_search: Option<bool>,
-    pub allow_messages_dispatch: Option<bool>,
     pub model_allowlist: Option<serde_json::Value>,
     pub require_oauth_only: Option<bool>,
 }
@@ -2721,9 +2721,9 @@ pub async fn create_group(
         r#"
         INSERT INTO groups (
             name, description, rate_multiplier, rpm_limit, long_context_pricing_enabled,
-            allow_image_generation, allow_alpha_search, allow_messages_dispatch,
+            allow_image_generation, allow_alpha_search,
             model_allowlist, require_oauth_only
-        ) VALUES ($1, $2, COALESCE($3, 1.0), $4, COALESCE($5, true), COALESCE($6, false), COALESCE($7, false), COALESCE($8, false), COALESCE($9, '{"enabled":false,"models":[]}'::jsonb), COALESCE($10, false))
+        ) VALUES ($1, $2, COALESCE($3, 1.0), $4, COALESCE($5, true), COALESCE($6, false), COALESCE($7, false), COALESCE($8, '{"enabled":false,"models":[]}'::jsonb), COALESCE($9, false))
         RETURNING id
         "#,
     )
@@ -2734,7 +2734,6 @@ pub async fn create_group(
     .bind(req.long_context_pricing_enabled)
     .bind(req.allow_image_generation)
     .bind(req.allow_alpha_search)
-    .bind(req.allow_messages_dispatch)
     .bind(&validated_allowlist)
     .bind(req.require_oauth_only)
     .fetch_one(&state.db)
@@ -2773,7 +2772,6 @@ pub struct UpdateGroupReq {
     pub long_context_pricing_enabled: Option<bool>,
     pub allow_image_generation: Option<bool>,
     pub allow_alpha_search: Option<bool>,
-    pub allow_messages_dispatch: Option<bool>,
     pub model_allowlist: Option<serde_json::Value>,
     pub require_oauth_only: Option<bool>,
     /// When present, replaces the exact set of OpenAI accounts bound to this routing group.
@@ -2804,7 +2802,7 @@ pub async fn update_group(
         r#"
         SELECT name, description, status, rate_multiplier, rpm_limit,
                long_context_pricing_enabled, allow_image_generation,
-               allow_alpha_search, allow_messages_dispatch, model_allowlist, require_oauth_only
+               allow_alpha_search, model_allowlist, require_oauth_only
         FROM groups
         WHERE id = $1 AND deleted_at IS NULL
         FOR NO KEY UPDATE
@@ -2851,9 +2849,6 @@ pub async fn update_group(
     let allow_search: bool = req
         .allow_alpha_search
         .unwrap_or_else(|| cur.get("allow_alpha_search"));
-    let allow_msg: bool = req
-        .allow_messages_dispatch
-        .unwrap_or_else(|| cur.get("allow_messages_dispatch"));
     let model_allowlist: serde_json::Value = match req.model_allowlist {
         Some(raw) => validate_model_allowlist_value(raw)?,
         None => cur.get("model_allowlist"),
@@ -2873,9 +2868,8 @@ pub async fn update_group(
             long_context_pricing_enabled = $7,
             allow_image_generation = $8,
             allow_alpha_search = $9,
-            allow_messages_dispatch = $10,
-            model_allowlist = $11,
-            require_oauth_only = $12,
+            model_allowlist = $10,
+            require_oauth_only = $11,
             policy_rev = policy_rev + 1,
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
@@ -2890,7 +2884,6 @@ pub async fn update_group(
     .bind(long_ctx)
     .bind(allow_img)
     .bind(allow_search)
-    .bind(allow_msg)
     .bind(&model_allowlist)
     .bind(req_oauth)
     .execute(&mut *tx)
@@ -3072,7 +3065,7 @@ pub async fn simulate_scheduler(
             .unwrap_or_default();
     let preview = state
         .scheduler
-        .preview_group_probabilities(req.group_id, &conc_map, cfg, &settings.quota_auto_pause);
+        .preview_group_probabilities(req.group_id, &conc_map, &wait_map, cfg, &settings.quota_auto_pause);
     Ok(Json(json!({
         "group_id": req.group_id,
         "weights": cfg,
@@ -3621,6 +3614,37 @@ pub async fn update_proxy(
 
 /// Probe proxy exit IP quality profile: real exit IP, geo/ASN/ISP, Residential vs DC/Proxy signals,
 /// OpenAI edge reachability & RTT latency (#7639), persisted into `proxies.last_*` columns.
+fn build_probe_wreq_proxy(
+    proxy_id: i64,
+    protocol: &str,
+    proxy_url: &str,
+) -> Result<wreq::Proxy, AppError> {
+    // BE-09: Never echo raw URL parser errors or proxy credentials back to API clients or logs.
+    if proxy_url.chars().any(|c| c.is_control()) {
+        warn!(proxy_id, protocol, "Invalid proxy URL configuration during probe");
+        return Err(AppError::bad_request(
+            "INVALID_PROXY_URL",
+            "Invalid proxy URL configuration",
+        ));
+    }
+    let wreq_proxy = wreq::Proxy::all(proxy_url).map_err(|_| {
+        warn!(proxy_id, protocol, "Invalid proxy URL configuration during probe");
+        AppError::bad_request("INVALID_PROXY_URL", "Invalid proxy URL configuration")
+    })?;
+    let parsed = url::Url::parse(proxy_url).map_err(|_| {
+        warn!(proxy_id, protocol, "Invalid proxy URL configuration during probe");
+        AppError::bad_request("INVALID_PROXY_URL", "Invalid proxy URL configuration")
+    })?;
+    if parsed.host_str().is_none() || parsed.port_or_known_default().is_none() {
+        warn!(proxy_id, protocol, "Invalid proxy URL configuration during probe");
+        return Err(AppError::bad_request(
+            "INVALID_PROXY_URL",
+            "Invalid proxy URL configuration",
+        ));
+    }
+    Ok(wreq_proxy)
+}
+
 pub async fn probe_proxy(
     State(state): State<AppState>,
     user: AuthUser,
@@ -3667,9 +3691,15 @@ pub async fn probe_proxy(
     } else {
         None
     };
+    let Some(port_u16) = u16::try_from(proxy.port).ok().filter(|&p| p >= 1) else {
+        warn!(proxy_id, protocol = %proxy.protocol, "Invalid proxy URL configuration during probe");
+        return Err(
+            AppError::bad_request("INVALID_PROXY_URL", "Invalid proxy URL configuration").into(),
+        );
+    };
     let resolved_ip = match loopback_override_ip {
         Some(ip) => ip,
-        None => validate_outbound_host_ssrf(&proxy.host, proxy.port as u16).await?,
+        None => validate_outbound_host_ssrf(&proxy.host, port_u16).await?,
     };
 
     // Pin validated IP directly & disable redirects to eliminate DNS rebinding / redirect SSRF (R2-007)
@@ -3679,8 +3709,7 @@ pub async fn probe_proxy(
         std::net::IpAddr::V4(v4) => v4.to_string(),
     };
     let proxy_url = pinned_proxy.to_proxy_url();
-    let wreq_proxy = wreq::Proxy::all(&proxy_url)
-        .map_err(|e| AppError::bad_request("INVALID_PROXY_URL", format!("Invalid proxy URL: {e}")))?;
+    let wreq_proxy = build_probe_wreq_proxy(proxy_id, &proxy.protocol, &proxy_url)?;
     let client = wreq::Client::builder()
         .proxy(wreq_proxy)
         .redirect(wreq::redirect::Policy::none())
@@ -4121,7 +4150,7 @@ pub async fn list_accounts(
         });
         let health_metrics = json!({
             "rpm_1m": health.rpm_1m,
-            "ttft_ms": health.ttft_ms.round() as i64,
+            "ttft_ms": health.ttft_ms_opt().map(|v| v.round() as i64),
             "error_rate": (health.error_rate * 1000.0).round() / 1000.0,
             "samples": health.samples,
             "overload_count": health.overload_count,
@@ -4227,6 +4256,35 @@ fn parse_strict_auth_type(raw: &str) -> Result<AccountAuthType, AppError> {
     }
 }
 
+fn validate_model_mapping(v: &serde_json::Value) -> Result<(), AppError> {
+    let Some(map) = v.as_object() else {
+        return Err(AppError::bad_request(
+            "INVALID_MODEL_MAPPING",
+            "model_mapping must be an object",
+        ));
+    };
+    if map.len() > 200 {
+        return Err(AppError::bad_request(
+            "INVALID_MODEL_MAPPING",
+            "model_mapping cannot exceed 200 entries",
+        ));
+    }
+    for (mk, mv) in map {
+        if mk.trim().is_empty()
+            || mk.chars().count() > 128
+            || mv
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 128)
+        {
+            return Err(AppError::bad_request(
+                "INVALID_MODEL_MAPPING",
+                "model_mapping keys/values must be non-empty strings <= 128 chars",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_account_extra(raw: &serde_json::Value) -> Result<serde_json::Map<String, serde_json::Value>, AppError> {
     let serialized = serde_json::to_string(raw)
         .map_err(|e| AppError::bad_request("INVALID_EXTRA", e.to_string()))?;
@@ -4282,17 +4340,7 @@ fn sanitize_account_extra(raw: &serde_json::Value) -> Result<serde_json::Map<Str
                 clean.insert(k.clone(), json!(valid));
             }
             "model_mapping" => {
-                let Some(map) = v.as_object() else {
-                    return Err(AppError::bad_request("INVALID_MODEL_MAPPING", "model_mapping must be an object"));
-                };
-                if map.len() > 200 {
-                    return Err(AppError::bad_request("INVALID_MODEL_MAPPING", "model_mapping cannot exceed 200 entries"));
-                }
-                for (mk, mv) in map {
-                    if mk.len() > 128 || mv.as_str().is_none_or(|s| s.is_empty() || s.len() > 128) {
-                        return Err(AppError::bad_request("INVALID_MODEL_MAPPING", "model_mapping keys/values must be non-empty strings <= 128 chars"));
-                    }
-                }
+                validate_model_mapping(v)?;
                 clean.insert(k.clone(), v.clone());
             }
             // Reject arbitrary unknown/reserved internal keys on account creation (R2-197)
@@ -4336,6 +4384,9 @@ pub async fn create_account(
         .into());
     }
     reject_nul_bytes("credentials", &creds_str)?;
+    if let Some(mm) = req.credentials.get("model_mapping") {
+        validate_model_mapping(mm)?;
+    }
     if let Some(base_url) = req.credentials.get("base_url").and_then(|v| v.as_str()) {
         validate_upstream_base_url(base_url).await?;
     }
@@ -4514,19 +4565,37 @@ pub async fn update_account(
 
     // FOR NO KEY UPDATE avoids AB-BA FK lock conflict with concurrent update_group (R2-137)
     let existing = sqlx::query(
-        "SELECT proxy_id, extra, expires_at, auto_pause_on_expired FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
+        "SELECT auth_type, credentials_encrypted, proxy_id, extra, expires_at, auto_pause_on_expired FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
     )
     .bind(account_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::not_found("ACCOUNT_NOT_FOUND", "Account not found"))?;
+    let auth_type_str: String = existing.get("auth_type");
+    let creds_enc: String = existing.get("credentials_encrypted");
     let current_proxy: Option<i64> = existing.get("proxy_id");
     let mut next_extra: serde_json::Value = existing
         .get::<Option<serde_json::Value>, _>("extra")
         .unwrap_or_else(|| json!({}));
     if !next_extra.is_object() {
         next_extra = json!({});
+    }
+    // BE-23: Backfill missing `codex_fingerprint_seed` on existing OAuth accounts with the
+    // deterministic legacy fallback UUID BEFORE applying any fingerprint mode update so live
+    // accounts experience zero device-fingerprint mutation.
+    if AccountAuthType::from_db(&auth_type_str).is_codex_oauth_like()
+        && next_extra
+            .get(CODEX_FINGERPRINT_SEED_KEY)
+            .and_then(|v| v.as_str())
+            .and_then(validate_canonical_uuid)
+            .is_none()
+        && let Ok(plain_creds) = decrypt_secret(state.aes_key_ref(), &creds_enc)
+        && let Ok(creds_json) = serde_json::from_str::<serde_json::Value>(&plain_creds)
+    {
+        let chatgpt_uid = creds_json.get("chatgpt_user_id").and_then(|v| v.as_str());
+        let chatgpt_aid = creds_json.get("chatgpt_account_id").and_then(|v| v.as_str());
+        ensure_legacy_stable_seed_in_extra(&mut next_extra, chatgpt_uid, chatgpt_aid);
     }
     let mut fingerprint_changed = false;
     if let Some(obj) = next_extra.as_object_mut() {
@@ -4783,9 +4852,9 @@ pub async fn reset_account_status(
     state
         .publish_invalidation_cluster(&InvalidationEvent::EwmaReset { account_id })
         .await;
-    state.trigger_scheduler_reload_and_broadcast();
-    invalidate_models_everywhere(&state).await;
-
+    // BE-14: Synchronously reload local scheduler snapshot BEFORE evaluating `still_quota_paused`
+    // so the check observes the newly cleared `status = 'active'` rather than stale `Error`.
+    state.reload_scheduler_snapshot().await;
     let still_quota_paused = state
         .snapshots
         .load()
@@ -4799,6 +4868,10 @@ pub async fn reset_account_status(
             )
         })
         .unwrap_or(false);
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
+    invalidate_models_everywhere(&state).await;
 
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     audit_or_warn(
@@ -5146,7 +5219,13 @@ pub async fn refresh_account_quota(
         .into());
     }
 
-    // Per-account singleflight lock prevents concurrent out-of-order overwrites of `extra`/`expires_at` (R2-136)
+    // Per-account singleflight lock prevents concurrent out-of-order overwrites of `extra`/`expires_at` (R2-136).
+    // Bound map growth when accounts are deleted or cycled (BE-20).
+    if state.account_quota_refresh_sf.len() > 256 {
+        state
+            .account_quota_refresh_sf
+            .retain(|_, v| Arc::strong_count(v) > 1);
+    }
     let sf_lock = state
         .account_quota_refresh_sf
         .entry(account_id)
@@ -5537,7 +5616,7 @@ fn validate_runtime_settings(s: &mut RuntimeSettings) -> Result<(), AppError> {
     s.cooldowns.h2_fallback_error_threshold =
         s.cooldowns.h2_fallback_error_threshold.clamp(1, 100);
     s.cooldowns.h2_fallback_window_seconds =
-        s.cooldowns.h2_fallback_window_seconds.clamp(5, 3600);
+        s.cooldowns.h2_fallback_window_seconds.clamp(10, 3600);
     s.cooldowns.h2_fallback_ttl_seconds = s.cooldowns.h2_fallback_ttl_seconds.clamp(10, 86_400);
 
     s.models_cache.ttl_seconds = s.models_cache.ttl_seconds.clamp(10, 86_400);
@@ -6033,6 +6112,11 @@ pub async fn list_admin_usage(
         if let Some(cached) = state.filter_options_l1.get(&cache_key) {
             return Ok(Some(cached));
         }
+        if state.filter_options_sf.len() > 256 {
+            state
+                .filter_options_sf
+                .retain(|_, v| Arc::strong_count(v) > 1);
+        }
         let sf_lock = state
             .filter_options_sf
             .entry(cache_key.clone())
@@ -6248,7 +6332,7 @@ pub async fn list_admin_errors(
                 SELECT e.id, e.request_id, e.user_id, e.team_id, e.api_key_id, e.account_id, e.proxy_id,
                        e.model, e.endpoint, e.status_code, e.upstream_status_code,
                        e.error_phase, e.error_category, e.user_safe_message, e.internal_message,
-                       e.duration_ms, e.client_ip, e.cf_ray, e.created_at
+                       e.duration_ms, e.client_ip, e.cf_ray, e.created_at, e.count_in_sla
                 FROM ops_error_logs e
                 LEFT JOIN users u ON u.id = e.user_id
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
@@ -6287,7 +6371,7 @@ pub async fn list_admin_errors(
                 SELECT e.id, e.request_id, e.user_id, e.team_id, e.api_key_id, e.account_id, e.proxy_id,
                        e.model, e.endpoint, e.status_code, e.upstream_status_code,
                        e.error_phase, e.error_category, e.user_safe_message, e.internal_message,
-                       e.duration_ms, e.client_ip, e.cf_ray, e.created_at
+                       e.duration_ms, e.client_ip, e.cf_ray, e.created_at, e.count_in_sla
                 FROM ops_error_logs e
                 LEFT JOIN users u ON u.id = e.user_id
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
@@ -6347,6 +6431,7 @@ pub async fn list_admin_errors(
                 "client_ip": r.get::<Option<String>, _>("client_ip"),
                 "cf_ray": r.get::<Option<String>, _>("cf_ray"),
                 "created_at": r.get::<DateTime<Utc>, _>("created_at"),
+                "count_in_sla": r.get::<bool, _>("count_in_sla"),
             })
         })
         .collect();
@@ -6517,5 +6602,129 @@ mod model_allowlist_tests {
         assert!(
             validate_model_allowlist_value(json!({ "enabled": true, "models": too_many })).is_err()
         );
+    }
+
+    #[test]
+    fn validate_runtime_settings_matches_sanitize_clamped_bounds_be12() {
+        let mut dirty = RuntimeSettings::default();
+        dirty.scheduler.weight_priority = -5.0;
+        dirty.scheduler.weight_load = 999.0;
+        dirty.scheduler.weight_queue = f64::NAN;
+        dirty.scheduler.weight_error_rate = f64::INFINITY;
+        dirty.scheduler.lb_top_k = 0;
+        dirty.scheduler.sticky_session_ttl_seconds = 1;
+        dirty.scheduler.sticky_session_max_waiting = 99_999;
+        dirty.scheduler.sticky_session_wait_timeout_seconds = 99_999;
+        dirty.scheduler.sticky_escape_ttft_ms = f64::NAN;
+        dirty.scheduler.sticky_escape_error_rate = f64::INFINITY;
+        dirty.scheduler.response_id_ttl_seconds = 1;
+        dirty.quota_auto_pause.default_threshold_5h = f64::NAN;
+        dirty.quota_auto_pause.default_threshold_7d = 200.0;
+        dirty.quota_auto_pause.stale_snapshot_seconds = 1;
+        dirty.cooldowns.reachability_cooldown_seconds = 0;
+        dirty.cooldowns.proxy_auth_cooldown_seconds = 0;
+        dirty.cooldowns.rate_limit_429_default_seconds = 0;
+        dirty.cooldowns.overload_529_default_seconds = 0;
+        dirty.cooldowns.retry_after_max_seconds = 0;
+        dirty.cooldowns.h2_fallback_error_threshold = 0;
+        dirty.cooldowns.h2_fallback_window_seconds = 5;
+        dirty.cooldowns.h2_fallback_ttl_seconds = 1;
+        dirty.codex_client.default_fingerprint_mode = "invalid".into();
+        dirty.codex_client.canonical_client_version = "  \0  ".into();
+        dirty.codex_client.canonical_originator = "a".repeat(80);
+        dirty.codex_client.compact_fallback_model = "b".repeat(200);
+        dirty.codex_client.first_output_timeout_seconds = 1;
+        dirty.codex_client.high_reasoning_first_output_timeout_seconds = 9999;
+        dirty.models_cache.ttl_seconds = 1;
+        dirty.models_cache.stale_while_revalidate_seconds = u64::MAX;
+        dirty.models_cache.min_codex_models = 0;
+        dirty.models_cache.min_visible_codex_models = 999;
+        dirty.curated_monitor_models = (0..80)
+            .map(|i| format!("  gpt-model-{}\0 ", i % 70))
+            .collect();
+        dirty.registration.allowed_email_domains = {
+            let mut v = vec![
+                "".into(),
+                "invalid domain".into(),
+                "  Example.COM ".into(),
+                "@example.com".into(),
+            ];
+            for i in 0..210 {
+                v.push(format!("Domain-{i}.Example.Org"));
+            }
+            v
+        };
+        dirty.site_name = "  \0  ".into();
+        dirty.log_level = "bogus".into();
+
+        dirty.sanitize_clamped();
+        assert_eq!(dirty.cooldowns.h2_fallback_window_seconds, 10);
+        let after_sanitize = serde_json::to_value(&dirty).unwrap();
+
+        validate_runtime_settings(&mut dirty).expect("sanitized settings must pass validation");
+        let after_validate = serde_json::to_value(&dirty).unwrap();
+        assert_eq!(
+            after_sanitize, after_validate,
+            "BE-12: validate_runtime_settings and sanitize_clamped must be 100% identical"
+        );
+
+        // Explicitly confirm h2_fallback_window_seconds < 10 clamps to 10 in validate_runtime_settings
+        let mut h2_low = RuntimeSettings::default();
+        h2_low.cooldowns.h2_fallback_window_seconds = 5;
+        validate_runtime_settings(&mut h2_low).unwrap();
+        assert_eq!(h2_low.cooldowns.h2_fallback_window_seconds, 10);
+    }
+
+    #[test]
+    fn validate_model_mapping_rejects_oversize_and_empty_entries_be13() {
+        assert!(validate_model_mapping(&json!({ "gpt-5": "gpt-5.4" })).is_ok());
+        assert!(validate_model_mapping(&json!("not-object")).is_err());
+        assert!(validate_model_mapping(&json!({ "": "gpt-5.4" })).is_err());
+        assert!(validate_model_mapping(&json!({ "   ": "gpt-5.4" })).is_err());
+        assert!(validate_model_mapping(&json!({ "gpt-5": "" })).is_err());
+        assert!(validate_model_mapping(&json!({ "gpt-5": "   " })).is_err());
+        assert!(validate_model_mapping(&json!({ "k".repeat(129): "v" })).is_err());
+        assert!(validate_model_mapping(&json!({ "k": "v".repeat(129) })).is_err());
+        let mut map = serde_json::Map::new();
+        for i in 0..201 {
+            map.insert(format!("m-{i}"), json!("target"));
+        }
+        assert!(validate_model_mapping(&serde_json::Value::Object(map)).is_err());
+    }
+
+    #[test]
+    fn build_probe_wreq_proxy_redacts_invalid_urls_be09() {
+        for bad_url in [
+            // Fails wreq::Proxy::all directly (missing scheme / malformed bracketed host)
+            "probe_secret_user:ProbeSuperSecretPass99!@127.0.0.1:8080",
+            "http://probe_secret_user:ProbeSuperSecretPass99!@[::1",
+            // Control chars rejected before WHATWG URL normalization can strip them
+            "http://probe_secret_user:ProbeSuperSecretPass99!@127.0.0.1:8080/bad\nline",
+            // Passes permissive http::Uri but rejected by strict url::Url parser
+            "http://probe_secret_user:ProbeSuperSecretPass99%21@127.0.0.1:-1",
+            "http://probe_secret_user:ProbeSuperSecretPass99%21@127.0.0.1:70000",
+        ] {
+            let err = build_probe_wreq_proxy(77_777, "http", bad_url)
+                .expect_err("invalid proxy URL must be rejected");
+            let msg = format!("{err}");
+            assert_eq!(err.status_code(), 400);
+            assert!(
+                msg.contains("Invalid proxy URL configuration"),
+                "unexpected error message: {msg}"
+            );
+            for secret in [
+                "probe_secret_user",
+                "ProbeSuperSecretPass99",
+                "127.0.0.1",
+                "70000",
+                ":-1",
+            ] {
+                assert!(
+                    !msg.contains(secret),
+                    "BE-09: error leaked {secret:?} for {bad_url:?}: {msg}"
+                );
+            }
+        }
+        assert!(build_probe_wreq_proxy(1, "http", "http://127.0.0.1:8080").is_ok());
     }
 }

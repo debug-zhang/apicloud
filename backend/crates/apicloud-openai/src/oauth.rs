@@ -27,8 +27,8 @@ const MIN_OAUTH_EXPIRES_IN_SECS: i64 = 60;
 const MAX_OAUTH_EXPIRES_IN_SECS: i64 = 86_400 * 365;
 
 /// Enforce that `*_at` OAuth endpoint overrides either match the exact official URL constant
-/// or target a strict loopback host (`127.0.0.1`, `[::1]`, or `localhost`) over `http`/`https`,
-/// preventing any non-loopback SSRF or endpoint hijacking.
+/// or target a strict loopback IP literal (`127.0.0.1` or `[::1]`) over `http`/`https`,
+/// preventing any non-loopback SSRF, DNS resolution ambiguity, or endpoint hijacking (BE-21).
 fn validate_oauth_endpoint_url(endpoint_url: &str, official_url: &str) -> AppResult<()> {
     if endpoint_url == official_url {
         return Ok(());
@@ -45,13 +45,12 @@ fn validate_oauth_endpoint_url(endpoint_url: &str, official_url: &str) -> AppRes
     let is_strict_loopback = match parsed.host() {
         Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
         Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
-        Some(url::Host::Domain(dom)) => dom.eq_ignore_ascii_case("localhost"),
-        None => false,
+        _ => false,
     };
     if !is_strict_loopback {
         return Err(AppError::bad_request(
             "FORBIDDEN_OAUTH_ENDPOINT",
-            "OAuth endpoint override must match official URL or strict loopback host",
+            "OAuth endpoint override must match official URL or strict loopback IP literal (127.0.0.1 / [::1])",
         ));
     }
     Ok(())
@@ -726,17 +725,20 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_endpoint_override_guard_allows_official_and_strict_loopback_only() {
-        // Exact official constant and strict loopback hosts pass
+        // Exact official constant and strict loopback IP literals (127.0.0.1 / [::1]) pass (BE-21)
         assert!(validate_oauth_endpoint_url(OPENAI_OAUTH_TOKEN_URL, OPENAI_OAUTH_TOKEN_URL).is_ok());
         assert!(validate_oauth_endpoint_url("http://127.0.0.1:18080/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
         assert!(validate_oauth_endpoint_url("http://[::1]:18080/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
-        assert!(validate_oauth_endpoint_url("https://localhost:8443/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
+        assert!(validate_oauth_endpoint_url("https://127.0.0.1:8443/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
+        assert!(validate_oauth_endpoint_url("https://[::1]:8443/oauth/token", OPENAI_OAUTH_TOKEN_URL).is_ok());
 
-        // Non-loopback, spoofed official prefix, private/metadata IPs, bad schemes, and malformed URLs rejected
+        // Non-loopback, localhost domain (BE-21), spoofed official prefix, private/metadata IPs, bad schemes rejected
         for bad in [
             "not-a-url",
             "ftp://127.0.0.1/token",
             "file:///etc/passwd",
+            "http://localhost:18080/oauth/token",
+            "https://localhost:8443/oauth/token",
             "https://evil.example.com/oauth/token",
             "https://auth.openai.com.evil.com/oauth/token",
             "https://auth.openai.com/other",

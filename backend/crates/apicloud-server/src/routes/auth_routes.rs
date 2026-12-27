@@ -18,6 +18,7 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
+use std::sync::LazyLock;
 use tracing::{info, warn};
 
 use crate::auth::{
@@ -590,6 +591,14 @@ pub async fn login(
     let user_id: i64 = r.get("id");
     let role_str: String = r.get("role");
     let role = SystemRole::from_db(&role_str);
+    // R2-019 / BE-21: Administrators must strictly be `active` (never `pending_team`) at login too.
+    if role == SystemRole::Admin && status != "active" {
+        return Err(AppError::forbidden(
+            "ADMIN_INACTIVE",
+            "Administrator account is not active",
+        )
+        .into());
+    }
     let token_version: i32 = r.get("token_version");
 
     // Clear per-(ip, email) failure counter on successful login
@@ -645,14 +654,18 @@ pub async fn login(
     })))
 }
 
+static LOGIN_FAIL_INCR_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        "local c = redis.call('INCR', KEYS[1]); if c == 1 or redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], 300) end; return c",
+    )
+});
+
 async fn increment_login_fail(state: &AppState, fail_key: &str) {
     let mut conn = state.redis.manager();
-    let _: Result<i64, _> = redis::Script::new(
-        "local c = redis.call('INCR', KEYS[1]); if c == 1 then redis.call('EXPIRE', KEYS[1], 300) end; return c",
-    )
-    .key(fail_key)
-    .invoke_async(&mut conn)
-    .await;
+    let _: Result<i64, _> = LOGIN_FAIL_INCR_SCRIPT
+        .key(fail_key)
+        .invoke_async(&mut conn)
+        .await;
 }
 
 /// Server-side session revocation incrementing `token_version` and broadcasting `AuthAll` (R2-015).

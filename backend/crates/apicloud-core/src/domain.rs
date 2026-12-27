@@ -206,6 +206,8 @@ pub struct GroupSnapshot {
     pub image_price_4k: Decimal,
     pub allow_alpha_search: bool,
     pub web_search_price_per_call: Decimal,
+    /// Legacy DB column retained for schema compatibility only (always false; never exposed in JSON, BE-18).
+    #[serde(default, skip_serializing)]
     pub allow_messages_dispatch: bool,
     pub messages_dispatch_model_config: serde_json::Value,
     pub force_openai_fast: bool,
@@ -388,10 +390,16 @@ impl AccountSnapshot {
     }
 
     pub fn model_mapping(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
-        self.credentials
+        self.extra
             .get("model_mapping")
             .and_then(|v| v.as_object())
             .filter(|m| !m.is_empty())
+            .or_else(|| {
+                self.credentials
+                    .get("model_mapping")
+                    .and_then(|v| v.as_object())
+                    .filter(|m| !m.is_empty())
+            })
     }
 
     pub fn map_model(&self, requested: &str) -> String {
@@ -508,6 +516,10 @@ pub struct OpsErrorLogEvent {
     pub user_agent: Option<String>,
     pub cf_ray: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Whether this error event should be aggregated into `usage_rollups_hourly` SLA counters
+    /// (`true` for terminal request failures; `false` for intermediate retry-hop observations, BE-15).
+    #[serde(default = "default_true_flag")]
+    pub count_in_sla: bool,
 }
 
 #[cfg(test)]
@@ -753,12 +765,36 @@ mod tests {
         assert!(acc.model_mapping().is_none());
         assert_eq!(acc.map_model("gpt-5.4"), "gpt-5.4");
 
+        // BE-13: extra.model_mapping takes precedence over credentials.model_mapping,
+        // while empty/missing extra.model_mapping falls back to credentials.model_mapping.
+        acc.credentials = serde_json::json!({
+            "model_mapping": { "gpt-5.4": "from-creds", "gpt-5.2": "creds-only" }
+        });
+        acc.extra = serde_json::json!({
+            "model_mapping": { "gpt-5.4": "from-extra" }
+        });
+        assert_eq!(acc.map_model("gpt-5.4"), "from-extra");
+        assert_eq!(acc.map_model("gpt-5.2"), "gpt-5.2");
+
+        // Empty extra.model_mapping falls back to legacy credentials.model_mapping
+        acc.extra = serde_json::json!({ "model_mapping": {} });
+        assert_eq!(acc.map_model("gpt-5.4"), "from-creds");
+        assert_eq!(acc.map_model("gpt-5.2"), "creds-only");
+
+        // Only extra.model_mapping present works without credentials.model_mapping
+        acc.credentials = serde_json::json!({});
+        acc.extra = serde_json::json!({
+            "model_mapping": { "gpt-6.3-astra": "gpt-6.3-astra-mapped" }
+        });
+        assert_eq!(acc.map_model("gpt-6.3-astra"), "gpt-6.3-astra-mapped");
+
         acc.extra = serde_json::json!({});
         assert_eq!(acc.plan_type(), None);
         assert!(!acc.is_free_plan());
         assert_eq!(acc.ws_mode(), "ctx_pool");
         assert!(!acc.codex_cli_only());
         assert!(acc.long_context_billing_enabled());
+        assert!(acc.model_mapping().is_none());
     }
 
     #[test]
@@ -807,7 +843,6 @@ mod tests {
                 "image_price_4k": "0.16",
                 "allow_alpha_search": false,
                 "web_search_price_per_call": "0.01",
-                "allow_messages_dispatch": false,
                 "messages_dispatch_model_config": {},
                 "force_openai_fast": false,
                 "force_openai_ultrafast": false,
@@ -822,5 +857,11 @@ mod tests {
         let snap: ApiKeyAuthSnapshot = serde_json::from_str(raw).unwrap();
         assert!(snap.team_active);
         assert!(snap.group_permitted_for_team);
+        assert!(!snap.group.allow_messages_dispatch);
+        let serialized_group = serde_json::to_value(&snap.group).unwrap();
+        assert!(
+            serialized_group.get("allow_messages_dispatch").is_none(),
+            "BE-18: legacy allow_messages_dispatch must not be serialized"
+        );
     }
 }

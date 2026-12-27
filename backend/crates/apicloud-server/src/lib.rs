@@ -25,7 +25,7 @@ use apicloud_scheduler::ewma::EwmaTracker;
 use apicloud_scheduler::scheduler::AccountScheduler;
 use apicloud_scheduler::snapshot::{SchedulerPoolSnapshot, SnapshotStore};
 use arc_swap::ArcSwap;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
@@ -52,6 +52,7 @@ use tracing_subscriber::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::auth::hash_password;
+pub use crate::auth::peer_is_trusted_proxy;
 use crate::routes::{
     admin_routes, auth_routes, gateway_routes, member_routes, public_routes, team_routes,
 };
@@ -213,7 +214,10 @@ pub async fn init_app_state(
         pricing.apply_db_overrides(overrides);
     }
 
-    let (accounts, proxies) = load_scheduler_pool_data(&db, &aes_key).await?;
+    let (mut accounts, proxies) = load_scheduler_pool_data(&db, &aes_key).await?;
+    // BE-23 (Minor-6): Idempotently backfill deterministic legacy fingerprint seeds for live OAuth
+    // accounts lacking an explicit seed so device fingerprints never mutate across restarts.
+    backfill_legacy_oauth_fingerprint_seeds(&db, &mut accounts).await;
     let snapshots = Arc::new(SnapshotStore::new());
     snapshots.swap(SchedulerPoolSnapshot::build(accounts, proxies));
 
@@ -502,8 +506,136 @@ pub async fn run_server() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Idempotently backfill deterministic legacy `codex_fingerprint_seed` values on startup for
+/// existing OAuth accounts that already hold ChatGPT identity claims (`chatgpt_user_id` /
+/// `chatgpt_account_id`) but lack a persisted seed (BE-23). Guarantees zero fingerprint mutation
+/// and never overwrites concurrent edits to unrelated `extra` keys.
+async fn backfill_legacy_oauth_fingerprint_seeds(
+    db: &sqlx::PgPool,
+    accounts: &mut [apicloud_core::domain::AccountSnapshot],
+) {
+    let mut backfilled = 0usize;
+    for acc in accounts.iter_mut() {
+        if !acc.auth_type.is_codex_oauth_like() {
+            continue;
+        }
+        let uid = acc
+            .credentials
+            .get("chatgpt_user_id")
+            .and_then(|v| v.as_str());
+        let aid = acc
+            .credentials
+            .get("chatgpt_account_id")
+            .and_then(|v| v.as_str());
+        let mut candidate_extra = acc.extra.clone();
+        if !apicloud_openai::fingerprint::ensure_legacy_stable_seed_in_extra(
+            &mut candidate_extra,
+            uid,
+            aid,
+        ) {
+            continue;
+        }
+        let Some(seed) = candidate_extra
+            .get(apicloud_openai::fingerprint::CODEX_FINGERPRINT_SEED_KEY)
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
+        match sqlx::query(
+            r#"
+            UPDATE accounts
+            SET extra = (CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END)
+                        || jsonb_build_object('codex_fingerprint_seed', $2::text),
+                updated_at = now()
+            WHERE id = $1
+              AND deleted_at IS NULL
+              AND (
+                  jsonb_typeof(extra) IS DISTINCT FROM 'object'
+                  OR extra->>'codex_fingerprint_seed' IS NULL
+                  OR extra->>'codex_fingerprint_seed' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                  OR extra->>'codex_fingerprint_seed' = '00000000-0000-0000-0000-000000000000'
+              )
+            "#,
+        )
+        .bind(acc.id)
+        .bind(&seed)
+        .execute(db)
+        .await
+        {
+            Ok(done) => {
+                if done.rows_affected() > 0 {
+                    acc.extra = candidate_extra;
+                    backfilled += 1;
+                }
+            }
+            Err(e) => {
+                warn!(
+                    account_id = acc.id,
+                    error = %e,
+                    "Failed to backfill legacy codex_fingerprint_seed on startup"
+                );
+            }
+        }
+    }
+    if backfilled > 0 {
+        info!(
+            backfilled_accounts = backfilled,
+            "Backfilled persistent legacy codex_fingerprint_seed for existing OAuth accounts"
+        );
+    }
+}
+
+fn is_loopback_host_authority(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() || trimmed.contains('@') {
+        return false;
+    }
+    let Ok(auth) = trimmed.parse::<http::uri::Authority>() else {
+        return false;
+    };
+    let host = auth.host().to_ascii_lowercase();
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+fn parse_valid_public_base_url(raw: Option<&str>) -> Option<url::Url> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'\'' | b'"' | b'$' | b'`' | b' ' | b'\\'))
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if matches!(parsed.scheme(), "https" | "http")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.host_str().is_some()
+    {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+fn should_enable_hsts(public_base_url: Option<&str>) -> bool {
+    parse_valid_public_base_url(public_base_url).is_some_and(|u| u.scheme() == "https")
+}
+
 pub fn build_router(state: AppState) -> Router {
     let max_body = state.cfg.max_body_size_bytes;
+
+    // BE-03: Compress /v1/models JSON manifest responses (~900KB -> ~50KB) without ever wrapping SSE `/v1/responses`!
+    let models_router = Router::new()
+        .route("/v1/models", get(gateway_routes::list_models))
+        .route("/models", get(gateway_routes::list_models))
+        .route("/backend-api/codex/models", get(gateway_routes::list_models))
+        .route("/v1/models/{model}", get(gateway_routes::get_single_model))
+        .route("/models/{model}", get(gateway_routes::get_single_model))
+        .layer(CompressionLayer::new());
 
     let gateway_router = Router::new()
         .route(
@@ -543,11 +675,7 @@ pub fn build_router(state: AppState) -> Router {
             post(gateway_routes::chat_completions),
         )
         .route("/chat/completions", post(gateway_routes::chat_completions))
-        .route("/v1/models", get(gateway_routes::list_models))
-        .route("/models", get(gateway_routes::list_models))
-        .route("/backend-api/codex/models", get(gateway_routes::list_models))
-        .route("/v1/models/{model}", get(gateway_routes::get_single_model))
-        .route("/models/{model}", get(gateway_routes::get_single_model))
+        .merge(models_router)
         .route("/v1/embeddings", post(gateway_routes::embeddings))
         .route("/embeddings", post(gateway_routes::embeddings))
         .route(
@@ -775,86 +903,26 @@ pub fn build_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(CompressionLayer::new());
 
-    // Scoped CORS layer (F-039, R2-003): strict origin validation without wildcard or loose prefix matching.
+    // Scoped CORS layer (F-039, R2-003, BE-08): strict origin validation with trusted-proxy peer check
+    // and loopback-host gating for default localhost dev origins.
     let allowed_origins = state.cfg.cors_allowed_origins.clone();
     let trust_proxy_headers = state.cfg.trust_proxy_headers;
-    let cors_layer = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, parts| {
-            let Ok(origin_str) = origin.to_str() else {
-                return false;
-            };
-            let trimmed = origin_str.trim_end_matches('/');
-            if !allowed_origins.is_empty() {
-                return allowed_origins
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(trimmed));
-            }
-            let Ok(origin_url) = url::Url::parse(trimmed) else {
-                return false;
-            };
-            let Some(origin_host) = origin_url.host_str() else {
-                return false;
-            };
-            // Allow strict local loopback dev origins (http://localhost[:port] or http://127.0.0.1[:port])
-            if origin_url.scheme() == "http"
-                && (origin_host.eq_ignore_ascii_case("localhost") || origin_host == "127.0.0.1")
-            {
-                return true;
-            }
-            // Same-origin check matching exact host & expected scheme
-            let host_header = if trust_proxy_headers {
-                parts
-                    .headers
-                    .get("x-forwarded-host")
-                    .or_else(|| parts.headers.get(header::HOST))
-            } else {
-                parts.headers.get(header::HOST)
-            };
-            let proto = if trust_proxy_headers {
-                parts
-                    .headers
-                    .get("x-forwarded-proto")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.split(',').next())
-                    .map(str::trim)
-                    .filter(|p| *p == "https" || *p == "http")
-            } else {
-                None
-            };
-            if let Some(host) = host_header
-                .and_then(|h| h.to_str().ok())
-                .map(|s| s.split(',').next().unwrap_or("").trim())
-                && !host.is_empty()
-            {
-                let expected_scheme = proto.unwrap_or("https");
-                return trimmed.eq_ignore_ascii_case(&format!("{expected_scheme}://{host}"));
-            }
-            false
-        }))
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::PATCH,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
-        .allow_headers([
-            header::AUTHORIZATION,
-            header::CONTENT_TYPE,
-            header::ACCEPT,
-            HeaderName::from_static("x-api-key"),
-            HeaderName::from_static("originator"),
-            HeaderName::from_static("x-stainless-lang"),
-            HeaderName::from_static("x-request-id"),
-        ]);
+    let public_base_is_non_loopback = parse_valid_public_base_url(state.cfg.public_base_url.as_deref())
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .is_some_and(|h| !is_loopback_host_authority(&h));
+    let cors_layer = build_cors_layer(
+        allowed_origins,
+        trust_proxy_headers,
+        public_base_is_non_loopback,
+    );
 
-    let mut router = Router::new()
+    // BE-06: Scope CorsLayer strictly to API/Gateway/Health/Setup routes (NOT static_router) so
+    // `/assets/*` and `/` do not emit redundant `Vary: origin`, while keeping `security_headers_middleware`
+    // outermost (R2-118).
+    let cors_scoped_router = Router::new()
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
         .route("/readyz", get(readyz_handler))
-        .route("/robots.txt", get(robots_txt_handler))
-        .route("/.well-known/tdmrep.json", get(tdmrep_json_handler))
         .route(
             "/codex-apicloud-setup.sh",
             get(public_routes::serve_codex_setup_script),
@@ -870,7 +938,13 @@ pub fn build_router(state: AppState) -> Router {
             "/backend-api/{*rest}",
             axum::routing::any(api_not_found_handler),
         )
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .layer(cors_layer);
+
+    let mut router = Router::new()
+        .route("/robots.txt", get(robots_txt_handler))
+        .route("/.well-known/tdmrep.json", get(tdmrep_json_handler))
+        .merge(cors_scoped_router);
 
     let static_dir = Path::new(&state.cfg.static_dir);
     let index_file = static_dir.join("index.html");
@@ -894,10 +968,156 @@ pub fn build_router(state: AppState) -> Router {
         router = router.fallback_service(static_router);
     }
 
-    // R2-118: Apply security headers & CORS OUTERMOST so SPA HTML & static assets ALWAYS receive them!
-    router
-        .layer(axum::middleware::from_fn(security_headers_middleware))
-        .layer(cors_layer)
+    let enable_hsts = should_enable_hsts(state.cfg.public_base_url.as_deref());
+    // R2-118 / BE-06 / BE-11: Security headers & Anthropic guard ALWAYS stay OUTERMOST across all routes & SPA assets.
+    router.layer(axum::middleware::from_fn_with_state(
+        enable_hsts,
+        security_headers_middleware_with_hsts,
+    ))
+}
+
+fn build_cors_layer(
+    allowed_origins: Vec<String>,
+    trust_proxy_headers: bool,
+    public_base_is_non_loopback: bool,
+) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, parts| {
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            let trimmed = origin_str.trim_end_matches('/');
+            if !allowed_origins.is_empty() {
+                return allowed_origins
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(trimmed));
+            }
+            let Ok(origin_url) = url::Url::parse(trimmed) else {
+                return false;
+            };
+            let Some(origin_host) = origin_url.host_str() else {
+                return false;
+            };
+
+            let peer = parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0);
+            let trust_fwd = peer_is_trusted_proxy(trust_proxy_headers, peer);
+
+            let host_header = if trust_fwd {
+                parts
+                    .headers
+                    .get("x-forwarded-host")
+                    .or_else(|| parts.headers.get(header::HOST))
+            } else {
+                parts.headers.get(header::HOST)
+            };
+            let effective_host = host_header
+                .and_then(|h| h.to_str().ok())
+                .map(|s| s.split(',').next().unwrap_or("").trim())
+                .filter(|s| !s.is_empty());
+
+            // BE-08: Only auto-allow http://localhost[:port] / http://127.0.0.1[:port] dev origins
+            // when the request target Host itself is loopback (and PUBLIC_BASE_URL is not a public host).
+            if origin_url.scheme() == "http"
+                && (origin_host.eq_ignore_ascii_case("localhost") || origin_host == "127.0.0.1")
+                && !public_base_is_non_loopback
+                && effective_host.is_some_and(is_loopback_host_authority)
+            {
+                return true;
+            }
+
+            // Same-origin check matching exact host & expected scheme
+            let proto = if trust_fwd {
+                parts
+                    .headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .map(str::trim)
+                    .filter(|p| *p == "https" || *p == "http")
+            } else {
+                None
+            };
+            if let Some(host) = effective_host {
+                let expected_scheme = proto.unwrap_or("https");
+                return trimmed.eq_ignore_ascii_case(&format!("{expected_scheme}://{host}"));
+            }
+            false
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("originator"),
+            HeaderName::from_static("x-stainless-lang"),
+            HeaderName::from_static("x-request-id"),
+        ])
+}
+
+/// Phase 1 of BE-10: Block scanner probe paths (hidden dotfiles except `/.well-known/`,
+/// precompressed `.gz`/`.br`, and sensitive backend/config suffixes) BEFORE hitting `ServeDir`.
+fn should_block_static_probe_path(path: &str) -> bool {
+    let lower_path = path.to_ascii_lowercase();
+    // R2-126: Block direct access to precompressed `.gz` / `.br` files on disk.
+    if lower_path.ends_with(".gz") || lower_path.ends_with(".br") {
+        return true;
+    }
+
+    let mut last_seg: Option<&str> = None;
+    for (idx, seg) in path.split('/').filter(|s| !s.is_empty()).enumerate() {
+        last_seg = Some(seg);
+        if idx == 0 && seg == ".well-known" {
+            continue;
+        }
+        let seg_lower = seg.to_ascii_lowercase();
+        if seg.starts_with('.') || seg_lower.starts_with("%2e") {
+            return true;
+        }
+    }
+
+    if let Some(last) = last_seg {
+        let last_lower = last.to_ascii_lowercase();
+        const BLOCKED_SUFFIXES: &[&str] = &[
+            ".php", ".asp", ".aspx", ".jsp", ".sql", ".bak", ".xml", ".yaml", ".yml", ".toml",
+            ".env",
+        ];
+        if BLOCKED_SUFFIXES.iter().any(|sfx| last_lower.ends_with(sfx)) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Phase 2 of BE-10: Detect missing static asset paths (non-`.html`/`.htm` file extension in last
+/// path segment) that erroneously fell back to SPA `index.html` (`200 OK text/html`).
+fn has_non_html_static_extension(path: &str) -> bool {
+    let Some(last) = path.split('/').rfind(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some((stem, ext)) = last.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() || ext.len() > 8 {
+        return false;
+    }
+    if !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !ext.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    !ext.eq_ignore_ascii_case("html") && !ext.eq_ignore_ascii_case("htm")
 }
 
 async fn static_cache_control_middleware(
@@ -907,24 +1127,30 @@ async fn static_cache_control_middleware(
     let is_cacheable_method =
         *req.method() == axum::http::Method::GET || *req.method() == axum::http::Method::HEAD;
     let path = req.uri().path().to_string();
-    // R2-126: Block direct access to precompressed `.gz` / `.br` files on disk.
-    if path.ends_with(".gz") || path.ends_with(".br") {
+    // BE-10 Phase 1 & R2-126: Reject hidden dotfile segments (except `/.well-known/`),
+    // sensitive backend extensions, and direct `.gz`/`.br` artifacts before ServeDir fallback.
+    if should_block_static_probe_path(&path) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let mut res = next.run(req).await;
     let status = res.status();
+    let is_html = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+        .unwrap_or(false);
+    // BE-10 Phase 2: If a missing static asset path (e.g. `/js/missing.js`) fell back to SPA
+    // `index.html` with `200 OK text/html`, convert it to `404 Not Found` without affecting real files.
+    if status == StatusCode::OK && is_html && has_non_html_static_extension(&path) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if is_cacheable_method && (status == StatusCode::OK || status == StatusCode::NOT_MODIFIED) {
         // R2-126: Always emit Vary: Accept-Encoding for precompressed static responses.
         res.headers_mut()
             .entry(header::VARY)
             .or_insert_with(|| HeaderValue::from_static("Accept-Encoding"));
         if !res.headers().contains_key(header::CACHE_CONTROL) {
-            let is_html = res
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
-                .unwrap_or(false);
             let value = if path.starts_with("/assets/") && !is_html {
                 HeaderValue::from_static("public, max-age=31536000, immutable")
             } else if (path == "/favicon.svg" || path == "/favicon.ico") && !is_html {
@@ -1060,7 +1286,24 @@ async fn tdmrep_json_handler() -> axum::response::Response {
         .into_response()
 }
 
+async fn security_headers_middleware_with_hsts(
+    State(enable_hsts): State<bool>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    security_headers_middleware_inner(enable_hsts, req, next).await
+}
+
+#[cfg(test)]
 async fn security_headers_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    security_headers_middleware_inner(false, req, next).await
+}
+
+async fn security_headers_middleware_inner(
+    enable_hsts: bool,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -1098,8 +1341,14 @@ async fn security_headers_middleware(
         }
     }
 
+    // BE-11: Also block requests carrying Anthropic protocol headers (`anthropic-version` / `anthropic-beta`).
+    // Non-gateway endpoints return 451 immediately; gateway endpoints pass through to `check_inbound_client_gate` (403 JSON).
+    let has_anthropic_proto_header = req.headers().contains_key("anthropic-version")
+        || req.headers().contains_key("anthropic-beta");
+
     let should_return_451 = !is_policy_doc
-        && (matches_crawler_or_agent || (matches_any_claude && !is_gateway_gate));
+        && (matches_crawler_or_agent
+            || ((matches_any_claude || has_anthropic_proto_header) && !is_gateway_gate));
 
     let mut res = if should_return_451 {
         if is_head {
@@ -1131,6 +1380,9 @@ async fn security_headers_middleware(
         .entry(header::REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("strict-origin-when-cross-origin"));
     headers
+        .entry(HeaderName::from_static("permissions-policy"))
+        .or_insert_with(|| HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
+    headers
         .entry(HeaderName::from_static("tdm-reservation"))
         .or_insert_with(|| HeaderValue::from_static("1"));
     headers
@@ -1139,14 +1391,20 @@ async fn security_headers_middleware(
     headers
         .entry(header::LINK)
         .or_insert_with(|| HeaderValue::from_static(MITNC_LICENSE_LINK));
-    // R2-026: Add defensive Content-Security-Policy header.
+    // R2-026 / BE-11: Defensive Content-Security-Policy header including `object-src 'none'`.
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert_with(|| {
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
             )
         });
+    // BE-11: Emit HSTS from application layer whenever PUBLIC_BASE_URL is configured as HTTPS.
+    if enable_hsts {
+        headers
+            .entry(header::STRICT_TRANSPORT_SECURITY)
+            .or_insert_with(|| HeaderValue::from_static("max-age=31536000; includeSubDomains"));
+    }
     if let Ok(val) = HeaderValue::from_str(&req_id) {
         headers
             .entry(HeaderName::from_static("x-request-id"))
@@ -1833,5 +2091,286 @@ mod static_cache_tests {
                 TDMREP_JSON_CONTENT
             );
         }
+
+        // 8. BE-11: CSP contains `object-src 'none'`, Permissions-Policy is set, and Anthropic protocol headers are blocked (451 on web, passed through on gateway gate)
+        assert!(
+            normal
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("object-src 'none'")
+        );
+        assert_eq!(
+            normal.headers().get("permissions-policy").unwrap(),
+            "camera=(), microphone=(), geolocation=()"
+        );
+        assert!(normal.headers().get(header::STRICT_TRANSPORT_SECURITY).is_none());
+
+        for (hdr_name, hdr_val) in [
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "prompt-caching-2024-07-31"),
+        ] {
+            let web_451 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/")
+                        .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                        .header(hdr_name, hdr_val)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                web_451.status(),
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                "BE-11: non-gateway request with {hdr_name} must return 451"
+            );
+
+            // Gateway endpoint lets check_inbound_client_gate return structured 403 JSON
+            let gw_pass = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/responses")
+                        .header(header::USER_AGENT, "codex_cli_rs/0.177.3")
+                        .header(hdr_name, hdr_val)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gw_pass.status(), StatusCode::OK);
+        }
+
+        // 9. BE-11: HSTS emitted when enable_hsts = true (PUBLIC_BASE_URL=https://...)
+        assert!(should_enable_hsts(Some("https://api.example.com")));
+        assert!(!should_enable_hsts(Some("http://localhost:8080")));
+        assert!(!should_enable_hsts(Some("https://evil.com';rm -rf /")));
+        assert!(!should_enable_hsts(None));
+
+        let app_hsts = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                true,
+                security_headers_middleware_with_hsts,
+            ));
+        let hsts_resp = app_hsts
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(hsts_resp.status(), StatusCode::OK);
+        assert_eq!(
+            hsts_resp.headers().get(header::STRICT_TRANSPORT_SECURITY).unwrap(),
+            "max-age=31536000; includeSubDomains"
+        );
+    }
+
+    #[tokio::test]
+    async fn be06_be08_be10_cors_scoping_loopback_gating_and_two_phase_spa_404() {
+        let tmp_guard = TempDirGuard(std::env::temp_dir().join(format!(
+            "apicloud-be06-be10-test-{}",
+            uuid::Uuid::new_v4()
+        )));
+        let tmp = &tmp_guard.0;
+        let assets = tmp.join("assets");
+        let well_known = tmp.join(".well-known");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&well_known).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html><html>spa</html>").unwrap();
+        std::fs::write(tmp.join("favicon.svg"), "<svg/>").unwrap();
+        std::fs::write(assets.join("app-abc.js"), "console.log('ok');").unwrap();
+        std::fs::write(well_known.join("security.txt"), "Contact: sec@example.com").unwrap();
+
+        let assets_service = ServeDir::new(&assets)
+            .precompressed_br()
+            .precompressed_gzip();
+        let serve = ServeDir::new(tmp)
+            .precompressed_br()
+            .precompressed_gzip()
+            .fallback(ServeFile::new(tmp.join("index.html")));
+        let static_router = Router::new()
+            .nest_service("/assets", assets_service)
+            .fallback_service(serve)
+            .layer(axum::middleware::from_fn(static_cache_control_middleware));
+
+        let cors_layer = build_cors_layer(Vec::new(), true, false);
+        let api_router = Router::new()
+            .route("/api/v1/ping", get(|| async { "pong" }))
+            .layer(cors_layer);
+
+        let app = Router::new()
+            .route("/.well-known/tdmrep.json", get(tdmrep_json_handler))
+            .merge(api_router)
+            .fallback_service(static_router)
+            .layer(axum::middleware::from_fn_with_state(
+                false,
+                security_headers_middleware_with_hsts,
+            ));
+
+        // BE-06: Static assets and `/` do NOT emit `Vary: origin`, while keeping security headers!
+        for p in ["/", "/assets/app-abc.js", "/favicon.svg"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(p)
+                        .header(header::ORIGIN, "https://example.com")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "path {p}");
+            let vary_vals: Vec<String> = resp
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            assert!(
+                !vary_vals.iter().any(|v| v.contains("origin")),
+                "BE-06: {p} must not emit Vary: origin, got {vary_vals:?}"
+            );
+            assert!(has_vary_accept_encoding(resp.headers()));
+            assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+            assert!(resp.headers().contains_key("permissions-policy"));
+        }
+
+        // BE-08: Default localhost CORS allowed ONLY when Host is loopback; rejected for public Host or untrusted peer spoofing X-Forwarded-Host
+        let local_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/ping")
+                    .header(header::HOST, "localhost:8080")
+                    .header(header::ORIGIN, "http://localhost:5173")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_ok.status(), StatusCode::OK);
+        assert_eq!(
+            local_ok.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static("http://localhost:5173"))
+        );
+
+        let public_host_deny = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/v1/ping")
+                    .header(header::HOST, "api.example.com")
+                    .header(header::ORIGIN, "http://localhost:3000")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            public_host_deny
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "BE-08: public Host must reject http://localhost:3000 origin"
+        );
+
+        // Untrusted public TCP peer spoofing X-Forwarded-Host: localhost:8080 must be ignored
+        let mut spoof_req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/v1/ping")
+            .header(header::HOST, "api.example.com")
+            .header("x-forwarded-host", "localhost:8080")
+            .header(header::ORIGIN, "http://localhost:3000")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(Body::empty())
+            .unwrap();
+        spoof_req
+            .extensions_mut()
+            .insert(ConnectInfo("203.0.113.55:44321".parse::<SocketAddr>().unwrap()));
+        let spoof_resp = app.clone().oneshot(spoof_req).await.unwrap();
+        assert!(
+            spoof_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "BE-08: untrusted public peer must not spoof X-Forwarded-Host to gain localhost CORS"
+        );
+
+        // BE-10: Two-phase SPA 404 blocks probes without breaking real static files or SPA routes
+        for blocked in [
+            "/.git/config",
+            "/.env",
+            "/.env.local",
+            "/.vite/manifest.json",
+            "//xmlrpc.php",
+            "//wp-includes/wlwmanifest.xml",
+            "/config.yaml",
+            "/backup.sql",
+            "/js/missing.js",
+            "/missing.png",
+            "/.well-known/.env",
+            "/.well-known/shell.php",
+            "/.well-known/missing.json",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(blocked).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::NOT_FOUND,
+                "BE-10: expected 404 for scanner/missing static path {blocked}"
+            );
+        }
+
+        for allowed in [
+            "/",
+            "/admin/users",
+            "/favicon.svg",
+            "/assets/app-abc.js",
+            "/.well-known/tdmrep.json",
+            "/.well-known/security.txt",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(allowed).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "BE-10: expected 200 for legitimate path {allowed}"
+            );
+        }
+
+        // Verify explicit CIDR peer trust helper (shared with auth.rs)
+        let cidrs = vec!["203.0.113.0/24".to_string()];
+        assert!(crate::auth::peer_is_trusted_proxy_with_cidrs(
+            true,
+            Some("203.0.113.9:443".parse().unwrap()),
+            &cidrs
+        ));
+        assert!(!crate::auth::peer_is_trusted_proxy_with_cidrs(
+            true,
+            Some("10.0.0.5:443".parse().unwrap()),
+            &cidrs
+        ));
+        assert!(!crate::auth::peer_is_trusted_proxy_with_cidrs(
+            false,
+            Some("127.0.0.1:443".parse().unwrap()),
+            &[]
+        ));
     }
 }

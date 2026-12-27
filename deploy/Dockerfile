@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # =============================================================================
-# Stage 1: Frontend (Node 24 + pnpm + Vite 7 + Pre-compressed .gz/.br)
+# Stage 1: Frontend (Node 26 + pnpm + Vite 8 + Pre-compressed .gz/.br)
 # =============================================================================
 FROM node:26-alpine AS frontend-builder
 WORKDIR /src/frontend

@@ -1456,6 +1456,7 @@ async fn test_chaos_batcher_nul_sanitization_shutdown_drain_and_rollup_reconcili
                     user_agent: None,
                     cf_ray: None,
                     created_at: event_ts,
+                    count_in_sla: true,
                 });
             }
         }));

@@ -257,13 +257,13 @@ async fn test_spawn_evictor_prunes_idle_clients_and_expired_h2_fallbacks() {
 async fn test_ssrf_safe_dns_resolver_blocks_loopback_and_unresolvable_hosts() {
     let resolver = SsrfSafeDnsResolver;
 
-    // Unless APICLOUD_ALLOW_PRIVATE_UPSTREAM is set in parent env, localhost MUST be blocked
-    if !apicloud_core::validation::allow_private_upstream_for_tests() {
-        let name = Name::new("localhost".into());
+    // BE-04: Non-public hosts MUST be unconditionally blocked
+    for blocked in ["localhost", "127.0.0.1", "169.254.169.254", "::1"] {
+        let name = Name::new(blocked.into());
         let err = resolver.resolve(name).await.err().unwrap();
         assert!(
             err.to_string().contains("non-public IP"),
-            "unexpected resolver error: {err}"
+            "unexpected resolver error for {blocked}: {err}"
         );
     }
 
@@ -276,6 +276,47 @@ async fn test_ssrf_safe_dns_resolver_blocks_loopback_and_unresolvable_hosts() {
     // Unresolvable TLD (.invalid per RFC 2606) returns DNS lookup error
     let bad_name = Name::new("nonexistent-apicloud-test.invalid".into());
     assert!(resolver.resolve(bad_name).await.is_err());
+}
+
+#[tokio::test]
+async fn test_be04_dns_resolver_ignores_private_upstream_env_in_subprocess() {
+    // Verify in an isolated child process (zero in-process `unsafe` env mutation / UB)
+    // that `APICLOUD_ALLOW_PRIVATE_UPSTREAM=1` never weakens `SsrfSafeDnsResolver`.
+    if std::env::var_os("APICLOUD_BE04_DNS_CHILD_CHECK").is_some() {
+        assert_eq!(
+            std::env::var("APICLOUD_ALLOW_PRIVATE_UPSTREAM").as_deref(),
+            Ok("1")
+        );
+        let resolver = SsrfSafeDnsResolver;
+        for blocked in ["localhost", "127.0.0.1", "169.254.169.254", "::1"] {
+            let name = Name::new(blocked.into());
+            let err = resolver.resolve(name).await.err().unwrap();
+            assert!(
+                err.to_string().contains("non-public IP"),
+                "BE-04: resolver must reject {blocked} even when env var is set: {err}"
+            );
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("resolve current test binary");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "pool::exhaustive_tests::test_be04_dns_resolver_ignores_private_upstream_env_in_subprocess",
+            "--nocapture",
+        ])
+        .env("APICLOUD_BE04_DNS_CHILD_CHECK", "1")
+        .env("APICLOUD_ALLOW_PRIVATE_UPSTREAM", "1")
+        .output()
+        .expect("spawn isolated BE-04 DNS child check");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "BE-04 DNS child check failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+        output.status
+    );
 }
 
 #[tokio::test]

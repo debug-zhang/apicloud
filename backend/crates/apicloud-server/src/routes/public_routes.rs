@@ -98,6 +98,7 @@ pub async fn get_channel_monitor(
     }
 
     let now = Utc::now();
+    let upper_bound = now + Duration::seconds(60);
     let now_bucket = now.timestamp() / bucket_secs;
     let start_bucket = now_bucket - (bucket_count as i64) + 1;
     // R2-261: Align ALL queries (timeline, rollups, error breakdown, percentiles) to exact `start_bucket * bucket_secs`!
@@ -113,13 +114,14 @@ pub async fn get_channel_monitor(
 
     let is_3d_rollup = resolved_range == "3d";
 
-    // R2-261: Match `model = ANY($2)` strictly so `errors[]` matches KPI `error_count` with zero drift.
+    // R2-261 / BE-06 / BE-15: Match `model = ANY($2)` strictly, exclude non-SLA failover retries
+    // (`count_in_sla = TRUE`), and add `created_at <= $3` upper bound for PG19 future-partition pruning.
     let err_cat_fut = sqlx::query(
         r#"
         SELECT model, error_category, status_code,
                COUNT(*) AS cnt, MAX(user_safe_message) AS sample_msg
         FROM ops_error_logs
-        WHERE created_at >= $1 AND model = ANY($2)
+        WHERE created_at >= $1 AND created_at <= $3 AND model = ANY($2) AND count_in_sla = TRUE
         GROUP BY 1, 2, 3
         ORDER BY cnt DESC
         LIMIT 100
@@ -127,6 +129,7 @@ pub async fn get_channel_monitor(
     )
     .bind(aligned_since)
     .bind(&curated)
+    .bind(upper_bound)
     .fetch_all(&state.db);
 
     let err_cat_rows = if is_3d_rollup {
@@ -190,28 +193,30 @@ pub async fn get_channel_monitor(
                    percentile_cont(0.5) WITHIN GROUP (ORDER BY first_token_ms)::float8 AS p50_ttft_ms,
                    percentile_cont(0.9) WITHIN GROUP (ORDER BY first_token_ms)::float8 AS p90_ttft_ms
             FROM usage_logs
-            WHERE created_at >= $1 AND model = ANY($3)
+            WHERE created_at >= $1 AND created_at <= $4 AND model = ANY($3)
             GROUP BY 1, 2
             "#,
         )
         .bind(aligned_since)
         .bind(bucket_secs as f64)
         .bind(&curated)
+        .bind(upper_bound)
         .fetch_all(&state.db);
 
-        // R2-234 / R2-261: Compute true window-wide P50/P90 per model & overall (instead of weighted average of bucket P50s).
+        // R2-234 / R2-261 / BE-06: Compute true window-wide P50/P90 per model & overall with upper-bound partition pruning.
         let pct_fut = sqlx::query(
             r#"
             SELECT model,
                    percentile_cont(0.5) WITHIN GROUP (ORDER BY first_token_ms)::float8 AS p50_ttft_ms,
                    percentile_cont(0.9) WITHIN GROUP (ORDER BY first_token_ms)::float8 AS p90_ttft_ms
             FROM usage_logs
-            WHERE created_at >= $1 AND model = ANY($2) AND first_token_ms IS NOT NULL
+            WHERE created_at >= $1 AND created_at <= $3 AND model = ANY($2) AND first_token_ms IS NOT NULL
             GROUP BY GROUPING SETS ((model), ())
             "#,
         )
         .bind(aligned_since)
         .bind(&curated)
+        .bind(upper_bound)
         .fetch_all(&state.db);
 
         let err_rows_fut = sqlx::query(
@@ -220,13 +225,14 @@ pub async fn get_channel_monitor(
                    floor(extract(epoch from created_at) / $2)::bigint AS bucket_idx,
                    COUNT(*) AS errs
             FROM ops_error_logs
-            WHERE created_at >= $1 AND model = ANY($3)
+            WHERE created_at >= $1 AND created_at <= $4 AND model = ANY($3) AND count_in_sla = TRUE
             GROUP BY 1, 2
             "#,
         )
         .bind(aligned_since)
         .bind(bucket_secs as f64)
         .bind(&curated)
+        .bind(upper_bound)
         .fetch_all(&state.db);
 
         let (rows, pct_rows, err_rows, err_cat_rows) =
@@ -627,7 +633,7 @@ pub async fn build_key_usage_payload(
         SELECT id, request_id, model, endpoint, status_code,
                user_safe_category, user_safe_message, duration_ms, created_at
         FROM ops_error_logs
-        WHERE api_key_id = $1 AND created_at >= $2
+        WHERE api_key_id = $1 AND created_at >= $2 AND count_in_sla = TRUE
         ORDER BY created_at DESC, id DESC LIMIT 20
         "#,
     )
@@ -819,9 +825,10 @@ fn replace_script_placeholders_single_pass(template: &str, origin: &str, base_ur
 }
 
 /// `GET /codex-apicloud-setup.sh` — dynamically serves the macOS/Linux Codex CLI one-click setup script
-/// with strict `Authority` validation & single-pass placeholder injection (R2-003, R2-127).
+/// with strict `Authority` validation, trusted-proxy peer check (BE-08) & single-pass placeholder injection (R2-003, R2-127).
 pub async fn serve_codex_setup_script(
     State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let origin = if let Some(configured) = state.cfg.public_base_url.as_deref()
@@ -837,7 +844,7 @@ pub async fn serve_codex_setup_script(
     {
         parsed.as_str().trim_end_matches('/').to_string()
     } else {
-        let trust = state.cfg.trust_proxy_headers;
+        let trust = crate::peer_is_trusted_proxy(state.cfg.trust_proxy_headers, peer);
         let raw_host = if trust {
             headers
                 .get("x-forwarded-host")

@@ -1471,4 +1471,163 @@ mod tests {
             .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn test_lua_chunked_unpack_cleans_over_8500_expired_entries_be17() {
+        let pool = connect_test_redis().await;
+        let mut conn = pool.manager();
+        let expired_count: usize = 8_600;
+        let now_sec = 1_800_000_000i64;
+
+        // 1. admit_request.lua: >8,500 expired inflight entries on BOTH user and key ZSET+HASH
+        let uid = unique_id();
+        let kid = unique_id();
+        let gid = unique_id();
+        let uk = user_quota_key(uid);
+        let kk = api_key_quota_key(kid);
+        let u_inf_z = format!("inflight:user:{uid}");
+        let u_inf_h = format!("inflight:user:amt:{uid}");
+        let k_inf_z = format!("inflight:key:{kid}");
+        let k_inf_h = format!("inflight:key:amt:{kid}");
+        let u_conc = user_concurrency_key(uid);
+
+        hydrate_quota_cache(&pool, &uk, &unlimited_hydration(), 600)
+            .await
+            .unwrap();
+        hydrate_quota_cache(&pool, &kk, &unlimited_hydration(), 600)
+            .await
+            .unwrap();
+
+        for chunk_start in (0..expired_count).step_by(500) {
+            let chunk_end = (chunk_start + 500).min(expired_count);
+            let mut uz = redis::cmd("ZADD");
+            uz.arg(&u_inf_z);
+            let mut uh = redis::cmd("HSET");
+            uh.arg(&u_inf_h);
+            let mut kz = redis::cmd("ZADD");
+            kz.arg(&k_inf_z);
+            let mut kh = redis::cmd("HSET");
+            kh.arg(&k_inf_h);
+            for i in chunk_start..chunk_end {
+                let member = format!("exp_{i}");
+                uz.arg(now_sec - 10).arg(&member);
+                uh.arg(&member).arg("100");
+                kz.arg(now_sec - 10).arg(&member);
+                kh.arg(&member).arg("100");
+            }
+            let _: () = redis::pipe()
+                .add_command(uz)
+                .add_command(uh)
+                .add_command(kz)
+                .add_command(kh)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+        assert_eq!(conn.zcard::<_, usize>(&u_inf_z).await.unwrap(), expired_count);
+        assert_eq!(conn.zcard::<_, usize>(&k_inf_z).await.unwrap(), expired_count);
+
+        let admit_res = admit_request(&pool, &base_admit(uid, kid, gid, "req_be17_live", now_sec))
+            .await
+            .expect("BE-17: admit_request must chunk unpack without Lua stack overflow");
+        assert!(matches!(admit_res, AdmitOutcome::Allowed { .. }));
+        assert_eq!(conn.zcard::<_, usize>(&u_inf_z).await.unwrap(), 1);
+        assert_eq!(conn.hlen::<_, usize>(&u_inf_h).await.unwrap(), 1);
+        assert_eq!(conn.zcard::<_, usize>(&k_inf_z).await.unwrap(), 1);
+        assert_eq!(conn.hlen::<_, usize>(&k_inf_h).await.unwrap(), 1);
+
+        // 2. try_acquire_sticky.lua: >8,500 expired waiters in wait_lease + wait_order
+        let aid_sticky = unique_id();
+        let s_wl = account_wait_lease_key(aid_sticky);
+        let s_wo = account_wait_order_key(aid_sticky);
+        for chunk_start in (0..expired_count).step_by(500) {
+            let chunk_end = (chunk_start + 500).min(expired_count);
+            let mut wl = redis::cmd("ZADD");
+            wl.arg(&s_wl);
+            let mut wo = redis::cmd("ZADD");
+            wo.arg(&s_wo);
+            for i in chunk_start..chunk_end {
+                let member = format!("dead_s_{i}");
+                wl.arg(1i64).arg(&member);
+                wo.arg(i as i64).arg(&member);
+            }
+            let _: () = redis::pipe()
+                .add_command(wl)
+                .add_command(wo)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+        assert_eq!(conn.zcard::<_, usize>(&s_wl).await.unwrap(), expired_count);
+        let sticky_res = try_acquire_sticky(
+            &pool,
+            aid_sticky,
+            "req_be17_sticky",
+            2,
+            60,
+            5,
+            now_sec,
+            now_sec * 1000,
+            2000,
+        )
+        .await
+        .expect("BE-17: try_acquire_sticky must chunk unpack without Lua stack overflow");
+        assert_eq!(
+            sticky_res,
+            StickyAcquireOutcome::Acquired {
+                current_concurrency: 1
+            }
+        );
+        assert_eq!(conn.zcard::<_, usize>(&s_wl).await.unwrap(), 0);
+        assert_eq!(conn.zcard::<_, usize>(&s_wo).await.unwrap(), 0);
+
+        // 3. acquire_topk_account.lua: >8,500 expired waiters in wait_lease + wait_order
+        let aid_topk = unique_id();
+        let t_wl = account_wait_lease_key(aid_topk);
+        let t_wo = account_wait_order_key(aid_topk);
+        for chunk_start in (0..expired_count).step_by(500) {
+            let chunk_end = (chunk_start + 500).min(expired_count);
+            let mut wl = redis::cmd("ZADD");
+            wl.arg(&t_wl);
+            let mut wo = redis::cmd("ZADD");
+            wo.arg(&t_wo);
+            for i in chunk_start..chunk_end {
+                let member = format!("dead_t_{i}");
+                wl.arg(1i64).arg(&member);
+                wo.arg(i as i64).arg(&member);
+            }
+            let _: () = redis::pipe()
+                .add_command(wl)
+                .add_command(wo)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+        assert_eq!(conn.zcard::<_, usize>(&t_wl).await.unwrap(), expired_count);
+        let topk_res = acquire_topk_account(
+            &pool,
+            "req_be17_topk",
+            60,
+            now_sec,
+            now_sec * 1000,
+            &[(aid_topk, 2)],
+        )
+        .await
+        .expect("BE-17: acquire_topk_account must chunk unpack without Lua stack overflow");
+        assert_eq!(topk_res, Some(aid_topk));
+        assert_eq!(conn.zcard::<_, usize>(&t_wl).await.unwrap(), 0);
+        assert_eq!(conn.zcard::<_, usize>(&t_wo).await.unwrap(), 0);
+
+        cleanup_keys(
+            &pool,
+            &[uk, kk, u_inf_z, u_inf_h, k_inf_z, k_inf_h, u_conc],
+        )
+        .await;
+        crate::state::cleanup_account_redis_keys(&pool, aid_sticky)
+            .await
+            .unwrap();
+        crate::state::cleanup_account_redis_keys(&pool, aid_topk)
+            .await
+            .unwrap();
+    }
 }

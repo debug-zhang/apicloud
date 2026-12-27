@@ -123,6 +123,7 @@ jobs:
         run: |
           mkdir -p prebuilt
           cp backend/target/release/apicloud prebuilt/apicloud
+          strip prebuilt/apicloud
           cp -r frontend/dist prebuilt/static
           ls -lh prebuilt/apicloud
 

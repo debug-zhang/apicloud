@@ -121,6 +121,9 @@ pub struct TestUpstreamOverrides {
     pub codex_models_url: Option<String>,
     /// Overrides `CHATGPT_ALPHA_SEARCH_URL`
     pub codex_alpha_search_url: Option<String>,
+    /// Optional short timeout (ms) for `proxy_apikey_json_endpoint` (`embeddings`/`images_*`) in tests;
+    /// production default is `None` (120s).
+    pub apikey_endpoint_timeout_ms: Option<u64>,
 }
 
 fn validate_loopback_test_url(field: &str, raw: &str) {
@@ -274,8 +277,13 @@ impl AppState {
                 if !s.log_level.trim().is_empty() {
                     (self.log_reloader)(&s.log_level);
                 }
+                let prev = self.settings.load();
+                let monitor_changed = prev.curated_monitor_models != s.curated_monitor_models
+                    || prev.public_status_enabled != s.public_status_enabled;
                 self.settings.store(Arc::new(s));
-                self.channel_monitor_l1.invalidate_all();
+                if monitor_changed {
+                    self.channel_monitor_l1.invalidate_all();
+                }
                 info!("Runtime settings reloaded from PostgreSQL");
             }
             Err(e) => warn!("Failed to reload runtime settings: {e}"),
@@ -795,14 +803,14 @@ impl AppState {
     pub fn build_models_l1() -> Cache<String, (String, String)> {
         Cache::builder()
             .max_capacity(256)
-            .time_to_live(Duration::from_secs(3600))
+            .time_to_live(Duration::from_secs(86_400))
             .build()
     }
 
     pub fn build_channel_monitor_l1() -> Cache<String, serde_json::Value> {
         Cache::builder()
             .max_capacity(32)
-            .time_to_live(Duration::from_secs(12))
+            .time_to_live(Duration::from_secs(30))
             .build()
     }
 
@@ -884,6 +892,7 @@ mod unit_tests {
         assert!(def.codex_ws_url.is_none());
         assert!(def.codex_models_url.is_none());
         assert!(def.codex_alpha_search_url.is_none());
+        assert!(def.apikey_endpoint_timeout_ms.is_none());
 
         // Allowed strict loopback HTTP / WS URLs
         validate_loopback_test_url("oauth_token_url", "http://127.0.0.1:18080/oauth/token");

@@ -497,13 +497,6 @@ pub fn is_forbidden_outbound_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Returns true if private/loopback upstream base URLs are explicitly allowed (for local test mocks only).
-pub fn allow_private_upstream_for_tests() -> bool {
-    std::env::var("APICLOUD_ALLOW_PRIVATE_UPSTREAM")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
 /// Validate a proxy or upstream host against SSRF (blocks loopback/private/metadata/single-label hosts
 /// and resolves DNS to verify all returned IPs are globally routable) (F-010, R2-007).
 pub async fn validate_outbound_host_ssrf(host: &str, port: u16) -> AppResult<IpAddr> {
@@ -580,10 +573,9 @@ pub(crate) fn validate_resolved_ips(ips: impl IntoIterator<Item = IpAddr>) -> Ap
 }
 
 /// Validate an API-key account's optional `credentials.base_url` against SSRF & scheme abuse (R2-007).
-/// Enforces `https://`, forbids userinfo/fragment/query injection, and blocks private/loopback/metadata targets
-/// unless `APICLOUD_ALLOW_PRIVATE_UPSTREAM=1` is explicitly set in local test environments.
+/// Strictly enforces `https://`, forbids userinfo/fragment/query injection, and blocks private/loopback/metadata targets.
 pub async fn validate_upstream_base_url(raw: &str) -> AppResult<String> {
-    validate_upstream_base_url_with_policy(raw, allow_private_upstream_for_tests()).await
+    validate_upstream_base_url_with_policy(raw, false).await
 }
 
 /// Testability helper: identical to `validate_upstream_base_url` with injectable private-upstream flag.
@@ -1057,9 +1049,19 @@ mod tests {
         assert!(validate_upstream_base_url_with_policy("ftp://127.0.0.1/v1", true).await.is_err());
         assert!(validate_upstream_base_url_with_policy("http://u:p@127.0.0.1/", true).await.is_err());
 
-        // Exercise top-level wrapper
+        // Exercise top-level wrapper (BE-04: unconditionally blocks private/loopback upstream URLs)
         assert_eq!(validate_upstream_base_url("").await.unwrap(), "");
-        let _ = allow_private_upstream_for_tests();
+        for private_url in [
+            "http://127.0.0.1:18089/v1",
+            "https://127.0.0.1/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "https://localhost/v1",
+        ] {
+            assert!(
+                validate_upstream_base_url(private_url).await.is_err(),
+                "BE-04: validate_upstream_base_url must unconditionally reject {private_url:?}"
+            );
+        }
 
         // Multi-record DNS resolution validation: empty, all-public, and mixed [public, private] fail-closed
         let pub1: IpAddr = "1.1.1.1".parse().unwrap();
@@ -1068,6 +1070,49 @@ mod tests {
         assert!(validate_resolved_ips(Vec::<IpAddr>::new()).is_err());
         assert_eq!(validate_resolved_ips([pub1, pub2]).unwrap(), pub1);
         assert!(validate_resolved_ips([pub1, priv1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_be04_private_upstream_env_ignored_in_isolated_subprocess() {
+        // Verify in an isolated child process (zero in-process `unsafe` env mutation / UB)
+        // that setting `APICLOUD_ALLOW_PRIVATE_UPSTREAM=1` has zero effect on `validate_upstream_base_url`.
+        if std::env::var_os("APICLOUD_BE04_CHILD_CHECK").is_some() {
+            assert_eq!(
+                std::env::var("APICLOUD_ALLOW_PRIVATE_UPSTREAM").as_deref(),
+                Ok("1")
+            );
+            for private_url in [
+                "http://127.0.0.1:18089/v1",
+                "https://127.0.0.1/v1",
+                "http://169.254.169.254/latest/meta-data",
+                "https://localhost/v1",
+            ] {
+                assert!(
+                    validate_upstream_base_url(private_url).await.is_err(),
+                    "BE-04: validate_upstream_base_url must reject {private_url:?} even when env var is set"
+                );
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("resolve current test binary");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "validation::tests::test_be04_private_upstream_env_ignored_in_isolated_subprocess",
+                "--nocapture",
+            ])
+            .env("APICLOUD_BE04_CHILD_CHECK", "1")
+            .env("APICLOUD_ALLOW_PRIVATE_UPSTREAM", "1")
+            .output()
+            .expect("spawn isolated BE-04 child check");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "BE-04 child check failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+            output.status
+        );
     }
 
     #[test]

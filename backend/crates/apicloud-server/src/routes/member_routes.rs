@@ -1751,7 +1751,7 @@ pub async fn list_member_errors(
             r#"
             SELECT COUNT(*)::bigint
             FROM ops_error_logs
-            WHERE user_id = $1 AND created_at >= $2
+            WHERE user_id = $1 AND created_at >= $2 AND count_in_sla = TRUE
               AND ($3::bigint IS NULL OR api_key_id = $3)
               AND ($4::text IS NULL OR model = $4)
               AND ($5::text IS NULL OR endpoint = $5)
@@ -1768,7 +1768,7 @@ pub async fn list_member_errors(
             SELECT id, request_id, model, endpoint, status_code,
                    user_safe_category, user_safe_message, duration_ms, created_at
             FROM ops_error_logs
-            WHERE user_id = $1 AND created_at >= $2
+            WHERE user_id = $1 AND created_at >= $2 AND count_in_sla = TRUE
               AND ($3::bigint IS NULL OR api_key_id = $3)
               AND ($4::text IS NULL OR model = $4)
               AND ($5::text IS NULL OR endpoint = $5)
@@ -1790,7 +1790,7 @@ pub async fn list_member_errors(
             r#"
             SELECT COUNT(*)::bigint
             FROM ops_error_logs
-            WHERE user_id = $1
+            WHERE user_id = $1 AND count_in_sla = TRUE
               AND ($2::bigint IS NULL OR api_key_id = $2)
               AND ($3::text IS NULL OR model = $3)
               AND ($4::text IS NULL OR endpoint = $4)
@@ -1806,7 +1806,7 @@ pub async fn list_member_errors(
             SELECT id, request_id, model, endpoint, status_code,
                    user_safe_category, user_safe_message, duration_ms, created_at
             FROM ops_error_logs
-            WHERE user_id = $1
+            WHERE user_id = $1 AND count_in_sla = TRUE
               AND ($2::bigint IS NULL OR api_key_id = $2)
               AND ($3::text IS NULL OR model = $3)
               AND ($4::text IS NULL OR endpoint = $4)
