@@ -856,7 +856,9 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
         headers: { 'content-type': 'application/json' },
       }),
     );
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.waitFor(() => {
+      expect(qcAbort.getQueryState(['admin-overview'])?.fetchStatus).toBe('idle');
+    });
     expect(qcAbort.getQueryData(['admin-overview'])).toBeUndefined();
 
     // CR Nit-2: New session prefetch after abortAllPrefetches() receives a fresh non-aborted signal and populates cache
@@ -889,7 +891,9 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
         headers: { 'content-type': 'application/json' },
       }),
     );
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.waitFor(() => {
+      expect(qcSwitch.getQueryState(['admin-overview'])?.fetchStatus).toBe('idle');
+    });
     expect(qcSwitch.getQueryData(['admin-overview'])).toBeUndefined();
   });
 

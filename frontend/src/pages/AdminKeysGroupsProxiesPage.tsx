@@ -1059,15 +1059,22 @@ function AdminProxiesView() {
   const [eSaving, setESaving] = useState(false);
   const eSavingRef = useRef(false);
 
+  const mountedRef = useRef(true);
   const [probingProxyIds, setProbingProxyIds] = useState<number[]>([]);
+  const probingProxyIdsRef = useRef<Set<number>>(new Set());
   const [probeAllBusy, setProbeAllBusy] = useState(false);
+  const probeAllBusyRef = useRef(false);
   const probeAbortRef = useRef<AbortController | null>(null);
+  const quickImportAbortRef = useRef<AbortController | null>(null);
 
   const parsedQuick = useMemo(() => parseQuickProxyLines(quickText), [quickText]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       probeAbortRef.current?.abort();
+      quickImportAbortRef.current?.abort();
     };
   }, []);
 
@@ -1238,8 +1245,9 @@ function AdminProxiesView() {
   };
 
   const probeSingleProxy = async (p: ProxyItem) => {
-    if (probingProxyIds.includes(p.id)) return;
-    setProbingProxyIds((prev) => [...prev, p.id]);
+    if (probingProxyIdsRef.current.has(p.id)) return;
+    probingProxyIdsRef.current.add(p.id);
+    setProbingProxyIds(Array.from(probingProxyIdsRef.current));
     try {
       const res = await apiFetch<{
         last_quality_grade?: string;
@@ -1253,13 +1261,15 @@ function AdminProxiesView() {
     } catch (ex) {
       toast.error(ex, `检测代理「${p.name}」失败`);
     } finally {
-      setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
+      probingProxyIdsRef.current.delete(p.id);
+      setProbingProxyIds(Array.from(probingProxyIdsRef.current));
     }
   };
 
   // Sequential paced probe with AbortController + explicit 429 handling (R2-098)
   const probeAllProxies = async () => {
-    if (probeAllBusy || filteredProxies.length === 0) return;
+    if (probeAllBusyRef.current || filteredProxies.length === 0) return;
+    probeAllBusyRef.current = true;
     probeAbortRef.current?.abort();
     const ctrl = new AbortController();
     probeAbortRef.current = ctrl;
@@ -1270,7 +1280,9 @@ function AdminProxiesView() {
     try {
       for (const p of filteredProxies) {
         if (ctrl.signal.aborted) break;
-        setProbingProxyIds((prev) => (prev.includes(p.id) ? prev : [...prev, p.id]));
+        if (probingProxyIdsRef.current.has(p.id)) continue;
+        probingProxyIdsRef.current.add(p.id);
+        setProbingProxyIds(Array.from(probingProxyIdsRef.current));
         try {
           await apiFetch(`/api/v1/admin/proxies/${p.id}/probe`, {
             method: 'POST',
@@ -1287,7 +1299,8 @@ function AdminProxiesView() {
           }
           failCount += 1;
         } finally {
-          setProbingProxyIds((prev) => prev.filter((id) => id !== p.id));
+          probingProxyIdsRef.current.delete(p.id);
+          setProbingProxyIds(Array.from(probingProxyIdsRef.current));
         }
       }
       void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
@@ -1299,31 +1312,50 @@ function AdminProxiesView() {
         }
       }
     } finally {
-      setProbeAllBusy(false);
+      if (probeAbortRef.current === ctrl) {
+        probeAllBusyRef.current = false;
+        setProbeAllBusy(false);
+        probeAbortRef.current = null;
+      }
     }
   };
 
   const handleQuickImportProxies = async (e: FormEvent) => {
     e.preventDefault();
     if (quickImportingRef.current || parsedQuick.valid.length === 0) return;
+    quickImportAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    quickImportAbortRef.current = ctrl;
     quickImportingRef.current = true;
     setQuickImporting(true);
     let okCount = 0;
+    let rateLimited = false;
     const failReasons: string[] = [];
     try {
       for (const item of parsedQuick.valid) {
+        if (ctrl.signal.aborted) break;
         try {
           await apiFetch('/api/v1/admin/proxies', {
             method: 'POST',
+            signal: ctrl.signal,
             body: JSON.stringify(item),
           });
           okCount += 1;
         } catch (ex) {
+          if (ctrl.signal.aborted) break;
+          if (ex instanceof ApiError && ex.status === 429) {
+            rateLimited = true;
+            const retryHint = ex.retryAfterSec ? `（约 ${ex.retryAfterSec} 秒后可重试）` : '';
+            toast.error(new Error(`触发导入频率限制 (429)${retryHint}，已暂停后续批量导入`));
+            break;
+          }
           const msg = ex instanceof Error ? ex.message : '导入失败';
           failReasons.push(`${item.name}: ${msg}`);
         }
       }
+      if (!mountedRef.current || ctrl.signal.aborted) return;
       invalidateAll();
+      if (rateLimited) return;
       if (okCount > 0 && failReasons.length === 0) {
         toast.success(`已成功导入 ${okCount} 个出口代理`);
         setQuickText('');
@@ -1337,8 +1369,11 @@ function AdminProxiesView() {
         toast.error(new Error(failReasons[0] || '批量导入代理失败，请检查代理格式或名称是否重复'));
       }
     } finally {
-      quickImportingRef.current = false;
-      setQuickImporting(false);
+      if (quickImportAbortRef.current === ctrl) {
+        quickImportingRef.current = false;
+        if (mountedRef.current) setQuickImporting(false);
+        quickImportAbortRef.current = null;
+      }
     }
   };
 
@@ -1365,6 +1400,7 @@ function AdminProxiesView() {
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {probeAllBusy ? (
             <button
+              key="stop-probe"
               type="button"
               onClick={() => probeAbortRef.current?.abort()}
               className="g-btn-outline px-3.5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
@@ -1373,6 +1409,7 @@ function AdminProxiesView() {
             </button>
           ) : (
             <button
+              key="start-probe"
               type="button"
               disabled={filteredProxies.length === 0}
               onClick={() => void probeAllProxies()}

@@ -22,6 +22,7 @@ import type {
   AuditLogItem,
   ErrorLogItem,
   GroupItem,
+  RuntimeSettingsResponse,
   UsageLogItem,
 } from '../types';
 import { formatCompactNumber, formatDurationMs, formatUsd } from '../utils/format';
@@ -81,6 +82,7 @@ function AdminSettingsView() {
   const [simGroupId, setSimGroupId] = useState<string>('');
   const [simResult, setSimResult] = useState<SimAccount[] | null>(null);
   const [simBusy, setSimBusy] = useState(false);
+  const simBusyRef = useRef(false);
   const [savingReg, setSavingReg] = useState(false);
   const savingRegRef = useRef(false);
   const [savingRuntime, setSavingRuntime] = useState(false);
@@ -91,9 +93,9 @@ function AdminSettingsView() {
     isError: settingsError,
     error: settingsErrObj,
     refetch: refetchSettings,
-  } = useQuery<Record<string, unknown>>({
+  } = useQuery<RuntimeSettingsResponse>({
     queryKey: ['admin-settings'],
-    queryFn: ({ signal }) => apiFetch('/api/v1/admin/settings', { signal }),
+    queryFn: ({ signal }) => apiFetch<RuntimeSettingsResponse>('/api/v1/admin/settings', { signal }),
     enabled: hasToken,
     staleTime: META_STALE_TIME,
   });
@@ -125,30 +127,18 @@ function AdminSettingsView() {
   useEffect(() => {
     if (!settings) return;
     if (!regDirty) {
-      const reg = (settings.registration ?? {}) as { enabled?: boolean; allowed_email_domains?: string[] };
+      const reg = settings.registration ?? {};
       setRegEnabled(reg.enabled ?? true);
       setDomainsText((reg.allowed_email_domains ?? []).join('\n'));
     }
     if (!runtimeDirty) {
-      const sch = (settings.scheduler ?? {}) as {
-        weighted_enabled?: boolean;
-        weight_priority?: number;
-        weight_load?: number;
-        adaptive_concurrency_enabled?: boolean;
-      };
-      const codex = (settings.codex_client ?? {}) as {
-        enforce_allowed_clients?: boolean;
-        enforce_codex_cli_only?: boolean;
-        default_fingerprint_mode?: string;
-      };
-      const qap = (settings.quota_auto_pause ?? {}) as {
-        default_threshold_5h?: number;
-        default_threshold_7d?: number;
-      };
+      const sch = settings.scheduler ?? {};
+      const codex = settings.codex_client ?? {};
+      const qap = settings.quota_auto_pause ?? {};
       setLogLevel(String(settings.log_level ?? 'info'));
       setPublicStatusEnabled(settings.public_status_enabled !== false);
       const curated = Array.isArray(settings.curated_monitor_models)
-        ? (settings.curated_monitor_models as string[])
+        ? settings.curated_monitor_models
         : [];
       setCuratedModelsText(curated.join(', '));
       setEnforceAllowedClients(codex.enforce_allowed_clients ?? true);
@@ -272,7 +262,7 @@ function AdminSettingsView() {
   };
 
   const runSimulation = async () => {
-    if (simBusy) return;
+    if (simBusyRef.current) return;
     const wp = weightPriority.trim() === '' ? Number.NaN : Number(weightPriority);
     const wl = weightLoad.trim() === '' ? Number.NaN : Number(weightLoad);
     if (!Number.isFinite(wp) || wp < 0 || wp > 100 || !Number.isFinite(wl) || wl < 0 || wl > 100) {
@@ -280,6 +270,7 @@ function AdminSettingsView() {
       return;
     }
     const targetGid = simGroupId ? Number(simGroupId) : (groups[0]?.id ?? 1);
+    simBusyRef.current = true;
     setSimBusy(true);
     try {
       const res = await apiFetch<{ accounts: SimAccount[] }>('/api/v1/admin/scheduler/simulate', {
@@ -287,7 +278,7 @@ function AdminSettingsView() {
         body: JSON.stringify({
           group_id: targetGid,
           scheduler: {
-            ...(settings?.scheduler as Record<string, unknown> | undefined),
+            ...settings?.scheduler,
             weighted_enabled: weightedEnabled,
             weight_priority: wp,
             weight_load: wl,
@@ -301,6 +292,7 @@ function AdminSettingsView() {
     } catch (ex) {
       toast.error(ex, '试算流量分配比例失败');
     } finally {
+      simBusyRef.current = false;
       setSimBusy(false);
     }
   };
@@ -417,6 +409,7 @@ function AdminSettingsView() {
                 <option value="warn">warn</option>
                 <option value="info">info</option>
                 <option value="debug">debug</option>
+                <option value="trace">trace</option>
               </select>
             </label>
           </div>

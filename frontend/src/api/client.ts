@@ -40,6 +40,7 @@ export const PERMISSION_CHANGED_403_CODES = new Set([
   'TEAM_LEAD_REQUIRED',
   'TEAM_ACCESS_DENIED',
   'TEAM_REQUIRED',
+  'TEAM_DISABLED',
 ]);
 
 function isSessionInvalidStatusCode(status: number, code: string): boolean {
@@ -56,7 +57,16 @@ export function isSessionInvalidError(err: unknown): boolean {
 let unauthorizedHandler: (() => void) | null = null;
 let permissionChangedHandler: (() => void) | null = null;
 let unauthorizedPending = false;
+let unauthorizedTimer: ReturnType<typeof setTimeout> | null = null;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+export function resetApiClientStateForTest(): void {
+  if (unauthorizedTimer !== null) {
+    clearTimeout(unauthorizedTimer);
+    unauthorizedTimer = null;
+  }
+  unauthorizedPending = false;
+}
 
 export function registerUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
@@ -108,9 +118,7 @@ export function setStoredToken(token: string | null): void {
 
 export const ERROR_CODE_ZH: Record<string, string> = {
   FORBIDDEN_OUTBOUND_HOST: '主机地址不能指向本机回环、私网、CGNAT 或内网保留地址',
-  FORBIDDEN_PROXY_HOST: '代理主机不能指向本机回环、私网、CGNAT 或内网元数据地址',
   INVALID_BASE_URL: '上游地址协议或主机不受允许（必须为公网 HTTPS 地址且无控制字符）',
-  FORBIDDEN_UPSTREAM_URL: '上游地址协议或主机不受允许（必须为公网 HTTPS 地址）',
   INVALID_PROXY_NAME: '代理名称长度需在 1–100 个字符之间',
   INVALID_PROXY_HOST: '代理主机地址格式无效',
   INVALID_PROXY_PORT: '代理端口必须在 1–65535 之间',
@@ -124,11 +132,8 @@ export const ERROR_CODE_ZH: Record<string, string> = {
   PROXY_NOT_FOUND: '目标代理不存在、已停用或已被删除',
   PROXY_ALREADY_EXISTS: '同名代理已存在',
   PROXY_DISABLED: '绑定的出口代理当前已停用',
-  BOUND_PROXY_UNAVAILABLE: '该账号绑定的出口代理已停用或删除，已中止直连以防暴露源站 IP',
   OUTBOUND_HOST_DNS_TIMEOUT: '主机域名 DNS 解析超时，请检查域名是否可正常解析',
   OUTBOUND_HOST_UNRESOLVABLE: '主机域名无法解析出有效的公网 IP 地址',
-  PROXY_HOST_DNS_TIMEOUT: '代理域名 DNS 解析超时，请检查域名是否可正常解析',
-  PROXY_HOST_UNRESOLVABLE: '代理域名无法解析出公网 IP 地址',
   PROXY_IN_USE: '该代理仍绑定有活跃账号，请先解除账号绑定后再删除',
   PROXY_REFERENCED_AS_BACKUP: '该代理正作为其他代理的备用节点引用，请先解除引用',
   PROXY_PROBE_RATE_LIMITED: '代理探测过于频繁，请稍后再试',
@@ -152,11 +157,24 @@ export const ERROR_CODE_ZH: Record<string, string> = {
   INVALID_OAUTH_CODE: 'OAuth 授权码无效或为空',
   INVALID_OAUTH_STATE: 'OAuth 授权状态已过期或无效，请重新生成授权链接',
   OAUTH_STATE_OWNER_MISMATCH: '该 OAuth 授权链接由其他管理员会话发起，请重新生成',
-  INVALID_CREDENTIALS_LOGIN: '邮箱或密码不正确',
-  INVALID_CREDENTIALS_AUTH: '邮箱或密码不正确',
+  OAUTH_EXCHANGE_FAILED: 'OAuth 令牌换取失败，请检查授权码并重试',
+  OAUTH_EXCHANGE_TIMEOUT: 'OAuth 令牌换取超时，请检查出口代理或网络后重试',
+  OAUTH_EXCHANGE_TRANSPORT_ERROR: 'OAuth 令牌换取网络连接失败，请检查代理配置',
+  OAUTH_ID_TOKEN_EXPIRED: 'OAuth ID 令牌已过期，请重新发起授权',
+  OAUTH_REFRESH_REJECTED: 'OAuth 刷新令牌已被上游拒绝，请重新授权接入',
+  OAUTH_REFRESH_TRANSIENT: 'OAuth 令牌刷新遇到临时故障，稍后将自动重试',
+  INVALID_OAUTH_ENDPOINT: 'OAuth 端点地址格式无效',
+  FORBIDDEN_OAUTH_ENDPOINT: 'OAuth 端点地址不受允许',
+  WHAM_USAGE_TIMEOUT: '查询上游配额快照超时，请稍后重试',
+  WHAM_USAGE_TRANSPORT_ERROR: '查询上游配额快照网络连接失败',
+  WHAM_USAGE_HTTP_ERROR: '上游配额快照接口返回异常状态',
+  SUBSCRIPTIONS_TIMEOUT: '查询上游订阅信息超时，请稍后重试',
+  SUBSCRIPTIONS_TRANSPORT_ERROR: '查询上游订阅信息网络连接失败',
   INVALID_EMAIL: '邮箱格式无效（仅允许标准 ASCII 邮箱地址）',
   INVALID_DOMAIN: '邮箱域名格式无效',
   TOO_MANY_DOMAINS: '邮箱白名单域名数量超出上限',
+  INVALID_PURPOSE: '验证码用途参数无效',
+  INVALID_REQUEST: '请求内容格式无效',
   USER_DISABLED: '当前账号已被管理员停用，无法操作',
   USER_INACTIVE: '当前账号尚未激活或尚未通过团队审批，暂无法执行此操作',
   USER_NOT_ACTIVE: '该用户尚未激活或已被停用，无法启用其 API Key',
@@ -180,19 +198,24 @@ export const ERROR_CODE_ZH: Record<string, string> = {
   LOGIN_RATE_LIMITED: '登录尝试过于频繁，请稍后再试',
   REGISTER_RATE_LIMITED: '注册尝试过于频繁，请稍后再试',
   PASSWORD_CHANGE_RATE_LIMITED: '修改密码过于频繁，请稍后再试',
-  PASSWORD_RATE_LIMITED: '修改密码过于频繁，请稍后再试',
   OTP_RATE_LIMITED: '验证码发送过于频繁，请稍后再试',
   KEY_CREATE_RATE_LIMITED: '创建 API Key 过于频繁，请稍后再试',
+  KEY_LOOKUP_RATE_LIMITED: 'API Key 查询过于频繁，请稍后再试',
   KEY_LIMIT_REACHED: '当前账号可创建的活跃 API Key 数量已达上限',
   KEY_NOT_FOUND: '目标 API Key 不存在或已被删除',
+  INVALID_API_KEY: 'API Key 无效或不存在',
+  API_KEY_INACTIVE: 'API Key 当前处于停用状态',
+  API_KEY_EXPIRED: 'API Key 已超过有效期',
   TEAM_JOIN_RATE_LIMITED: '加入团队或邀请码校验过于频繁，请稍后再试',
   TEAM_SWITCH_RATE_LIMITED: '切换团队或邀请码校验过于频繁，请稍后再试',
   TEAM_REQUIRED: '请先加入已激活的团队后再创建 API Key',
   TEAM_CHANGED_CONCURRENTLY: '您的团队归属刚刚发生变更，请刷新页面后重试',
   TEAM_NOT_FOUND: '目标团队不存在或已被删除',
   TEAM_ALREADY_EXISTS: '同名或同标识的团队已存在',
-  TEAM_DISABLED: '目标团队已停用，无法加入或分配成员',
+  TEAM_DISABLED: '目标团队已停用，无法访问、加入或分配成员',
+  TEAM_INACTIVE: '所属团队当前处于未激活或停用状态',
   INVALID_TEAM_NAME: '团队名称长度需在 1–100 个字符之间',
+  INVALID_SLUG: '团队标识仅支持小写字母、数字和连字符',
   INVALID_TEAM_ROLE: '团队角色仅支持 member 或 tl',
   INVALID_JOIN_POLICY: '加入策略仅支持 open、approval、join_code 或 closed',
   JOIN_CODE_REQUIRED: '邀请码加入策略必须设置 4–64 位邀请码',
@@ -202,11 +225,13 @@ export const ERROR_CODE_ZH: Record<string, string> = {
   INVALID_JOIN_CODE: '团队邀请码不正确或长度不合规（需 4–64 位）',
   MEMBER_NOT_FOUND: '未找到符合条件的团队成员记录',
   GROUP_NOT_FOUND: '目标路由分组不存在、已停用或已被删除',
+  GROUP_DISABLED: '目标路由分组已停用',
   GROUP_REQUIRED: '所在团队尚未分配可用路由池，请联系管理员配置',
   NO_ACTIVE_GROUP: '系统当前没有可用的活跃路由分组',
   GROUP_ALREADY_EXISTS: '同名路由分组已存在',
   GROUP_NOT_ACTIVE: '该路由分组已停用或删除，无法启用绑定其上的 API Key',
   GROUP_NOT_ALLOWED: '所选路由池未分配给当前团队',
+  GROUP_NOT_PERMITTED: '该 API Key 所属路由池不在当前团队允许范围内',
   GROUP_NOT_PERMITTED_FOR_TEAM: '该 Key 所属路由池不在用户当前团队允许范围内',
   INVALID_GROUP_NAME: '分组名称长度需在 1–100 个字符之间',
   INVALID_MODEL_ALLOWLIST: '模型白名单配置格式无效',
@@ -215,21 +240,26 @@ export const ERROR_CODE_ZH: Record<string, string> = {
   INVALID_IP_ACL: 'IP 黑白名单格式无效',
   IP_ACL_TOO_LARGE: 'IP 黑白名单条目数超出允许上限',
   IP_ACL_CONFLICT: '同一 IP 不能同时出现在白名单与黑名单中',
+  IP_BLOCKED: '当前客户端 IP 位于 API Key 黑名单中，已拒绝访问',
+  IP_NOT_ALLOWED: '当前客户端 IP 不在 API Key 白名单允许范围内',
   INVALID_SCHEDULER_WEIGHT: '调度权重参数无效，请填写合法的有限非负数值',
   INVALID_SCHEDULER_TOP_K: 'Top-K 候选数量必须在 1–8 之间',
+  INVALID_STICKY_TTFT: '粘性逃逸 TTFT 阈值参数无效',
+  INVALID_STICKY_ERROR_RATE: '粘性逃逸错误率阈值参数无效',
+  INVALID_CODEX_POLICY: 'Codex 客户端策略配置无效',
   INVALID_QUOTA_THRESHOLD: '配额自动暂停阈值必须在 0–100 之间',
   INVALID_QUOTA_LIMIT: '配额上限不能为负数',
   QUOTA_LIMIT_TOO_LARGE: '配额上限不能超过 $10,000,000',
+  AMOUNT_OVERFLOW: '金额数值超出系统定点精度上限',
   INVALID_RPM_LIMIT: 'RPM 上限必须在 1–100,000 之间',
   INVALID_MULTIPLIER: '倍率参数必须在 0.0001–1000 之间',
+  INVALID_ID_LIST: 'ID 列表格式无效或包含非法条目',
   INVALID_STATUS: '状态值无效',
   INVALID_RANGE: '时间范围参数无效',
   INVALID_INPUT: '请求包含非法字符（如空字节）',
   INVALID_JSON: '请求 JSON 格式无效或字段类型不匹配',
   INVALID_QUERY_PARAMS: '查询参数格式无效',
   INVALID_PATH_PARAMS: '路径参数格式无效',
-  INVALID_QUERY: '查询参数格式无效',
-  INVALID_PATH: '路径参数格式无效',
   INVALID_SETTINGS_PAYLOAD: '系统配置项格式无效',
   INVALID_CURATED_MODELS: '监控模型列表格式无效或超过 64 个上限',
   INVALID_SITE_NAME: '站点名称长度需在 1–64 个字符之间',
@@ -248,7 +278,6 @@ export const ERROR_CODE_ZH: Record<string, string> = {
   WEAK_PASSWORD: '新密码长度需在 8–128 个字符之间',
   WRONG_PASSWORD: '当前密码不正确',
   PASSWORD_CHANGED_CONCURRENTLY: '密码已在其他会话中被修改，请重试',
-  PASSWORD_CONCURRENT_CHANGE: '密码已在其他会话中被修改，请重试',
   SMTP_NOT_CONFIGURED: '系统暂未配置发信服务，请联系管理员',
   SMTP_TIMEOUT: '邮件服务器连接超时，请稍后重试',
   INVALID_RESPONSE_FORMAT: '服务端返回了非预期的响应格式，请稍后重试',
@@ -375,7 +404,7 @@ export async function apiFetch<T>(
     let message =
       (res.status === 400 || res.status === 409) && code === 'USER_DISABLED'
         ? '目标用户处于已停用状态，无法执行此操作'
-        : code === 'INVALID_CREDENTIALS'
+        : res.status === 401 && code === 'INVALID_CREDENTIALS'
           ? '邮箱或密码不正确'
           : (ERROR_CODE_ZH[code] ?? rawMessage);
     if (res.status === 429 && retryAfterSec !== undefined && retryAfterSec > 0) {
@@ -394,7 +423,9 @@ export async function apiFetch<T>(
         try {
           unauthorizedHandler();
         } finally {
-          setTimeout(() => {
+          if (unauthorizedTimer !== null) clearTimeout(unauthorizedTimer);
+          unauthorizedTimer = setTimeout(() => {
+            unauthorizedTimer = null;
             unauthorizedPending = false;
           }, 50);
         }

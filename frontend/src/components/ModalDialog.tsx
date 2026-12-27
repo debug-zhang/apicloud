@@ -50,6 +50,15 @@ export function trapFocusOnTab(e: KeyboardEvent, container: HTMLElement | null):
 let bodyLockCount = 0;
 let savedBodyOverflow = '';
 
+export function resetModalStateForTest(): void {
+  modalStack.length = 0;
+  bodyLockCount = 0;
+  savedBodyOverflow = '';
+  if (typeof document !== 'undefined') {
+    document.body.style.overflow = '';
+  }
+}
+
 export function lockBodyScroll(): () => void {
   if (typeof document === 'undefined') return () => {};
   if (bodyLockCount === 0) {

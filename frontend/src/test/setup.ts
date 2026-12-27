@@ -4,8 +4,10 @@ import { afterEach, beforeEach, vi } from 'vitest';
 import {
   registerPermissionChangedHandler,
   registerUnauthorizedHandler,
+  resetApiClientStateForTest,
 } from '../api/client';
-import { modalStack } from '../components/ModalDialog';
+import { resetModalStateForTest } from '../components/ModalDialog';
+import { abortAllPrefetches } from '../utils/prefetch';
 
 function createMemoryStorage(): Storage {
   const store = new Map<string, string>();
@@ -204,8 +206,12 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  modalStack.length = 0;
+  abortAllPrefetches();
+  resetApiClientStateForTest();
+  resetModalStateForTest();
   registerUnauthorizedHandler(null);
   registerPermissionChangedHandler(null);
 

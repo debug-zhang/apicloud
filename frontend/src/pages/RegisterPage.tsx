@@ -24,6 +24,8 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
   const [error, setError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const sendingOtpRef = useRef(false);
+  const submittingRef = useRef(false);
   const otpAbortRef = useRef<AbortController | null>(null);
   const submitAbortRef = useRef<AbortController | null>(null);
 
@@ -84,12 +86,13 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
   };
 
   const handleSendOtp = async () => {
-    if (sendingOtp) return;
+    if (sendingOtpRef.current) return;
     const emailErr = validateEmailAgainstDomains(email);
     if (emailErr) {
       setError(emailErr);
       return;
     }
+    sendingOtpRef.current = true;
     otpAbortRef.current?.abort();
     const ctrl = new AbortController();
     otpAbortRef.current = ctrl;
@@ -110,13 +113,17 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
       if (!mountedRef.current || ctrl.signal.aborted) return;
       setError(err instanceof Error ? err.message : '发送验证码失败');
     } finally {
-      if (mountedRef.current) setSendingOtp(false);
+      if (otpAbortRef.current === ctrl) {
+        sendingOtpRef.current = false;
+        if (mountedRef.current) setSendingOtp(false);
+        otpAbortRef.current = null;
+      }
     }
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (loading || !registrationOpen) return;
+    if (submittingRef.current || !registrationOpen) return;
     const emailErr = validateEmailAgainstDomains(email);
     if (emailErr) {
       setError(emailErr);
@@ -137,6 +144,7 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
       return;
     }
 
+    submittingRef.current = true;
     submitAbortRef.current?.abort();
     const ctrl = new AbortController();
     submitAbortRef.current = ctrl;
@@ -161,7 +169,11 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
       if (!mountedRef.current || ctrl.signal.aborted) return;
       setError(err instanceof Error ? err.message : '注册失败');
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (submitAbortRef.current === ctrl) {
+        submittingRef.current = false;
+        if (mountedRef.current) setLoading(false);
+        submitAbortRef.current = null;
+      }
     }
   };
 

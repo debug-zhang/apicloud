@@ -16,6 +16,7 @@ import {
   registerPermissionChangedHandler,
   registerUnauthorizedHandler,
   removeSnapshot,
+  resetApiClientStateForTest,
   saveMatchingAuthSnapshot,
   saveSnapshot,
   setStoredToken,
@@ -93,7 +94,54 @@ describe('api/client: ApiError, session classification & query retry', () => {
     expect(keys.length).toBeGreaterThanOrEqual(120);
     expect(ERROR_CODE_ZH.TEAM_CHANGED_CONCURRENTLY).toContain('团队归属');
     expect(ERROR_CODE_ZH.INVALID_RESPONSE_FORMAT).toContain('响应格式');
-    expect(ERROR_CODE_ZH.BOUND_PROXY_UNAVAILABLE).toContain('代理');
+    for (const deadCode of [
+      'BOUND_PROXY_UNAVAILABLE',
+      'FORBIDDEN_PROXY_HOST',
+      'FORBIDDEN_UPSTREAM_URL',
+      'INVALID_CREDENTIALS_AUTH',
+      'INVALID_CREDENTIALS_LOGIN',
+      'INVALID_PATH',
+      'INVALID_QUERY',
+      'PASSWORD_CONCURRENT_CHANGE',
+      'PASSWORD_RATE_LIMITED',
+      'PROXY_HOST_DNS_TIMEOUT',
+      'PROXY_HOST_UNRESOLVABLE',
+    ]) {
+      expect(deadCode in ERROR_CODE_ZH, `dead error code ${deadCode} must be removed`).toBe(false);
+    }
+    for (const newCode of [
+      'AMOUNT_OVERFLOW',
+      'INVALID_ID_LIST',
+      'INVALID_SLUG',
+      'INVALID_STICKY_TTFT',
+      'INVALID_STICKY_ERROR_RATE',
+      'INVALID_CODEX_POLICY',
+      'INVALID_PURPOSE',
+      'KEY_LOOKUP_RATE_LIMITED',
+      'INVALID_API_KEY',
+      'OAUTH_EXCHANGE_FAILED',
+      'OAUTH_EXCHANGE_TIMEOUT',
+      'OAUTH_EXCHANGE_TRANSPORT_ERROR',
+      'OAUTH_ID_TOKEN_EXPIRED',
+      'OAUTH_REFRESH_REJECTED',
+      'OAUTH_REFRESH_TRANSIENT',
+      'WHAM_USAGE_TIMEOUT',
+      'WHAM_USAGE_TRANSPORT_ERROR',
+      'WHAM_USAGE_HTTP_ERROR',
+      'SUBSCRIPTIONS_TIMEOUT',
+      'SUBSCRIPTIONS_TRANSPORT_ERROR',
+      'INVALID_OAUTH_ENDPOINT',
+      'FORBIDDEN_OAUTH_ENDPOINT',
+      'IP_BLOCKED',
+      'IP_NOT_ALLOWED',
+      'API_KEY_INACTIVE',
+      'API_KEY_EXPIRED',
+      'GROUP_DISABLED',
+      'TEAM_INACTIVE',
+      'GROUP_NOT_PERMITTED',
+    ]) {
+      expect(ERROR_CODE_ZH[newCode], `missing ERROR_CODE_ZH.${newCode}`).toBeTruthy();
+    }
     // FE-10: all 10 control-plane error codes must have Chinese mappings
     for (const code of [
       'ADMIN_INACTIVE',
@@ -952,5 +1000,72 @@ describe('api/client: snapshot persistence, validation & self-healing (R2-075, R
     } finally {
       registerUnauthorizedHandler(null);
     }
+  });
+
+  it('scopes INVALID_CREDENTIALS login message to 401 only, handles 403 TEAM_DISABLED, and resets pending timer', async () => {
+    expect(PERMISSION_CHANGED_403_CODES.has('TEAM_DISABLED')).toBe(true);
+    const { router } = installFetchMock([
+      {
+        method: 'POST',
+        path: '/api/v1/admin/accounts',
+        handler: () => apiErrorResponse(400, 'INVALID_CREDENTIALS', 'bad creds json'),
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/auth/login',
+        handler: () => apiErrorResponse(401, 'INVALID_CREDENTIALS', 'wrong login'),
+      },
+      {
+        method: 'GET',
+        path: '/api/v1/me/keys',
+        handler: () => apiErrorResponse(403, 'TEAM_DISABLED', 'team disabled'),
+      },
+      {
+        method: 'GET',
+        path: '/api/v1/admin/ping',
+        handler: () => apiErrorResponse(401, 'INVALID_TOKEN', 'expired'),
+      },
+    ]);
+
+    await expect(apiFetch('/api/v1/admin/accounts', { method: 'POST' })).rejects.toMatchObject({
+      status: 400,
+      code: 'INVALID_CREDENTIALS',
+      message: ERROR_CODE_ZH.INVALID_CREDENTIALS,
+    });
+    await expect(
+      apiFetch('/api/v1/auth/login', { method: 'POST', skipAuth: true }),
+    ).rejects.toMatchObject({
+      status: 401,
+      code: 'INVALID_CREDENTIALS',
+      message: '邮箱或密码不正确',
+    });
+
+    const onPermChanged = vi.fn();
+    registerPermissionChangedHandler(onPermChanged);
+    setStoredToken('tok-team-disabled');
+    await expect(apiFetch('/api/v1/me/keys')).rejects.toMatchObject({
+      status: 403,
+      code: 'TEAM_DISABLED',
+    });
+    expect(onPermChanged).toHaveBeenCalledTimes(1);
+
+    const onUnauth = vi.fn();
+    registerUnauthorizedHandler(onUnauth);
+    setStoredToken('tok-same-401');
+    await expect(apiFetch('/api/v1/admin/ping')).rejects.toMatchObject({ status: 401 });
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+
+    // Rapid second 401 on the SAME token is debounced while unauthorizedPending=true
+    // Restore token via localStorage directly without calling setStoredToken (which clears the flag)
+    localStorage.setItem('apicloud_token_v1', 'tok-same-401');
+    await expect(apiFetch('/api/v1/admin/ping')).rejects.toMatchObject({ status: 401 });
+    expect(onUnauth).toHaveBeenCalledTimes(1);
+
+    // After resetApiClientStateForTest(), unauthorizedPending is cleared and next 401 fires immediately
+    localStorage.setItem('apicloud_token_v1', 'tok-same-401');
+    resetApiClientStateForTest();
+    await expect(apiFetch('/api/v1/admin/ping')).rejects.toMatchObject({ status: 401 });
+    expect(onUnauth).toHaveBeenCalledTimes(2);
+    expect(router.callsFor('/api/v1/admin/ping')).toHaveLength(3);
   });
 });

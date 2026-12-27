@@ -35,11 +35,13 @@ export function ConfirmDialog({
   const backdropMouseDownRef = useRef(false);
   const onCancelRef = useRef(onCancel);
   const busyRef = useRef(busy);
+  const dangerRef = useRef(danger);
   const submittingRef = useRef(false);
 
   useEffect(() => {
     onCancelRef.current = onCancel;
     busyRef.current = busy;
+    dangerRef.current = danger;
     if (!busy) {
       submittingRef.current = false;
     }
@@ -57,7 +59,9 @@ export function ConfirmDialog({
 
     const focusables = getFocusableElements(dialogRef.current);
     // Focus cancel button first for danger actions to prevent accidental double-Enter
-    const targetFocus = danger ? focusables[focusables.length - 2] ?? focusables[0] : focusables[focusables.length - 1];
+    const targetFocus = dangerRef.current
+      ? focusables[focusables.length - 2] ?? focusables[0]
+      : focusables[focusables.length - 1];
     if (targetFocus) {
       targetFocus.focus();
     } else {
@@ -85,7 +89,7 @@ export function ConfirmDialog({
         prevActive.focus();
       }
     };
-  }, [open, danger]);
+  }, [open]);
 
   if (!open) return null;
 

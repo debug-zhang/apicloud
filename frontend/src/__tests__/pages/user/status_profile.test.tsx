@@ -338,69 +338,72 @@ describe('StatusPage', () => {
 
   it('FE-11: reuses sibling tab fresh (<25s) localStorage snapshot on 30s poll while manual refresh forces network fetch', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const { router } = installFetchMock();
-    router.get('/api/v1/public/channel-monitor', () =>
-      jsonResponse(
+    try {
+      const { router } = installFetchMock();
+      router.get('/api/v1/public/channel-monitor', () =>
+        jsonResponse(
+          createChannelMonitorResponse({
+            range: '3h',
+            models: [
+              {
+                ...createChannelMonitorResponse().models[0],
+                model: 'origin-model-v1',
+              },
+            ],
+            pricing: [],
+          }),
+        ),
+      );
+
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+      });
+      renderWithProviders(<StatusPage />, { queryClient: qc });
+      expect(await screen.findByText('origin-model-v1')).toBeInTheDocument();
+      expect(router.callsFor('/api/v1/public/channel-monitor')).toHaveLength(1);
+
+      // Advance 15s, then simulate a sibling tab writing a fresh snapshot for range=3h
+      await vi.advanceTimersByTimeAsync(15_000);
+      saveSnapshot(
+        'channel-monitor:3h',
         createChannelMonitorResponse({
           range: '3h',
           models: [
             {
               ...createChannelMonitorResponse().models[0],
-              model: 'origin-model-v1',
+              model: 'sibling-tab-model-v2',
             },
           ],
           pricing: [],
         }),
-      ),
-    );
+      );
 
-    const qc = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
-    });
-    renderWithProviders(<StatusPage />, { queryClient: qc });
-    expect(await screen.findByText('origin-model-v1')).toBeInTheDocument();
-    expect(router.callsFor('/api/v1/public/channel-monitor')).toHaveLength(1);
+      // Advance remaining 15.5s so StatusPage's 30s poll runs -> must reuse sibling snapshot without calling network
+      await vi.advanceTimersByTimeAsync(15_500);
+      expect(await screen.findByText('sibling-tab-model-v2')).toBeInTheDocument();
+      expect(router.callsFor('/api/v1/public/channel-monitor')).toHaveLength(1);
 
-    // Advance 15s, then simulate a sibling tab writing a fresh snapshot for range=3h
-    await vi.advanceTimersByTimeAsync(15_000);
-    saveSnapshot(
-      'channel-monitor:3h',
-      createChannelMonitorResponse({
-        range: '3h',
-        models: [
-          {
-            ...createChannelMonitorResponse().models[0],
-            model: 'sibling-tab-model-v2',
-          },
-        ],
-        pricing: [],
-      }),
-    );
-
-    // Advance remaining 15.5s so StatusPage's 30s poll runs -> must reuse sibling snapshot without calling network
-    await vi.advanceTimersByTimeAsync(15_500);
-    expect(await screen.findByText('sibling-tab-model-v2')).toBeInTheDocument();
-    expect(router.callsFor('/api/v1/public/channel-monitor')).toHaveLength(1);
-
-    // Manual click on "刷新" bypasses sibling snapshot and forces origin fetch
-    router.once('GET', '/api/v1/public/channel-monitor', () =>
-      jsonResponse(
-        createChannelMonitorResponse({
-          range: '3h',
-          models: [
-            {
-              ...createChannelMonitorResponse().models[0],
-              model: 'manual-origin-model-v3',
-            },
-          ],
-          pricing: [],
-        }),
-      ),
-    );
-    fireEvent.click(screen.getByRole('button', { name: '刷新' }));
-    expect(await screen.findByText('manual-origin-model-v3')).toBeInTheDocument();
-    expect(router.callsFor('/api/v1/public/channel-monitor')).toHaveLength(2);
-    vi.useRealTimers();
+      // Manual click on "刷新" bypasses sibling snapshot and forces origin fetch
+      router.once('GET', '/api/v1/public/channel-monitor', () =>
+        jsonResponse(
+          createChannelMonitorResponse({
+            range: '3h',
+            models: [
+              {
+                ...createChannelMonitorResponse().models[0],
+                model: 'manual-origin-model-v3',
+              },
+            ],
+            pricing: [],
+          }),
+        ),
+      );
+      fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+      expect(await screen.findByText('manual-origin-model-v3')).toBeInTheDocument();
+      expect(router.callsFor('/api/v1/public/channel-monitor')).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -902,5 +905,87 @@ describe('ProfilePage', () => {
     expect(qc3.getQueryData(['auth-me'])).toEqual(userB);
     expect(loadMatchingAuthSnapshot()?.data).toEqual(userB);
     v3.unmount();
+  });
+
+  it('protects dirty username draft, merges password update onto latest cache, and resets stale selected team', async () => {
+    const initialUser = createMemberUser({
+      id: 2,
+      username: 'Initial Name',
+      team: createTeamMembership({ team_id: 1, team_name: 'Alpha' }),
+    });
+    const teamB = createTeamItem({ id: 2, name: 'Beta', join_policy: 'join_code' });
+    const teamC = createTeamItem({ id: 3, name: 'Gamma', join_policy: 'open' });
+    let currentTeams = [teamB, teamC];
+
+    const { router } = installFetchMock([
+      { method: 'GET', path: '/api/v1/teams/joinable', handler: () => ({ teams: currentTeams }) },
+      { method: 'GET', path: '/api/v1/me/keys', handler: () => ({ keys: [] }) },
+      { method: 'PUT', path: '/api/v1/auth/password', handler: () => ({ updated: true }) },
+      {
+        method: 'PUT',
+        path: '/api/v1/auth/profile',
+        handler: () => ({ ...initialUser, username: 'Draft Name' }),
+      },
+    ]);
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+    });
+    const view = renderWithProviders(<ProfilePage user={initialUser} />, {
+      token: 'tok-profile-fixes',
+      queryClient: qc,
+    });
+
+    // 1. Dirty username draft must survive background auth-me prop refresh
+    const nameInput = screen.getByLabelText('展示名称（1–64 个字符）') as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: 'Draft Name' } });
+    view.rerender(
+      <ProfilePage user={{ ...initialUser, username: 'Server Refreshed Name' }} />,
+    );
+    expect(nameInput.value).toBe('Draft Name');
+
+    // Saving clears dirty flag
+    fireEvent.submit(nameInput.closest('form')!);
+    expect(await screen.findByText('展示名已更新成功')).toBeInTheDocument();
+
+    // 2. Password change merges must_change_password onto latest cached auth-me (not stale user prop)
+    const freshCached = {
+      ...initialUser,
+      username: 'Newest Cached Name',
+      concurrency_limit: 99,
+      must_change_password: true,
+    };
+    qc.setQueryData(['auth-me'], freshCached);
+    fireEvent.change(screen.getByLabelText('当前密码'), { target: { value: 'OldPass123!' } });
+    fireEvent.change(screen.getByLabelText('新密码（至少 8 位）'), {
+      target: { value: 'NewStrongPass!9' },
+    });
+    fireEvent.submit(screen.getByLabelText('新密码（至少 8 位）').closest('form')!);
+    expect(
+      await screen.findByText('密码已更新成功，其他设备的旧会话已自动失效'),
+    ).toBeInTheDocument();
+    expect(qc.getQueryData(['auth-me'])).toEqual({
+      ...freshCached,
+      must_change_password: false,
+    });
+
+    // 3. Removing selected targetTeamId from joinableTeams resets targetTeamId, joinCode, confirmSwitch
+    const select = (await screen.findByLabelText('目标团队')) as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: '2' } });
+    const codeInput = (await screen.findByLabelText('团队邀请码')) as HTMLInputElement;
+    fireEvent.change(codeInput, { target: { value: 'SECRET123' } });
+    fireEvent.click(screen.getByRole('button', { name: '退出当前团队并切换' }));
+    expect(await screen.findByRole('dialog', { name: '确认切换所属团队' })).toBeInTheDocument();
+
+    currentTeams = [teamC];
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ['joinable-teams'] });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '确认切换所属团队' })).not.toBeInTheDocument();
+      expect(select.value).toBe('');
+    });
+    expect(screen.queryByLabelText('团队邀请码')).not.toBeInTheDocument();
+    expect(router.callsFor('/api/v1/teams/joinable').length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -18,6 +18,8 @@ export function ProfilePage({
 
   // Display name state
   const [username, setUsername] = useState(user.username);
+  const [usernameDirty, setUsernameDirty] = useState(false);
+  const usernameEditSeqRef = useRef(0);
   const [savingName, setSavingName] = useState(false);
   const [nameMsg, setNameMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -77,13 +79,27 @@ export function ProfilePage({
   });
 
   useEffect(() => {
-    setUsername(user.username);
-  }, [user.username]);
+    if (!usernameDirty) {
+      setUsername(user.username);
+    }
+  }, [user.username, usernameDirty]);
 
   // Exclude both current active team and current pending team (R2-114)
   const otherTeams = joinableTeams.filter((t) => user.team?.team_id !== t.id);
   const selectedTeam = otherTeams.find((t) => String(t.id) === targetTeamId) ?? null;
   const activeKeys = myKeys.filter((k) => k.status === 'active');
+
+  useEffect(() => {
+    if (
+      !teamsLoading &&
+      targetTeamId &&
+      !joinableTeams.some((t) => user.team?.team_id !== t.id && String(t.id) === targetTeamId)
+    ) {
+      setTargetTeamId('');
+      setJoinCode('');
+      setConfirmSwitch(false);
+    }
+  }, [joinableTeams, targetTeamId, teamsLoading, user.team?.team_id]);
 
   const handleUpdateName = async (e: FormEvent) => {
     e.preventDefault();
@@ -93,6 +109,7 @@ export function ProfilePage({
       setNameMsg({ type: 'err', text: '展示名称不能为空' });
       return;
     }
+    const savedSeq = usernameEditSeqRef.current;
     const reqToken = getStoredToken();
     nameAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -108,6 +125,9 @@ export function ProfilePage({
       });
       if (!mountedRef.current || ctrl.signal.aborted || !reqToken || getStoredToken() !== reqToken) {
         return;
+      }
+      if (usernameEditSeqRef.current === savedSeq) {
+        setUsernameDirty(false);
       }
       saveMatchingAuthSnapshot(updated, reqToken);
       qc.setQueryData(['auth-me'], updated);
@@ -217,7 +237,8 @@ export function ProfilePage({
       if (!mountedRef.current || ctrl.signal.aborted || !reqToken || getStoredToken() !== reqToken) {
         return;
       }
-      const updatedUser: UserProfile = { ...user, must_change_password: false };
+      const baseUser = qc.getQueryData<UserProfile>(['auth-me']) ?? user;
+      const updatedUser: UserProfile = { ...baseUser, must_change_password: false };
       if (res.token) {
         setStoredToken(res.token);
         saveMatchingAuthSnapshot(updatedUser, res.token);
@@ -291,7 +312,11 @@ export function ProfilePage({
             required
             maxLength={64}
             value={username}
-            onChange={(e) => setUsername(e.target.value)}
+            onChange={(e) => {
+              usernameEditSeqRef.current += 1;
+              setUsernameDirty(true);
+              setUsername(e.target.value);
+            }}
             placeholder="输入新的展示名称"
             className="g-input text-[13px]"
           />

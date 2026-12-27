@@ -24,6 +24,7 @@ import {
   shouldRetryQuery,
   TOKEN_STORAGE_KEY,
 } from './api/client';
+import { ModalDialog } from './components/ModalDialog';
 import { PageSkeleton, type SkeletonVariant } from './components/PageSkeleton';
 import { ToastProvider } from './components/ToastProvider';
 import { I18nContext, loadStoredLocale, persistLocale, translate, type Locale } from './i18n';
@@ -162,29 +163,22 @@ class ModalErrorBoundary extends Component<
   render() {
     if (this.state.error) {
       const chunkErr = isChunkLoadError(this.state.error);
+      const handleClose = () => {
+        this.setState({ error: null });
+        this.props.onClose();
+      };
       return (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="接入配置弹窗加载失败"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-        >
-          <div className="g-card p-6 max-w-md w-full flex flex-col items-center text-center gap-3">
-            <div className="text-[16px] font-semibold text-[var(--text-primary)]">
-              {chunkErr ? '检测到应用已发布新版本' : '加载接入配置弹窗失败'}
-            </div>
-            <div className="text-[13px] text-[var(--text-secondary)]">
-              {chunkErr
-                ? '弹窗资源已更新，请刷新浏览器加载最新资源（当前页面内容已保留）。'
-                : this.state.error.message || '请关闭弹窗后重试，或刷新页面。'}
-            </div>
-            <div className="flex items-center gap-2 pt-2">
+        <ModalDialog
+          open
+          ariaLabel="接入配置弹窗加载失败"
+          title={chunkErr ? '检测到应用已发布新版本' : '加载接入配置弹窗失败'}
+          maxWidth="max-w-md"
+          onClose={handleClose}
+          footer={
+            <>
               <button
                 type="button"
-                onClick={() => {
-                  this.setState({ error: null });
-                  this.props.onClose();
-                }}
+                onClick={handleClose}
                 className="g-btn-outline px-4 py-1.5 text-[13px] cursor-pointer"
               >
                 关闭
@@ -196,24 +190,34 @@ class ModalErrorBoundary extends Component<
               >
                 刷新页面
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        >
+          <p className="text-[13px] text-[var(--text-secondary)] text-center">
+            {chunkErr
+              ? '弹窗资源已更新，请刷新浏览器加载最新资源（当前页面内容已保留）。'
+              : this.state.error.message || '请关闭弹窗后重试，或刷新页面。'}
+          </p>
+        </ModalDialog>
       );
     }
     return this.props.children;
   }
 }
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 15_000,
-      refetchOnWindowFocus: false,
-      retry: shouldRetryQuery,
+export function createAppQueryClient(): QueryClient {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        staleTime: 15_000,
+        refetchOnWindowFocus: false,
+        retry: shouldRetryQuery,
+      },
     },
-  },
-});
+  });
+}
+
+const defaultQueryClient = createAppQueryClient();
 
 const ROUTE_TO_PATH: Record<string, string> = {
   status: '/',
@@ -811,7 +815,7 @@ function AppContent() {
   );
 }
 
-export function App() {
+export function App({ queryClient = defaultQueryClient }: { queryClient?: QueryClient } = {}) {
   return (
     <PageErrorBoundary fullScreen>
       <QueryClientProvider client={queryClient}>

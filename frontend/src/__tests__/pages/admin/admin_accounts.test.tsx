@@ -547,9 +547,12 @@ describe('AdminAccountsPage', () => {
     vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValueOnce(new Error('denied'));
     const origExec = document.execCommand;
     document.execCommand = vi.fn(() => false);
-    await user.click(within(dialog).getByRole('button', { name: /已复制|复制链接/ }));
-    expect(await screen.findByText('复制失败，请手动选中链接复制')).toBeInTheDocument();
-    document.execCommand = origExec;
+    try {
+      await user.click(within(dialog).getByRole('button', { name: /已复制|复制链接/ }));
+      expect(await screen.findByText('复制失败，请手动选中链接复制')).toBeInTheDocument();
+    } finally {
+      document.execCommand = origExec;
+    }
 
     // Paste error callback -> alert shown & submit disabled
     const codeArea = within(dialog).getByLabelText(/授权回调链接或 Code/);
@@ -1097,5 +1100,74 @@ describe('AdminAccountsPage', () => {
     expect(
       await screen.findByText('触发配额刷新频率限制 (429)（约 12 秒后可重试），已暂停后续批量刷新'),
     ).toBeInTheDocument();
+  });
+
+  it('deduplicates synchronous double-clicks on refreshSingleQuota and refreshAllQuotas via ref locks', async () => {
+    let resolveQuota!: (res: Response) => void;
+    const { router } = installFetchMock([
+      {
+        method: 'GET',
+        path: '/api/v1/admin/accounts',
+        handler: {
+          accounts: [createAccountItem({ id: 701, name: 'acc-dedup', auth_type: 'oauth' })],
+        },
+      },
+      { method: 'GET', path: '/api/v1/admin/groups', handler: { groups: [] } },
+      { method: 'GET', path: '/api/v1/admin/proxies', handler: { proxies: [] } },
+      {
+        method: 'POST',
+        path: '/api/v1/admin/accounts/701/quota/refresh',
+        handler: () =>
+          new Promise<Response>((r) => {
+            resolveQuota = r;
+          }),
+      },
+    ]);
+
+    renderWithProviders(<AdminAccountsPage onGoSettings={vi.fn()} />, {
+      token: 'admin-tok-quota-dedup',
+    });
+
+    const singleBtn = await screen.findByRole('button', { name: '刷新账号 acc-dedup 配额' });
+    act(() => {
+      singleBtn.click();
+      singleBtn.click();
+    });
+    await waitFor(() => expect(resolveQuota).toBeDefined());
+    expect(router.callsFor('/api/v1/admin/accounts/701/quota/refresh', 'POST')).toHaveLength(1);
+
+    await act(async () => {
+      resolveQuota(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    expect(await screen.findByText('已刷新账号「acc-dedup」配额快照')).toBeInTheDocument();
+
+    router.clearCalls();
+    let resolveBatch!: (res: Response) => void;
+    router.post('/api/v1/admin/accounts/701/quota/refresh', () =>
+      new Promise<Response>((r) => {
+        resolveBatch = r;
+      }),
+    );
+    const batchBtn = screen.getByRole('button', { name: /刷新筛选配额|刷新全部配额/ });
+    act(() => {
+      batchBtn.click();
+      batchBtn.click();
+    });
+    await waitFor(() => expect(resolveBatch).toBeDefined());
+    expect(router.callsFor('/api/v1/admin/accounts/701/quota/refresh', 'POST')).toHaveLength(1);
+    await act(async () => {
+      resolveBatch(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    expect(await screen.findByText('已刷新 1 个账号的配额快照')).toBeInTheDocument();
   });
 });

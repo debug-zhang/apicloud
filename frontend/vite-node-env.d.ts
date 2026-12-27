@@ -24,6 +24,7 @@ declare module 'node:crypto' {
 declare module 'node:fs' {
   export function existsSync(path: string): boolean;
   export function mkdtempSync(prefix: string): string;
+  export function readdirSync(path: string): string[];
   export function readFileSync(path: string, encoding: 'utf-8'): string;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function unlinkSync(path: string): void;
@@ -37,3 +38,23 @@ declare module 'node:path' {
   export function join(...paths: string[]): string;
   export function resolve(...paths: string[]): string;
 }
+
+declare module 'node:child_process' {
+  export function execFileSync(
+    file: string,
+    args?: readonly string[],
+    options?: {
+      cwd?: string;
+      encoding?: 'utf8' | 'utf-8';
+      stdio?: 'pipe' | 'ignore' | 'inherit';
+    },
+  ): string;
+}
+
+declare module 'node:zlib' {
+  export function gzipSync(data: string | Uint8Array): Uint8Array;
+}
+
+declare const process: {
+  env: Record<string, string | undefined>;
+};

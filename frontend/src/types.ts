@@ -47,6 +47,53 @@ export interface PublicSettings {
   curated_monitor_models: string[];
 }
 
+export interface RuntimeSettingsResponse {
+  registration?: {
+    enabled?: boolean;
+    allowed_email_domains?: string[];
+  };
+  scheduler?: {
+    weighted_enabled?: boolean;
+    weight_priority?: number;
+    weight_load?: number;
+    weight_queue?: number;
+    weight_error_rate?: number;
+    weight_ttft?: number;
+    weight_reset?: number;
+    weight_quota_headroom?: number;
+    weight_upstream_cost?: number;
+    lb_top_k?: number;
+    sticky_session_ttl_seconds?: number;
+    sticky_session_max_waiting?: number;
+    sticky_session_wait_timeout_seconds?: number;
+    sticky_escape_enabled?: boolean;
+    sticky_escape_ttft_ms?: number;
+    sticky_escape_error_rate?: number;
+    response_id_ttl_seconds?: number;
+    adaptive_concurrency_enabled?: boolean;
+  };
+  quota_auto_pause?: {
+    default_threshold_5h?: number;
+    default_threshold_7d?: number;
+    stale_snapshot_seconds?: number;
+  };
+  codex_client?: {
+    enforce_allowed_clients?: boolean;
+    enforce_codex_cli_only?: boolean;
+    default_fingerprint_mode?: 'off' | 'device' | 'session' | 'full' | string;
+    allow_app_server_clients?: boolean;
+    canonical_client_version?: string;
+    canonical_originator?: string;
+    compact_fallback_model?: string;
+    first_output_timeout_seconds?: number;
+    high_reasoning_first_output_timeout_seconds?: number;
+  };
+  curated_monitor_models?: string[];
+  public_status_enabled?: boolean;
+  site_name?: string;
+  log_level?: 'trace' | 'debug' | 'info' | 'warn' | 'error' | string;
+}
+
 export interface ChannelMonitorSlot {
   ts: string;
   state: 'active' | 'ok' | 'empty' | 'gap' | string;

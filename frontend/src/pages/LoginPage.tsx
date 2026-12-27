@@ -15,6 +15,7 @@ export function LoginPage({ onSuccess, onGoRegister }: LoginPageProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -27,7 +28,8 @@ export function LoginPage({ onSuccess, onGoRegister }: LoginPageProps) {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (loading) return;
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -47,7 +49,11 @@ export function LoginPage({ onSuccess, onGoRegister }: LoginPageProps) {
       if (!mountedRef.current || ctrl.signal.aborted) return;
       setError(err instanceof Error ? err.message : '登录失败，请检查邮箱和密码');
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (abortRef.current === ctrl) {
+        submittingRef.current = false;
+        if (mountedRef.current) setLoading(false);
+        abortRef.current = null;
+      }
     }
   };
 

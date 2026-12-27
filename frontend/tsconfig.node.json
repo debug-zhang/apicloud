@@ -16,6 +16,7 @@
     "vite.config.ts",
     "vitest.config.ts",
     "vite-node-env.d.ts",
-    "src/__tests__/core/vite_build_regression.test.ts"
+    "src/__tests__/core/vite_build_regression.test.ts",
+    "src/__tests__/contracts/cross_stack_contract.test.ts"
   ]
 }

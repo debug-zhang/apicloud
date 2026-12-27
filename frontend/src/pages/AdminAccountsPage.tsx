@@ -190,7 +190,9 @@ export function AdminAccountsPage({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [groupFilter, setGroupFilter] = useState('');
   const [refreshAllBusy, setRefreshAllBusy] = useState(false);
+  const refreshAllBusyRef = useRef(false);
   const [refreshingIds, setRefreshingIds] = useState<number[]>([]);
+  const refreshingIdsRef = useRef<Set<number>>(new Set());
   const [togglingCodexIds, setTogglingCodexIds] = useState<number[]>([]);
   const togglingCodexIdsRef = useRef<Set<number>>(new Set());
   const refreshAbortRef = useRef<AbortController | null>(null);
@@ -431,8 +433,9 @@ export function AdminAccountsPage({
   };
 
   const refreshSingleQuota = async (a: AccountItem) => {
-    if (refreshingIds.includes(a.id)) return;
-    setRefreshingIds((prev) => [...prev, a.id]);
+    if (refreshingIdsRef.current.has(a.id)) return;
+    refreshingIdsRef.current.add(a.id);
+    setRefreshingIds(Array.from(refreshingIdsRef.current));
     try {
       await apiFetch(`/api/v1/admin/accounts/${a.id}/quota/refresh`, { method: 'POST' });
       void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
@@ -440,17 +443,19 @@ export function AdminAccountsPage({
     } catch (ex) {
       toast.error(ex, '刷新配额失败');
     } finally {
-      setRefreshingIds((prev) => prev.filter((id) => id !== a.id));
+      refreshingIdsRef.current.delete(a.id);
+      setRefreshingIds(Array.from(refreshingIdsRef.current));
     }
   };
 
   const refreshAllQuotas = async () => {
-    if (refreshAllBusy) return;
+    if (refreshAllBusyRef.current) return;
     const targets = filteredAccounts.filter((a) => ['oauth', 'codex_pat', 'setup_token'].includes(a.auth_type));
     if (targets.length === 0) {
       toast.toast('当前列表中没有可刷新配额的 OAuth 账号', 'info');
       return;
     }
+    refreshAllBusyRef.current = true;
     refreshAbortRef.current?.abort();
     const ctrl = new AbortController();
     refreshAbortRef.current = ctrl;
@@ -466,7 +471,9 @@ export function AdminAccountsPage({
           while (queue.length > 0 && !ctrl.signal.aborted) {
             const acc = queue.shift();
             if (!acc) break;
-            setRefreshingIds((prev) => (prev.includes(acc.id) ? prev : [...prev, acc.id]));
+            if (refreshingIdsRef.current.has(acc.id)) continue;
+            refreshingIdsRef.current.add(acc.id);
+            setRefreshingIds(Array.from(refreshingIdsRef.current));
             try {
               await apiFetch(`/api/v1/admin/accounts/${acc.id}/quota/refresh`, {
                 method: 'POST',
@@ -488,7 +495,8 @@ export function AdminAccountsPage({
               }
               failCount += 1;
             } finally {
-              setRefreshingIds((prev) => prev.filter((id) => id !== acc.id));
+              refreshingIdsRef.current.delete(acc.id);
+              setRefreshingIds(Array.from(refreshingIdsRef.current));
             }
           }
         }),
@@ -502,7 +510,11 @@ export function AdminAccountsPage({
         }
       }
     } finally {
-      setRefreshAllBusy(false);
+      if (refreshAbortRef.current === ctrl) {
+        refreshAllBusyRef.current = false;
+        setRefreshAllBusy(false);
+        refreshAbortRef.current = null;
+      }
     }
   };
 
@@ -624,6 +636,7 @@ export function AdminAccountsPage({
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {refreshAllBusy ? (
             <button
+              key="stop-refresh"
               type="button"
               onClick={() => refreshAbortRef.current?.abort()}
               className="g-btn-outline px-3.5 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer"
@@ -632,6 +645,7 @@ export function AdminAccountsPage({
             </button>
           ) : (
             <button
+              key="start-refresh"
               type="button"
               disabled={refreshableCount === 0}
               onClick={() => void refreshAllQuotas()}

@@ -786,7 +786,7 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
     router.post('/api/v1/admin/proxies', () => {
       importIdx += 1;
       if (importIdx === 1) return { id: 101 };
-      return apiErrorResponse(400, 'FORBIDDEN_PROXY_HOST', 'forbidden');
+      return apiErrorResponse(400, 'FORBIDDEN_OUTBOUND_HOST', 'forbidden');
     });
     await user.click(within(dialog).getByRole('button', { name: '导入 2 个代理' }));
     expect(await screen.findByText(/已导入 1 个代理，1 个失败/)).toBeInTheDocument();
@@ -829,11 +829,11 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
     router.once(
       'POST',
       '/api/v1/admin/proxies',
-      apiErrorResponse(400, 'FORBIDDEN_PROXY_HOST', 'forbidden'),
+      apiErrorResponse(400, 'FORBIDDEN_OUTBOUND_HOST', 'forbidden'),
     );
     fireEvent.submit(stdForm);
     expect(
-      await screen.findByText('代理主机不能指向本机回环、私网、CGNAT 或内网元数据地址'),
+      await screen.findByText('主机地址不能指向本机回环、私网、CGNAT 或内网保留地址'),
     ).toBeInTheDocument();
 
     fireEvent.submit(stdForm);
@@ -1081,5 +1081,93 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
     expect(
       within(backupSelect).getByRole('option', { name: '#999（已停用或已删除）' }),
     ).toBeInTheDocument();
+  });
+
+  it('enforces sync ref dedup on probeSingleProxy/probeAllProxies and 429 circuit breaker on handleQuickImportProxies', async () => {
+    let resolveProbe!: (res: Response) => void;
+    const { router } = installFetchMock([
+      {
+        method: 'GET',
+        path: '/api/v1/admin/proxies',
+        handler: { proxies: [createProxyItem({ id: 51, name: 'sg-edge' })] },
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/admin/proxies/51/probe',
+        handler: () =>
+          new Promise<Response>((r) => {
+            resolveProbe = r;
+          }),
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/admin/proxies',
+        handler: () =>
+          apiErrorResponse(429, 'PROXY_CREATE_RATE_LIMITED', 'too many', {
+            'Retry-After': '15',
+          }),
+      },
+    ]);
+
+    renderWithProviders(<AdminKeysGroupsProxiesPage mode="proxies" />, {
+      token: 'admin-tok-proxies-dedup',
+    });
+
+    const probeBtn = await screen.findByRole('button', { name: '检测' });
+    act(() => {
+      probeBtn.click();
+      probeBtn.click();
+    });
+    await waitFor(() => expect(resolveProbe).toBeDefined());
+    expect(router.callsFor('/api/v1/admin/proxies/51/probe', 'POST')).toHaveLength(1);
+    await act(async () => {
+      resolveProbe(
+        new Response(JSON.stringify({ last_quality_grade: 'A', last_latency_ms: 42 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    expect(await screen.findByText(/等级 A · 42ms/)).toBeInTheDocument();
+
+    // Sync ref dedup on probeAllProxies
+    router.clearCalls();
+    let resolveProbeAll!: (res: Response) => void;
+    router.post('/api/v1/admin/proxies/51/probe', () =>
+      new Promise<Response>((r) => {
+        resolveProbeAll = r;
+      }),
+    );
+    const probeAllBtn = screen.getByRole('button', { name: /检测全部 IP 画像/ });
+    act(() => {
+      probeAllBtn.click();
+      probeAllBtn.click();
+    });
+    await waitFor(() => expect(resolveProbeAll).toBeDefined());
+    expect(router.callsFor('/api/v1/admin/proxies/51/probe', 'POST')).toHaveLength(1);
+    await act(async () => {
+      resolveProbeAll(
+        new Response(JSON.stringify({ last_quality_grade: 'A', last_latency_ms: 30 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    expect(await screen.findByText('已完成 1 个代理的出口 IP 画像检测')).toBeInTheDocument();
+
+    // Quick import 429 circuit breaker aborts remaining items and surfaces retryAfterSec hint
+    fireEvent.click(screen.getByRole('button', { name: /添加代理/ }));
+    const dlg = await screen.findByRole('dialog', { name: '添加代理' });
+    const ta = within(dlg).getByLabelText('代理列表');
+    fireEvent.change(ta, {
+      target: {
+        value: 'socks5://a.example.com:1080 #pa\nsocks5://b.example.com:1080 #pb',
+      },
+    });
+    fireEvent.submit(ta.closest('form')!);
+    expect(
+      await screen.findByText('触发导入频率限制 (429)（约 15 秒后可重试），已暂停后续批量导入'),
+    ).toBeInTheDocument();
+    expect(router.callsFor('/api/v1/admin/proxies', 'POST')).toHaveLength(1);
   });
 });

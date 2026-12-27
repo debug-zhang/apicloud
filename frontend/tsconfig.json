@@ -17,5 +17,8 @@
     }
   },
   "include": ["src"],
-  "exclude": ["src/__tests__/core/vite_build_regression.test.ts"]
+  "exclude": [
+    "src/__tests__/core/vite_build_regression.test.ts",
+    "src/__tests__/contracts/cross_stack_contract.test.ts"
+  ]
 }

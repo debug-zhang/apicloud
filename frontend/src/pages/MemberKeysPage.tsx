@@ -44,12 +44,19 @@ export function MemberKeysPage({
   const [deleteTarget, setDeleteTarget] = useState<ApiKeyItem | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const mountedRef = useRef(true);
   const submittingRef = useRef(false);
   const deletingRef = useRef(false);
+  const createAbortRef = useRef<AbortController | null>(null);
+  const deleteAbortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      createAbortRef.current?.abort();
+      deleteAbortRef.current?.abort();
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -131,12 +138,17 @@ export function MemberKeysPage({
       }
     }
 
+    const reqToken = getStoredToken();
+    createAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    createAbortRef.current = ctrl;
     submittingRef.current = true;
     setCreating(true);
     setError(null);
     try {
       const res = await apiFetch<{ id?: number; key: string }>('/api/v1/me/keys', {
         method: 'POST',
+        signal: ctrl.signal,
         body: JSON.stringify({
           name: trimmedName,
           group_id: targetGroupId,
@@ -144,6 +156,9 @@ export function MemberKeysPage({
           rate_limit_7d: limit7d.trim() || null,
         }),
       });
+      if (!mountedRef.current || ctrl.signal.aborted || !reqToken || getStoredToken() !== reqToken) {
+        return;
+      }
       setNewPlainKey(res.key);
       setNewPlainKeyId(res.id ?? null);
       setName('');
@@ -151,31 +166,50 @@ export function MemberKeysPage({
       setLimit7d('');
       invalidateKeyDependents();
     } catch (err) {
+      if (!mountedRef.current || ctrl.signal.aborted || getStoredToken() !== reqToken) return;
       setError(err instanceof Error ? err.message : '创建 API Key 失败');
     } finally {
-      submittingRef.current = false;
-      setCreating(false);
+      if (createAbortRef.current === ctrl) {
+        submittingRef.current = false;
+        if (mountedRef.current) setCreating(false);
+        createAbortRef.current = null;
+      }
     }
   };
 
   const confirmDelete = async () => {
     if (!deleteTarget || deletingRef.current) return;
+    const reqToken = getStoredToken();
+    const target = deleteTarget;
+    deleteAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    deleteAbortRef.current = ctrl;
     deletingRef.current = true;
     setDeleting(true);
     try {
-      await apiFetch(`/api/v1/me/keys/${deleteTarget.id}`, { method: 'DELETE' });
-      if (newPlainKeyId != null && deleteTarget.id === newPlainKeyId) {
+      await apiFetch(`/api/v1/me/keys/${target.id}`, {
+        method: 'DELETE',
+        signal: ctrl.signal,
+      });
+      if (!mountedRef.current || ctrl.signal.aborted || !reqToken || getStoredToken() !== reqToken) {
+        return;
+      }
+      if (newPlainKeyId != null && target.id === newPlainKeyId) {
         setNewPlainKey(null);
         setNewPlainKeyId(null);
       }
       invalidateKeyDependents();
-      toast.success(`已吊销并删除 API Key「${deleteTarget.name}」`);
+      toast.success(`已吊销并删除 API Key「${target.name}」`);
       setDeleteTarget(null);
     } catch (ex) {
+      if (!mountedRef.current || ctrl.signal.aborted || getStoredToken() !== reqToken) return;
       toast.error(ex, '删除 API Key 失败');
     } finally {
-      deletingRef.current = false;
-      setDeleting(false);
+      if (deleteAbortRef.current === ctrl) {
+        deletingRef.current = false;
+        if (mountedRef.current) setDeleting(false);
+        deleteAbortRef.current = null;
+      }
     }
   };
 

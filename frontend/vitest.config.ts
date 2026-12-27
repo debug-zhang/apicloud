@@ -20,6 +20,7 @@ export default defineConfig({
     include: ['src/**/*.test.{ts,tsx}'],
     css: false,
     clearMocks: true,
+    restoreMocks: true,
     coverage: {
       provider: 'v8',
       reporter: ['text', 'text-summary', 'json-summary', 'html'],
@@ -31,6 +32,12 @@ export default defineConfig({
         'src/__tests__/**',
         'src/test/**',
       ],
+      thresholds: {
+        lines: 95,
+        statements: 95,
+        functions: 90,
+        branches: 85,
+      },
     },
   },
 });

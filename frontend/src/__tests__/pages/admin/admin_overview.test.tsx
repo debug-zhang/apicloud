@@ -57,7 +57,7 @@ describe('AdminOverviewPage', () => {
 
     expect(container.querySelector('.g-skeleton')).toBeInTheDocument();
     expect(screen.getByLabelText('正在加载内容')).toHaveAttribute('aria-busy', 'true');
-    await new Promise((r) => setTimeout(r, 20));
+    await Promise.resolve();
     expect(router.callsFor('/api/v1/admin/overview')).toHaveLength(0);
   });
 

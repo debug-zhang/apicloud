@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import {
   TOKEN_STORAGE_KEY,
@@ -219,7 +219,7 @@ const StubAdminSettingsLogsPage = ({ mode }: { mode: string }) => (
   <div data-testid={`page-admin-${mode}`}>AdminSL:{mode}</div>
 );
 
-beforeAll(() => {
+function stubPageLoaders() {
   vi.spyOn(pageLoaders, 'status').mockImplementation(
     () => Promise.resolve({ StatusPage: StubStatusPage }) as never,
   );
@@ -262,7 +262,7 @@ beforeAll(() => {
   vi.spyOn(pageLoaders, 'adminSettingsLogs').mockImplementation(
     () => Promise.resolve({ AdminSettingsLogsPage: StubAdminSettingsLogsPage }) as never,
   );
-});
+}
 
 // Track mounted App instances so we always flush App's module-level QueryClient before unmount
 const activeAppCleanups: Array<() => void> = [];
@@ -324,6 +324,7 @@ function installStandardBackendMock(authProfile: UserProfile | null = null) {
 
 beforeEach(() => {
   faultState.statusThrow = null;
+  stubPageLoaders();
 });
 
 afterEach(() => {
@@ -1379,7 +1380,9 @@ describe('App.tsx: routing, hash compat, theme init, auth guards, RBAC, storage 
 
     // 2. FE-01: onJoined with stale reqToken must be ignored (stays on /onboarding, does not navigate)
     fireEvent.click(screen.getByRole('button', { name: 'join-with-stale-token' }));
-    await new Promise((r) => setTimeout(r, 20));
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(screen.getByTestId('page-onboarding')).toBeInTheDocument();
 
     // 3. FE-09: onCheckApproval while still pending only calls /auth/me and never refetches joinable-teams
@@ -1465,7 +1468,7 @@ describe('App.tsx: routing, hash compat, theme init, auth guards, RBAC, storage 
         }),
       );
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => expect(qc.getQueryState(['admin-groups'])?.status).toBe('success'));
     expect(groupsCalls).toBe(1);
     expect(groupsAborted).toBe(0);
     view.unmount();
@@ -1504,7 +1507,8 @@ describe('App.tsx: routing, hash compat, theme init, auth guards, RBAC, storage 
       // Underlying MemberKeysPage MUST stay mounted so newly generated plaintext API key is never lost
       expect(screen.getByTestId('page-me-keys')).toBeInTheDocument();
       fireEvent.click(within(errDialog).getByRole('button', { name: '刷新页面' }));
-      fireEvent.click(within(errDialog).getByRole('button', { name: '关闭' }));
+      const closeButtons = within(errDialog).getAllByRole('button', { name: '关闭' });
+      fireEvent.click(closeButtons[closeButtons.length - 1]);
       await waitFor(() =>
         expect(screen.queryByRole('dialog', { name: '接入配置弹窗加载失败' })).not.toBeInTheDocument(),
       );

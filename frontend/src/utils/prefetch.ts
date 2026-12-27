@@ -134,13 +134,17 @@ export function prefetchRouteData(
 
   if (route === 'status') {
     const range = resolveStatusPrefetchRange();
+    const sessionSignal = prefetchSessionController.signal;
     void qc.prefetchQuery({
       queryKey: ['channel-monitor', range],
       queryFn: async () => {
         const res = await apiFetch<ChannelMonitorResponse>(
           `/api/v1/public/channel-monitor?range=${range}`,
-          { skipAuth: true },
+          { skipAuth: true, signal: sessionSignal },
         );
+        if (sessionSignal.aborted) {
+          throw new DOMException('Prefetch discarded after session change', 'AbortError');
+        }
         // Persist snapshot on cold-start prefetch too (R2-158)
         saveSnapshot(`channel-monitor:${range}`, res);
         return res;
@@ -150,7 +154,29 @@ export function prefetchRouteData(
     return;
   }
 
+  if (route === 'register') {
+    const sessionSignal = prefetchSessionController.signal;
+    void qc.prefetchQuery({
+      queryKey: ['public-settings'],
+      queryFn: () =>
+        apiFetch('/api/v1/settings/public', { skipAuth: true, signal: sessionSignal }),
+      staleTime: 60_000,
+    });
+    return;
+  }
+
   if (!getStoredToken()) return;
+
+  if (route === 'onboarding' || route === 'me-profile') {
+    prefetchPrivate<TeamItem[]>(
+      qc,
+      ['joinable-teams'],
+      '/api/v1/teams/joinable',
+      30_000,
+      (raw) => (raw as { teams?: TeamItem[] }).teams ?? [],
+    );
+    return;
+  }
 
   // Skip member prefetches while user still needs team onboarding to avoid caching empty groups (R2-089, R2-171)
   const needsOnboarding = Boolean(

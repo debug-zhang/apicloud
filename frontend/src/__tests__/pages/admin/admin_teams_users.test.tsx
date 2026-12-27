@@ -719,7 +719,7 @@ describe('AdminTeamsUsersPage (users mode)', () => {
     // 1. Approve pending member (fail then succeed)
     const bobRow = screen.getByText('Bob Pending').closest('tr')!;
     await user.click(within(bobRow).getByRole('button', { name: /批准入队/ }));
-    expect(await screen.findByText('目标团队已停用，无法加入或分配成员')).toBeInTheDocument();
+    expect(await screen.findByText('目标团队已停用，无法访问、加入或分配成员')).toBeInTheDocument();
 
     await user.click(within(bobRow).getByRole('button', { name: /批准入队/ }));
     expect(await screen.findByText('已批准成员入队')).toBeInTheDocument();

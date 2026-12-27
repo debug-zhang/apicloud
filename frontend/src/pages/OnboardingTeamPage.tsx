@@ -25,6 +25,7 @@ export function OnboardingTeamPage({
 
   const mountedRef = useRef(true);
   const submittingRef = useRef(false);
+  const checkingStatusRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const onCheckApprovalRef = useRef<() => void | Promise<void>>(onCheckApproval ?? onJoined);
   onCheckApprovalRef.current = onCheckApproval ?? onJoined;
@@ -64,11 +65,13 @@ export function OnboardingTeamPage({
   });
 
   const handleCheckApproval = async () => {
-    if (checkingStatus) return;
+    if (checkingStatusRef.current) return;
+    checkingStatusRef.current = true;
     setCheckingStatus(true);
     try {
       await onCheckApprovalRef.current();
     } finally {
+      checkingStatusRef.current = false;
       if (mountedRef.current) setCheckingStatus(false);
     }
   };
@@ -104,8 +107,11 @@ export function OnboardingTeamPage({
       if (!mountedRef.current || ctrl.signal.aborted || getStoredToken() !== reqToken) return;
       setError(err instanceof Error ? err.message : '加入团队失败');
     } finally {
-      submittingRef.current = false;
-      if (mountedRef.current) setSubmitting(false);
+      if (abortRef.current === ctrl) {
+        submittingRef.current = false;
+        if (mountedRef.current) setSubmitting(false);
+        abortRef.current = null;
+      }
     }
   };
 

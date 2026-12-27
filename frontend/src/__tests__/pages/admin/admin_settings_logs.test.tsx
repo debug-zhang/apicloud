@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadSnapshot, saveSnapshot } from '../../../api/client';
 import { AdminSettingsLogsPage } from '../../../pages/AdminSettingsLogsPage';
@@ -946,5 +946,58 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('includes trace log_level option and deduplicates synchronous runSimulation double-clicks', async () => {
+    let resolveSim!: (res: Response) => void;
+    const { router } = installFetchMock([
+      {
+        method: 'GET',
+        path: '/api/v1/admin/settings',
+        handler: {
+          log_level: 'trace',
+          registration: { enabled: true, allowed_email_domains: ['example.com'] },
+          scheduler: { weighted_enabled: true, weight_priority: 3, weight_load: 2 },
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/v1/admin/groups',
+        handler: { groups: [createGroupItem({ id: 1, name: 'Default' })] },
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/admin/scheduler/simulate',
+        handler: () =>
+          new Promise<Response>((r) => {
+            resolveSim = r;
+          }),
+      },
+    ]);
+
+    renderWithProviders(<AdminSettingsLogsPage mode="settings" />, { token: 'admin-token' });
+    const logSelect = (await screen.findByLabelText(/运行时日志级别/)) as HTMLSelectElement;
+    await waitFor(() => expect(logSelect.value).toBe('trace'));
+    expect(within(logSelect).getByRole('option', { name: 'trace' })).toBeInTheDocument();
+
+    const simBtn = screen.getByRole('button', { name: '试算流量分配比例' });
+    fireEvent.click(simBtn);
+    fireEvent.click(simBtn);
+    await waitFor(() => expect(resolveSim).toBeDefined());
+    expect(router.callsFor('/api/v1/admin/scheduler/simulate', 'POST')).toHaveLength(1);
+
+    await act(async () => {
+      resolveSim(
+        new Response(
+          JSON.stringify({
+            accounts: [
+              { account_id: 1, account_name: 'acc-1', priority: 1, probability: 1, load_rate: 0.1 },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+    expect(await screen.findByText(/acc-1 \(P1\)/)).toBeInTheDocument();
   });
 });
