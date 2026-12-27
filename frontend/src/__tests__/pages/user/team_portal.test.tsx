@@ -14,6 +14,7 @@ import {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  window.history.replaceState(null, '', '/');
 });
 
 const MUTATION_BUTTON_PATTERNS = /创建|新建|添加|编辑|修改|保存|删除|吊销|停用|启用|审批|批准|拒绝|调队|清零/;
@@ -252,7 +253,7 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
     expect(screen.getByText('Disabled Bob')).toBeInTheDocument();
   });
 
-  it('covers logs tab: all 5 filters + range=all sync to errors (R2-092), ghost options & auto page clamp (R2-091), teamId switch isolation (R2-160), pagination, error recovery, and reset', async () => {
+  it('covers logs tab: top segmented tabs with live error badge, ?tab=errors URL sync, adaptive 5/4 filters syncing model/endpoint to errors, ghost options & auto page clamp, teamId switch isolation, pagination, error recovery, and reset', async () => {
     const member1 = createTeamMemberItem({ user_id: 21, username: 'Dev One', email: 'd1@example.com' });
     const member2 = createTeamMemberItem({ user_id: 22, username: 'Dev Two', email: 'd2@example.com' });
 
@@ -270,8 +271,13 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
       { token: 'tok-tl-logs' },
     );
 
+    // Default active tab is 团队调用明细
+    const usageTab = screen.getByRole('tab', { name: /团队调用明细/ });
+    const errTab = screen.getByRole('tab', { name: /团队错误诊断/ });
+    expect(usageTab).toHaveAttribute('aria-selected', 'true');
+    expect(errTab).toHaveAttribute('aria-selected', 'false');
+
     expect(await screen.findByText(/加载团队调用记录失败：团队调用读取失败/)).toBeInTheDocument();
-    expect(await screen.findByText(/加载团队错误记录失败：团队错误读取失败/)).toBeInTheDocument();
     expect(screen.queryByLabelText('API 密钥')).not.toBeInTheDocument();
 
     router.get('/api/v1/team/10/usage', (ctx) => {
@@ -300,6 +306,9 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
           createErrorLogItem({
             id: `te-${p}`,
             user_email: p === 1 ? 'd1@example.com' : '',
+            model: p === 1 ? 'gpt-5.4' : null,
+            endpoint: p === 1 ? '/v1/responses' : '',
+            duration_ms: p === 1 ? 350 : 0,
             status_code: 429,
             category: p === 1 ? 'rate_limit' : '',
             message: `Team err page ${p}`,
@@ -309,25 +318,45 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
       });
     });
 
-    const retries = screen.getAllByRole('button', { name: '重试' });
-    await user.click(retries[0]);
-    await user.click(retries[1]);
+    // Retry usage tab
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByText('第 1 / 2 页（共 45 条）')).toBeInTheDocument();
 
+    // Switch to error tab -> initial error state -> retry
+    await user.click(errTab);
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    expect(window.location.search).toBe('?tab=errors');
+    expect(await screen.findByText(/加载团队错误记录失败：团队错误读取失败/)).toBeInTheDocument();
+    // Stream filter hidden in error diagnostics tab
+    expect(screen.queryByLabelText('请求类型')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '重试' }));
     expect(await screen.findByText('Team err page 1')).toBeInTheDocument();
-    expect(screen.getByText('第 1 / 2 页（共 45 条）')).toBeInTheDocument();
     expect(screen.getByText('第 1 / 2 页（共 40 条）')).toBeInTheDocument();
+    expect(screen.getByText('350ms')).toBeInTheDocument();
 
-    const nextBtns = screen.getAllByRole('button', { name: /下一页/ });
-    await user.click(nextBtns[0]);
-    await user.click(nextBtns[1]);
+    // Paginate errors to page 2 and back to page 1
+    await user.click(screen.getByRole('button', { name: /下一页/ }));
     expect(await screen.findByText('Team err page 2')).toBeInTheDocument();
-
-    const prevBtns = screen.getAllByRole('button', { name: /上一页/ });
-    await user.click(prevBtns[0]);
-    await user.click(prevBtns[1]);
+    await user.click(screen.getByRole('button', { name: /上一页/ }));
     expect(await screen.findByText('Team err page 1')).toBeInTheDocument();
 
-    // Select all 5 filters including range=all -> verifies sync to both /usage and /errors (R2-092)
+    // Switch back to usage tab -> URL clears ?tab=errors & shortcut badge shows error count
+    await user.click(usageTab);
+    expect(window.location.search).toBe('');
+    expect(screen.getByRole('button', { name: /查看 40 条错误诊断/ })).toBeInTheDocument();
+
+    // Paginate usage to page 2 and back
+    await user.click(screen.getByRole('button', { name: /下一页/ }));
+    await waitFor(() =>
+      expect(router.lastCall('/api/v1/team/10/usage', 'GET')?.searchParams.get('page')).toBe('2'),
+    );
+    await user.click(screen.getByRole('button', { name: /上一页/ }));
+    await waitFor(() =>
+      expect(router.lastCall('/api/v1/team/10/usage', 'GET')?.searchParams.get('page')).toBe('1'),
+    );
+
+    // Select all 5 filters including range=all -> verifies sync of user_id/model/endpoint/range to BOTH /usage and /errors
     const memberSelect = screen.getByLabelText('成员') as HTMLSelectElement;
     const modelSelect = screen.getByLabelText('模型') as HTMLSelectElement;
     const endpointSelect = screen.getByLabelText('端点') as HTMLSelectElement;
@@ -350,8 +379,16 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
 
       const lastErr = router.lastCall('/api/v1/team/10/errors', 'GET');
       expect(lastErr?.searchParams.get('user_id')).toBe('22');
+      expect(lastErr?.searchParams.get('model')).toBe('gpt-5.4');
+      expect(lastErr?.searchParams.get('endpoint')).toBe('/v1/chat/completions');
       expect(lastErr?.searchParams.get('range')).toBe('all');
     });
+
+    // Click shortcut button to jump directly to error tab while preserving shared filter context
+    await user.click(screen.getByRole('button', { name: /查看 40 条错误诊断/ }));
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    expect(memberSelect.value).toBe('22');
+    expect(modelSelect.value).toBe('gpt-5.4');
 
     // Narrow options + remove member 22 -> ghost options preserved (R2-091)
     router.get('/api/v1/team/10/members', () => jsonResponse({ members: [member1] }));
@@ -370,26 +407,27 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
       await queryClient.invalidateQueries({ queryKey: ['team-errors'] });
     });
 
-    expect(await screen.findByText('未找到匹配的团队调用记录')).toBeInTheDocument();
-    expect(screen.getByText('无错误记录')).toBeInTheDocument();
+    expect(await screen.findByText('无错误记录')).toBeInTheDocument();
     expect(screen.getByRole('option', { name: '已离队或不在列表中的成员 (#22)' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'gpt-5.4' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: '/v1/chat/completions' })).toBeInTheDocument();
 
+    // Refresh buttons (header refresh & toolbar refresh-all)
     const errCountBefore = router.callsFor('/api/v1/team/10/errors', 'GET').length;
     await user.click(screen.getByRole('button', { name: '刷新全部' }));
     await waitFor(() =>
       expect(router.callsFor('/api/v1/team/10/errors', 'GET').length).toBeGreaterThan(errCountBefore),
     );
-    const refreshBtns = screen.getAllByRole('button', { name: '刷新' });
-    await user.click(refreshBtns[0]);
-    await user.click(refreshBtns[1]);
+    await user.click(screen.getByRole('button', { name: '刷新' }));
 
+    // Switch back to usage tab -> shows empty state and resets all filters cleanly
+    await user.click(usageTab);
+    expect(await screen.findByText('未找到匹配的团队调用记录')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '重置' }));
     expect(memberSelect.value).toBe('');
     expect(modelSelect.value).toBe('');
     expect(endpointSelect.value).toBe('');
-    expect(streamSelect.value).toBe('all');
+    expect((screen.getByLabelText('请求类型') as HTMLSelectElement).value).toBe('all');
     expect(rangeSelect.value).toBe('7d');
 
     // Switch teamId 10 -> 20: old team data must NOT leak as placeholder while team 20 loads (R2-160)
@@ -413,13 +451,18 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
 
     rerender(<TeamPortalPage teamId={20} tab="logs" />);
     expect(await screen.findByText('加载团队调用记录中…')).toBeInTheDocument();
-    expect(screen.getByText('加载团队错误记录中…')).toBeInTheDocument();
+    // While team 20 queries are loading, tab badges show '—' instead of flashing '0'
+    expect(usageTab).toHaveTextContent('—');
+    expect(errTab).toHaveTextContent('—');
+    await user.click(errTab);
+    expect(await screen.findByText('加载团队错误记录中…')).toBeInTheDocument();
 
     await act(async () => {
       resolveTeam20Usage(jsonResponse({ items: [], total: 0 }));
       resolveTeam20Err(jsonResponse({ items: [], total: 0 }));
     });
-    expect(await screen.findByText('未找到匹配的团队调用记录')).toBeInTheDocument();
+    expect(await screen.findByText('无错误记录')).toBeInTheDocument();
+    expect(errTab).toHaveTextContent('0');
   });
 
   it('auto-clamps logPage and errPage when filtered totals drop below current page (R2-091)', async () => {
@@ -443,12 +486,16 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
       { token: 'tok-tl-clamp' },
     );
 
-    expect(await screen.findAllByText('第 1 / 2 页（共 60 条）')).toHaveLength(2);
-    const nextBtns = screen.getAllByRole('button', { name: /下一页/ });
-    await user.click(nextBtns[0]);
-    await user.click(nextBtns[1]);
+    expect(await screen.findByText('第 1 / 2 页（共 60 条）')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /下一页/ }));
     await waitFor(() => {
       expect(router.lastCall('/api/v1/team/10/usage', 'GET')?.searchParams.get('page')).toBe('2');
+    });
+
+    await user.click(screen.getByRole('tab', { name: /团队错误诊断/ }));
+    expect(await screen.findByText('第 1 / 2 页（共 60 条）')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /下一页/ }));
+    await waitFor(() => {
       expect(router.lastCall('/api/v1/team/10/errors', 'GET')?.searchParams.get('page')).toBe('2');
     });
 
@@ -463,8 +510,9 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
       await queryClient.invalidateQueries({ queryKey: ['team-errors'] });
     });
 
-    expect(await screen.findByText('shrunk-ok')).toBeInTheDocument();
     expect(await screen.findByText('err-shrunk-ok')).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: /团队调用明细/ }));
+    expect(await screen.findByText('shrunk-ok')).toBeInTheDocument();
     await waitFor(() => {
       expect(router.lastCall('/api/v1/team/10/usage', 'GET')?.searchParams.get('page')).toBe('1');
       expect(router.lastCall('/api/v1/team/10/errors', 'GET')?.searchParams.get('page')).toBe('1');
@@ -537,21 +585,34 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
       }),
     );
     router.get('/api/v1/team/33/errors', () =>
-      jsonResponse({ items: [createErrorLogItem({ id: 'se-1', message: '' })] }),
+      jsonResponse({
+        items: [
+          {
+            ...createErrorLogItem({ id: 'se-1', message: '' }),
+            status_code: undefined as unknown as number,
+          },
+        ],
+      }),
     );
     const logsSparse = renderWithProviders(<TeamPortalPage teamId={33} tab="logs" />, {
       token: 'tok-sparse-tl-4',
     });
     expect(await logsSparse.findByText('$0.0000')).toBeInTheDocument();
+    await logsSparse.user.click(logsSparse.getByRole('tab', { name: /团队错误诊断/ }));
+    expect(await logsSparse.findByText('— · rate_limit')).toBeInTheDocument();
+    await logsSparse.user.click(logsSparse.getByRole('tab', { name: /团队调用明细/ }));
 
     router.get('/api/v1/team/33/usage', () => jsonResponse({ total: 0 }));
     router.get('/api/v1/team/33/errors', () => jsonResponse({ total: 0 }));
     await logsSparse.user.click(logsSparse.getByRole('button', { name: '刷新全部' }));
     expect(await logsSparse.findByText('未找到匹配的团队调用记录')).toBeInTheDocument();
-    expect(logsSparse.getByText('无错误记录')).toBeInTheDocument();
+    await logsSparse.user.click(logsSparse.getByRole('tab', { name: /团队错误诊断/ }));
+    expect(await logsSparse.findByText('无错误记录')).toBeInTheDocument();
     logsSparse.unmount();
+  });
 
-    // 5. Non-Error fetch rejections across all 3 tabs
+  it('covers non-Error fetch rejections across all 3 tabs and overview member sub-query', async () => {
+    const { router } = installFetchMock();
     router.get(/\/api\/v1\/team\/35\//, () => {
       throw 'raw-team-err';
     });
@@ -560,6 +621,12 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
         token: 'tok-nonerr-tl',
       });
       await waitFor(() => expect(v.container.textContent).toMatch(/请重试|服务暂时不可达/));
+      if (tab === 'logs') {
+        expect(v.getByRole('tab', { name: /团队调用明细/ })).toHaveTextContent('!');
+        expect(v.getByRole('tab', { name: /团队错误诊断/ })).toHaveTextContent('!');
+        await v.user.click(v.getByRole('tab', { name: /团队错误诊断/ }));
+        await waitFor(() => expect(v.container.textContent).toMatch(/请重试/));
+      }
       v.unmount();
     }
 
@@ -574,13 +641,124 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
     expect(await ovSubErr.findByText(/加载成员失败：请重试/)).toBeInTheDocument();
   });
 
-  it('FE-14: displays filter scope hint on team error diagnostics header', async () => {
+  it('syncs ?tab=errors cleanly when reusing TeamPortalPage across routes and browser popstate', async () => {
+    window.history.replaceState(null, '', '/team/logs');
+    const { router } = installFetchMock();
+    router.get('/api/v1/team/10/overview', () => jsonResponse(createTeamOverview()));
+    router.get('/api/v1/team/10/members', () => jsonResponse({ members: [] }));
+    router.get('/api/v1/team/10/usage', () => jsonResponse({ items: [], total: 0 }));
+    router.get('/api/v1/team/10/errors', () => jsonResponse({ items: [], total: 0 }));
+
+    const { user, rerender } = renderWithProviders(
+      <TeamPortalPage teamId={10} tab="logs" />,
+      { token: 'tok-tl-url-sync' },
+    );
+
+    // User switches to errors sub-tab -> URL updated to ?tab=errors
+    await user.click(screen.getByRole('tab', { name: /团队错误诊断/ }));
+    expect(window.location.search).toBe('?tab=errors');
+
+    // Navigate to /team (overview) reusing the same TeamPortalPage instance
+    window.history.pushState(null, '', '/team');
+    rerender(<TeamPortalPage teamId={10} tab="overview" />);
+    expect(await screen.findByText('团队总览')).toBeInTheDocument();
+
+    // Navigate back via sidebar to /team/logs (no query param) -> must open usage tab, NOT hijack URL back to ?tab=errors
+    window.history.pushState(null, '', '/team/logs');
+    rerender(<TeamPortalPage teamId={10} tab="logs" />);
+    expect(screen.getByRole('tab', { name: /团队调用明细/ })).toHaveAttribute('aria-selected', 'true');
+    expect(window.location.search).toBe('');
+
+    // Simulate browser back/popstate returning to /team/logs?tab=errors
+    window.history.replaceState(null, '', '/team/logs?tab=errors');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(screen.getByRole('tab', { name: /团队错误诊断/ })).toHaveAttribute('aria-selected', 'true');
+    expect(window.location.search).toBe('?tab=errors');
+
+    // Navigate to overview then back to /team/logs?tab=errors -> preserves ?tab=errors
+    window.history.pushState(null, '', '/team');
+    rerender(<TeamPortalPage teamId={10} tab="overview" />);
+    window.history.replaceState(null, '', '/team/logs?tab=errors');
+    rerender(<TeamPortalPage teamId={10} tab="logs" />);
+    expect(screen.getByRole('tab', { name: /团队错误诊断/ })).toHaveAttribute('aria-selected', 'true');
+    expect(window.location.search).toBe('?tab=errors');
+  });
+
+  it('surfaces error-query failure on usage tab badge/banner instead of displaying 0 errors, and supports WAI-ARIA keyboard navigation', async () => {
+    window.history.replaceState(null, '', '/team/logs');
+    const { router } = installFetchMock();
+    router.get('/api/v1/team/10/members', () => jsonResponse({ members: [] }));
+    router.get('/api/v1/team/10/usage', () =>
+      jsonResponse({ items: [createUsageLogItem({ id: 'u-ok' })], total: 1 }),
+    );
+    router.get('/api/v1/team/10/errors', () =>
+      apiErrorResponse(500, 'TEAM_ERR_FAILED', 'team errors backend failure'),
+    );
+
+    const { user } = renderWithProviders(<TeamPortalPage teamId={10} tab="logs" />, {
+      token: 'tok-tl-err-badge',
+    });
+
+    const usageTab = screen.getByRole('tab', { name: /团队调用明细/ });
+    const errTab = screen.getByRole('tab', { name: /团队错误诊断/ });
+
+    // Error badge must display '!' (not '0') when /errors fails on first load
+    await waitFor(() => {
+      expect(errTab).toHaveTextContent('!');
+      expect(errTab).not.toHaveTextContent('0');
+    });
+    expect(screen.getByText(/错误记录加载失败/)).toBeInTheDocument();
+
+    // WAI-ARIA roving tabIndex & aria-controls only point to mounted panel
+    expect(usageTab).toHaveAttribute('tabindex', '0');
+    expect(usageTab).toHaveAttribute('aria-controls', 'team-logs-panel-usage');
+    expect(errTab).toHaveAttribute('tabindex', '-1');
+    expect(errTab).not.toHaveAttribute('aria-controls');
+
+    // Keyboard navigation: ArrowRight -> errors, Home -> usage, End -> errors, ArrowLeft -> usage
+    usageTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    expect(errTab).toHaveFocus();
+    expect(errTab).toHaveAttribute('tabindex', '0');
+    expect(errTab).toHaveAttribute('aria-controls', 'team-logs-panel-errors');
+    expect(usageTab).not.toHaveAttribute('aria-controls');
+    expect(await screen.findByText(/team errors backend failure/)).toBeInTheDocument();
+
+    await user.keyboard('{Home}');
+    expect(usageTab).toHaveAttribute('aria-selected', 'true');
+    expect(usageTab).toHaveFocus();
+
+    await user.keyboard('{End}');
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+    expect(errTab).toHaveFocus();
+
+    await user.keyboard('{ArrowLeft}');
+    expect(usageTab).toHaveAttribute('aria-selected', 'true');
+    expect(usageTab).toHaveFocus();
+
+    // Unhandled key does not change tab
+    await user.keyboard('{Escape}');
+    expect(usageTab).toHaveAttribute('aria-selected', 'true');
+
+    // Shortcut button on usage tab jumps to error tab to inspect/retry failure
+    await user.click(screen.getByRole('button', { name: /查看错误诊断异常/ }));
+    expect(errTab).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('FE-14: opens directly on error diagnostics tab via ?tab=errors and displays 4-dimension filter scope hint', async () => {
+    window.history.replaceState(null, '', '/team/logs?tab=errors');
     const { router } = installFetchMock();
     router.get('/api/v1/team/10/members', () => jsonResponse({ members: [] }));
     router.get('/api/v1/team/10/usage', () => jsonResponse({ items: [], total: 0 }));
     router.get('/api/v1/team/10/errors', () => jsonResponse({ items: [], total: 0 }));
 
     renderWithProviders(<TeamPortalPage teamId={10} tab="logs" />, { token: 'tok-tl-scope' });
-    expect(await screen.findByText('按上方「成员」与「时间范围」筛选')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /团队错误诊断/ })).toHaveAttribute('aria-selected', 'true');
+    expect(
+      await screen.findByText('按上方「成员」「模型」「端点」与「时间范围」筛选'),
+    ).toBeInTheDocument();
   });
 });

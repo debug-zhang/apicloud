@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
@@ -35,7 +35,14 @@ import {
 } from '../utils/format';
 
 export type TeamViewTab = 'overview' | 'members' | 'logs';
+type LogSubTab = 'usage' | 'errors';
 type MemberStatusFilter = 'all' | 'active' | 'pending' | 'disabled';
+
+function readLogSubTabFromLocation(): LogSubTab {
+  if (typeof window === 'undefined') return 'usage';
+  const params = new URLSearchParams(window.location.search);
+  return params.get('tab') === 'errors' ? 'errors' : 'usage';
+}
 
 const ERR_PAGE_SIZE = 30;
 const USAGE_PAGE_SIZE = 30;
@@ -102,7 +109,10 @@ export function TeamPortalPage({
   const [memberSearch, setMemberSearch] = useState('');
   const [memberStatusFilter, setMemberStatusFilter] = useState<MemberStatusFilter>('all');
 
-  // Logs filter & pagination state
+  // Logs sub-tab, filter & pagination state
+  const [logSubTab, setLogSubTab] = useState<LogSubTab>(() => readLogSubTabFromLocation());
+  const usageTabRef = useRef<HTMLButtonElement>(null);
+  const errorsTabRef = useRef<HTMLButtonElement>(null);
   const [logUserId, setLogUserId] = useState('');
   const [logModel, setLogModel] = useState('');
   const [logEndpoint, setLogEndpoint] = useState('');
@@ -116,6 +126,7 @@ export function TeamPortalPage({
   useEffect(() => {
     setMemberSearch('');
     setMemberStatusFilter('all');
+    setLogSubTab(readLogSubTabFromLocation());
     setCachedLogModels([]);
     setCachedLogEndpoints([]);
     setLogUserId('');
@@ -126,6 +137,50 @@ export function TeamPortalPage({
     setLogPage(1);
     setErrPage(1);
   }, [teamId]);
+
+  // Read `?tab=errors` from URL when entering /team/logs or navigating browser history
+  useEffect(() => {
+    if (tab !== 'logs' || typeof window === 'undefined') return;
+    const syncFromLocation = () => setLogSubTab(readLogSubTabFromLocation());
+    syncFromLocation();
+    window.addEventListener('popstate', syncFromLocation);
+    return () => window.removeEventListener('popstate', syncFromLocation);
+  }, [tab]);
+
+  const selectLogSubTab = (next: LogSubTab) => {
+    setLogSubTab(next);
+    if (tab !== 'logs' || typeof window === 'undefined') return;
+    const p = new URLSearchParams(window.location.search);
+    if (next === 'errors') {
+      p.set('tab', 'errors');
+    } else {
+      p.delete('tab');
+    }
+    const qs = p.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+    if (nextUrl !== `${window.location.pathname}${window.location.search}`) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  };
+
+  const handleLogSubTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    let next: LogSubTab | null = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      next = logSubTab === 'usage' ? 'errors' : 'usage';
+    } else if (e.key === 'Home') {
+      next = 'usage';
+    } else if (e.key === 'End') {
+      next = 'errors';
+    }
+    if (!next) return;
+    e.preventDefault();
+    selectLogSubTab(next);
+    if (next === 'usage') {
+      usageTabRef.current?.focus();
+    } else {
+      errorsTabRef.current?.focus();
+    }
+  };
 
   const buildTeamUsageParams = () => {
     const p = new URLSearchParams();
@@ -145,6 +200,8 @@ export function TeamPortalPage({
     p.set('page_size', String(ERR_PAGE_SIZE));
     p.set('range', logRange);
     if (logUserId) p.set('user_id', logUserId);
+    if (logModel) p.set('model', logModel);
+    if (logEndpoint) p.set('endpoint', logEndpoint);
     return p.toString();
   };
 
@@ -199,7 +256,7 @@ export function TeamPortalPage({
     items: ErrorLogItem[];
     total?: number;
   }>({
-    queryKey: ['team-errors', teamId, errPage, logRange, logUserId],
+    queryKey: ['team-errors', teamId, errPage, logRange, logUserId, logModel, logEndpoint],
     queryFn: ({ signal }) =>
       apiFetch(`/api/v1/team/${teamId}/errors?${buildTeamErrorParams()}`, { signal }),
     enabled: hasToken && tab === 'logs',
@@ -207,10 +264,26 @@ export function TeamPortalPage({
       prevQuery?.queryKey[1] === teamId ? prev : undefined,
   });
 
+  const hasUsageData = usageRes !== undefined;
+  const hasErrData = errRes !== undefined;
   const teamLogTotal = usageRes?.total ?? (usageRes?.items?.length ?? 0);
   const teamLogPages = Math.max(1, Math.ceil(teamLogTotal / USAGE_PAGE_SIZE));
   const teamErrTotal = errRes?.total ?? (errRes?.items?.length ?? 0);
   const teamErrPages = Math.max(1, Math.ceil(teamErrTotal / ERR_PAGE_SIZE));
+  const usageBadgeIsError = usageError && !hasUsageData;
+  const usageBadgeLabel = hasUsageData
+    ? formatCompactNumber(teamLogTotal)
+    : usageError
+      ? '!'
+      : '—';
+  const errBadgeIsError = errError && !hasErrData;
+  const errBadgeHasCount = hasErrData && teamErrTotal > 0;
+  const errBadgeIsAlert = errBadgeHasCount || errBadgeIsError;
+  const errBadgeLabel = hasErrData
+    ? formatCompactNumber(teamErrTotal)
+    : errError
+      ? '!'
+      : '—';
 
   useEffect(() => {
     if (!usagePlaceholder && usageRes && logPage > teamLogPages) {
@@ -331,7 +404,78 @@ export function TeamPortalPage({
             {TAB_META[tab].subtitle}
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 max-w-full sm:shrink-0">
+          {tab === 'logs' && (
+            <div
+              role="tablist"
+              aria-label="团队日志视图切换"
+              className="inline-flex items-center rounded-full bg-[var(--bg-surface-alt)] p-0.5 border border-[var(--border-hairline)] max-w-full overflow-x-auto"
+            >
+              <button
+                ref={usageTabRef}
+                type="button"
+                role="tab"
+                id="team-logs-tab-usage"
+                tabIndex={logSubTab === 'usage' ? 0 : -1}
+                aria-selected={logSubTab === 'usage'}
+                aria-controls={logSubTab === 'usage' ? 'team-logs-panel-usage' : undefined}
+                onClick={() => selectLogSubTab('usage')}
+                onKeyDown={handleLogSubTabKeyDown}
+                className={`px-3 sm:px-3.5 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  logSubTab === 'usage'
+                    ? 'bg-[var(--bg-surface)] text-[var(--brand-primary)] shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span>团队调用明细</span>
+                <span
+                  title={usageBadgeIsError ? '团队调用记录加载失败，点击查看详情' : undefined}
+                  className={`px-1.5 py-0.5 rounded-full text-[11px] font-mono-num ${
+                    usageBadgeIsError
+                      ? 'bg-[var(--sem-red-bg)] text-[var(--sem-red)] font-semibold'
+                      : logSubTab === 'usage'
+                        ? 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'
+                        : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {usageBadgeLabel}
+                </span>
+              </button>
+              <button
+                ref={errorsTabRef}
+                type="button"
+                role="tab"
+                id="team-logs-tab-errors"
+                tabIndex={logSubTab === 'errors' ? 0 : -1}
+                aria-selected={logSubTab === 'errors'}
+                aria-controls={logSubTab === 'errors' ? 'team-logs-panel-errors' : undefined}
+                onClick={() => selectLogSubTab('errors')}
+                onKeyDown={handleLogSubTabKeyDown}
+                className={`px-3 sm:px-3.5 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  logSubTab === 'errors'
+                    ? 'bg-[var(--bg-surface)] text-[var(--sem-red)] shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span>团队错误诊断</span>
+                <span
+                  title={errBadgeIsError ? '团队错误记录加载失败，点击查看详情' : undefined}
+                  className={`px-1.5 py-0.5 rounded-full text-[11px] font-mono-num inline-flex items-center gap-1 ${
+                    errBadgeIsAlert
+                      ? 'bg-[var(--sem-red-bg)] text-[var(--sem-red)] font-semibold'
+                      : logSubTab === 'errors'
+                        ? 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'
+                        : 'bg-[var(--bg-surface)]/80 text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {errBadgeHasCount && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--sem-red)]" aria-hidden />
+                  )}
+                  {errBadgeLabel}
+                </span>
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={handleRefreshCurrentTab}
@@ -772,7 +916,11 @@ export function TeamPortalPage({
       {tab === 'logs' && (
         <div className="flex flex-col gap-4">
           <div className="g-card p-4 flex flex-col gap-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div
+              className={`grid grid-cols-1 sm:grid-cols-2 ${
+                logSubTab === 'usage' ? 'lg:grid-cols-5' : 'lg:grid-cols-4'
+              } gap-3`}
+            >
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 成员
                 <select
@@ -802,6 +950,7 @@ export function TeamPortalPage({
                   onChange={(e) => {
                     setLogModel(e.target.value);
                     setLogPage(1);
+                    setErrPage(1);
                   }}
                   className="g-input text-[13px]"
                 >
@@ -820,6 +969,7 @@ export function TeamPortalPage({
                   onChange={(e) => {
                     setLogEndpoint(e.target.value);
                     setLogPage(1);
+                    setErrPage(1);
                   }}
                   className="g-input text-[13px]"
                 >
@@ -831,21 +981,23 @@ export function TeamPortalPage({
                   ))}
                 </select>
               </label>
-              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                请求类型
-                <select
-                  value={logStream}
-                  onChange={(e) => {
-                    setLogStream(e.target.value as 'all' | 'true' | 'false');
-                    setLogPage(1);
-                  }}
-                  className="g-input text-[13px]"
-                >
-                  <option value="all">全部类型</option>
-                  <option value="true">流式</option>
-                  <option value="false">非流式</option>
-                </select>
-              </label>
+              {logSubTab === 'usage' && (
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  请求类型
+                  <select
+                    value={logStream}
+                    onChange={(e) => {
+                      setLogStream(e.target.value as 'all' | 'true' | 'false');
+                      setLogPage(1);
+                    }}
+                    className="g-input text-[13px]"
+                  >
+                    <option value="all">全部类型</option>
+                    <option value="true">流式</option>
+                    <option value="false">非流式</option>
+                  </select>
+                </label>
+              )}
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 时间范围
                 <select
@@ -865,9 +1017,41 @@ export function TeamPortalPage({
               </label>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <span className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
-                共 {teamLogTotal} 条调用记录 · {teamErrTotal} 条错误记录
-              </span>
+              <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-tertiary)] font-mono-num">
+                <span>
+                  {hasUsageData
+                    ? `共 ${teamLogTotal} 条调用记录`
+                    : usageError
+                      ? '调用记录加载失败'
+                      : '调用记录加载中…'}{' '}
+                  ·{' '}
+                  {hasErrData
+                    ? `${teamErrTotal} 条错误记录`
+                    : errError
+                      ? '错误记录加载失败'
+                      : '错误记录加载中…'}
+                </span>
+                {logSubTab === 'usage' && errBadgeHasCount && (
+                  <button
+                    type="button"
+                    onClick={() => selectLogSubTab('errors')}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-sans font-medium bg-[var(--sem-red-bg)] text-[var(--sem-red)] hover:opacity-85 cursor-pointer"
+                  >
+                    <AlertCircle className="w-3 h-3" />
+                    查看 {teamErrTotal} 条错误诊断
+                  </button>
+                )}
+                {logSubTab === 'usage' && errBadgeIsError && (
+                  <button
+                    type="button"
+                    onClick={() => selectLogSubTab('errors')}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-sans font-medium bg-[var(--sem-red-bg)] text-[var(--sem-red)] hover:opacity-85 cursor-pointer"
+                  >
+                    <AlertCircle className="w-3 h-3" />
+                    查看错误诊断异常
+                  </button>
+                )}
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -900,208 +1084,230 @@ export function TeamPortalPage({
             </div>
           </div>
 
-          <div className="g-card overflow-x-auto">
-            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold flex items-center justify-between gap-2">
-              <span>团队调用明细</span>
-              <span className="text-[12px] font-normal font-mono-num text-[var(--text-tertiary)]">
-                共 {teamLogTotal} 条
-              </span>
-            </div>
-            <table aria-label="团队调用明细" className="w-full text-left border-collapse text-[13px]">
-              <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                  <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium">模型 / 类型</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium text-right">实扣</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
-                {usageError ? (
-                  <tr>
-                    <td colSpan={6} className="py-8 text-center text-[var(--sem-red)]">
-                      加载团队调用记录失败：{usageErrObj instanceof Error ? usageErrObj.message : '请重试'}{' '}
-                      <button type="button" onClick={() => void refetchTeamUsage()} className="underline ml-2 cursor-pointer">
-                        重试
-                      </button>
-                    </td>
+          {logSubTab === 'usage' ? (
+            <div
+              role="tabpanel"
+              id="team-logs-panel-usage"
+              aria-labelledby="team-logs-tab-usage"
+              className="g-card overflow-x-auto"
+            >
+              <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold flex items-center justify-between gap-2">
+                <span>团队调用明细</span>
+                <span className="text-[12px] font-normal font-mono-num text-[var(--text-tertiary)]">
+                  {hasUsageData ? `共 ${teamLogTotal} 条` : usageError ? '加载失败' : '加载中…'}
+                </span>
+              </div>
+              <table aria-label="团队调用明细" className="w-full text-left border-collapse text-[13px]">
+                <thead>
+                  <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                    <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium">模型 / 类型</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium text-right">输入 / 缓存 / 输出</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium text-right">TTFT / 耗时</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium text-right">实扣</th>
                   </tr>
-                ) : usageLoading ? (
-                  <tr>
-                    <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
-                      加载团队调用记录中…
-                    </td>
-                  </tr>
-                ) : (usageRes?.items ?? []).length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
-                      未找到匹配的团队调用记录
-                    </td>
-                  </tr>
-                ) : (
-                  (usageRes?.items ?? []).map((it) => (
-                    <tr key={it.id} className="hover:bg-[var(--bg-surface-hover)]">
-                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                        <RelativeTime iso={it.created_at} />
-                      </td>
-                      <td className="py-2.5 px-4 text-[12px]">
-                        <div className="font-medium">{it.username || '—'}</div>
-                        <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                          {it.user_email || '—'}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-4 font-mono-num whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <span>{it.model || '—'}</span>
-                          <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
-                            {it.stream ? '流式' : '非流式'}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
-                        {formatCompactNumber(it.input_tokens ?? 0)} /{' '}
-                        <span className="text-[var(--sem-green)]">
-                          {formatCompactNumber(it.cache_read_tokens ?? 0)}
-                        </span>{' '}
-                        / {formatCompactNumber(it.output_tokens ?? 0)}
-                      </td>
-                      <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
-                        {formatDurationMs(it.first_token_ms)} / {formatDurationMs(it.duration_ms)}
-                      </td>
-                      <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">
-                        {formatUsd(it.actual_cost ?? '0', 4)}
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {usageError ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-[var(--sem-red)]">
+                        加载团队调用记录失败：{usageErrObj instanceof Error ? usageErrObj.message : '请重试'}{' '}
+                        <button type="button" onClick={() => void refetchTeamUsage()} className="underline ml-2 cursor-pointer">
+                          重试
+                        </button>
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-            {(teamLogPages > 1 || logPage > 1) && (
-              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
-                <span className="font-mono-num">
-                  第 {logPage} / {teamLogPages} 页（共 {teamLogTotal} 条）
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={logPage <= 1 || usagePlaceholder}
-                    onClick={() => setLogPage((p) => Math.max(1, p - 1))}
-                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-                  >
-                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
-                  </button>
-                  <button
-                    type="button"
-                    disabled={logPage >= teamLogPages || usagePlaceholder}
-                    onClick={() => setLogPage((p) => Math.min(teamLogPages, p + 1))}
-                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-                  >
-                    下一页 <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="g-card overflow-x-auto">
-            <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-baseline gap-2">
-                <span>团队错误诊断</span>
-                <span className="text-[11px] font-normal text-[var(--text-tertiary)]">
-                  按上方「成员」与「时间范围」筛选
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="text-[12px] font-normal font-mono-num text-[var(--text-secondary)]">
-                  共 {teamErrTotal} 条
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void refetchTeamErrors()}
-                  className="g-btn-outline px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3 h-3 ${errFetching ? 'animate-spin' : ''}`} />
-                  刷新
-                </button>
-              </div>
-            </div>
-            <table aria-label="团队错误诊断" className="w-full text-left border-collapse text-[13px]">
-              <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                  <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium">状态与分类</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium">诊断信息</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
-                {errError ? (
-                  <tr>
-                    <td colSpan={4} className="py-6 text-center text-[var(--sem-red)]">
-                      加载团队错误记录失败：{errErrObj instanceof Error ? errErrObj.message : '请重试'}{' '}
-                      <button type="button" onClick={() => void refetchTeamErrors()} className="underline ml-2 cursor-pointer">
-                        重试
-                      </button>
-                    </td>
-                  </tr>
-                ) : errLoading ? (
-                  <tr>
-                    <td colSpan={4} className="py-6 text-center text-[var(--text-secondary)]">
-                      加载团队错误记录中…
-                    </td>
-                  </tr>
-                ) : (errRes?.items ?? []).length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="py-6 text-center text-[var(--text-secondary)]">
-                      无错误记录
-                    </td>
-                  </tr>
-                ) : (
-                  (errRes?.items ?? []).map((e) => (
-                    <tr key={e.id} className="hover:bg-[var(--bg-surface-hover)]">
-                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                        <RelativeTime iso={e.created_at} />
+                  ) : usageLoading ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
+                        加载团队调用记录中…
                       </td>
-                      <td className="py-2.5 px-4 font-mono-num text-[12px]">{e.user_email || '—'}</td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
-                        <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
-                          {e.status_code} · {e.category || 'error'}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-4">{e.message || '—'}</td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-            {(teamErrPages > 1 || errPage > 1) && (
-              <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
-                <span className="font-mono-num">
-                  第 {errPage} / {teamErrPages} 页（共 {teamErrTotal} 条）
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={errPage <= 1 || errPlaceholder}
-                    onClick={() => setErrPage((p) => Math.max(1, p - 1))}
-                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-                  >
-                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
-                  </button>
-                  <button
-                    type="button"
-                    disabled={errPage >= teamErrPages || errPlaceholder}
-                    onClick={() => setErrPage((p) => Math.min(teamErrPages, p + 1))}
-                    className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-                  >
-                    下一页 <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
+                  ) : (usageRes?.items ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
+                        未找到匹配的团队调用记录
+                      </td>
+                    </tr>
+                  ) : (
+                    (usageRes?.items ?? []).map((it) => (
+                      <tr key={it.id} className="hover:bg-[var(--bg-surface-hover)]">
+                        <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                          <RelativeTime iso={it.created_at} />
+                        </td>
+                        <td className="py-2.5 px-4 text-[12px]">
+                          <div className="font-medium">{it.username || '—'}</div>
+                          <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                            {it.user_email || '—'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 font-mono-num whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span>{it.model || '—'}</span>
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                              {it.stream ? '流式' : '非流式'}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
+                          {formatCompactNumber(it.input_tokens ?? 0)} /{' '}
+                          <span className="text-[var(--sem-green)]">
+                            {formatCompactNumber(it.cache_read_tokens ?? 0)}
+                          </span>{' '}
+                          / {formatCompactNumber(it.output_tokens ?? 0)}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono-num text-right text-[12px] whitespace-nowrap">
+                          {formatDurationMs(it.first_token_ms)} / {formatDurationMs(it.duration_ms)}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono-num text-right font-medium whitespace-nowrap">
+                          {formatUsd(it.actual_cost ?? '0', 4)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+              {(teamLogPages > 1 || logPage > 1) && (
+                <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+                  <span className="font-mono-num">
+                    第 {logPage} / {teamLogPages} 页（共 {teamLogTotal} 条）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={logPage <= 1 || usagePlaceholder}
+                      onClick={() => setLogPage((p) => Math.max(1, p - 1))}
+                      className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                    </button>
+                    <button
+                      type="button"
+                      disabled={logPage >= teamLogPages || usagePlaceholder}
+                      onClick={() => setLogPage((p) => Math.min(teamLogPages, p + 1))}
+                      className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                    >
+                      下一页 <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
+              )}
+            </div>
+          ) : (
+            <div
+              role="tabpanel"
+              id="team-logs-panel-errors"
+              aria-labelledby="team-logs-tab-errors"
+              className="g-card overflow-x-auto"
+            >
+              <div className="px-4 py-3 border-b border-[var(--border-hairline)] text-[14px] font-semibold flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <span>团队错误诊断</span>
+                  <span className="text-[11px] font-normal text-[var(--text-tertiary)]">
+                    按上方「成员」「模型」「端点」与「时间范围」筛选
+                  </span>
+                </div>
+                <span className="text-[12px] font-normal font-mono-num text-[var(--text-tertiary)]">
+                  {hasErrData ? `共 ${teamErrTotal} 条` : errError ? '加载失败' : '加载中…'}
+                </span>
               </div>
-            )}
-          </div>
+              <table aria-label="团队错误诊断" className="w-full text-left border-collapse text-[13px]">
+                <thead>
+                  <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                    <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium">模型 / 端点</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium">状态与分类</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium">诊断信息</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {errError ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-[var(--sem-red)]">
+                        加载团队错误记录失败：{errErrObj instanceof Error ? errErrObj.message : '请重试'}{' '}
+                        <button type="button" onClick={() => void refetchTeamErrors()} className="underline ml-2 cursor-pointer">
+                          重试
+                        </button>
+                      </td>
+                    </tr>
+                  ) : errLoading ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-[var(--text-secondary)]">
+                        加载团队错误记录中…
+                      </td>
+                    </tr>
+                  ) : (errRes?.items ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={5}>
+                        <EmptyState
+                          icon={<CheckCircle2 className="w-5 h-5 text-[var(--sem-green)]" />}
+                          title="无错误记录"
+                          description="当前筛选范围内未检测到团队异常请求。"
+                        />
+                      </td>
+                    </tr>
+                  ) : (
+                    (errRes?.items ?? []).map((e) => (
+                      <tr key={e.id} className="hover:bg-[var(--bg-surface-hover)]">
+                        <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                          <RelativeTime iso={e.created_at} />
+                        </td>
+                        <td className="py-2.5 px-4 font-mono-num text-[12px]">{e.user_email || '—'}</td>
+                        <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
+                          <div className="flex flex-col gap-0.5">
+                            <span>{e.model || '—'}</span>
+                            {e.endpoint && (
+                              <span className="text-[11px] text-[var(--text-tertiary)]">{e.endpoint}</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
+                              {e.status_code ?? '—'} · {e.category || 'error'}
+                            </span>
+                            {typeof e.duration_ms === 'number' && e.duration_ms > 0 && (
+                              <span className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                                {formatDurationMs(e.duration_ms)}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 min-w-[220px] break-words">{e.message || '—'}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+              {(teamErrPages > 1 || errPage > 1) && (
+                <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+                  <span className="font-mono-num">
+                    第 {errPage} / {teamErrPages} 页（共 {teamErrTotal} 条）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={errPage <= 1 || errPlaceholder}
+                      onClick={() => setErrPage((p) => Math.max(1, p - 1))}
+                      className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                    </button>
+                    <button
+                      type="button"
+                      disabled={errPage >= teamErrPages || errPlaceholder}
+                      onClick={() => setErrPage((p) => Math.min(teamErrPages, p + 1))}
+                      className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                    >
+                      下一页 <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

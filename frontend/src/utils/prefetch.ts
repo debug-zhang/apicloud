@@ -258,7 +258,7 @@ export function prefetchRouteData(
       );
       prefetchPrivate(
         qc,
-        ['team-errors', teamId, 1, '7d', ''],
+        ['team-errors', teamId, 1, '7d', '', '', ''],
         `/api/v1/team/${teamId}/errors?page=1&page_size=30&range=7d`,
         15_000,
       );
