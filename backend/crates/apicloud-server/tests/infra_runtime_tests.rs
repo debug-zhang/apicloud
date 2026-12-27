@@ -181,33 +181,96 @@ fn test_dockerfiles_and_workflows_invariants() {
     assert!(dockerfile.contains("gzip -k -9"));
     assert!(dockerfile.contains("brotli -k -9"));
 
-    let prod_compose = std::fs::read_to_string(root.join("deploy/docker-compose.yml"))
-        .expect("read deploy/docker-compose.yml");
-    let test_compose = std::fs::read_to_string(root.join("deploy/docker-compose.test.yml"))
-        .expect("read deploy/docker-compose.test.yml");
+    // Symmetric hardening & env parity checks across both compose files
+    for (compose_name, compose_path) in [
+        ("deploy/docker-compose.yml", root.join("deploy/docker-compose.yml")),
+        (
+            "deploy/docker-compose.test.yml",
+            root.join("deploy/docker-compose.test.yml"),
+        ),
+    ] {
+        let content = std::fs::read_to_string(&compose_path)
+            .unwrap_or_else(|e| panic!("read {compose_name}: {e}"));
+        let services = parse_compose_services(&content);
+        for required_svc in ["apicloud", "postgres", "redis"] {
+            let block = services
+                .get(required_svc)
+                .unwrap_or_else(|| panic!("{compose_name} missing service '{required_svc}'"));
+            assert!(
+                block.contains("no-new-privileges:true"),
+                "{compose_name} service '{required_svc}' must enforce no-new-privileges:true"
+            );
+        }
+        let app_block = &services["apicloud"];
+        assert!(
+            app_block.contains("cap_drop:") && app_block.contains("- ALL"),
+            "{compose_name} service 'apicloud' must drop all Linux capabilities (cap_drop: [ALL])"
+        );
+        for required_key in [
+            "stop_grace_period:",
+            "PUBLIC_BASE_URL:",
+            "CORS_ALLOWED_ORIGINS:",
+            "API_KEY_PREFIX:",
+            "JWT_EXPIRE_HOUR:",
+            "MAX_BODY_SIZE_BYTES:",
+            "PARTITION_RETENTION_MONTHS:",
+        ] {
+            assert!(
+                app_block.contains(required_key),
+                "{compose_name} service 'apicloud' missing required setting '{required_key}'"
+            );
+        }
+    }
+
+    // Reverse-proxy Nginx template invariants
+    let nginx_conf = std::fs::read_to_string(root.join("deploy/nginx.conf.example"))
+        .expect("read deploy/nginx.conf.example");
+    for required_directive in [
+        "server_tokens off",
+        "proxy_hide_header Strict-Transport-Security",
+        "location ^~ /assets/",
+        "proxy_buffering on",
+        "proxy_buffering off",
+        "X-Forwarded-Proto $scheme",
+        "location ~ ^/(?:v1/models|models|backend-api/codex/models)$",
+    ] {
+        assert!(
+            nginx_conf.contains(required_directive),
+            "deploy/nginx.conf.example missing required directive: {required_directive}"
+        );
+    }
+
+    // Dynamically discover every workflow under .github/workflows/*.{yml,yaml}:
+    // all third-party actions must be pinned to 40-char commit SHAs, and no audit may be silenced.
+    let wf_dir = root.join(".github/workflows");
+    let mut workflow_files = Vec::new();
+    for entry in std::fs::read_dir(&wf_dir)
+        .expect("read .github/workflows")
+        .flatten()
+    {
+        let p = entry.path();
+        if matches!(
+            p.extension().and_then(|e| e.to_str()),
+            Some("yml") | Some("yaml")
+        ) {
+            workflow_files.push(p);
+        }
+    }
+    workflow_files.sort();
     assert!(
-        prod_compose.contains("cap_drop:") && prod_compose.contains("- ALL"),
-        "deploy/docker-compose.yml must drop all Linux capabilities on apicloud"
-    );
-    assert!(
-        prod_compose.contains("no-new-privileges:true"),
-        "deploy/docker-compose.yml must enforce no-new-privileges"
-    );
-    assert!(
-        test_compose.contains("PUBLIC_BASE_URL:") && test_compose.contains("CORS_ALLOWED_ORIGINS:"),
-        "deploy/docker-compose.test.yml must pass through PUBLIC_BASE_URL and CORS_ALLOWED_ORIGINS"
+        workflow_files.len() >= 5,
+        "expected at least 5 workflows under .github/workflows, got {}",
+        workflow_files.len()
     );
 
-    // All third-party GitHub Actions across every workflow must be pinned to 40-char commit SHAs,
-    // and no workflow may silence `pnpm audit` failures with `|| true`.
-    let workflows = [
-        (".github/workflows/ci.yml", &ci_yml),
-        (".github/workflows/docker-publish.yml", &docker_pub_yml),
-        (".github/workflows/security.yml", &security_yml),
-        (".github/workflows/_backend-verify.yml", &backend_reusable_yml),
-        (".github/workflows/_frontend-verify.yml", &frontend_reusable_yml),
-    ];
-    for (name, content) in workflows {
+    for wf_path in workflow_files {
+        let name = wf_path
+            .strip_prefix(&root)
+            .unwrap_or(&wf_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = std::fs::read_to_string(&wf_path)
+            .unwrap_or_else(|e| panic!("read {name}: {e}"));
         for (line_idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.contains("pnpm audit") || trimmed.contains("cargo audit") {
@@ -273,21 +336,168 @@ fn test_dockerfiles_and_workflows_invariants() {
     assert!(security_yml.contains("./scripts/coverage-report.sh"));
 
     // Guard for `backend/.cargo/audit.toml` RUSTSEC-2026-0459 exemption:
-    // `sqlx` must stay strictly PostgreSQL-only so `sqlx-sqlite` / `libsqlite3-sys` is never compiled.
-    let backend_cargo_toml =
-        std::fs::read_to_string(root.join("backend/Cargo.toml")).expect("read backend/Cargo.toml");
-    let sqlx_line = backend_cargo_toml
-        .lines()
-        .find(|line| line.trim_start().starts_with("sqlx ="))
-        .expect("sqlx dependency declaration in backend/Cargo.toml");
+    // check workspace root Cargo.toml AND every backend/crates/*/Cargo.toml (supporting multiline tables/arrays)
+    // so `sqlx` can never enable `sqlite` or `mysql`.
+    let mut cargo_tomls = vec![root.join("backend/Cargo.toml")];
+    for entry in std::fs::read_dir(root.join("backend/crates"))
+        .expect("read backend/crates")
+        .flatten()
+    {
+        let c = entry.path().join("Cargo.toml");
+        if c.is_file() {
+            cargo_tomls.push(c);
+        }
+    }
+    cargo_tomls.sort();
+    let mut saw_root_sqlx = false;
+    for cargo_path in cargo_tomls {
+        let rel = cargo_path
+            .strip_prefix(&root)
+            .unwrap_or(&cargo_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = std::fs::read_to_string(&cargo_path)
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let decls = extract_sqlx_toml_declarations(&content);
+        for decl in decls {
+            assert!(
+                !decl.contains("\"sqlite\"") && !decl.contains("'sqlite'") && !decl.contains("\"mysql\"") && !decl.contains("'mysql'"),
+                "{rel} sqlx declaration must never enable sqlite or mysql: {decl}"
+            );
+            if rel == "backend/Cargo.toml" {
+                assert!(
+                    decl.contains("default-features = false") && decl.contains("\"postgres\""),
+                    "{rel} sqlx must disable default features and enable postgres: {decl}"
+                );
+                saw_root_sqlx = true;
+            }
+        }
+    }
     assert!(
-        sqlx_line.contains("default-features = false") && sqlx_line.contains("\"postgres\""),
-        "sqlx must disable default features and enable postgres: {sqlx_line}"
+        saw_root_sqlx,
+        "expected sqlx dependency declaration in backend/Cargo.toml"
     );
+}
+
+#[test]
+fn test_cross_stack_contracts_script_passes() {
+    let root = repo_root();
+    let script = root.join("scripts/verify-cross-stack-contracts.py");
     assert!(
-        !sqlx_line.contains("\"sqlite\"") && !sqlx_line.contains("\"mysql\""),
-        "sqlx must not enable sqlite or mysql features: {sqlx_line}"
+        script.is_file(),
+        "missing cross-stack contract verifier script: {}",
+        script.display()
     );
+    let output = Command::new("python3")
+        .arg(&script)
+        .current_dir(&root)
+        .output()
+        .expect("execute python3 scripts/verify-cross-stack-contracts.py");
+    assert!(
+        output.status.success(),
+        "verify-cross-stack-contracts.py failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn parse_compose_services(content: &str) -> std::collections::BTreeMap<String, String> {
+    let mut services = std::collections::BTreeMap::new();
+    let mut in_services = false;
+    let mut current_name: Option<String> = None;
+    let mut current_buf = String::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            if in_services && current_name.is_some() {
+                current_buf.push('\n');
+            }
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            if let Some(name) = current_name.take() {
+                services.insert(name, std::mem::take(&mut current_buf));
+            }
+            in_services = trimmed == "services:";
+            continue;
+        }
+        if !in_services {
+            continue;
+        }
+        if indent == 2 && trimmed.ends_with(':') && !trimmed.starts_with('-') {
+            if let Some(name) = current_name.take() {
+                services.insert(name, std::mem::take(&mut current_buf));
+            }
+            current_name = Some(trimmed.trim_end_matches(':').to_string());
+            continue;
+        }
+        if current_name.is_some() {
+            current_buf.push_str(line);
+            current_buf.push('\n');
+        }
+    }
+    if let Some(name) = current_name {
+        services.insert(name, current_buf);
+    }
+    services
+}
+
+/// Extract all `sqlx` dependency declarations across single-line inline tables,
+/// multiline inline tables/arrays, and `[*.dependencies.sqlx]` table sections.
+fn extract_sqlx_toml_declarations(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw = lines[i];
+        let code = raw.split('#').next().unwrap_or("");
+        let trimmed = code.trim();
+
+        // Section header form: `[dependencies.sqlx]` / `[workspace.dependencies.sqlx]`
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.ends_with(".sqlx]") {
+            let mut block = String::from(trimmed);
+            block.push('\n');
+            i += 1;
+            while i < lines.len() {
+                let next_code = lines[i].split('#').next().unwrap_or("").trim();
+                if next_code.starts_with('[') && next_code.ends_with(']') {
+                    break;
+                }
+                block.push_str(next_code);
+                block.push('\n');
+                i += 1;
+            }
+            out.push(block);
+            continue;
+        }
+
+        // Assignment form: `sqlx = ...` or `sqlx.workspace = true`
+        if trimmed.starts_with("sqlx ") || trimmed.starts_with("sqlx=") || trimmed.starts_with("sqlx.") {
+            let mut block = String::from(trimmed);
+            let mut brace_bal: i32 =
+                trimmed.matches('{').count() as i32 - trimmed.matches('}').count() as i32;
+            let mut bracket_bal: i32 =
+                trimmed.matches('[').count() as i32 - trimmed.matches(']').count() as i32;
+            i += 1;
+            while i < lines.len() && (brace_bal > 0 || bracket_bal > 0) {
+                let next_code = lines[i].split('#').next().unwrap_or("").trim();
+                block.push(' ');
+                block.push_str(next_code);
+                brace_bal +=
+                    next_code.matches('{').count() as i32 - next_code.matches('}').count() as i32;
+                bracket_bal +=
+                    next_code.matches('[').count() as i32 - next_code.matches(']').count() as i32;
+                i += 1;
+            }
+            out.push(block);
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {

@@ -672,3 +672,109 @@ fn test_deterministic_fuzz_malformed_sse_bytes_never_panic() {
         }
     }
 }
+
+#[test]
+fn test_responses_event_semantic_output_and_pre_commit_failover_matrix() {
+    // Table-driven classification across all Responses API lifecycle, progress, delta, and terminal events.
+    // Asserts exact (saw_semantic_output, pre_commit_failover_preserved).
+    let cases: &[(&str, &str, bool, bool)] = &[
+        (
+            "response.created",
+            r#"{"type":"response.created","response":{"id":"r1"}}"#,
+            false,
+            true,
+        ),
+        (
+            "response.in_progress",
+            r#"{"type":"response.in_progress","response":{"id":"r1"}}"#,
+            false,
+            true,
+        ),
+        (
+            "response.output_item.added",
+            r#"{"type":"response.output_item.added","item":{"id":"msg_1","type":"message"}}"#,
+            false,
+            true,
+        ),
+        (
+            "response.output_text.delta",
+            r#"{"type":"response.output_text.delta","delta":"hello"}"#,
+            true,
+            false,
+        ),
+        (
+            "response.custom_tool_call_input.delta",
+            r#"{"type":"response.custom_tool_call_input.delta","delta":"{\"q\":1}"}"#,
+            true,
+            false,
+        ),
+        (
+            "response.mcp_call_arguments.delta",
+            r#"{"type":"response.mcp_call_arguments.delta","delta":"{\"a\":2}"}"#,
+            true,
+            false,
+        ),
+        (
+            "response.reasoning_summary_part.added",
+            r#"{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}"#,
+            true,
+            false,
+        ),
+        (
+            "response.web_search_call.in_progress",
+            r#"{"type":"response.web_search_call.in_progress","item_id":"ws_1"}"#,
+            true,
+            false,
+        ),
+        (
+            "response.file_search_call.in_progress",
+            r#"{"type":"response.file_search_call.in_progress","item_id":"fs_1"}"#,
+            true,
+            false,
+        ),
+        (
+            "response.image_generation_call.partial_image",
+            r#"{"type":"response.image_generation_call.partial_image","partial_image_index":0}"#,
+            true,
+            false,
+        ),
+        (
+            "response.completed",
+            r#"{"type":"response.completed","response":{"id":"r1","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+            true,
+            false,
+        ),
+        (
+            "response.failed",
+            r#"{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"busy"}}}"#,
+            false,
+            true,
+        ),
+        (
+            "error",
+            r#"{"type":"error","error":{"code":"usage_limit_reached","message":"quota full"}}"#,
+            false,
+            true,
+        ),
+    ];
+
+    assert_eq!(cases.len(), 13);
+    for &(label, payload, exp_semantic, exp_pre_commit_failover) in cases {
+        let mut insp = SseFrameInspector::new();
+        insp.feed(format!("data: {payload}\n\n").as_bytes());
+        let pre_commit_failover_preserved = !insp.saw_semantic_output;
+        assert_eq!(
+            (insp.saw_semantic_output, pre_commit_failover_preserved),
+            (exp_semantic, exp_pre_commit_failover),
+            "event={label} payload={payload}"
+        );
+
+        // Verify that non-committed events truly preserve failover if followed immediately by an error
+        if exp_pre_commit_failover && label != "response.failed" && label != "error" {
+            insp.feed(b"data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"429\"}}\n\n");
+            assert!(insp.telemetry.failed, "event={label}");
+            assert!(insp.telemetry.in_stream_rate_limit, "event={label}");
+            assert!(!insp.saw_semantic_output, "event={label} must stay pre-commit on rate-limit error");
+        }
+    }
+}

@@ -366,8 +366,8 @@ pub(crate) fn peer_is_trusted_proxy_with_cidrs(
                     .any(|cidr| ip_matches_acl_entry(&peer_ip, cidr))
             }
         }
-        // Without peer ConnectInfo (oneshot tests), allow header when trust_proxy_headers is enabled.
-        None => true,
+        // Fail-closed: without peer ConnectInfo, never trust forwarded proxy headers.
+        None => false,
     }
 }
 
@@ -899,8 +899,8 @@ mod unit_tests {
         assert_eq!(extract_real_ip_with_peer(&invalid, true, Some(priv_peer)), "10.0.0.2");
         assert_eq!(extract_real_ip_with_peer(&HeaderMap::new(), true, Some(priv_peer)), "10.0.0.2");
 
-        // peer=None (oneshot test mode) trusts headers when trust_proxy=true, else 127.0.0.1
-        assert_eq!(extract_real_ip_with_peer(&hdrs, true, None), "198.51.100.10");
+        // peer=None fails closed and never trusts forwarded headers even when trust_proxy=true
+        assert_eq!(extract_real_ip_with_peer(&hdrs, true, None), "127.0.0.1");
         assert_eq!(extract_real_ip_with_peer(&HeaderMap::new(), true, None), "127.0.0.1");
     }
 

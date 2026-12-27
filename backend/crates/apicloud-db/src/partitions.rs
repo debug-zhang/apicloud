@@ -427,7 +427,11 @@ mod tests {
             Duration::from_millis(20),
             12,
         );
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        for _ in 0..3 {
+            assert!(!err_handle.is_finished(), "maintainer must keep retrying on DB errors");
+            // POLL-LOOP: verify maintainer loop stays alive across repeated DB error retries
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(!err_handle.is_finished(), "maintainer must keep retrying on DB errors");
         err_handle.abort();
         let _ = err_handle.await;

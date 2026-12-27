@@ -11,7 +11,7 @@ use apicloud_server::state::{AppState, OAuthRefreshOutcome, TestUpstreamOverride
 use apicloud_server::{bootstrap_initial_admin_and_group, build_router, init_app_state};
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State as AxumState;
+use axum::extract::{ConnectInfo, State as AxumState};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::any;
@@ -935,7 +935,9 @@ async fn send_req(
     for &(k, v) in headers {
         builder = builder.header(k, v);
     }
-    let req = builder.body(Body::from(body)).unwrap();
+    let mut req = builder.body(Body::from(body)).unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let resp_headers = resp.headers().clone();
@@ -2884,6 +2886,7 @@ async fn test_upstream_fault_injection_401_429_5xx_tcp_reset_and_oauth_refresh()
     let aes_rot = *env.state.aes_key_ref();
     let redis_rot = env.state.redis.clone();
     let rot_task = tokio::spawn(async move {
+        // MOCK-LATENCY: let caller enter refresh_and_persist_oauth_token and observe held peer lock before rotating
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let enc_new = encrypt_secret(
             &aes_rot,
@@ -3738,6 +3741,7 @@ async fn test_midstream_abort_client_disconnect_and_nonstream_disconnect_billing
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(slot_seen, "Expected non-stream request to acquire concurrency slot");
+        // MOCK-LATENCY: allow handler to enter response body read before client drops TCP mid-body (mock delays 350ms)
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         drop(stream);
     }
@@ -7181,7 +7185,7 @@ async fn test_sse_staging_read_error_disconnect_shutdown_embeddings_transport_an
         .await
         .expect("mock must send second chunk");
 
-    // Yield briefly for gateway loop to process chunk 2 and enter select! waiting for chunk 3, then cancel shutdown_token
+    // MOCK-LATENCY: yield briefly for gateway loop to process chunk 2 and enter select! waiting for chunk 3, then cancel shutdown_token
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     env_sd.state.shutdown_token.cancel();
     env_sd.state.bg_tasks.close();

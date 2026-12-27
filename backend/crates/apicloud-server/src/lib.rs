@@ -2075,22 +2075,20 @@ mod static_cache_tests {
             assert_eq!(ok.status(), StatusCode::OK);
         }
 
-        // 7. Embedded constants stay in sync with frontend/public static policy files
+        // 7. Embedded constants stay in sync with frontend/public static policy files (unconditional)
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let pub_robots = repo_root.join("frontend/public/robots.txt");
-        if pub_robots.exists() {
-            assert_eq!(
-                std::fs::read_to_string(&pub_robots).unwrap(),
-                ROBOTS_TXT_CONTENT
-            );
-        }
+        assert_eq!(
+            std::fs::read_to_string(&pub_robots)
+                .unwrap_or_else(|e| panic!("missing {}: {e}", pub_robots.display())),
+            ROBOTS_TXT_CONTENT
+        );
         let pub_tdm = repo_root.join("frontend/public/.well-known/tdmrep.json");
-        if pub_tdm.exists() {
-            assert_eq!(
-                std::fs::read_to_string(&pub_tdm).unwrap(),
-                TDMREP_JSON_CONTENT
-            );
-        }
+        assert_eq!(
+            std::fs::read_to_string(&pub_tdm)
+                .unwrap_or_else(|e| panic!("missing {}: {e}", pub_tdm.display())),
+            TDMREP_JSON_CONTENT
+        );
 
         // 8. BE-11: CSP contains `object-src 'none'`, Permissions-Policy is set, and Anthropic protocol headers are blocked (451 on web, passed through on gateway gate)
         assert!(

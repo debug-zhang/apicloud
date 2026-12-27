@@ -761,6 +761,7 @@ pub async fn get_member_dashboard(
             .unwrap_or_else(|| now - Duration::days(30))
     };
     let since_90d_dt = now - Duration::days(90);
+    let upper_ts = now + Duration::seconds(60);
 
     let profile_fut = load_user_profile_json(&state, user.user_id);
 
@@ -783,12 +784,13 @@ pub async fn get_member_dashboard(
                    COALESCE(SUM(total_tokens), 0)::bigint AS total_total_tokens,
                    COALESCE(SUM(actual_cost), 0) AS total_actual_cost_90d
             FROM usage_logs
-            WHERE user_id = $1 AND created_at >= $3
+            WHERE user_id = $1 AND created_at >= $3 AND created_at <= $4
             "#,
         )
         .bind(user.user_id)
         .bind(today_start_dt)
         .bind(since_90d_dt)
+        .bind(upper_ts)
         .fetch_one(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))
@@ -805,13 +807,14 @@ pub async fn get_member_dashboard(
                    COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
                    COALESCE(SUM(actual_cost), 0) AS actual_cost
             FROM usage_logs
-            WHERE user_id = $1 AND created_at >= $2
+            WHERE user_id = $1 AND created_at >= $2 AND created_at <= $4
             GROUP BY 1 ORDER BY 1 DESC
             "#,
         )
         .bind(user.user_id)
         .bind(since_30d_dt)
         .bind(state.cfg.timezone.name())
+        .bind(upper_ts)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))
@@ -828,12 +831,13 @@ pub async fn get_member_dashboard(
                    COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
                    COALESCE(SUM(actual_cost), 0) AS actual_cost
             FROM usage_logs
-            WHERE user_id = $1 AND created_at >= $2
+            WHERE user_id = $1 AND created_at >= $2 AND created_at <= $3
             GROUP BY model ORDER BY total_tokens DESC
             "#,
         )
         .bind(user.user_id)
         .bind(since_30d_dt)
+        .bind(upper_ts)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))
@@ -1478,7 +1482,9 @@ pub async fn list_member_usage(
     let endpoint_exact = normalize_opt_exact(q.endpoint.as_deref());
     let key_name_like = normalize_opt_like(q.api_key_name.as_deref());
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
-    let since_ts = since_days.map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
+    let now_ts = Utc::now();
+    let since_ts = since_days.map(|d| now_ts - chrono::Duration::days(i64::from(d)));
+    let upper_ts = now_ts + chrono::Duration::seconds(60);
 
     let count_fut = async {
         match (since_ts, &key_name_like) {
@@ -1489,6 +1495,7 @@ pub async fn list_member_usage(
                     FROM usage_logs l
                     WHERE l.user_id = $1
                       AND l.created_at >= $2
+                      AND l.created_at <= $7
                       AND ($3::bigint IS NULL OR l.api_key_id = $3)
                       AND ($4::text IS NULL OR l.model = $4)
                       AND ($5::text IS NULL OR l.inbound_endpoint = $5)
@@ -1501,6 +1508,7 @@ pub async fn list_member_usage(
                 .bind(&model_exact)
                 .bind(&endpoint_exact)
                 .bind(q.stream)
+                .bind(upper_ts)
                 .fetch_one(&state.db)
                 .await
             }
@@ -1512,6 +1520,7 @@ pub async fn list_member_usage(
                     LEFT JOIN api_keys k ON k.id = l.api_key_id
                     WHERE l.user_id = $1
                       AND l.created_at >= $2
+                      AND l.created_at <= $8
                       AND ($3::bigint IS NULL OR l.api_key_id = $3)
                       AND k.name ILIKE $4 ESCAPE '\'
                       AND ($5::text IS NULL OR l.model = $5)
@@ -1526,6 +1535,7 @@ pub async fn list_member_usage(
                 .bind(&model_exact)
                 .bind(&endpoint_exact)
                 .bind(q.stream)
+                .bind(upper_ts)
                 .fetch_one(&state.db)
                 .await
             }
@@ -1589,6 +1599,7 @@ pub async fn list_member_usage(
                 LEFT JOIN groups g ON g.id = l.group_id
                 WHERE l.user_id = $1
                   AND l.created_at >= $2
+                  AND l.created_at <= $10
                   AND ($3::bigint IS NULL OR l.api_key_id = $3)
                   AND ($4::text IS NULL OR k.name ILIKE $4 ESCAPE '\')
                   AND ($5::text IS NULL OR l.model = $5)
@@ -1607,6 +1618,7 @@ pub async fn list_member_usage(
             .bind(q.stream)
             .bind(limit)
             .bind(offset)
+            .bind(upper_ts)
             .fetch_all(&state.db)
             .await
         } else {
@@ -1667,10 +1679,11 @@ pub async fn list_member_usage(
         }
         let models = if let Some(ts) = since_ts {
             sqlx::query_scalar::<_, String>(
-                "SELECT DISTINCT model FROM usage_logs WHERE user_id = $1 AND created_at >= $2 ORDER BY model ASC LIMIT 100",
+                "SELECT DISTINCT model FROM usage_logs WHERE user_id = $1 AND created_at >= $2 AND created_at <= $3 ORDER BY model ASC LIMIT 100",
             )
             .bind(user.user_id)
             .bind(ts)
+            .bind(upper_ts)
             .fetch_all(&state.db)
             .await
             .unwrap_or_default()
@@ -1744,14 +1757,16 @@ pub async fn list_member_errors(
     let model_exact = normalize_opt_exact(q.model.as_deref());
     let endpoint_exact = normalize_opt_exact(q.endpoint.as_deref());
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(7))?;
-    let since_ts = since_days.map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
+    let now_ts = Utc::now();
+    let since_ts = since_days.map(|d| now_ts - chrono::Duration::days(i64::from(d)));
+    let upper_ts = now_ts + chrono::Duration::seconds(60);
 
     let (total, rows) = if let Some(ts) = since_ts {
         let count_fut = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT COUNT(*)::bigint
             FROM ops_error_logs
-            WHERE user_id = $1 AND created_at >= $2 AND count_in_sla = TRUE
+            WHERE user_id = $1 AND created_at >= $2 AND created_at <= $6 AND count_in_sla = TRUE
               AND ($3::bigint IS NULL OR api_key_id = $3)
               AND ($4::text IS NULL OR model = $4)
               AND ($5::text IS NULL OR endpoint = $5)
@@ -1762,13 +1777,14 @@ pub async fn list_member_errors(
         .bind(q.api_key_id)
         .bind(&model_exact)
         .bind(&endpoint_exact)
+        .bind(upper_ts)
         .fetch_one(&state.db);
         let rows_fut = sqlx::query(
             r#"
             SELECT id, request_id, model, endpoint, status_code,
                    user_safe_category, user_safe_message, duration_ms, created_at
             FROM ops_error_logs
-            WHERE user_id = $1 AND created_at >= $2 AND count_in_sla = TRUE
+            WHERE user_id = $1 AND created_at >= $2 AND created_at <= $8 AND count_in_sla = TRUE
               AND ($3::bigint IS NULL OR api_key_id = $3)
               AND ($4::text IS NULL OR model = $4)
               AND ($5::text IS NULL OR endpoint = $5)
@@ -1783,6 +1799,7 @@ pub async fn list_member_errors(
         .bind(&endpoint_exact)
         .bind(limit)
         .bind(offset)
+        .bind(upper_ts)
         .fetch_all(&state.db);
         tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
     } else {

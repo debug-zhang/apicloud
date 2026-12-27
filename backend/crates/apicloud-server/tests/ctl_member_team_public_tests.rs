@@ -1856,19 +1856,16 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
     let h2 = MtpHarness::with_config(cfg_bad_pub).await;
 
     // Malicious PUBLIC_BASE_URL ignored -> uses validated x-forwarded-host + x-forwarded-proto
-    let resp_fb = h2
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/codex-apicloud-setup.sh")
-                .header("x-forwarded-host", "relay.corp.dev:8443")
-                .header("x-forwarded-proto", "https")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let mut fb_req = Request::builder()
+        .uri("/codex-apicloud-setup.sh")
+        .header("x-forwarded-host", "relay.corp.dev:8443")
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
         .unwrap();
+    fb_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+    let resp_fb = h2.app.clone().oneshot(fb_req).await.unwrap();
     let txt_fb = String::from_utf8(
         axum::body::to_bytes(resp_fb.into_body(), 4 * 1024 * 1024)
             .await
@@ -1880,18 +1877,15 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
     assert!(!txt_fb.contains("rm -rf"));
 
     // Invalid Host authority (with underscore / userinfo) falls back safely to http://localhost:8080 (R2-127)
-    let resp_bad_host = h2
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/codex-apicloud-setup.sh")
-                .header("x-forwarded-host", "user@bad_host.invalid")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let mut bad_host_req = Request::builder()
+        .uri("/codex-apicloud-setup.sh")
+        .header("x-forwarded-host", "user@bad_host.invalid")
+        .body(Body::empty())
         .unwrap();
+    bad_host_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+    let resp_bad_host = h2.app.clone().oneshot(bad_host_req).await.unwrap();
     let txt_bad = String::from_utf8(
         axum::body::to_bytes(resp_bad_host.into_body(), 4 * 1024 * 1024)
             .await
@@ -1994,42 +1988,36 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
             .is_none(),
         "BE-08: untrusted public peer must not spoof X-Forwarded-Host for CORS"
     );
-    let cors_same = h2
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::OPTIONS)
-                .uri("/api/v1/settings/public")
-                .header("x-forwarded-host", "relay.corp.dev")
-                .header("x-forwarded-proto", "https")
-                .header(header::ORIGIN, "https://relay.corp.dev")
-                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let mut cors_same_req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/api/v1/settings/public")
+        .header("x-forwarded-host", "relay.corp.dev")
+        .header("x-forwarded-proto", "https")
+        .header(header::ORIGIN, "https://relay.corp.dev")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .body(Body::empty())
         .unwrap();
+    cors_same_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+    let cors_same = h2.app.clone().oneshot(cors_same_req).await.unwrap();
     assert_eq!(
         cors_same.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
         Some(&HeaderValue::from_static("https://relay.corp.dev"))
     );
-    let cors_cross = h2
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::OPTIONS)
-                .uri("/api/v1/settings/public")
-                .header("x-forwarded-host", "relay.corp.dev")
-                .header("x-forwarded-proto", "https")
-                .header(header::ORIGIN, "https://evil.corp.dev")
-                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
+    let mut cors_cross_req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/api/v1/settings/public")
+        .header("x-forwarded-host", "relay.corp.dev")
+        .header("x-forwarded-proto", "https")
+        .header(header::ORIGIN, "https://evil.corp.dev")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .body(Body::empty())
         .unwrap();
+    cors_cross_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+    let cors_cross = h2.app.clone().oneshot(cors_cross_req).await.unwrap();
     assert!(cors_cross.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
     drop(h2);
 

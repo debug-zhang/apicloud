@@ -191,7 +191,9 @@ pub async fn admin_overview(
     )
     .fetch_one(&state.db);
 
-    let since_24h = Utc::now() - Duration::hours(24);
+    let now_ts = Utc::now();
+    let since_24h = now_ts - Duration::hours(24);
+    let upper_ts = now_ts + Duration::seconds(60);
     let stats_fut = sqlx::query(
         r#"
         SELECT COUNT(*) AS requests,
@@ -199,16 +201,18 @@ pub async fn admin_overview(
                COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
                COALESCE(SUM(actual_cost), 0) AS actual_cost,
                AVG(first_token_ms)::float8 AS avg_ttft_ms
-        FROM usage_logs WHERE created_at >= $1
+        FROM usage_logs WHERE created_at >= $1 AND created_at <= $2
         "#,
     )
     .bind(since_24h)
+    .bind(upper_ts)
     .fetch_one(&state.db);
 
     let errors_fut = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM ops_error_logs WHERE created_at >= $1 AND count_in_sla = TRUE",
+        "SELECT COUNT(*) FROM ops_error_logs WHERE created_at >= $1 AND created_at <= $2 AND count_in_sla = TRUE",
     )
     .bind(since_24h)
+    .bind(upper_ts)
     .fetch_one(&state.db);
 
     let (counts_row, stats_24h, errors_24h) = tokio::try_join!(counts_fut, stats_fut, errors_fut)
@@ -4063,6 +4067,7 @@ pub async fn list_accounts(
             return cached;
         }
         let since_90d = now - Duration::days(90);
+        let upper_ts = now + Duration::seconds(60);
         let usage_res = sqlx::query(
             r#"
             SELECT account_id,
@@ -4072,11 +4077,12 @@ pub async fn list_accounts(
                    COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
                    COALESCE(SUM(account_cost), 0) AS total_cost
             FROM usage_logs
-            WHERE created_at >= $1
+            WHERE created_at >= $1 AND created_at <= $2
             GROUP BY account_id
             "#,
         )
         .bind(since_90d)
+        .bind(upper_ts)
         .fetch_all(&state.db)
         .await;
 
@@ -4286,8 +4292,10 @@ fn validate_model_mapping(v: &serde_json::Value) -> Result<(), AppError> {
 }
 
 fn sanitize_account_extra(raw: &serde_json::Value) -> Result<serde_json::Map<String, serde_json::Value>, AppError> {
-    let serialized = serde_json::to_string(raw)
-        .map_err(|e| AppError::bad_request("INVALID_EXTRA", e.to_string()))?;
+    let serialized = serde_json::to_string(raw).map_err(|e| {
+        debug!(error = %e, "Failed to serialize account extra metadata");
+        AppError::bad_request("INVALID_EXTRA", "Invalid account extra metadata")
+    })?;
     if serialized.len() > MAX_EXTRA_JSON_BYTES {
         return Err(AppError::bad_request(
             "EXTRA_TOO_LARGE",
@@ -4374,8 +4382,10 @@ pub async fn create_account(
     if !req.credentials.is_object() {
         return Err(AppError::bad_request("INVALID_CREDENTIALS", "credentials must be a JSON object").into());
     }
-    let creds_str = serde_json::to_string(&req.credentials)
-        .map_err(|e| AppError::bad_request("INVALID_CREDENTIALS", e.to_string()))?;
+    let creds_str = serde_json::to_string(&req.credentials).map_err(|e| {
+        debug!(error = %e, "Failed to serialize account credentials payload");
+        AppError::bad_request("INVALID_CREDENTIALS", "Invalid account credentials payload")
+    })?;
     if creds_str.len() > MAX_CREDS_JSON_BYTES {
         return Err(AppError::bad_request(
             "CREDENTIALS_TOO_LARGE",
@@ -4927,6 +4937,7 @@ pub async fn delete_account(
     }
     state.http_pool.evict_account(account_id);
     state.ws_pool.evict_account(account_id);
+    state.ewma.reset_account(account_id);
     state.trigger_scheduler_reload_and_broadcast();
     invalidate_models_everywhere(&state).await;
 
@@ -5488,7 +5499,7 @@ fn validate_scheduler_settings(sc: &SchedulerSettings) -> Result<(), AppError> {
     Ok(())
 }
 
-fn validate_runtime_settings(s: &mut RuntimeSettings) -> Result<(), AppError> {
+pub fn validate_runtime_settings(s: &mut RuntimeSettings) -> Result<(), AppError> {
     // 1. Registration domains
     let mut normalized_domains = Vec::new();
     for d in &s.registration.allowed_email_domains {
@@ -5681,14 +5692,17 @@ pub async fn update_admin_settings(
         None => RuntimeSettings::default(),
     };
     let prev_fp_mode = current.codex_client.default_fingerprint_mode.clone();
-    let prev_models_ttl = current.models_cache.ttl_seconds;
+    let prev_models_cache = current.models_cache.clone();
+    let prev_public_status = current.public_status_enabled;
+    let prev_curated = current.curated_monitor_models.clone();
 
     let mut merged_val = serde_json::to_value(&current)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize current settings: {e}")))?;
     merge_json_patch(&mut merged_val, patch);
 
     let mut next: RuntimeSettings = serde_json::from_value(merged_val).map_err(|e| {
-        AppError::bad_request("INVALID_SETTINGS_PAYLOAD", format!("Invalid settings fields: {e}"))
+        debug!(error = %e, "Failed to deserialize runtime settings payload");
+        AppError::bad_request("INVALID_SETTINGS_PAYLOAD", "Invalid runtime settings payload")
     })?;
     validate_runtime_settings(&mut next)?;
 
@@ -5716,13 +5730,22 @@ pub async fn update_admin_settings(
 
     (state.log_reloader)(&next.log_level);
     state.settings.store(Arc::new(next.clone()));
-    state.channel_monitor_l1.invalidate_all();
-    state.channel_monitor_sf.clear();
+    if next.public_status_enabled != prev_public_status
+        || next.curated_monitor_models != prev_curated
+    {
+        state.channel_monitor_l1.invalidate_all();
+    }
     if next.codex_client.default_fingerprint_mode != prev_fp_mode {
         // Evict idle WS connections so new global fingerprint policy takes effect immediately (R2-060)
         state.ws_pool.evict_all();
     }
-    if next.models_cache.ttl_seconds != prev_models_ttl {
+    let models_cache_changed = next.models_cache.ttl_seconds != prev_models_cache.ttl_seconds
+        || next.models_cache.stale_while_revalidate_seconds
+            != prev_models_cache.stale_while_revalidate_seconds
+        || next.models_cache.min_codex_models != prev_models_cache.min_codex_models
+        || next.models_cache.min_visible_codex_models
+            != prev_models_cache.min_visible_codex_models;
+    if models_cache_changed {
         invalidate_models_everywhere(&state).await;
     }
     state
@@ -5886,7 +5909,9 @@ pub async fn list_admin_usage(
     let endpoint_exact = normalize_filter_exact("endpoint", q.endpoint.as_deref())?;
     // Default 30d enables PG partition pruning; unknown values return 400 (R2-138, R2-260)
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
-    let since_ts = since_days.map(|d| Utc::now() - Duration::days(i64::from(d)));
+    let now_ts = Utc::now();
+    let since_ts = since_days.map(|d| now_ts - Duration::days(i64::from(d)));
+    let upper_ts = now_ts + Duration::seconds(60);
 
     let needs_join_in_count =
         user_like.is_some() || key_like.is_some() || account_like.is_some();
@@ -5900,6 +5925,7 @@ pub async fn list_admin_usage(
                     SELECT COUNT(*)::bigint
                     FROM usage_logs l
                     WHERE l.created_at >= $7
+                      AND l.created_at <= $9
                       AND ($1::bigint IS NULL OR l.user_id = $1)
                       AND ($2::bigint IS NULL OR l.api_key_id = $2)
                       AND ($3::text IS NULL OR l.model = $3)
@@ -5917,6 +5943,7 @@ pub async fn list_admin_usage(
                 .bind(&endpoint_exact)
                 .bind(ts)
                 .bind(q.stream)
+                .bind(upper_ts)
                 .fetch_one(&state.db)
                 .await
             } else {
@@ -5952,6 +5979,7 @@ pub async fn list_admin_usage(
                 LEFT JOIN api_keys k ON k.id = l.api_key_id
                 LEFT JOIN accounts a ON a.id = l.account_id
                 WHERE l.created_at >= $11
+                  AND l.created_at <= $12
                   AND ($1::bigint IS NULL OR l.user_id = $1)
                   AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
                   AND ($3::bigint IS NULL OR l.api_key_id = $3)
@@ -5975,6 +6003,7 @@ pub async fn list_admin_usage(
             .bind(&endpoint_exact)
             .bind(q.stream)
             .bind(ts)
+            .bind(upper_ts)
             .fetch_one(&state.db)
             .await
         } else {
@@ -6029,6 +6058,7 @@ pub async fn list_admin_usage(
                 LEFT JOIN accounts a ON a.id = l.account_id
                 LEFT JOIN groups g ON g.id = l.group_id
                 WHERE l.created_at >= $11
+                  AND l.created_at <= $14
                   AND ($1::bigint IS NULL OR l.user_id = $1)
                   AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
                   AND ($3::bigint IS NULL OR l.api_key_id = $3)
@@ -6056,6 +6086,7 @@ pub async fn list_admin_usage(
             .bind(ts)
             .bind(limit)
             .bind(offset)
+            .bind(upper_ts)
             .fetch_all(&state.db)
             .await
         } else {
@@ -6128,9 +6159,10 @@ pub async fn list_admin_usage(
         }
         let models_res = if let Some(ts) = since_ts {
             sqlx::query_scalar::<_, String>(
-                "SELECT DISTINCT model FROM usage_logs WHERE created_at >= $1 ORDER BY model ASC LIMIT 100",
+                "SELECT DISTINCT model FROM usage_logs WHERE created_at >= $1 AND created_at <= $2 ORDER BY model ASC LIMIT 100",
             )
             .bind(ts)
+            .bind(upper_ts)
             .fetch_all(&state.db)
             .await
         } else {
@@ -6212,7 +6244,9 @@ pub async fn list_admin_errors(
     let model_exact = normalize_filter_exact("model", q.model.as_deref())?;
     let endpoint_exact = normalize_filter_exact("endpoint", q.endpoint.as_deref())?;
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
-    let since_ts = since_days.map(|d| Utc::now() - Duration::days(i64::from(d)));
+    let now_ts = Utc::now();
+    let since_ts = since_days.map(|d| now_ts - Duration::days(i64::from(d)));
+    let upper_ts = now_ts + Duration::seconds(60);
 
     let needs_join_in_count =
         user_like.is_some() || key_like.is_some() || account_like.is_some();
@@ -6224,6 +6258,7 @@ pub async fn list_admin_errors(
                     r#"
                     SELECT COUNT(*)::bigint FROM ops_error_logs e
                     WHERE e.created_at >= $6
+                      AND e.created_at <= $8
                       AND ($1::bigint IS NULL OR e.user_id = $1)
                       AND ($2::bigint IS NULL OR e.api_key_id = $2)
                       AND ($3::bigint IS NULL OR e.account_id = $3)
@@ -6239,6 +6274,7 @@ pub async fn list_admin_errors(
                 .bind(&endpoint_exact)
                 .bind(ts)
                 .bind(q.status_code)
+                .bind(upper_ts)
                 .fetch_one(&state.db)
                 .await
             } else {
@@ -6270,6 +6306,7 @@ pub async fn list_admin_errors(
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
                 LEFT JOIN accounts a ON a.id = e.account_id
                 WHERE e.created_at >= $9
+                  AND e.created_at <= $11
                   AND ($1::bigint IS NULL OR e.user_id = $1)
                   AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
                   AND ($3::bigint IS NULL OR e.api_key_id = $3)
@@ -6291,6 +6328,7 @@ pub async fn list_admin_errors(
             .bind(&endpoint_exact)
             .bind(ts)
             .bind(q.status_code)
+            .bind(upper_ts)
             .fetch_one(&state.db)
             .await
         } else {
@@ -6338,6 +6376,7 @@ pub async fn list_admin_errors(
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
                 LEFT JOIN accounts a ON a.id = e.account_id
                 WHERE e.created_at >= $9
+                  AND e.created_at <= $13
                   AND ($1::bigint IS NULL OR e.user_id = $1)
                   AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
                   AND ($3::bigint IS NULL OR e.api_key_id = $3)
@@ -6363,6 +6402,7 @@ pub async fn list_admin_errors(
             .bind(q.status_code)
             .bind(limit)
             .bind(offset)
+            .bind(upper_ts)
             .fetch_all(&state.db)
             .await
         } else {

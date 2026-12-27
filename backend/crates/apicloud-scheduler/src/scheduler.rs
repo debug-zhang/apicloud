@@ -1268,6 +1268,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let mut pending = Vec::new();
+                    let mut subscribed = false;
                     loop {
                         let n = match sock.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
@@ -1281,7 +1282,21 @@ mod tests {
                                 .map(|s| s.to_ascii_uppercase())
                                 .unwrap_or_default();
                             let reply: &[u8] = match name.as_str() {
-                                "PING" => b"+PONG\r\n",
+                                "SUBSCRIBE" | "PSUBSCRIBE" => {
+                                    subscribed = true;
+                                    b"+OK\r\n"
+                                }
+                                "UNSUBSCRIBE" | "PUNSUBSCRIBE" => {
+                                    subscribed = false;
+                                    b"+OK\r\n"
+                                }
+                                "PING" => {
+                                    if subscribed {
+                                        b"*2\r\n$4\r\npong\r\n$0\r\n\r\n"
+                                    } else {
+                                        b"+PONG\r\n"
+                                    }
+                                }
                                 "CLIENT" | "SELECT" | "AUTH" => b"+OK\r\n",
                                 "ZCOUNT" | "ZCARD" => {
                                     if fail_zcount {

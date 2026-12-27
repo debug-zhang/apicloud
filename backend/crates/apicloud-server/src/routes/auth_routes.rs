@@ -214,13 +214,11 @@ pub async fn send_verify_code(
                 .await;
                 // CAS delete cooldown key only if our token still owns it
                 let mut conn = state.redis.manager();
-                let _: Result<i64, _> = redis::Script::new(
-                    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
-                )
-                .key(&cd_key)
-                .arg(&cd_token)
-                .invoke_async(&mut conn)
-                .await;
+                let _: Result<i64, _> = OTP_COOLDOWN_DEL_SCRIPT
+                    .key(&cd_key)
+                    .arg(&cd_token)
+                    .invoke_async(&mut conn)
+                    .await;
                 return Err(e.into());
             }
         }
@@ -232,6 +230,12 @@ pub async fn send_verify_code(
     })))
 }
 
+static OTP_COOLDOWN_DEL_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+    )
+});
+
 async fn send_smtp_otp(state: &AppState, to_email: &str, code: &str) -> Result<(), AppError> {
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
@@ -242,9 +246,10 @@ async fn send_smtp_otp(state: &AppState, to_email: &str, code: &str) -> Result<(
             from.parse()
                 .map_err(|e| AppError::Internal(anyhow::anyhow!("Invalid SMTP_FROM: {e}")))?,
         )
-        .to(to_email
-            .parse()
-            .map_err(|e| AppError::bad_request("INVALID_EMAIL", format!("Invalid recipient: {e}")))?)
+        .to(to_email.parse().map_err(|e| {
+            warn!(error = %e, "Invalid OTP recipient email address");
+            AppError::bad_request("INVALID_EMAIL", "Invalid recipient email address")
+        })?)
         .subject("APICloud Verification Code")
         .body(format!(
             "Your APICloud verification code is: {code}\n\nThis code expires in 10 minutes. Do not share it with anyone."

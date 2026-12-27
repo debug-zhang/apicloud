@@ -209,6 +209,7 @@ pub struct GroupSnapshot {
     /// Legacy DB column retained for schema compatibility only (always false; never exposed in JSON, BE-18).
     #[serde(default, skip_serializing)]
     pub allow_messages_dispatch: bool,
+    #[serde(skip_serializing)]
     pub messages_dispatch_model_config: serde_json::Value,
     pub force_openai_fast: bool,
     pub force_openai_ultrafast: bool,

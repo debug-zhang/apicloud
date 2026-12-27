@@ -145,13 +145,14 @@ pub async fn get_channel_monitor(
                    COALESCE(SUM(ttft_sum_ms), 0)::float8 AS ttft_sum_ms,
                    COALESCE(SUM(ttft_count), 0)::bigint AS ttft_count
             FROM usage_rollups_hourly
-            WHERE hour_bucket >= $1 AND model = ANY($3)
+            WHERE hour_bucket >= $1 AND hour_bucket <= $4 AND model = ANY($3)
             GROUP BY 1, 2
             "#,
         )
         .bind(aligned_since)
         .bind(bucket_secs as f64)
         .bind(&curated)
+        .bind(upper_bound)
         .fetch_all(&state.db);
 
         let (rollup_rows, err_cat_rows) = tokio::try_join!(rollup_fut, err_cat_fut)
@@ -528,6 +529,7 @@ pub async fn build_key_usage_payload(
     days: i64,
 ) -> Result<serde_json::Value, AppError> {
     let now = Utc::now();
+    let upper_bound = now + Duration::seconds(60);
     let today_epoch = business_day_midnight_epoch(now, state.cfg.timezone);
     let today_start_dt = DateTime::<Utc>::from_timestamp(today_epoch, 0).unwrap_or(now);
     // R2-054 / R2-238: Align window start to business-timezone midnight (handles 25h autumn DST day cleanly
@@ -581,12 +583,13 @@ pub async fn build_key_usage_payload(
                COALESCE(SUM(total_cost), 0) AS total_cost,
                COALESCE(SUM(actual_cost), 0) AS total_actual_cost
         FROM usage_logs
-        WHERE api_key_id = $1 AND created_at >= $3
+        WHERE api_key_id = $1 AND created_at >= $3 AND created_at <= $4
         "#,
     )
     .bind(snap.api_key_id)
     .bind(today_start_dt)
     .bind(window_since_dt)
+    .bind(upper_bound)
     .fetch_one(&state.db);
 
     let daily_fut = sqlx::query(
@@ -600,13 +603,14 @@ pub async fn build_key_usage_payload(
                COALESCE(SUM(total_cost), 0) AS cost,
                COALESCE(SUM(actual_cost), 0) AS actual_cost
         FROM usage_logs
-        WHERE api_key_id = $1 AND created_at >= $2
+        WHERE api_key_id = $1 AND created_at >= $2 AND created_at <= $4
         GROUP BY 1 ORDER BY 1 DESC
         "#,
     )
     .bind(snap.api_key_id)
     .bind(window_since_dt)
     .bind(state.cfg.timezone.name())
+    .bind(upper_bound)
     .fetch_all(&state.db);
 
     let model_fut = sqlx::query(
@@ -620,12 +624,13 @@ pub async fn build_key_usage_payload(
                COALESCE(SUM(total_cost), 0) AS cost,
                COALESCE(SUM(actual_cost), 0) AS actual_cost
         FROM usage_logs
-        WHERE api_key_id = $1 AND created_at >= $2
+        WHERE api_key_id = $1 AND created_at >= $2 AND created_at <= $3
         GROUP BY model ORDER BY total_tokens DESC
         "#,
     )
     .bind(snap.api_key_id)
     .bind(window_since_dt)
+    .bind(upper_bound)
     .fetch_all(&state.db);
 
     let err_fut = sqlx::query(
@@ -633,12 +638,13 @@ pub async fn build_key_usage_payload(
         SELECT id, request_id, model, endpoint, status_code,
                user_safe_category, user_safe_message, duration_ms, created_at
         FROM ops_error_logs
-        WHERE api_key_id = $1 AND created_at >= $2 AND count_in_sla = TRUE
+        WHERE api_key_id = $1 AND created_at >= $2 AND created_at <= $3 AND count_in_sla = TRUE
         ORDER BY created_at DESC, id DESC LIMIT 20
         "#,
     )
     .bind(snap.api_key_id)
     .bind(window_since_dt)
+    .bind(upper_bound)
     .fetch_all(&state.db);
 
     let (uk_opt, agg_row, daily_rows, model_rows, err_rows) =

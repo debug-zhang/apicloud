@@ -1901,7 +1901,7 @@ async fn test_ws_bidirectional_close_upstream_faults_and_failover() {
         ))
         .await
         .unwrap();
-        // Close immediately before upstream sends response.completed (250ms delay)
+        // MOCK-LATENCY: close immediately before upstream sends response.completed (250ms delay)
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         let _ = ws.close(CloseCode::NORMAL, "bye early").await;
     }
@@ -1968,7 +1968,7 @@ async fn test_ws_bidirectional_close_upstream_faults_and_failover() {
         let f1 = recv_ws_json_until_terminal(&mut ws).await;
         assert_eq!(f1.last().unwrap()["response"]["id"], "resp_stale_1");
 
-        // Let upstream close the idle pooled connection
+        // MOCK-LATENCY: let upstream close the idle pooled connection (close_after_ms = 40)
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
         ws.send(WreqWsMsg::text(
@@ -1983,6 +1983,50 @@ async fn test_ws_bidirectional_close_upstream_faults_and_failover() {
 
     env.assert_ws_leases_zero(uid, &[kid], &[aid1, aid2]).await;
     let _ = up2.received().await;
+
+    // Three-table conservation invariant across WS faults, failovers, client drop drain, and stale redial
+    env.state.batcher.flush_now().await.unwrap();
+    let usage_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND api_key_id = $2",
+    )
+    .bind(uid)
+    .bind(kid)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let sla_err_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ops_error_logs WHERE user_id = $1 AND count_in_sla = TRUE",
+    )
+    .bind(uid)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let non_sla_err_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ops_error_logs WHERE user_id = $1 AND count_in_sla = FALSE",
+    )
+    .bind(uid)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    let (rollup_req, rollup_err): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(request_count), 0)::bigint, COALESCE(SUM(error_count), 0)::bigint FROM usage_rollups_hourly WHERE team_id = $1 AND group_id = $2",
+    )
+    .bind(tid)
+    .bind(gid)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(usage_cnt >= 9, "expected completed WS turns + drained drop in usage_logs, got {usage_cnt}");
+    assert_eq!(
+        usage_cnt + sla_err_cnt,
+        rollup_req,
+        "usage_logs + ops_error_logs(count_in_sla=true) must equal usage_rollups_hourly request_count (usage={usage_cnt}, sla_err={sla_err_cnt}, rollup_req={rollup_req})"
+    );
+    assert_eq!(sla_err_cnt, rollup_err, "ops_error_logs(count_in_sla=true) must equal usage_rollups_hourly error_count");
+    assert!(
+        non_sla_err_cnt >= 5,
+        "WS pre-output failovers (eof, overload, rl, 429/503/401 handshakes) must record non-SLA ops_error_logs, got {non_sla_err_cnt}"
+    );
     env.shutdown().await;
 }
 
@@ -3500,7 +3544,7 @@ async fn test_ws_midturn_ping_explicit_close_capacity_content_part_reused_redial
         let f1 = recv_ws_json_until_terminal(&mut ws).await;
         assert_eq!(f1.last().unwrap()["response"]["id"], "resp_ws8_stale1");
 
-        // Wait briefly for upstream to close the pooled idle socket before Turn 2 checks it out
+        // MOCK-LATENCY: wait briefly for upstream to close the pooled idle socket before Turn 2 checks it out
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
         ws.send(WreqWsMsg::text(

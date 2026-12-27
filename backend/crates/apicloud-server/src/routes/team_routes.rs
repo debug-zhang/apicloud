@@ -62,6 +62,10 @@ pub async fn team_overview(
     .bind(team_id)
     .fetch_one(&state.db);
 
+    let now_ts = Utc::now();
+    let since_24h = now_ts - chrono::Duration::hours(24);
+    let upper_ts = now_ts + chrono::Duration::seconds(60);
+
     let stats_fut = sqlx::query(
         r#"
         SELECT COUNT(*) AS requests,
@@ -69,16 +73,20 @@ pub async fn team_overview(
                COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
                COALESCE(SUM(actual_cost), 0) AS actual_cost
         FROM usage_logs
-        WHERE team_id = $1 AND created_at >= now() - interval '24 hours'
+        WHERE team_id = $1 AND created_at >= $2 AND created_at <= $3
         "#,
     )
     .bind(team_id)
+    .bind(since_24h)
+    .bind(upper_ts)
     .fetch_one(&state.db);
 
     let errors_fut = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM ops_error_logs WHERE team_id = $1 AND created_at >= now() - interval '24 hours' AND count_in_sla = TRUE",
+        "SELECT COUNT(*) FROM ops_error_logs WHERE team_id = $1 AND created_at >= $2 AND created_at <= $3 AND count_in_sla = TRUE",
     )
     .bind(team_id)
+    .bind(since_24h)
+    .bind(upper_ts)
     .fetch_one(&state.db);
 
     let (team_opt, member_count, stats_24h, errors_24h) =
@@ -344,7 +352,9 @@ pub async fn team_usage_logs(
     let model_exact = normalize_opt_exact(q.model.as_deref());
     let endpoint_exact = normalize_opt_exact(q.endpoint.as_deref());
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
-    let since_ts = since_days.map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
+    let now_ts = Utc::now();
+    let since_ts = since_days.map(|d| now_ts - chrono::Duration::days(i64::from(d)));
+    let upper_ts = now_ts + chrono::Duration::seconds(60);
 
     let need_join = user_like.is_some() || key_like.is_some();
 
@@ -357,6 +367,7 @@ pub async fn team_usage_logs(
                     FROM usage_logs l
                     WHERE l.team_id = $1
                       AND l.created_at >= $2
+                      AND l.created_at <= $8
                       AND ($3::bigint IS NULL OR l.user_id = $3)
                       AND ($4::bigint IS NULL OR l.api_key_id = $4)
                       AND ($5::text IS NULL OR l.model = $5)
@@ -371,6 +382,7 @@ pub async fn team_usage_logs(
                 .bind(&model_exact)
                 .bind(&endpoint_exact)
                 .bind(q.stream)
+                .bind(upper_ts)
                 .fetch_one(&state.db)
                 .await
             }
@@ -383,6 +395,7 @@ pub async fn team_usage_logs(
                     LEFT JOIN api_keys k ON k.id = l.api_key_id
                     WHERE l.team_id = $1
                       AND l.created_at >= $2
+                      AND l.created_at <= $10
                       AND ($3::bigint IS NULL OR l.user_id = $3)
                       AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
                       AND ($5::bigint IS NULL OR l.api_key_id = $5)
@@ -401,6 +414,7 @@ pub async fn team_usage_logs(
                 .bind(&model_exact)
                 .bind(&endpoint_exact)
                 .bind(q.stream)
+                .bind(upper_ts)
                 .fetch_one(&state.db)
                 .await
             }
@@ -473,6 +487,7 @@ pub async fn team_usage_logs(
                 LEFT JOIN groups g ON g.id = l.group_id
                 WHERE l.team_id = $1
                   AND l.created_at >= $2
+                  AND l.created_at <= $12
                   AND ($3::bigint IS NULL OR l.user_id = $3)
                   AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
                   AND ($5::bigint IS NULL OR l.api_key_id = $5)
@@ -495,6 +510,7 @@ pub async fn team_usage_logs(
             .bind(q.stream)
             .bind(limit)
             .bind(offset)
+            .bind(upper_ts)
             .fetch_all(&state.db)
             .await
         } else {
@@ -562,10 +578,11 @@ pub async fn team_usage_logs(
         }
         let models = if let Some(ts) = since_ts {
             sqlx::query_scalar::<_, String>(
-                "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND created_at >= $2 ORDER BY model ASC LIMIT 100",
+                "SELECT DISTINCT model FROM usage_logs WHERE team_id = $1 AND created_at >= $2 AND created_at <= $3 ORDER BY model ASC LIMIT 100",
             )
             .bind(team_id)
             .bind(ts)
+            .bind(upper_ts)
             .fetch_all(&state.db)
             .await
             .unwrap_or_default()
@@ -657,7 +674,9 @@ pub async fn team_error_logs(
     let model_exact = normalize_opt_exact(q.model.as_deref());
     let endpoint_exact = normalize_opt_exact(q.endpoint.as_deref());
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
-    let since_ts = since_days.map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
+    let now_ts = Utc::now();
+    let since_ts = since_days.map(|d| now_ts - chrono::Duration::days(i64::from(d)));
+    let upper_ts = now_ts + chrono::Duration::seconds(60);
 
     let (total, rows) = if let Some(ts) = since_ts {
         let count_fut = sqlx::query_scalar::<_, i64>(
@@ -666,7 +685,7 @@ pub async fn team_error_logs(
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
             LEFT JOIN api_keys k ON k.id = e.api_key_id
-            WHERE e.team_id = $1 AND e.created_at >= $2 AND e.count_in_sla = TRUE
+            WHERE e.team_id = $1 AND e.created_at >= $2 AND e.created_at <= $9 AND e.count_in_sla = TRUE
               AND ($3::bigint IS NULL OR e.user_id = $3)
               AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
               AND ($5::bigint IS NULL OR e.api_key_id = $5)
@@ -683,6 +702,7 @@ pub async fn team_error_logs(
         .bind(&key_like)
         .bind(&model_exact)
         .bind(&endpoint_exact)
+        .bind(upper_ts)
         .fetch_one(&state.db);
 
         let rows_fut = sqlx::query(
@@ -693,7 +713,7 @@ pub async fn team_error_logs(
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
             LEFT JOIN api_keys k ON k.id = e.api_key_id
-            WHERE e.team_id = $1 AND e.created_at >= $2 AND e.count_in_sla = TRUE
+            WHERE e.team_id = $1 AND e.created_at >= $2 AND e.created_at <= $11 AND e.count_in_sla = TRUE
               AND ($3::bigint IS NULL OR e.user_id = $3)
               AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
               AND ($5::bigint IS NULL OR e.api_key_id = $5)
@@ -714,6 +734,7 @@ pub async fn team_error_logs(
         .bind(&endpoint_exact)
         .bind(limit)
         .bind(offset)
+        .bind(upper_ts)
         .fetch_all(&state.db);
         tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
     } else {

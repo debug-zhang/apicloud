@@ -3853,50 +3853,269 @@ async fn run_ws_session(
                             // R2-038 / BE-02 (CR Minor-1): Track per-attempt dispatch timestamp for EWMA `first_frame_ms`.
                             let mut ws_attempt_started = Instant::now();
                             // If writing to a reused pooled connection fails, redial once fresh before excluding account!
-                            let mut first_send_ok = matches!(
-                                tokio::time::timeout(
-                                    WS_WRITE_TIMEOUT,
-                                    up_conn.ws.send(WreqWsMsg::text(outbound_text.clone())),
-                                )
-                                .await,
-                                Ok(Ok(()))
-                            );
-                            if !first_send_ok && up_conn.reused {
+                            let mut first_send_err: Option<String> = match tokio::time::timeout(
+                                WS_WRITE_TIMEOUT,
+                                up_conn.ws.send(WreqWsMsg::text(outbound_text.clone())),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => None,
+                                Ok(Err(e)) => Some(e.to_string()),
+                                Err(_) => Some("write timeout".into()),
+                            };
+                            if first_send_err.is_some() && up_conn.reused {
                                 ws_close_with_timeout(up_conn.ws);
-                                if let Ok((fresh_conn, fresh_px_id)) =
-                                    checkout_or_dial_ws_with_proxy_failover(
-                                        &state,
-                                        acc.id,
-                                        is_oauth,
-                                        scheduled.proxy.as_deref(),
-                                        scheduled.backup_proxy.as_deref(),
-                                        &compat_key,
-                                        &ws_url,
-                                        &bearer,
-                                        &extra_hdrs,
-                                        true,
-                                    )
-                                    .await
+                                match checkout_or_dial_ws_with_proxy_failover(
+                                    &state,
+                                    acc.id,
+                                    is_oauth,
+                                    scheduled.proxy.as_deref(),
+                                    scheduled.backup_proxy.as_deref(),
+                                    &compat_key,
+                                    &ws_url,
+                                    &bearer,
+                                    &extra_hdrs,
+                                    true,
+                                )
+                                .await
                                 {
-                                    up_conn = fresh_conn;
-                                    used_ws_proxy_id = fresh_px_id;
-                                    ws_attempt_started = Instant::now();
-                                    first_send_ok = matches!(
-                                        tokio::time::timeout(
+                                    Ok((fresh_conn, fresh_px_id)) => {
+                                        up_conn = fresh_conn;
+                                        used_ws_proxy_id = fresh_px_id;
+                                        ws_attempt_started = Instant::now();
+                                        first_send_err = match tokio::time::timeout(
                                             WS_WRITE_TIMEOUT,
                                             up_conn.ws.send(WreqWsMsg::text(outbound_text)),
                                         )
-                                        .await,
-                                        Ok(Ok(()))
-                                    );
-                                } else {
-                                    ws_excluded.insert(acc.id);
-                                    continue;
+                                        .await
+                                        {
+                                            Ok(Ok(())) => None,
+                                            Ok(Err(e)) => Some(e.to_string()),
+                                            Err(_) => Some("write timeout".into()),
+                                        };
+                                    }
+                                    Err((fail, failed_ws_px_id)) => {
+                                        last_ws_acc_id = Some(acc.id);
+                                        last_ws_px_id = failed_ws_px_id;
+                                        last_ws_status = fail.status.map(|s| s as i32);
+                                        let mut should_refresh = false;
+                                        let mut is_client_policy = false;
+                                        if let Some(st_code) = fail.status {
+                                            let act = classify_upstream_error(
+                                                st_code,
+                                                &fail.headers,
+                                                &fail.body,
+                                            );
+                                            match act {
+                                                UpstreamErrorAction::OAuthTokenInvalid {
+                                                    missing_scope,
+                                                    ..
+                                                } => {
+                                                    if is_oauth
+                                                        && !missing_scope
+                                                        && ws_refreshed.insert(acc.id)
+                                                    {
+                                                        match state
+                                                            .refresh_and_persist_oauth_token(acc.id)
+                                                            .await
+                                                        {
+                                                            OAuthRefreshOutcome::Refreshed(_) => {
+                                                                should_refresh = true;
+                                                            }
+                                                            OAuthRefreshOutcome::PermanentlyRejected(
+                                                                _,
+                                                            ) => {
+                                                                let _ = set_account_error(
+                                                                    &state.db,
+                                                                    acc.id,
+                                                                    "WS redial OAuth refresh rejected",
+                                                                )
+                                                                .await;
+                                                            }
+                                                            OAuthRefreshOutcome::InProgressOrTransient(
+                                                                _,
+                                                            ) => {
+                                                                let _ = set_account_temp_unschedulable(
+                                                                    &state.db,
+                                                                    acc.id,
+                                                                    Utc::now() + Duration::seconds(30),
+                                                                    "ws_redial_oauth_transient",
+                                                                )
+                                                                .await;
+                                                            }
+                                                        }
+                                                    } else {
+                                                        let _ = set_account_error(
+                                                            &state.db,
+                                                            acc.id,
+                                                            "WS redial 401 unauthorized",
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                                UpstreamErrorAction::AccountDeactivated { .. } => {
+                                                    let _ = set_account_error(
+                                                        &state.db,
+                                                        acc.id,
+                                                        "WS redial account deactivated",
+                                                    )
+                                                    .await;
+                                                }
+                                                UpstreamErrorAction::CloudflareHtml403 {
+                                                    cooldown_secs,
+                                                }
+                                                | UpstreamErrorAction::ForbiddenAccount {
+                                                    cooldown_secs,
+                                                    ..
+                                                }
+                                                | UpstreamErrorAction::IpNotAuthorized {
+                                                    cooldown_secs,
+                                                    ..
+                                                } => {
+                                                    let _ = set_account_temp_unschedulable(
+                                                        &state.db,
+                                                        acc.id,
+                                                        Utc::now()
+                                                            + Duration::seconds(
+                                                                cooldown_secs as i64,
+                                                            ),
+                                                        "ws_redial_403",
+                                                    )
+                                                    .await;
+                                                }
+                                                UpstreamErrorAction::UsageLimitOrQuota {
+                                                    retry_after_secs,
+                                                } => {
+                                                    let ra = retry_after_secs
+                                                        .unwrap_or(
+                                                            settings
+                                                                .cooldowns
+                                                                .rate_limit_429_default_seconds,
+                                                        )
+                                                        .min(
+                                                            settings
+                                                                .cooldowns
+                                                                .retry_after_max_seconds,
+                                                        );
+                                                    let _ = set_account_rate_limited(
+                                                        &state.db,
+                                                        acc.id,
+                                                        Utc::now() + Duration::seconds(ra as i64),
+                                                    )
+                                                    .await;
+                                                }
+                                                UpstreamErrorAction::ClientOrPolicyError => {
+                                                    is_client_policy = true;
+                                                }
+                                                _ => {
+                                                    let _ = state.ewma.record_overload(acc.id);
+                                                    let cd = state
+                                                        .ewma
+                                                        .get(acc.id)
+                                                        .overload_backoff_seconds(
+                                                            settings
+                                                                .cooldowns
+                                                                .reachability_cooldown_seconds,
+                                                            settings
+                                                                .cooldowns
+                                                                .retry_after_max_seconds,
+                                                        );
+                                                    let _ = set_account_overload(
+                                                        &state.db,
+                                                        acc.id,
+                                                        Utc::now() + Duration::seconds(cd as i64),
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                        } else {
+                                            let _ = state.ewma.record_overload(acc.id);
+                                            let cd = state
+                                                .ewma
+                                                .get(acc.id)
+                                                .overload_backoff_seconds(
+                                                    settings
+                                                        .cooldowns
+                                                        .reachability_cooldown_seconds,
+                                                    settings.cooldowns.retry_after_max_seconds,
+                                                );
+                                            let _ = set_account_overload(
+                                                &state.db,
+                                                acc.id,
+                                                Utc::now() + Duration::seconds(cd as i64),
+                                            )
+                                            .await;
+                                        }
+                                        if should_refresh {
+                                            continue;
+                                        }
+                                        if is_client_policy {
+                                            last_ws_err = Some(fail.error);
+                                            break;
+                                        }
+                                        record_gateway_retry_error(
+                                            &state,
+                                            &turn_req_id,
+                                            &snap,
+                                            Some(acc.id),
+                                            failed_ws_px_id,
+                                            Some(&model),
+                                            "/v1/responses",
+                                            &fail.error,
+                                            fail.status.map(|s| s as i32),
+                                            turn_started,
+                                            &client_ip,
+                                            &inbound_headers,
+                                        );
+                                        last_ws_err = Some(fail.error);
+                                        ws_excluded.insert(acc.id);
+                                        state.trigger_scheduler_reload_and_broadcast();
+                                        continue;
+                                    }
                                 }
                             }
-                            if !first_send_ok {
+                            if let Some(send_reason) = first_send_err {
                                 ws_close_with_timeout(up_conn.ws);
+                                let cd_secs = settings.cooldowns.reachability_cooldown_seconds;
+                                let sanitized_reason = if send_reason == "write timeout" {
+                                    "ws_send: write_timeout"
+                                } else {
+                                    "ws_send: transport_error"
+                                };
+                                let _ = set_account_temp_unschedulable(
+                                    &state.db,
+                                    acc.id,
+                                    Utc::now() + Duration::seconds(cd_secs as i64),
+                                    sanitized_reason,
+                                )
+                                .await;
+                                state.ewma.record_error(acc.id);
+                                let send_err = AppError::service_unavailable(
+                                    ErrorPhase::Upstream,
+                                    "UPSTREAM_WS_SEND_ERROR",
+                                    "Upstream WebSocket send failed",
+                                    Some(cd_secs),
+                                );
+                                record_gateway_retry_error(
+                                    &state,
+                                    &turn_req_id,
+                                    &snap,
+                                    Some(acc.id),
+                                    used_ws_proxy_id,
+                                    Some(&model),
+                                    "/v1/responses",
+                                    &send_err,
+                                    None,
+                                    turn_started,
+                                    &client_ip,
+                                    &inbound_headers,
+                                );
+                                last_ws_acc_id = Some(acc.id);
+                                last_ws_px_id = used_ws_proxy_id;
+                                last_ws_status = None;
+                                last_ws_err = Some(send_err);
                                 ws_excluded.insert(acc.id);
+                                state.trigger_scheduler_reload_and_broadcast();
                                 continue;
                             }
 
@@ -4879,21 +5098,6 @@ async fn fetch_codex_models_manifest_from_upstream(
 
         probed += 1;
 
-        let cg = match state
-            .http_pool
-            .acquire_oauth_client(acc.id, resolved_px.primary.as_deref())
-        {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    account_id = acc.id,
-                    error = %e,
-                    "Failed to acquire OAuth client while probing upstream Codex models manifest"
-                );
-                continue;
-            }
-        };
-
         let models_base = state
             .test_upstream_overrides
             .codex_models_url
@@ -4921,42 +5125,84 @@ async fn fetch_codex_models_manifest_from_upstream(
         ) {
             apply_fingerprint_headers(&mut hdrs, &fp);
         }
-        let mut req = cg
-            .client()
-            .get(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/json");
-        for (k, v) in &hdrs {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        if let Some(cid) = acc
+        let chatgpt_account_id = acc
             .credentials
             .get("chatgpt_account_id")
             .and_then(|v| v.as_str())
-            && !cid.is_empty()
+            .filter(|cid| !cid.is_empty());
+
+        let mut proxies_to_try: Vec<(Option<&ProxySnapshot>, Option<i64>)> = vec![(
+            resolved_px.primary.as_deref(),
+            resolved_px.primary.as_deref().map(|p| p.id),
+        )];
+        if let Some(bp) = resolved_px.backup.as_deref() {
+            proxies_to_try.push((Some(bp), Some(bp.id)));
+        } else if resolved_px
+            .primary
+            .as_deref()
+            .is_some_and(|p| p.fallback_mode == "direct")
         {
-            req = req.header("chatgpt-account-id", cid);
+            proxies_to_try.push((None, None));
         }
 
-        // R2-035 / R2-121 / BE-03: 15s request timeout + 2 MiB bounded body read + warn diagnostics.
-        let resp = match tokio::time::timeout(std::time::Duration::from_secs(15), req.send()).await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                warn!(
-                    account_id = acc.id,
-                    error = %e,
-                    "Upstream Codex models manifest probe transport error"
-                );
-                continue;
+        // R2-035 / R2-121 / BE-03: 15s request timeout + backup proxy/direct failover + redacted warn diagnostics.
+        let mut resp_opt: Option<wreq::Response> = None;
+        for (idx, (px, px_id)) in proxies_to_try.iter().enumerate() {
+            let has_fallback = idx + 1 < proxies_to_try.len();
+            let cg = match state.http_pool.acquire_oauth_client(acc.id, *px) {
+                Ok(g) => g,
+                Err(_) => {
+                    warn!(
+                        account_id = acc.id,
+                        proxy_id = ?px_id,
+                        has_fallback,
+                        "Failed to acquire OAuth client while probing upstream Codex models manifest"
+                    );
+                    continue;
+                }
+            };
+
+            let mut req = cg
+                .client()
+                .get(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json");
+            for (k, v) in &hdrs {
+                req = req.header(k.as_str(), v.as_str());
             }
-            Err(_) => {
-                warn!(
-                    account_id = acc.id,
-                    "Upstream Codex models manifest probe timed out after 15s"
-                );
-                continue;
+            if let Some(cid) = chatgpt_account_id {
+                req = req.header("chatgpt-account-id", cid);
             }
+
+            match tokio::time::timeout(std::time::Duration::from_secs(15), req.send()).await {
+                Ok(Ok(r)) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        account_id = acc.id,
+                        proxy_id = ?px_id,
+                        is_timeout = e.is_timeout(),
+                        is_connect = e.is_connect(),
+                        has_fallback,
+                        "Upstream Codex models manifest probe transport error"
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    warn!(
+                        account_id = acc.id,
+                        proxy_id = ?px_id,
+                        has_fallback,
+                        "Upstream Codex models manifest probe timed out after 15s"
+                    );
+                    continue;
+                }
+            }
+        }
+        let Some(resp) = resp_opt else {
+            continue;
         };
 
         if !resp.status().is_success() {
@@ -4979,7 +5225,7 @@ async fn fetch_codex_models_manifest_from_upstream(
             Err(e) => {
                 warn!(
                     account_id = acc.id,
-                    error = %e,
+                    status_code = e.status_code(),
                     "Failed reading upstream Codex models manifest response body"
                 );
                 continue;
@@ -5595,7 +5841,7 @@ pub async fn alpha_search(
                     AppError::service_unavailable(
                         ErrorPhase::Upstream,
                         "ALPHA_SEARCH_TRANSPORT_ERROR",
-                        format!("Upstream alpha search transport error: {e}"),
+                        "Upstream alpha search transport error",
                         Some(settings.cooldowns.reachability_cooldown_seconds),
                     )
                 };
@@ -6902,7 +7148,9 @@ pub async fn v1_usage_errors(
         Some("30d") => 30,
         _ => 7,
     };
-    let since_ts = Utc::now() - Duration::days(days);
+    let now_ts = Utc::now();
+    let since_ts = now_ts - Duration::days(days);
+    let upper_ts = now_ts + Duration::seconds(60);
     let (page, limit, offset) = safe_pagination(q.page, q.page_size, 50);
 
     // R2-260 / BE-15 (CR Major-1): Deterministic `, id DESC` tie-breaker and exclude non-SLA failover retries.
@@ -6911,7 +7159,7 @@ pub async fn v1_usage_errors(
         SELECT id, request_id, model, endpoint, status_code,
                user_safe_category, user_safe_message, duration_ms, created_at
         FROM ops_error_logs
-        WHERE api_key_id = $1 AND created_at >= $2 AND count_in_sla = TRUE
+        WHERE api_key_id = $1 AND created_at >= $2 AND created_at <= $5 AND count_in_sla = TRUE
         ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4
         "#,
     )
@@ -6919,6 +7167,7 @@ pub async fn v1_usage_errors(
     .bind(since_ts)
     .bind(limit)
     .bind(offset)
+    .bind(upper_ts)
     .fetch_all(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
