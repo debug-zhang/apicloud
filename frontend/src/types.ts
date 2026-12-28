@@ -88,6 +88,22 @@ export interface RuntimeSettingsResponse {
     first_output_timeout_seconds?: number;
     high_reasoning_first_output_timeout_seconds?: number;
   };
+  cooldowns?: {
+    reachability_cooldown_seconds?: number;
+    proxy_auth_cooldown_seconds?: number;
+    rate_limit_429_default_seconds?: number;
+    overload_529_default_seconds?: number;
+    retry_after_max_seconds?: number;
+    h2_fallback_error_threshold?: number;
+    h2_fallback_window_seconds?: number;
+    h2_fallback_ttl_seconds?: number;
+  };
+  models_cache?: {
+    ttl_seconds?: number;
+    stale_while_revalidate_seconds?: number;
+    min_codex_models?: number;
+    min_visible_codex_models?: number;
+  };
   curated_monitor_models?: string[];
   public_status_enabled?: boolean;
   site_name?: string;
@@ -258,12 +274,14 @@ export interface AccountItem {
   effective_concurrency?: number;
   health_metrics?: {
     rpm_1m: number;
-    ttft_ms: number;
+    ttft_ms: number | null;
     error_rate: number;
     samples: number;
     overload_count: number;
     overload_streak: number;
     effective_concurrency: number;
+    stream_timeout_10m?: number;
+    forbidden_403_3h?: number;
   };
   rate_multiplier: string;
   proxy_id: number | null;
@@ -271,6 +289,8 @@ export interface AccountItem {
   group_ids: number[];
   expires_at: string | null;
   rate_limit_reset_at?: string | null;
+  overload_until?: string | null;
+  temp_unschedulable_until?: string | null;
   auto_pause_on_expired?: boolean;
   error_message: string | null;
   local_usage?: {
@@ -345,6 +365,7 @@ export interface ProxyItem {
   last_quality_grade?: string | null;
   last_quality_score?: number | null;
   last_checked_at?: string | null;
+  h1_fallback_remaining_secs?: number | null;
 }
 
 export interface AdminUserItem {
@@ -423,6 +444,7 @@ export interface ErrorLogItem {
   duration_ms: number;
   client_ip?: string | null;
   cf_ray?: string | null;
+  count_in_sla?: boolean;
   created_at: string;
 }
 
@@ -442,14 +464,16 @@ export interface TeamMemberItem {
   user_id: number;
   email: string;
   username: string;
-  role: GlobalRole;
+  role?: GlobalRole;
   status: string;
   team_role: TeamRole;
   join_status: string;
-  concurrency_limit: number;
+  concurrency_limit: number | null;
+  rpm_limit?: number | null;
   quota_limit_5h: string | null;
   quota_limit_1d: string | null;
   quota_limit_7d: string | null;
+  quota_limit_total?: string | number | null;
   usage_5h: string | number;
   usage_1d: string | number;
   usage_7d: string | number;

@@ -548,6 +548,7 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
         last_latency_ms: 55,
         fallback_mode: 'proxy',
         backup_proxy_id: 21,
+        h1_fallback_remaining_secs: 412,
       }),
       createProxyItem({
         id: 21,
@@ -561,6 +562,7 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
         last_quality_score: 82,
         last_geo: 'US · San Jose · DC/机房',
         fallback_mode: 'direct',
+        h1_fallback_remaining_secs: 0,
       }),
       createProxyItem({
         id: 22,
@@ -619,6 +621,8 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
     expect(screen.getByText('28 / 28 个代理')).toBeInTheDocument();
     expect(screen.getByText('第 1 / 2 页（共 28 个代理）')).toBeInTheDocument();
     expect(screen.getByText('容灾回退：备用代理 #21')).toBeInTheDocument();
+    expect(screen.getByText('H1 降级中（剩 412s）')).toBeInTheDocument();
+    expect(screen.getAllByText(/H1 降级中/)).toHaveLength(1);
     expect(screen.getByText('容灾回退：备用代理 #—')).toBeInTheDocument();
     expect(screen.getByText('容灾回退：直连')).toBeInTheDocument();
     expect(screen.getByText('住宅/ISP')).toBeInTheDocument();

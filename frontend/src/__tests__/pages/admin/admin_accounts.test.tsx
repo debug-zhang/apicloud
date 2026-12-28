@@ -1504,4 +1504,148 @@ describe('AdminAccountsPage', () => {
     await user.click(screen.getByRole('button', { name: '重试' }));
     expect(await screen.findByText('无号池错误记录')).toBeInTheDocument();
   });
+
+  it('preserves status="error" on edit without silent disable, renders cooldown/sliding-window badges, supports 504 + count_in_sla filter, and invalidates admin-overview on quota refresh', async () => {
+    const futureIso = new Date(Date.now() + 10 * 60_000).toISOString();
+    const pastIso = '2025-01-01T00:00:00Z';
+    const errAccount = createAccountItem({
+      id: 951,
+      name: 'acct-err-state',
+      auth_type: 'oauth',
+      status: 'error',
+      runtime_status: 'error',
+      overload_until: futureIso,
+      temp_unschedulable_until: futureIso,
+      health_metrics: {
+        rpm_1m: 2,
+        ttft_ms: null,
+        error_rate: 0.4,
+        samples: 5,
+        overload_count: 2,
+        overload_streak: 2,
+        effective_concurrency: 2,
+        stream_timeout_10m: 2,
+        forbidden_403_3h: 1,
+      },
+    });
+    const staleCoolAcc = createAccountItem({
+      id: 952,
+      name: 'acct-past-cool',
+      auth_type: 'oauth',
+      status: 'active',
+      runtime_status: 'active',
+      overload_until: pastIso,
+      temp_unschedulable_until: pastIso,
+    });
+    const retryHopErr: ErrorLogItem = {
+      ...createErrorLogItem({
+        id: 'err-retry-hop',
+        status_code: 503,
+        error_category: 'capacity_shed',
+        internal_message: 'Upstream temporary capacity shed',
+      }),
+      account_id: 951,
+      account_name: 'acct-err-state',
+      count_in_sla: false,
+    };
+    const terminalTimeoutErr: ErrorLogItem = {
+      ...createErrorLogItem({
+        id: 'err-timeout-504',
+        status_code: 504,
+        error_category: 'timeout',
+        internal_message: 'First output timeout',
+      }),
+      account_id: 951,
+      account_name: 'acct-err-state',
+      count_in_sla: true,
+    };
+
+    const { router } = setupAdminAccountsMocks({
+      accounts: [errAccount, staleCoolAcc],
+      errors: [retryHopErr, terminalTimeoutErr],
+      errorsTotal: 2,
+    });
+    router.put('/api/v1/admin/accounts/951', { ok: true });
+    router.post(/^\/api\/v1\/admin\/accounts\/\d+\/quota\/refresh$/, { ok: true });
+
+    const { user, queryClient } = renderWithProviders(<AdminAccountsPage />, {
+      token: 'admin-token',
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    expect(await screen.findByText('acct-err-state')).toBeInTheDocument();
+    // Future overload_until / temp_unschedulable_until render once (past timestamps filtered out)
+    expect(screen.getAllByText(/过载冷却：/)).toHaveLength(1);
+    expect(screen.getAllByText(/临时冷却：/)).toHaveLength(1);
+    // Sliding-window early warning badges & accurate backend action tooltips
+    const badge403 = screen.getByText('403 滑窗 1/3');
+    expect(badge403).toHaveAttribute(
+      'title',
+      '3 小时内真实 403 滑窗计数（累计满 3 次自动标记异常并停止调度）',
+    );
+    const badgeTimeout = screen.getByText('超时滑窗 2/3');
+    expect(badgeTimeout).toHaveAttribute(
+      'title',
+      '10 分钟内流超时滑窗计数（累计满 3 次触发 5 分钟临时冷却）',
+    );
+
+    // Edit error account -> dropdown preserves 'error' ('异常（保持原状）') and omits status on save
+    await user.click(screen.getByRole('button', { name: '编辑账号 acct-err-state' }));
+    const editDlg = await screen.findByRole('dialog', { name: '编辑 OpenAI 账号' });
+    const nameInput = within(editDlg).getByLabelText('账号名称') as HTMLInputElement;
+    expect(nameInput.maxLength).toBe(100);
+    const statusSel = within(editDlg).getByLabelText('账号状态') as HTMLSelectElement;
+    expect(statusSel.value).toBe('error');
+    expect(within(statusSel).getByRole('option', { name: '异常（保持原状）' })).toBeInTheDocument();
+
+    fireEvent.submit(editDlg.querySelector('form')!);
+    expect(await screen.findByText('已保存账号「acct-err-state」配置')).toBeInTheDocument();
+    const keepPayload = router.lastCall('/api/v1/admin/accounts/951', 'PUT')?.json() as Record<
+      string,
+      unknown
+    >;
+    expect('status' in keepPayload).toBe(false);
+
+    // Re-open edit modal and explicitly switch error -> active -> submits status: 'active'
+    await user.click(screen.getByRole('button', { name: '编辑账号 acct-err-state' }));
+    const editDlg2 = await screen.findByRole('dialog', { name: '编辑 OpenAI 账号' });
+    await user.selectOptions(within(editDlg2).getByLabelText('账号状态'), 'active');
+    fireEvent.submit(editDlg2.querySelector('form')!);
+    expect(await screen.findByText('已保存账号「acct-err-state」配置')).toBeInTheDocument();
+    const activePayload = router.lastCall('/api/v1/admin/accounts/951', 'PUT')?.json() as Record<
+      string,
+      unknown
+    >;
+    expect(activePayload.status).toBe('active');
+
+    // Quota refresh (single + batch) invalidates ['admin-overview']
+    invalidateSpy.mockClear();
+    await user.click(screen.getByRole('button', { name: '刷新账号 acct-err-state 配额' }));
+    await waitFor(() => {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['admin-overview'] });
+    });
+    invalidateSpy.mockClear();
+    await user.click(screen.getByRole('button', { name: '刷新全部配额' }));
+    await waitFor(() => {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['admin-overview'] });
+    });
+
+    // Pool error diagnostics tab: count_in_sla badges + 504 & count_in_sla filters
+    await user.click(screen.getByRole('tab', { name: /号池错误诊断/ }));
+    const errTable = await screen.findByRole('table', { name: '账号池错误诊断' });
+    expect(within(errTable).getByText('自动重试跳（非 SLA）')).toBeInTheDocument();
+    expect(within(errTable).getByText('终端失败')).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('状态码'), '504');
+    await user.selectOptions(screen.getByLabelText('SLA 归类'), 'false');
+    await waitFor(() => {
+      const last = router.lastCall('/api/v1/admin/errors', 'GET');
+      expect(last?.searchParams.get('status_code')).toBe('504');
+      expect(last?.searchParams.get('count_in_sla')).toBe('false');
+    });
+
+    // Reset clears SLA filter too
+    await user.click(screen.getByRole('button', { name: '重置' }));
+    expect((screen.getByLabelText('SLA 归类') as HTMLSelectElement).value).toBe('');
+  });
 });

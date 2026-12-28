@@ -28,10 +28,26 @@ function createSettingsPayload(overrides: Record<string, unknown> = {}) {
       enforce_allowed_clients: true,
       enforce_codex_cli_only: false,
       default_fingerprint_mode: 'device',
+      canonical_client_version: '0.180.0',
+      canonical_originator: 'codex_cli_rs',
+      compact_fallback_model: 'gpt-5.4',
+      first_output_timeout_seconds: 45,
+      high_reasoning_first_output_timeout_seconds: 120,
+    },
+    cooldowns: {
+      reachability_cooldown_seconds: 30,
+      proxy_auth_cooldown_seconds: 600,
+      rate_limit_429_default_seconds: 60,
+      overload_529_default_seconds: 180,
+      retry_after_max_seconds: 300,
+      h2_fallback_error_threshold: 2,
+      h2_fallback_window_seconds: 60,
+      h2_fallback_ttl_seconds: 600,
     },
     quota_auto_pause: {
       default_threshold_5h: 0,
       default_threshold_7d: 85,
+      stale_snapshot_seconds: 7200,
     },
     scheduler: {
       weighted_enabled: true,
@@ -198,16 +214,33 @@ describe('AdminSettingsLogsPage (settings mode)', () => {
         enforce_allowed_clients: false,
         enforce_codex_cli_only: true,
         default_fingerprint_mode: 'full',
+        canonical_client_version: '0.180.0',
+        canonical_originator: 'codex_cli_rs',
+        compact_fallback_model: 'gpt-5.4',
+        first_output_timeout_seconds: 45,
+        high_reasoning_first_output_timeout_seconds: 120,
+      },
+      cooldowns: {
+        reachability_cooldown_seconds: 30,
+        proxy_auth_cooldown_seconds: 600,
+        rate_limit_429_default_seconds: 60,
+        overload_529_default_seconds: 180,
+        retry_after_max_seconds: 300,
+        h2_fallback_error_threshold: 2,
+        h2_fallback_window_seconds: 60,
+        h2_fallback_ttl_seconds: 600,
       },
       quota_auto_pause: {
         default_threshold_5h: 75,
         default_threshold_7d: 90,
+        stale_snapshot_seconds: 7200,
       },
       scheduler: {
         weighted_enabled: false,
         adaptive_concurrency_enabled: false,
         weight_priority: 4.5,
         weight_load: 1.5,
+        lb_top_k: 4,
       },
     });
 
@@ -460,11 +493,123 @@ describe('AdminSettingsLogsPage (settings mode)', () => {
     });
     expect(logLevelSelect.value).toBe('error');
   });
+
+  it('supports restoring default curated monitor models and editing/validating collapsible advanced transport & cooldown settings', async () => {
+    const { router } = installFetchMock([
+      { method: 'GET', path: '/api/v1/admin/settings', handler: createSettingsPayload() },
+      { method: 'GET', path: '/api/v1/admin/groups', handler: { groups: [createGroupItem()] } },
+      { method: 'PUT', path: '/api/v1/admin/settings', handler: { ok: true } },
+    ]);
+
+    const { user } = renderWithProviders(<AdminSettingsLogsPage mode="settings" />, {
+      token: 'admin-token',
+    });
+
+    const modelsInput = (await screen.findByLabelText(/留空将清空公共监控页展示列表/)) as HTMLInputElement;
+    await waitFor(() => expect(modelsInput.value).toBe('gpt-5.4, gpt-5.3-codex'));
+
+    // Click "恢复内置默认模型" fills built-in curated model list
+    await user.click(screen.getByRole('button', { name: '恢复内置默认模型' }));
+    expect(modelsInput.value).toContain('gpt-6.3-astra');
+    expect(modelsInput.value).toContain('gpt-6-luna');
+
+    // Expand collapsible advanced transport & anti-risk section
+    const toggleBtn = screen.getByRole('button', { name: /高级传输与防风控参数/ });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+
+    const verInput = screen.getByLabelText('Codex 规范客户端版本号') as HTMLInputElement;
+
+    // Validation: empty canonical version (auto-expands if collapsed)
+    fireEvent.change(verInput, { target: { value: '   ' } });
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(screen.getByRole('button', { name: '保存并热生效' }));
+    expect(await screen.findByText(/Codex 规范客户端版本号长度需在 1–64 个字符之间/)).toBeInTheDocument();
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.change(screen.getByLabelText('Codex 规范客户端版本号'), { target: { value: '0.181.0' } });
+
+    // Re-query inputs after re-expand and verify explicit range labels on all 8 cooldown/H2 fields
+    const firstOutEl = screen.getByLabelText(/常规首字超时/) as HTMLInputElement;
+    const highFirstOutEl = screen.getByLabelText(/高思考首字超时/) as HTMLInputElement;
+    const cd429El = screen.getByLabelText('429 默认冷却（秒，1–86400）') as HTMLInputElement;
+    const cd529El = screen.getByLabelText('529 / 过载冷却（秒，1–86400）') as HTMLInputElement;
+    const cdRetryMaxEl = screen.getByLabelText('Retry-After 上限（秒，1–86400）') as HTMLInputElement;
+    const cdProxyAuthEl = screen.getByLabelText('代理鉴权冷却（秒，5–86400）') as HTMLInputElement;
+    const cdReachEl = screen.getByLabelText('连通性冷却（秒，1–3600）') as HTMLInputElement;
+    const h2ThreshEl = screen.getByLabelText('H2 降级错误阈值（次，1–100）') as HTMLInputElement;
+    const h2WinEl = screen.getByLabelText('H2 降级统计窗口（秒，10–3600）') as HTMLInputElement;
+    const h2TtlEl = screen.getByLabelText('H2→H1 降级保持（秒，10–86400）') as HTMLInputElement;
+
+    // Validation: invalid first output timeout & high reasoning timeout
+    fireEvent.change(firstOutEl, { target: { value: '2' } });
+    await user.click(screen.getByRole('button', { name: '保存并热生效' }));
+    expect(await screen.findByText('「常规首字超时」需为 5–900 之间的整数')).toBeInTheDocument();
+    fireEvent.change(firstOutEl, { target: { value: '60' } });
+
+    fireEvent.change(highFirstOutEl, { target: { value: '5' } });
+    await user.click(screen.getByRole('button', { name: '保存并热生效' }));
+    expect(await screen.findByText('「高思考首字超时」需为 10–1800 之间的整数')).toBeInTheDocument();
+    fireEvent.change(highFirstOutEl, { target: { value: '300' } });
+
+    // Validation: invalid cooldown / H2 param reports exact field & range and auto-expands when collapsed
+    fireEvent.change(h2ThreshEl, { target: { value: '' } });
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(screen.getByRole('button', { name: '保存并热生效' }));
+    expect(await screen.findByText('「H2 降级错误阈值」需为 1–100 之间的整数')).toBeInTheDocument();
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+
+    fireEvent.change(screen.getByLabelText('429 默认冷却（秒，1–86400）'), { target: { value: '90' } });
+    fireEvent.change(screen.getByLabelText('529 / 过载冷却（秒，1–86400）'), { target: { value: '240' } });
+    fireEvent.change(screen.getByLabelText('Retry-After 上限（秒，1–86400）'), { target: { value: '600' } });
+    fireEvent.change(screen.getByLabelText('代理鉴权冷却（秒，5–86400）'), { target: { value: '900' } });
+    fireEvent.change(screen.getByLabelText('连通性冷却（秒，1–3600）'), { target: { value: '45' } });
+    fireEvent.change(screen.getByLabelText('H2 降级错误阈值（次，1–100）'), { target: { value: '3' } });
+    fireEvent.change(screen.getByLabelText('H2 降级统计窗口（秒，10–3600）'), { target: { value: '120' } });
+    fireEvent.change(screen.getByLabelText('H2→H1 降级保持（秒，10–86400）'), { target: { value: '900' } });
+    expect(cd429El).toBeDefined();
+    expect(cd529El).toBeDefined();
+    expect(cdRetryMaxEl).toBeDefined();
+    expect(cdProxyAuthEl).toBeDefined();
+    expect(cdReachEl).toBeDefined();
+    expect(h2WinEl).toBeDefined();
+    expect(h2TtlEl).toBeDefined();
+
+    await user.click(screen.getByRole('button', { name: '保存并热生效' }));
+    expect(await screen.findByText(/运行时设置已保存并热生效/)).toBeInTheDocument();
+
+    expect(router.lastCall('/api/v1/admin/settings', 'PUT')?.json()).toMatchObject({
+      codex_client: {
+        canonical_client_version: '0.181.0',
+        canonical_originator: 'codex_cli_rs',
+        compact_fallback_model: 'gpt-5.4',
+        first_output_timeout_seconds: 60,
+        high_reasoning_first_output_timeout_seconds: 300,
+      },
+      cooldowns: {
+        rate_limit_429_default_seconds: 90,
+        overload_529_default_seconds: 240,
+        retry_after_max_seconds: 600,
+        proxy_auth_cooldown_seconds: 900,
+        reachability_cooldown_seconds: 45,
+        h2_fallback_error_threshold: 3,
+        h2_fallback_window_seconds: 120,
+        h2_fallback_ttl_seconds: 900,
+      },
+    });
+
+    // Collapse back
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+  });
 });
 
 describe('AdminSettingsLogsPage (logs mode)', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    window.history.replaceState(null, '', '/');
   });
 
   it('REGRESSION: usage tab passes range=all explicitly, preserves ghost select values across narrowed filter_options, paginates, and resets filters', async () => {
@@ -641,28 +786,52 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
           items: [
             createErrorLogItem({
               id: 'err-1',
+              request_id: 'req-err-1',
               status_code: 502,
+              upstream_status_code: 529,
               error_phase: 'upstream',
+              error_category: 'capacity_shed',
+              account_id: 100,
+              account_name: 'oa-edge-1',
+              proxy_id: 20,
+              proxy_name: 'tokyo-01',
               endpoint: '/v1/responses',
               model: 'gpt-5.4',
               internal_message: 'raw upstream TLS reset',
               user_safe_message: 'Upstream error',
+              cf_ray: 'ray-nrt-99',
+              duration_ms: 820,
+              count_in_sla: false,
             }),
             createErrorLogItem({
               id: 'err-2',
+              request_id: 'req-err-2',
               status_code: 429,
               error_phase: '',
+              error_category: '',
               category: 'rate_limit',
+              account_id: 101,
+              account_name: null,
+              proxy_id: null,
+              proxy_name: null,
               endpoint: '',
               model: null,
               internal_message: undefined,
               user_safe_message: 'Rate limit exceeded',
+              duration_ms: 0,
+              count_in_sla: true,
             }),
             createErrorLogItem({
               id: 'err-3',
+              request_id: '',
               status_code: 500,
               error_phase: '',
+              error_category: '',
               category: '',
+              account_id: null,
+              account_name: null,
+              proxy_id: 22,
+              proxy_name: null,
               internal_message: undefined,
               user_safe_message: undefined,
               message: undefined,
@@ -717,13 +886,26 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
     // Empty usage state
     expect(await screen.findByText('暂无匹配的调用记录')).toBeInTheDocument();
 
-    // Switch to Errors Tab
-    await user.click(screen.getByRole('button', { name: '异常诊断' }));
+    // Switch to Errors Tab via WAI-ARIA role="tab" -> syncs URL ?tab=errors
+    await user.click(screen.getByRole('tab', { name: '异常诊断' }));
+    expect(window.location.search).toBe('?tab=errors');
     expect(await screen.findByText('raw upstream TLS reset')).toBeInTheDocument();
     expect(screen.getByText('Rate limit exceeded')).toBeInTheDocument();
-    expect(screen.getByText('502 · upstream')).toBeInTheDocument();
-    expect(screen.getByText('429 · rate_limit')).toBeInTheDocument();
-    expect(screen.getByText('500 · error')).toBeInTheDocument();
+    expect(screen.getByText('502 · capacity_shed')).toBeInTheDocument();
+    expect(screen.getByText('上游 529')).toBeInTheDocument();
+    expect(screen.getByText('oa-edge-1')).toBeInTheDocument();
+    expect(screen.getByText('tokyo-01')).toBeInTheDocument();
+    expect(screen.getByText(/req-err-1 · CF-Ray ray-nrt-99/)).toBeInTheDocument();
+    expect(screen.getByText('· 820ms')).toBeInTheDocument();
+    expect(screen.getByText('#101')).toBeInTheDocument();
+    expect(screen.getByText('直连')).toBeInTheDocument();
+    expect(screen.getByText('代理 #22')).toBeInTheDocument();
+    const errTable = screen.getByRole('table', { name: '全局异常诊断日志' });
+    expect(within(errTable).getByText('429 · rate_limit')).toBeInTheDocument();
+    expect(within(errTable).getByText('500 · error')).toBeInTheDocument();
+    expect(within(errTable).getByText('自动重试跳（非 SLA）')).toBeInTheDocument();
+    expect(within(errTable).getAllByText('终端失败').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/默认保留 12 个月/)).toBeInTheDocument();
     expect(screen.getByText('第 1 / 3 页（共 120 条）')).toBeInTheDocument();
 
     // Pagination on Errors Tab
@@ -733,13 +915,15 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
     });
     await user.click(screen.getByRole('button', { name: /上一页/ }));
 
-    // Filter errors by range=all and status_code=429 (CRITICAL REGRESSION)
+    // Filter errors by range=all, status_code=429, count_in_sla=true (CRITICAL REGRESSION)
     await user.selectOptions(screen.getByLabelText('按错误时间范围筛选'), 'all');
     await user.selectOptions(screen.getByLabelText('按状态码筛选'), '429');
+    await user.selectOptions(screen.getByLabelText('按 SLA 归类筛选'), 'true');
     await waitFor(() => {
       const last = router.lastCall('/api/v1/admin/errors');
       expect(last?.searchParams.get('range')).toBe('all');
       expect(last?.searchParams.get('status_code')).toBe('429');
+      expect(last?.searchParams.get('count_in_sla')).toBe('true');
     });
 
     // Refresh errors tab
@@ -749,9 +933,11 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
       expect(router.callsFor('/api/v1/admin/errors').length).toBeGreaterThan(errCountBefore);
     });
 
-    // Switch to Audit Tab
-    await user.click(screen.getByRole('button', { name: '管理审计' }));
+    // Switch to Audit Tab -> syncs URL ?tab=audit and shows persistent retention notice
+    await user.click(screen.getByRole('tab', { name: '管理审计' }));
+    expect(window.location.search).toBe('?tab=audit');
     expect(await screen.findByText('settings.update (settings:global)')).toBeInTheDocument();
+    expect(screen.getByText('审计日志当前持久保留，便于合规追溯')).toBeInTheDocument();
     expect(screen.getByText('{"top_k":4}')).toBeInTheDocument();
     expect(screen.getByText('plain detail text')).toBeInTheDocument();
     expect(screen.getByText('第 1 / 3 页（共 110 条）')).toBeInTheDocument();
@@ -801,14 +987,14 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
     expect(await screen.findByText('暂无匹配的调用记录')).toBeInTheDocument();
 
     // Errors error -> retry -> empty
-    await user.click(screen.getByRole('button', { name: '异常诊断' }));
+    await user.click(screen.getByRole('tab', { name: '异常诊断' }));
     expect(await screen.findByText(/加载异常诊断失败：异常表超时/)).toBeInTheDocument();
     router.get('/api/v1/admin/errors', { items: [], total: 0 });
     await user.click(screen.getByRole('button', { name: '重试' }));
     expect(await screen.findByText('暂无异常记录')).toBeInTheDocument();
 
     // Audit error -> retry -> empty
-    await user.click(screen.getByRole('button', { name: '管理审计' }));
+    await user.click(screen.getByRole('tab', { name: '管理审计' }));
     expect(await screen.findByText(/加载审计日志失败：审计表超时/)).toBeInTheDocument();
     router.get('/api/v1/admin/audit-logs', { items: [], total: 0 });
     await user.click(screen.getByRole('button', { name: '重试' }));
@@ -884,7 +1070,7 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
     expect(await screen.findByText(/加载调用记录失败：请重试/)).toBeInTheDocument();
 
     // Errors tab: page 2 -> shrink triggers clamp -> emptyObj -> nonError
-    await user.click(screen.getByRole('button', { name: '异常诊断' }));
+    await user.click(screen.getByRole('tab', { name: '异常诊断' }));
     expect(await screen.findByText('第 1 / 3 页（共 110 条）')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /下一页/ }));
     expect(await screen.findByText('第 2 / 3 页（共 110 条）')).toBeInTheDocument();
@@ -899,7 +1085,7 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
     expect(await screen.findByText(/加载异常诊断失败：请重试/)).toBeInTheDocument();
 
     // Audit tab: page 2 -> shrink triggers clamp -> emptyObj -> nonError
-    await user.click(screen.getByRole('button', { name: '管理审计' }));
+    await user.click(screen.getByRole('tab', { name: '管理审计' }));
     expect(await screen.findByText('第 1 / 3 页（共 110 条）')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /下一页/ }));
     expect(await screen.findByText('第 2 / 3 页（共 110 条）')).toBeInTheDocument();
@@ -927,7 +1113,7 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
       ]);
 
       renderWithProviders(<AdminSettingsLogsPage mode="logs" />, { token: 'admin-token' });
-      fireEvent.click(screen.getByRole('button', { name: '管理审计' }));
+      fireEvent.click(screen.getByRole('tab', { name: '管理审计' }));
       await waitFor(() => expect(router.callsFor('/api/v1/admin/audit-logs')).toHaveLength(1));
 
       const input = screen.getByLabelText('按审计动作过滤');
@@ -999,5 +1185,62 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
       );
     });
     expect(await screen.findByText(/acc-1 \(P1\)/)).toBeInTheDocument();
+  });
+
+  it('supports WAI-ARIA keyboard navigation, roving tabIndex, URL ?tab= sync, and browser popstate on AdminLogsView tabs', async () => {
+    installFetchMock([
+      { method: 'GET', path: '/api/v1/admin/users', handler: { users: [] } },
+      { method: 'GET', path: '/api/v1/admin/keys', handler: { keys: [] } },
+      { method: 'GET', path: '/api/v1/admin/accounts', handler: { accounts: [] } },
+      { method: 'GET', path: '/api/v1/admin/groups', handler: { groups: [] } },
+      { method: 'GET', path: '/api/v1/admin/usage', handler: { items: [], total: 0 } },
+      { method: 'GET', path: '/api/v1/admin/errors', handler: { items: [], total: 0 } },
+      { method: 'GET', path: '/api/v1/admin/audit-logs', handler: { items: [], total: 0 } },
+    ]);
+
+    const { user } = renderWithProviders(<AdminSettingsLogsPage mode="logs" />, {
+      token: 'admin-token',
+      initialPath: '/admin/logs?tab=errors&ext=1',
+    });
+
+    const usageTab = screen.getByRole('tab', { name: '全局调用' });
+    const errorsTab = screen.getByRole('tab', { name: '异常诊断' });
+    const auditTab = screen.getByRole('tab', { name: '管理审计' });
+
+    expect(errorsTab).toHaveAttribute('aria-selected', 'true');
+    expect(errorsTab).toHaveAttribute('tabindex', '0');
+    expect(errorsTab).toHaveAttribute('aria-controls', 'admin-logs-panel-errors');
+    expect(usageTab).toHaveAttribute('tabindex', '-1');
+    expect(usageTab).not.toHaveAttribute('aria-controls');
+
+    // Keyboard navigation: ArrowRight -> audit, ArrowRight -> usage (wraps), End -> audit, Home -> usage, ArrowLeft -> audit
+    errorsTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(auditTab).toHaveAttribute('aria-selected', 'true');
+    expect(auditTab).toHaveFocus();
+    expect(window.location.search).toBe('?tab=audit&ext=1');
+
+    await user.keyboard('{ArrowRight}');
+    expect(usageTab).toHaveAttribute('aria-selected', 'true');
+    expect(usageTab).toHaveFocus();
+    expect(window.location.search).toBe('?ext=1');
+
+    await user.keyboard('{ArrowLeft}');
+    expect(auditTab).toHaveAttribute('aria-selected', 'true');
+    expect(auditTab).toHaveFocus();
+
+    await user.keyboard('{Home}');
+    expect(usageTab).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{End}');
+    expect(auditTab).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{Escape}');
+    expect(auditTab).toHaveAttribute('aria-selected', 'true');
+
+    // Browser popstate syncs tab without overwriting URL
+    window.history.replaceState(null, '', '/admin/logs?tab=errors');
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await waitFor(() => expect(errorsTab).toHaveAttribute('aria-selected', 'true'));
   });
 });

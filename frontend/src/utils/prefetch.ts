@@ -123,6 +123,15 @@ function resolveMemberUsagePrefetchParams(): {
   return { range, page, errPage };
 }
 
+function resolveAdminLogsPrefetchTab(): 'usage' | 'errors' | 'audit' {
+  if (typeof window === 'undefined') return 'usage';
+  const cleanPath = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (cleanPath !== '/admin/logs') return 'usage';
+  const raw = new URLSearchParams(window.location.search).get('tab');
+  if (raw === 'errors' || raw === 'audit') return raw;
+  return 'usage';
+}
+
 export function prefetchRouteData(
   qc: QueryClient,
   route: string,
@@ -337,7 +346,7 @@ export function prefetchRouteData(
     );
     prefetchPrivate(
       qc,
-      ['admin-account-errors', 1, '7d', '', ''],
+      ['admin-account-errors', 1, '7d', '', '', ''],
       '/api/v1/admin/errors?page=1&page_size=30&range=7d&has_account=true',
       15_000,
     );
@@ -365,6 +374,25 @@ export function prefetchRouteData(
       (raw) => (raw as { groups?: GroupItem[] }).groups ?? [],
     );
   } else if (route === 'admin-logs') {
+    const logTab = resolveAdminLogsPrefetchTab();
+    if (logTab === 'errors') {
+      prefetchPrivate(
+        qc,
+        ['admin-errors', 1, '7d', '', ''],
+        '/api/v1/admin/errors?page=1&page_size=50&range=7d',
+        15_000,
+      );
+      return;
+    }
+    if (logTab === 'audit') {
+      prefetchPrivate(
+        qc,
+        ['admin-audit', 1, ''],
+        '/api/v1/admin/audit-logs?page=1&page_size=50',
+        15_000,
+      );
+      return;
+    }
     prefetchPrivate(
       qc,
       ['admin-usage', 1, '7d', '', '', '', '', '', '', 'all'],

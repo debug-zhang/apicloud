@@ -817,7 +817,7 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
       expect(router.callsFor('/api/v1/admin/settings')).toHaveLength(1);
       expect(router.callsFor('/api/v1/admin/usage')).toHaveLength(1);
       expect(router.callsFor('/api/v1/admin/errors')).toHaveLength(1);
-      expect(adminAccountsQc?.getQueryData(['admin-account-errors', 1, '7d', '', ''])).toEqual({
+      expect(adminAccountsQc?.getQueryData(['admin-account-errors', 1, '7d', '', '', ''])).toEqual({
         items: [],
         total: 0,
       });
@@ -955,6 +955,47 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
       expect(qcSwitch.getQueryState(['admin-overview'])?.fetchStatus).toBe('idle');
     });
     expect(qcSwitch.getQueryData(['admin-overview'])).toBeUndefined();
+
+    // 5. admin-logs URL deep-link tab prefetch (?tab=errors and ?tab=audit avoid 5 unused usage-tab requests)
+    router.get('/api/v1/admin/errors', () => ({ items: [], total: 0 }));
+    router.get('/api/v1/admin/audit-logs', () => ({ items: [], total: 0 }));
+    router.get('/api/v1/admin/usage', () => ({ items: [], total: 0 }));
+    router.get('/api/v1/admin/users', () => ({ users: [] }));
+    router.get('/api/v1/admin/groups', () => ({ groups: [] }));
+    router.get('/api/v1/admin/keys', () => ({ keys: [] }));
+    router.get('/api/v1/admin/accounts', () => ({ accounts: [] }));
+
+    setStoredToken('tok-admin-logs-tab');
+    window.history.replaceState(null, '', '/admin/logs?tab=errors');
+    router.clearCalls();
+    const qcAdminErr = createPrefetchQc();
+    prefetchRouteData(qcAdminErr, 'admin-logs', createAdminUser());
+    await vi.waitFor(() => {
+      expect(qcAdminErr.getQueryData(['admin-errors', 1, '7d', '', ''])).toEqual({ items: [], total: 0 });
+    });
+    expect(router.callsFor('/api/v1/admin/errors')).toHaveLength(1);
+    expect(router.callsFor('/api/v1/admin/usage')).toHaveLength(0);
+    expect(router.callsFor('/api/v1/admin/users')).toHaveLength(0);
+
+    window.history.replaceState(null, '', '/admin/logs?tab=audit');
+    router.clearCalls();
+    const qcAdminAudit = createPrefetchQc();
+    prefetchRouteData(qcAdminAudit, 'admin-logs', createAdminUser());
+    await vi.waitFor(() => {
+      expect(qcAdminAudit.getQueryData(['admin-audit', 1, ''])).toEqual({ items: [], total: 0 });
+    });
+    expect(router.callsFor('/api/v1/admin/audit-logs')).toHaveLength(1);
+    expect(router.callsFor('/api/v1/admin/usage')).toHaveLength(0);
+
+    window.history.replaceState(null, '', '/admin/logs?tab=other');
+    router.clearCalls();
+    const qcAdminUsage = createPrefetchQc();
+    prefetchRouteData(qcAdminUsage, 'admin-logs', createAdminUser());
+    await vi.waitFor(() => {
+      expect(qcAdminUsage.getQueryData(['admin-usage', 1, '7d', '', '', '', '', '', '', 'all'])).toBeDefined();
+    });
+    expect(router.callsFor('/api/v1/admin/usage')).toHaveLength(1);
+    window.history.replaceState(null, '', '/');
   });
 
   it('swallows backend 500 errors during prefetch without throwing', async () => {

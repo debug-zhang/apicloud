@@ -1,4 +1,4 @@
-import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type FormEvent, type KeyboardEvent, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
@@ -198,6 +198,7 @@ function computeEstimatedFullCost(
 type StatusFilter = 'all' | 'active' | 'quota_paused' | 'cooling' | 'error' | 'disabled';
 type AccountPoolTab = 'pool' | 'errors';
 type PoolErrRange = '24h' | '7d' | '30d' | 'all';
+type EditAccountStatus = 'active' | 'disabled' | 'error';
 
 const POOL_ERR_PAGE_SIZE = 30;
 const POOL_ERR_RANGE_LABELS: Record<PoolErrRange, string> = {
@@ -267,6 +268,7 @@ export function AdminAccountsPage({
   const poolErrorsTabRef = useRef<HTMLButtonElement>(null);
   const [errAccountId, setErrAccountId] = useState('');
   const [errStatusCode, setErrStatusCode] = useState('');
+  const [errSlaFilter, setErrSlaFilter] = useState<'' | 'true' | 'false'>('');
   const [errRange, setErrRange] = useState<PoolErrRange>('7d');
   const [errPage, setErrPage] = useState(1);
 
@@ -314,6 +316,7 @@ export function AdminAccountsPage({
 
   // Search & filter state
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [groupFilter, setGroupFilter] = useState('');
   const [refreshAllBusy, setRefreshAllBusy] = useState(false);
@@ -329,7 +332,7 @@ export function AdminAccountsPage({
   // Edit account modal state
   const [editAcc, setEditAcc] = useState<AccountItem | null>(null);
   const [editName, setEditName] = useState('');
-  const [editStatus, setEditStatus] = useState<'active' | 'disabled'>('active');
+  const [editStatus, setEditStatus] = useState<EditAccountStatus>('active');
   const [editSchedulable, setEditSchedulable] = useState(true);
   const [editCodexOnly, setEditCodexOnly] = useState(false);
   const [editPriority, setEditPriority] = useState('2');
@@ -394,6 +397,7 @@ export function AdminAccountsPage({
     p.set('has_account', 'true');
     if (errAccountId) p.set('account_id', errAccountId);
     if (errStatusCode) p.set('status_code', errStatusCode);
+    if (errSlaFilter) p.set('count_in_sla', errSlaFilter);
     return p.toString();
   };
 
@@ -406,7 +410,7 @@ export function AdminAccountsPage({
     error: poolErrObj,
     refetch: refetchPoolErrors,
   } = useQuery<{ items: ErrorLogItem[]; total?: number }>({
-    queryKey: ['admin-account-errors', errPage, errRange, errAccountId, errStatusCode],
+    queryKey: ['admin-account-errors', errPage, errRange, errAccountId, errStatusCode, errSlaFilter],
     queryFn: ({ signal }) => apiFetch(`/api/v1/admin/errors?${buildPoolErrorParams()}`, { signal }),
     enabled: hasToken,
     placeholderData: keepPreviousData,
@@ -414,7 +418,7 @@ export function AdminAccountsPage({
   });
 
   const hasPoolErrData = poolErrData !== undefined;
-  const hasPoolErrFilter = Boolean(errAccountId || errStatusCode);
+  const hasPoolErrFilter = Boolean(errAccountId || errStatusCode || errSlaFilter);
   const poolErrTotal = poolErrData?.total ?? (poolErrData?.items?.length ?? 0);
   const poolErrTotalPages = Math.max(1, Math.ceil(poolErrTotal / POOL_ERR_PAGE_SIZE));
 
@@ -495,7 +499,7 @@ export function AdminAccountsPage({
     Boolean(errAccountId) && !accounts.some((a) => String(a.id) === errAccountId);
 
   const filteredAccounts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     const gid = groupFilter ? Number(groupFilter) : null;
     return accounts.filter((a) => {
       if (!matchesStatusFilter(a, statusFilter)) return false;
@@ -514,7 +518,7 @@ export function AdminAccountsPage({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [accounts, searchQuery, statusFilter, groupFilter]);
+  }, [accounts, deferredSearchQuery, statusFilter, groupFilter]);
 
   const parsedCallback = useMemo(
     () => parseOAuthCallback(oauthCode, oauthModal?.state),
@@ -535,7 +539,13 @@ export function AdminAccountsPage({
   const openEditModal = (a: AccountItem) => {
     setEditAcc(a);
     setEditName(a.name);
-    setEditStatus(a.status === 'active' ? 'active' : 'disabled');
+    setEditStatus(
+      a.status === 'active'
+        ? 'active'
+        : a.status === 'error'
+          ? 'error'
+          : 'disabled',
+    );
     setEditSchedulable(a.schedulable);
     setEditCodexOnly(Boolean(a.codex_cli_only));
     setEditPriority(String(a.priority));
@@ -591,7 +601,6 @@ export function AdminAccountsPage({
     try {
       const payload: Record<string, unknown> = {
         name: trimmedName,
-        status: editStatus,
         schedulable: editSchedulable,
         priority: prioNum,
         concurrency: concNum,
@@ -601,6 +610,9 @@ export function AdminAccountsPage({
         auto_pause_7d_threshold: parsed7d,
         codex_fingerprint_mode: editFingerprintMode === '' ? null : editFingerprintMode,
       };
+      if (editStatus !== 'error') {
+        payload.status = editStatus;
+      }
       if (['oauth', 'codex_pat', 'setup_token'].includes(editAcc.auth_type)) {
         payload.codex_cli_only = editCodexOnly;
       }
@@ -645,6 +657,7 @@ export function AdminAccountsPage({
     try {
       await apiFetch(`/api/v1/admin/accounts/${a.id}/quota/refresh`, { method: 'POST' });
       void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      void qc.invalidateQueries({ queryKey: ['admin-overview'] });
       toast.success(`已刷新账号「${a.name}」配额快照`);
     } catch (ex) {
       toast.error(ex, '刷新配额失败');
@@ -759,6 +772,7 @@ export function AdminAccountsPage({
         }),
       );
       void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
+      void qc.invalidateQueries({ queryKey: ['admin-overview'] });
       if (!ctrl.signal.aborted && !rateLimited) {
         if (failCount === 0) {
           toast.success(`已刷新 ${okCount} 个账号的配额快照`);
@@ -1428,7 +1442,17 @@ export function AdminAccountsPage({
                       )}
                       {a.rate_limit_reset_at && isFutureIso(a.rate_limit_reset_at) && (
                         <div className="text-[11px] text-[var(--sem-amber)] mt-1">
-                          限流恢复：<RelativeTime iso={a.rate_limit_reset_at} />
+                          限流恢复：<RelativeTime iso={a.rate_limit_reset_at} futureOnly />
+                        </div>
+                      )}
+                      {a.overload_until && isFutureIso(a.overload_until) && (
+                        <div className="text-[11px] text-[var(--sem-amber)] mt-1">
+                          过载冷却：<RelativeTime iso={a.overload_until} futureOnly />
+                        </div>
+                      )}
+                      {a.temp_unschedulable_until && isFutureIso(a.temp_unschedulable_until) && (
+                        <div className="text-[11px] text-[var(--sem-amber)] mt-1">
+                          临时冷却：<RelativeTime iso={a.temp_unschedulable_until} futureOnly />
                         </div>
                       )}
                       <div className="mt-2 font-mono-num text-[12px] flex flex-wrap items-center gap-1.5 text-[var(--text-primary)]">
@@ -1459,6 +1483,27 @@ export function AdminAccountsPage({
                           {a.health_metrics.overload_count > 0 && (
                             <span className="text-[var(--sem-amber)]">
                               503×{a.health_metrics.overload_count}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {((a.health_metrics?.forbidden_403_3h ?? 0) > 0 ||
+                        (a.health_metrics?.stream_timeout_10m ?? 0) > 0) && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {(a.health_metrics?.forbidden_403_3h ?? 0) > 0 && (
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[10px] font-mono-num bg-[var(--sem-red-bg)] text-[var(--sem-red)]"
+                              title="3 小时内真实 403 滑窗计数（累计满 3 次自动标记异常并停止调度）"
+                            >
+                              403 滑窗 {a.health_metrics?.forbidden_403_3h}/3
+                            </span>
+                          )}
+                          {(a.health_metrics?.stream_timeout_10m ?? 0) > 0 && (
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[10px] font-mono-num bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]"
+                              title="10 分钟内流超时滑窗计数（累计满 3 次触发 5 分钟临时冷却）"
+                            >
+                              超时滑窗 {a.health_metrics?.stream_timeout_10m}/3
                             </span>
                           )}
                         </div>
@@ -1758,7 +1803,7 @@ export function AdminAccountsPage({
         >
           {/* Pool Error Diagnostics Filter Toolbar */}
           <div className="g-card p-4 flex flex-col gap-3">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 账号
                 <select
@@ -1794,9 +1839,26 @@ export function AdminAccountsPage({
                   <option value="429">429 速率限流</option>
                   <option value="503">503 上游过载</option>
                   <option value="502">502 网关异常</option>
+                  <option value="504">504 上游超时</option>
                   <option value="401">401 鉴权失效</option>
                   <option value="403">403 权限拒绝</option>
                   <option value="500">500 内部错误</option>
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                SLA 归类
+                <select
+                  aria-label="SLA 归类"
+                  value={errSlaFilter}
+                  onChange={(e) => {
+                    setErrSlaFilter(e.target.value as '' | 'true' | 'false');
+                    setErrPage(1);
+                  }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="">全部错误</option>
+                  <option value="true">终端失败（计入 SLA）</option>
+                  <option value="false">自动重试跳（非 SLA）</option>
                 </select>
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
@@ -1840,6 +1902,7 @@ export function AdminAccountsPage({
                   onClick={() => {
                     setErrAccountId('');
                     setErrStatusCode('');
+                    setErrSlaFilter('');
                     setErrRange('7d');
                     setErrPage(1);
                   }}
@@ -1934,9 +1997,18 @@ export function AdminAccountsPage({
                         </td>
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           <div className="flex flex-col gap-1">
-                            <div className="inline-flex items-center gap-1.5">
+                            <div className="inline-flex flex-wrap items-center gap-1.5">
                               <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
                                 {e.status_code ?? '—'} · {e.error_category || e.category || 'error'}
+                              </span>
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                                  e.count_in_sla === false
+                                    ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]'
+                                    : 'bg-[var(--sem-red-bg)] text-[var(--sem-red)]'
+                                }`}
+                              >
+                                {e.count_in_sla === false ? '自动重试跳（非 SLA）' : '终端失败'}
                               </span>
                               {e.upstream_status_code != null && e.upstream_status_code !== e.status_code && (
                                 <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
@@ -2032,15 +2104,18 @@ export function AdminAccountsPage({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 账号名称
-                <input required maxLength={80} value={editName} onChange={(e) => setEditName(e.target.value)} className="g-input text-[13px]" />
+                <input required maxLength={100} value={editName} onChange={(e) => setEditName(e.target.value)} className="g-input text-[13px]" />
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 账号状态
                 <select
                   value={editStatus}
-                  onChange={(e) => setEditStatus(e.target.value as 'active' | 'disabled')}
+                  onChange={(e) => setEditStatus(e.target.value as EditAccountStatus)}
                   className="g-input text-[13px]"
                 >
+                  {editAcc.status === 'error' && (
+                    <option value="error">异常（保持原状）</option>
+                  )}
                   <option value="active">正常启用</option>
                   <option value="disabled">手动停用</option>
                 </select>
@@ -2362,7 +2437,7 @@ export function AdminAccountsPage({
                   账号别名
                   <input
                     required
-                    maxLength={80}
+                    maxLength={100}
                     value={oauthName}
                     onChange={(e) => setOauthName(e.target.value)}
                     placeholder="如 codex-pro-01"

@@ -442,8 +442,8 @@ describe('MemberUsageErrorsPage', () => {
     await user.keyboard('{Escape}');
     expect(errTab).toHaveAttribute('aria-selected', 'true');
 
-    // Browser popstate syncs tab & range cleanly
-    window.history.replaceState(null, '', '/usage?range=24h');
+    // Browser popstate syncs tab & range cleanly without rewriting unrelated query params
+    window.history.replaceState(null, '', '/usage?range=24h&ext=keep');
     act(() => {
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
@@ -451,5 +451,10 @@ describe('MemberUsageErrorsPage', () => {
       expect(usageTab).toHaveAttribute('aria-selected', 'true');
       expect((screen.getByLabelText('时间范围') as HTMLSelectElement).value).toBe('24h');
     });
+    expect(window.location.search).toBe('?range=24h&ext=keep');
+
+    // Incremental URL update on user tab click preserves unrelated params like ext=keep
+    await user.click(errTab);
+    expect(window.location.search).toBe('?range=24h&ext=keep&tab=errors');
   });
 });

@@ -43,6 +43,34 @@ function readLocationQuery(): {
   return { tab, range, page, errPage };
 }
 
+function syncLocationQuery(next: {
+  tab: MemberLogTab;
+  range: LogRange;
+  page: number;
+  errPage: number;
+}): void {
+  if (typeof window === 'undefined') return;
+  const p = new URLSearchParams(window.location.search);
+  if (next.tab === 'errors') {
+    p.set('tab', 'errors');
+    p.delete('page');
+    if (next.errPage > 1) p.set('err_page', String(next.errPage));
+    else p.delete('err_page');
+  } else {
+    p.delete('tab');
+    p.delete('err_page');
+    if (next.page > 1) p.set('page', String(next.page));
+    else p.delete('page');
+  }
+  if (next.range !== '7d') p.set('range', next.range);
+  else p.delete('range');
+  const qs = p.toString();
+  const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+  if (nextUrl !== `${window.location.pathname}${window.location.search}`) {
+    window.history.replaceState(null, '', nextUrl);
+  }
+}
+
 export function MemberUsageErrorsPage() {
   const [init] = useState(() => readLocationQuery());
   const [tab, setTab] = useState<MemberLogTab>(init.tab);
@@ -73,23 +101,33 @@ export function MemberUsageErrorsPage() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const p = new URLSearchParams();
-    if (tab === 'errors') {
-      p.set('tab', 'errors');
-      if (range !== '7d') p.set('range', range);
-      if (errPage > 1) p.set('err_page', String(errPage));
-    } else {
-      if (range !== '7d') p.set('range', range);
-      if (page > 1) p.set('page', String(page));
-    }
-    const qs = p.toString();
-    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
-    if (nextUrl !== `${window.location.pathname}${window.location.search}`) {
-      window.history.replaceState(null, '', nextUrl);
-    }
-  }, [tab, range, page, errPage]);
+  const selectTab = (next: MemberLogTab) => {
+    setTab(next);
+    syncLocationQuery({ tab: next, range, page, errPage });
+  };
+
+  const selectRange = (nextRange: LogRange) => {
+    setRange(nextRange);
+    setPage(1);
+    setErrPage(1);
+    syncLocationQuery({ tab, range: nextRange, page: 1, errPage: 1 });
+  };
+
+  const updateUsagePage = (nextPage: number) => {
+    setPage(nextPage);
+    syncLocationQuery({ tab, range, page: nextPage, errPage });
+  };
+
+  const updateErrPage = (nextErrPage: number) => {
+    setErrPage(nextErrPage);
+    syncLocationQuery({ tab, range, page, errPage: nextErrPage });
+  };
+
+  const resetPagesForFilter = () => {
+    setPage(1);
+    setErrPage(1);
+    syncLocationQuery({ tab, range, page: 1, errPage: 1 });
+  };
 
   const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
     let next: MemberLogTab | null = null;
@@ -102,7 +140,7 @@ export function MemberUsageErrorsPage() {
     }
     if (!next) return;
     e.preventDefault();
-    setTab(next);
+    selectTab(next);
     if (next === 'usage') {
       usageTabRef.current?.focus();
     } else {
@@ -220,14 +258,16 @@ export function MemberUsageErrorsPage() {
   useEffect(() => {
     if (!usagePlaceholder && usageData && page > totalPages) {
       setPage(totalPages);
+      syncLocationQuery({ tab, range, page: totalPages, errPage });
     }
-  }, [page, totalPages, usageData, usagePlaceholder]);
+  }, [errPage, page, range, tab, totalPages, usageData, usagePlaceholder]);
 
   useEffect(() => {
     if (!errPlaceholder && errData && errPage > errTotalPages) {
       setErrPage(errTotalPages);
+      syncLocationQuery({ tab, range, page, errPage: errTotalPages });
     }
-  }, [errData, errPage, errPlaceholder, errTotalPages]);
+  }, [errData, errPage, errPlaceholder, errTotalPages, page, range, tab]);
 
   const handleRefreshAll = () => {
     void refetchUsage();
@@ -242,6 +282,7 @@ export function MemberUsageErrorsPage() {
     setRange('7d');
     setPage(1);
     setErrPage(1);
+    syncLocationQuery({ tab, range: '7d', page: 1, errPage: 1 });
   };
 
   return (
@@ -267,7 +308,7 @@ export function MemberUsageErrorsPage() {
               tabIndex={tab === 'usage' ? 0 : -1}
               aria-selected={tab === 'usage'}
               aria-controls={tab === 'usage' ? 'member-logs-panel-usage' : undefined}
-              onClick={() => setTab('usage')}
+              onClick={() => selectTab('usage')}
               onKeyDown={handleTabKeyDown}
               className={`px-3 sm:px-3.5 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                 tab === 'usage'
@@ -297,7 +338,7 @@ export function MemberUsageErrorsPage() {
               tabIndex={tab === 'errors' ? 0 : -1}
               aria-selected={tab === 'errors'}
               aria-controls={tab === 'errors' ? 'member-logs-panel-errors' : undefined}
-              onClick={() => setTab('errors')}
+              onClick={() => selectTab('errors')}
               onKeyDown={handleTabKeyDown}
               className={`px-3 sm:px-3.5 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                 tab === 'errors'
@@ -347,8 +388,7 @@ export function MemberUsageErrorsPage() {
               value={apiKeyId}
               onChange={(e) => {
                 setApiKeyId(e.target.value);
-                setPage(1);
-                setErrPage(1);
+                resetPagesForFilter();
               }}
               className="g-input text-[13px]"
             >
@@ -369,8 +409,7 @@ export function MemberUsageErrorsPage() {
               value={model}
               onChange={(e) => {
                 setModel(e.target.value);
-                setPage(1);
-                setErrPage(1);
+                resetPagesForFilter();
               }}
               className="g-input text-[13px]"
             >
@@ -388,8 +427,7 @@ export function MemberUsageErrorsPage() {
               value={endpoint}
               onChange={(e) => {
                 setEndpoint(e.target.value);
-                setPage(1);
-                setErrPage(1);
+                resetPagesForFilter();
               }}
               className="g-input text-[13px]"
             >
@@ -408,7 +446,7 @@ export function MemberUsageErrorsPage() {
                 value={stream}
                 onChange={(e) => {
                   setStream(e.target.value as 'all' | 'true' | 'false');
-                  setPage(1);
+                  updateUsagePage(1);
                 }}
                 className="g-input text-[13px]"
               >
@@ -423,9 +461,7 @@ export function MemberUsageErrorsPage() {
             <select
               value={range}
               onChange={(e) => {
-                setRange(e.target.value as LogRange);
-                setPage(1);
-                setErrPage(1);
+                selectRange(e.target.value as LogRange);
               }}
               className="g-input text-[13px]"
             >
@@ -454,7 +490,7 @@ export function MemberUsageErrorsPage() {
             {tab === 'usage' && errBadgeHasCount && (
               <button
                 type="button"
-                onClick={() => setTab('errors')}
+                onClick={() => selectTab('errors')}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-sans font-medium bg-[var(--sem-red-bg)] text-[var(--sem-red)] hover:opacity-85 cursor-pointer"
               >
                 <AlertCircle className="w-3 h-3" />
@@ -464,7 +500,7 @@ export function MemberUsageErrorsPage() {
             {tab === 'usage' && errBadgeIsError && (
               <button
                 type="button"
-                onClick={() => setTab('errors')}
+                onClick={() => selectTab('errors')}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-sans font-medium bg-[var(--sem-red-bg)] text-[var(--sem-red)] hover:opacity-85 cursor-pointer"
               >
                 <AlertCircle className="w-3 h-3" />
@@ -587,7 +623,7 @@ export function MemberUsageErrorsPage() {
                 <button
                   type="button"
                   disabled={page <= 1 || usagePlaceholder}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  onClick={() => updateUsagePage(Math.max(1, page - 1))}
                   className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" /> 上一页
@@ -595,7 +631,7 @@ export function MemberUsageErrorsPage() {
                 <button
                   type="button"
                   disabled={page >= totalPages || usagePlaceholder}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  onClick={() => updateUsagePage(Math.min(totalPages, page + 1))}
                   className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                 >
                   下一页 <ChevronRight className="w-3.5 h-3.5" />
@@ -700,7 +736,7 @@ export function MemberUsageErrorsPage() {
                 <button
                   type="button"
                   disabled={errPage <= 1 || errPlaceholder}
-                  onClick={() => setErrPage((p) => Math.max(1, p - 1))}
+                  onClick={() => updateErrPage(Math.max(1, errPage - 1))}
                   className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" /> 上一页
@@ -708,7 +744,7 @@ export function MemberUsageErrorsPage() {
                 <button
                   type="button"
                   disabled={errPage >= errTotalPages || errPlaceholder}
-                  onClick={() => setErrPage((p) => Math.min(errTotalPages, p + 1))}
+                  onClick={() => updateErrPage(Math.min(errTotalPages, errPage + 1))}
                   className="g-btn-outline px-2.5 py-1 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
                 >
                   下一页 <ChevronRight className="w-3.5 h-3.5" />

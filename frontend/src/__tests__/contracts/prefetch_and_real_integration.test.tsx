@@ -229,6 +229,11 @@ function installCompleteStrictBackend() {
         path: '/api/v1/admin/errors',
         handler: () => ({ items: [], total: 0 }),
       },
+      {
+        method: 'GET',
+        path: '/api/v1/admin/audit-logs',
+        handler: () => ({ items: [], total: 0 }),
+      },
     ],
     { onUnhandled: 'error' },
   );
@@ -399,6 +404,44 @@ describe('Prefetch zero-extra-request contract & real page integrations', () => 
       ).toEqual([]);
       expect(router.unhandledCalls).toEqual([]);
       view.unmount();
+    },
+  );
+
+  it.each(['errors', 'audit'] as const)(
+    'triggers 0 extra network requests on mount for /admin/logs?tab=%s after prefetchRouteData("admin-logs")',
+    async (tab) => {
+      const { router } = installCompleteStrictBackend();
+      setStoredToken('tok-admin');
+      const qc = createProdLikeQueryClient();
+      window.history.replaceState(null, '', `/admin/logs?tab=${tab}`);
+      try {
+        prefetchRouteData(qc, 'admin-logs', admin);
+        await waitFor(() => {
+          const queries = qc.getQueryCache().getAll();
+          expect(queries).toHaveLength(1);
+          expect(queries[0].state.fetchStatus).toBe('idle');
+          expect(queries[0].state.status).toBe('success');
+        });
+        expect(router.unhandledCalls).toEqual([]);
+        router.clearCalls();
+
+        const view = render(
+          <QueryClientProvider client={qc}>
+            <ToastProvider>
+              <AdminSettingsLogsPage key={`logs-${tab}`} mode="logs" />
+            </ToastProvider>
+          </QueryClientProvider>,
+        );
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(
+          router.calls.map((c) => `${c.method} ${c.pathname}${c.url.search}`),
+        ).toEqual([]);
+        view.unmount();
+      } finally {
+        window.history.replaceState(null, '', '/');
+      }
     },
   );
 

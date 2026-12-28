@@ -94,6 +94,7 @@ describe('api/client: ApiError, session classification & query retry', () => {
     expect(keys.length).toBeGreaterThanOrEqual(120);
     expect(ERROR_CODE_ZH.TEAM_CHANGED_CONCURRENTLY).toContain('团队归属');
     expect(ERROR_CODE_ZH.INVALID_RESPONSE_FORMAT).toContain('响应格式');
+    expect(ERROR_CODE_ZH.CORRUPTED_IP_ACL).toContain('黑白名单');
     for (const deadCode of [
       'BOUND_PROXY_UNAVAILABLE',
       'FORBIDDEN_PROXY_HOST',
@@ -154,6 +155,11 @@ describe('api/client: ApiError, session classification & query retry', () => {
       'NOT_FOUND',
       'INVALID_CONTENT_TYPE',
       'PAYLOAD_TOO_LARGE',
+      'UPSTREAM_PROXY_INVALID',
+      'UPSTREAM_BODY_READ_ERROR',
+      'UPSTREAM_BODY_TOO_LARGE',
+      'UPSTREAM_BODY_READ_TIMEOUT',
+      'CORRUPTED_IP_ACL',
     ]) {
       expect(ERROR_CODE_ZH[code], `missing ERROR_CODE_ZH.${code}`).toBeTruthy();
     }

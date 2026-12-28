@@ -1,14 +1,17 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   FileText,
   Info,
   Mail,
   RefreshCw,
   RotateCcw,
   Save,
+  Shield,
   Sliders,
 } from 'lucide-react';
 import { apiFetch, getStoredToken, removeSnapshot } from '../api/client';
@@ -39,6 +42,34 @@ interface SimAccount {
 const USAGE_PAGE_SIZE = 30;
 const LOG_PAGE_SIZE = 50;
 const MONITOR_RANGES = ['3h', '12h', '24h', '3d'] as const;
+const DEFAULT_CURATED_MONITOR_MODELS = [
+  'gpt-6.3-astra',
+  'gpt-6.2-astra',
+  'gpt-6.2-sol',
+  'gpt-6.1-sol',
+  'gpt-6.1-terra',
+  'gpt-6-astra',
+  'gpt-6-sol',
+  'gpt-6-luna',
+] as const;
+
+type AdminLogTab = 'usage' | 'errors' | 'audit';
+const ADMIN_LOG_TABS: readonly AdminLogTab[] = ['usage', 'errors', 'audit'];
+
+function readAdminLogTabFromLocation(): AdminLogTab {
+  if (typeof window === 'undefined') return 'usage';
+  const raw = new URLSearchParams(window.location.search).get('tab');
+  if (raw === 'errors' || raw === 'audit') return raw;
+  return 'usage';
+}
+
+function parseBoundedInt(raw: string, min: number, max: number): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < min || n > max) return null;
+  return n;
+}
 
 export function AdminSettingsLogsPage({ mode }: { mode: 'settings' | 'logs' }) {
   return mode === 'settings' ? <AdminSettingsView /> : <AdminLogsView />;
@@ -72,6 +103,18 @@ function AdminSettingsView() {
   const [weightedEnabled, setWeightedEnabled] = useState(true);
   const [weightPriority, setWeightPriority] = useState('3.0');
   const [weightLoad, setWeightLoad] = useState('2.0');
+  const [showAdvancedTransport, setShowAdvancedTransport] = useState(false);
+  const [canonicalClientVersion, setCanonicalClientVersion] = useState('0.180.0');
+  const [firstOutputTimeout, setFirstOutputTimeout] = useState('45');
+  const [highReasoningFirstOutputTimeout, setHighReasoningFirstOutputTimeout] = useState('120');
+  const [cdRateLimit429, setCdRateLimit429] = useState('60');
+  const [cdOverload529, setCdOverload529] = useState('180');
+  const [cdRetryAfterMax, setCdRetryAfterMax] = useState('300');
+  const [cdProxyAuth, setCdProxyAuth] = useState('600');
+  const [cdReachability, setCdReachability] = useState('30');
+  const [cdH2Threshold, setCdH2Threshold] = useState('2');
+  const [cdH2Window, setCdH2Window] = useState('60');
+  const [cdH2Ttl, setCdH2Ttl] = useState('600');
   const [runtimeDirty, setRuntimeDirty] = useState(false);
   const runtimeEditSeqRef = useRef(0);
   const markRuntimeDirty = () => {
@@ -135,6 +178,7 @@ function AdminSettingsView() {
       const sch = settings.scheduler ?? {};
       const codex = settings.codex_client ?? {};
       const qap = settings.quota_auto_pause ?? {};
+      const cd = settings.cooldowns ?? {};
       setLogLevel(String(settings.log_level ?? 'info'));
       setPublicStatusEnabled(settings.public_status_enabled !== false);
       const curated = Array.isArray(settings.curated_monitor_models)
@@ -144,6 +188,39 @@ function AdminSettingsView() {
       setEnforceAllowedClients(codex.enforce_allowed_clients ?? true);
       setEnforceCodexCliOnly(codex.enforce_codex_cli_only ?? false);
       setDefaultFingerprintMode(codex.default_fingerprint_mode ?? 'off');
+      if (codex.canonical_client_version != null) {
+        setCanonicalClientVersion(codex.canonical_client_version);
+      }
+      if (codex.first_output_timeout_seconds != null) {
+        setFirstOutputTimeout(String(codex.first_output_timeout_seconds));
+      }
+      if (codex.high_reasoning_first_output_timeout_seconds != null) {
+        setHighReasoningFirstOutputTimeout(String(codex.high_reasoning_first_output_timeout_seconds));
+      }
+      if (cd.rate_limit_429_default_seconds != null) {
+        setCdRateLimit429(String(cd.rate_limit_429_default_seconds));
+      }
+      if (cd.overload_529_default_seconds != null) {
+        setCdOverload529(String(cd.overload_529_default_seconds));
+      }
+      if (cd.retry_after_max_seconds != null) {
+        setCdRetryAfterMax(String(cd.retry_after_max_seconds));
+      }
+      if (cd.proxy_auth_cooldown_seconds != null) {
+        setCdProxyAuth(String(cd.proxy_auth_cooldown_seconds));
+      }
+      if (cd.reachability_cooldown_seconds != null) {
+        setCdReachability(String(cd.reachability_cooldown_seconds));
+      }
+      if (cd.h2_fallback_error_threshold != null) {
+        setCdH2Threshold(String(cd.h2_fallback_error_threshold));
+      }
+      if (cd.h2_fallback_window_seconds != null) {
+        setCdH2Window(String(cd.h2_fallback_window_seconds));
+      }
+      if (cd.h2_fallback_ttl_seconds != null) {
+        setCdH2Ttl(String(cd.h2_fallback_ttl_seconds));
+      }
       if (qap.default_threshold_5h != null) setDefaultPause5h(String(qap.default_threshold_5h));
       if (qap.default_threshold_7d != null) setDefaultPause7d(String(qap.default_threshold_7d));
       setWeightedEnabled(sch.weighted_enabled ?? true);
@@ -204,6 +281,44 @@ function AdminSettingsView() {
       toast.error(new Error('优先级权重与负载权重需为 0–100 之间的合法数值'));
       return;
     }
+    const trimmedVer = canonicalClientVersion.trim();
+    if (!trimmedVer || trimmedVer.length > 64) {
+      setShowAdvancedTransport(true);
+      toast.error(new Error('Codex 规范客户端版本号长度需在 1–64 个字符之间'));
+      return;
+    }
+    const firstOutSec = parseBoundedInt(firstOutputTimeout, 5, 900);
+    if (firstOutSec === null) {
+      setShowAdvancedTransport(true);
+      toast.error(new Error('「常规首字超时」需为 5–900 之间的整数'));
+      return;
+    }
+    const highFirstOutSec = parseBoundedInt(highReasoningFirstOutputTimeout, 10, 1800);
+    if (highFirstOutSec === null) {
+      setShowAdvancedTransport(true);
+      toast.error(new Error('「高思考首字超时」需为 10–1800 之间的整数'));
+      return;
+    }
+    const cooldownFields = [
+      { key: 'rate_limit_429_default_seconds', label: '429 默认冷却', raw: cdRateLimit429, min: 1, max: 86_400 },
+      { key: 'overload_529_default_seconds', label: '529 / 过载冷却', raw: cdOverload529, min: 1, max: 86_400 },
+      { key: 'retry_after_max_seconds', label: 'Retry-After 上限', raw: cdRetryAfterMax, min: 1, max: 86_400 },
+      { key: 'proxy_auth_cooldown_seconds', label: '代理鉴权冷却', raw: cdProxyAuth, min: 5, max: 86_400 },
+      { key: 'reachability_cooldown_seconds', label: '连通性冷却', raw: cdReachability, min: 1, max: 3600 },
+      { key: 'h2_fallback_error_threshold', label: 'H2 降级错误阈值', raw: cdH2Threshold, min: 1, max: 100 },
+      { key: 'h2_fallback_window_seconds', label: 'H2 降级统计窗口', raw: cdH2Window, min: 10, max: 3600 },
+      { key: 'h2_fallback_ttl_seconds', label: 'H2→H1 降级保持', raw: cdH2Ttl, min: 10, max: 86_400 },
+    ] as const;
+    const parsedCooldowns: Record<string, number> = {};
+    for (const f of cooldownFields) {
+      const parsed = parseBoundedInt(f.raw, f.min, f.max);
+      if (parsed === null) {
+        setShowAdvancedTransport(true);
+        toast.error(new Error(`「${f.label}」需为 ${f.min}–${f.max} 之间的整数`));
+        return;
+      }
+      parsedCooldowns[f.key] = parsed;
+    }
     const curatedModels = curatedModelsText
       .split(/[,;\n\s]+/)
       .map((s) => s.trim())
@@ -218,15 +333,25 @@ function AdminSettingsView() {
         public_status_enabled: publicStatusEnabled,
         curated_monitor_models: curatedModels,
         codex_client: {
+          ...settings.codex_client,
           enforce_allowed_clients: enforceAllowedClients,
           enforce_codex_cli_only: enforceCodexCliOnly,
           default_fingerprint_mode: defaultFingerprintMode,
+          canonical_client_version: trimmedVer,
+          first_output_timeout_seconds: firstOutSec,
+          high_reasoning_first_output_timeout_seconds: highFirstOutSec,
+        },
+        cooldowns: {
+          ...settings.cooldowns,
+          ...parsedCooldowns,
         },
         quota_auto_pause: {
+          ...settings.quota_auto_pause,
           default_threshold_5h: p5,
           default_threshold_7d: p7,
         },
         scheduler: {
+          ...settings.scheduler,
           weighted_enabled: weightedEnabled,
           adaptive_concurrency_enabled: adaptiveConcurrency,
           weight_priority: wp,
@@ -460,9 +585,24 @@ function AdminSettingsView() {
                 ariaLabel="开放未登录公共通道状态页"
               />
             </div>
-            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-              推荐展示的核心监控模型（逗号或换行分隔，留空按内置默认列表展示）
+            <div className="flex flex-col gap-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+                <label htmlFor="curated-monitor-models-input">
+                  推荐展示的核心监控模型（逗号或换行分隔；留空将清空公共监控页展示列表）
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCuratedModelsText(DEFAULT_CURATED_MONITOR_MODELS.join(', '));
+                    markRuntimeDirty();
+                  }}
+                  className="text-[11px] text-[var(--brand-primary)] hover:underline font-medium cursor-pointer shrink-0"
+                >
+                  恢复内置默认模型
+                </button>
+              </div>
               <input
+                id="curated-monitor-models-input"
                 value={curatedModelsText}
                 onChange={(e) => {
                   setCuratedModelsText(e.target.value);
@@ -471,7 +611,7 @@ function AdminSettingsView() {
                 placeholder="例如：gpt-6.3-astra, gpt-6.2-sol, gpt-5.4"
                 className="g-input font-mono-num text-[13px]"
               />
-            </label>
+            </div>
           </div>
 
           <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
@@ -569,6 +709,197 @@ function AdminSettingsView() {
             </div>
           </div>
 
+          <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-col gap-3">
+            <button
+              type="button"
+              aria-expanded={showAdvancedTransport}
+              onClick={() => setShowAdvancedTransport((prev) => !prev)}
+              className="flex items-center justify-between gap-2 text-left cursor-pointer group"
+            >
+              <div className="flex items-center gap-2">
+                <Shield className="w-4 h-4 text-[var(--brand-primary)] shrink-0" />
+                <div>
+                  <div className="text-[13px] font-semibold group-hover:text-[var(--brand-primary)] transition-colors">
+                    高级传输与防风控参数
+                  </div>
+                  <div className="text-[12px] text-[var(--text-secondary)]">
+                    热调整 Codex 规范版本号、首字超时预算、429/529 冷却时长及代理 H2→H1 降级熔断阈值
+                  </div>
+                </div>
+              </div>
+              <span className="inline-flex items-center gap-1 text-[12px] text-[var(--text-secondary)] shrink-0">
+                {showAdvancedTransport ? '收起' : '展开'}
+                {showAdvancedTransport ? (
+                  <ChevronUp className="w-4 h-4" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" />
+                )}
+              </span>
+            </button>
+
+            {showAdvancedTransport && (
+              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/40 p-4 flex flex-col gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    Codex 规范客户端版本号
+                    <input
+                      maxLength={64}
+                      value={canonicalClientVersion}
+                      onChange={(e) => {
+                        setCanonicalClientVersion(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    常规首字超时（秒，5–900）
+                    <input
+                      type="number"
+                      min="5"
+                      max="900"
+                      value={firstOutputTimeout}
+                      onChange={(e) => {
+                        setFirstOutputTimeout(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    高思考首字超时（秒，10–1800）
+                    <input
+                      type="number"
+                      min="10"
+                      max="1800"
+                      value={highReasoningFirstOutputTimeout}
+                      onChange={(e) => {
+                        setHighReasoningFirstOutputTimeout(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-3 border-t border-[var(--border-hairline)]">
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    429 默认冷却（秒，1–86400）
+                    <input
+                      type="number"
+                      min="1"
+                      max="86400"
+                      value={cdRateLimit429}
+                      onChange={(e) => {
+                        setCdRateLimit429(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    529 / 过载冷却（秒，1–86400）
+                    <input
+                      type="number"
+                      min="1"
+                      max="86400"
+                      value={cdOverload529}
+                      onChange={(e) => {
+                        setCdOverload529(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    Retry-After 上限（秒，1–86400）
+                    <input
+                      type="number"
+                      min="1"
+                      max="86400"
+                      value={cdRetryAfterMax}
+                      onChange={(e) => {
+                        setCdRetryAfterMax(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    代理鉴权冷却（秒，5–86400）
+                    <input
+                      type="number"
+                      min="5"
+                      max="86400"
+                      value={cdProxyAuth}
+                      onChange={(e) => {
+                        setCdProxyAuth(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    连通性冷却（秒，1–3600）
+                    <input
+                      type="number"
+                      min="1"
+                      max="3600"
+                      value={cdReachability}
+                      onChange={(e) => {
+                        setCdReachability(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    H2 降级错误阈值（次，1–100）
+                    <input
+                      type="number"
+                      min="1"
+                      max="100"
+                      value={cdH2Threshold}
+                      onChange={(e) => {
+                        setCdH2Threshold(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    H2 降级统计窗口（秒，10–3600）
+                    <input
+                      type="number"
+                      min="10"
+                      max="3600"
+                      value={cdH2Window}
+                      onChange={(e) => {
+                        setCdH2Window(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    H2→H1 降级保持（秒，10–86400）
+                    <input
+                      type="number"
+                      min="10"
+                      max="86400"
+                      value={cdH2Ttl}
+                      onChange={(e) => {
+                        setCdH2Ttl(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="flex flex-wrap items-center gap-2.5 pt-2">
             <button
               type="button"
@@ -640,7 +971,10 @@ function AdminLogsView() {
   const hasToken = Boolean(getStoredToken());
 
   // Logs tab & filters
-  const [logTab, setLogTab] = useState<'usage' | 'errors' | 'audit'>('usage');
+  const [logTab, setLogTab] = useState<AdminLogTab>(() => readAdminLogTabFromLocation());
+  const usageTabRef = useRef<HTMLButtonElement>(null);
+  const errorsTabRef = useRef<HTMLButtonElement>(null);
+  const auditTabRef = useRef<HTMLButtonElement>(null);
   const [fUserId, setFUserId] = useState('');
   const [fKeyId, setFKeyId] = useState('');
   const [fModel, setFModel] = useState('');
@@ -653,7 +987,51 @@ function AdminLogsView() {
 
   const [errPage, setErrPage] = useState(1);
   const [errStatusFilter, setErrStatusFilter] = useState('');
+  const [errSlaFilter, setErrSlaFilter] = useState<'' | 'true' | 'false'>('');
   const [errRange, setErrRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncFromLocation = () => setLogTab(readAdminLogTabFromLocation());
+    window.addEventListener('popstate', syncFromLocation);
+    return () => window.removeEventListener('popstate', syncFromLocation);
+  }, []);
+
+  const selectLogTab = (next: AdminLogTab) => {
+    setLogTab(next);
+    if (typeof window === 'undefined') return;
+    const p = new URLSearchParams(window.location.search);
+    if (next === 'usage') {
+      p.delete('tab');
+    } else {
+      p.set('tab', next);
+    }
+    const qs = p.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+    if (nextUrl !== `${window.location.pathname}${window.location.search}`) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  };
+
+  const handleLogTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    const idx = ADMIN_LOG_TABS.indexOf(logTab);
+    let next: AdminLogTab | null = null;
+    if (e.key === 'ArrowRight') {
+      next = ADMIN_LOG_TABS[(idx + 1) % ADMIN_LOG_TABS.length];
+    } else if (e.key === 'ArrowLeft') {
+      next = ADMIN_LOG_TABS[(idx - 1 + ADMIN_LOG_TABS.length) % ADMIN_LOG_TABS.length];
+    } else if (e.key === 'Home') {
+      next = ADMIN_LOG_TABS[0];
+    } else if (e.key === 'End') {
+      next = ADMIN_LOG_TABS[ADMIN_LOG_TABS.length - 1];
+    }
+    if (!next) return;
+    e.preventDefault();
+    selectLogTab(next);
+    if (next === 'usage') usageTabRef.current?.focus();
+    else if (next === 'errors') errorsTabRef.current?.focus();
+    else auditTabRef.current?.focus();
+  };
 
   const [auditPage, setAuditPage] = useState(1);
   const [auditActionFilter, setAuditActionFilter] = useState('');
@@ -781,6 +1159,7 @@ function AdminLogsView() {
     p.set('page_size', String(LOG_PAGE_SIZE));
     p.set('range', errRange);
     if (errStatusFilter) p.set('status_code', errStatusFilter);
+    if (errSlaFilter) p.set('count_in_sla', errSlaFilter);
     return p.toString();
   };
 
@@ -796,7 +1175,7 @@ function AdminLogsView() {
     items: ErrorLogItem[];
     total?: number;
   }>({
-    queryKey: ['admin-errors', errPage, errRange, errStatusFilter],
+    queryKey: ['admin-errors', errPage, errRange, errStatusFilter, errSlaFilter],
     queryFn: ({ signal }) => apiFetch(`/api/v1/admin/errors?${buildErrorParams()}`, { signal }),
     enabled: hasToken && logTab === 'errors',
     placeholderData: keepPreviousData,
@@ -850,19 +1229,38 @@ function AdminLogsView() {
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-[22px] font-semibold tracking-tight">全局日志与审计</h1>
-        <div className="inline-flex rounded-full bg-[var(--bg-surface-alt)] p-0.5 border border-[var(--border-hairline)]">
-          {(['usage', 'errors', 'audit'] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setLogTab(t)}
-              className={`px-4 py-1.5 rounded-full text-[13px] font-medium cursor-pointer ${
-                logTab === t ? 'bg-[var(--bg-surface)] text-[var(--brand-primary)]' : 'text-[var(--text-secondary)]'
-              }`}
-            >
-              {t === 'usage' ? '全局调用' : t === 'errors' ? '异常诊断' : '管理审计'}
-            </button>
-          ))}
+        <div
+          role="tablist"
+          aria-label="全局日志视图切换"
+          className="inline-flex items-center rounded-full bg-[var(--bg-surface-alt)] p-0.5 border border-[var(--border-hairline)] max-w-full overflow-x-auto"
+        >
+          {ADMIN_LOG_TABS.map((t) => {
+            const active = logTab === t;
+            const ref = t === 'usage' ? usageTabRef : t === 'errors' ? errorsTabRef : auditTabRef;
+            return (
+              <button
+                key={t}
+                ref={ref}
+                type="button"
+                role="tab"
+                id={`admin-logs-tab-${t}`}
+                tabIndex={active ? 0 : -1}
+                aria-selected={active}
+                aria-controls={active ? `admin-logs-panel-${t}` : undefined}
+                onClick={() => selectLogTab(t)}
+                onKeyDown={handleLogTabKeyDown}
+                className={`px-3.5 sm:px-4 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  active
+                    ? t === 'errors'
+                      ? 'bg-[var(--bg-surface)] text-[var(--sem-red)] shadow-xs'
+                      : 'bg-[var(--bg-surface)] text-[var(--brand-primary)] shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {t === 'usage' ? '全局调用' : t === 'errors' ? '异常诊断' : '管理审计'}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -1053,9 +1451,19 @@ function AdminLogsView() {
               <option value="503">503 上游过载/无可用号</option>
               <option value="504">504 上游超时</option>
             </select>
+            <select
+              aria-label="按 SLA 归类筛选"
+              value={errSlaFilter}
+              onChange={(e) => { setErrSlaFilter(e.target.value as '' | 'true' | 'false'); setErrPage(1); }}
+              className="g-input py-1.5 px-3 text-[13px]"
+            >
+              <option value="">全部错误</option>
+              <option value="true">终端失败（计入 SLA）</option>
+              <option value="false">自动重试跳（非 SLA）</option>
+            </select>
             <span className="text-[12px] text-[var(--text-tertiary)] inline-flex items-center gap-1">
               <Info className="w-3.5 h-3.5 shrink-0" />
-              异常日志保留最近 30 天自动滚动清理
+              异常日志按系统分区保留策略滚动清理（默认保留 12 个月）
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -1084,7 +1492,7 @@ function AdminLogsView() {
             />
             <span className="text-[12px] text-[var(--text-tertiary)] inline-flex items-center gap-1">
               <Info className="w-3.5 h-3.5 shrink-0" />
-              审计日志保留最近 30 天自动滚动清理
+              审计日志当前持久保留，便于合规追溯
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -1101,7 +1509,12 @@ function AdminLogsView() {
         </div>
       )}
 
-      <div className="g-card overflow-x-auto">
+      <div
+        role="tabpanel"
+        id={`admin-logs-panel-${logTab}`}
+        aria-labelledby={`admin-logs-tab-${logTab}`}
+        className="g-card overflow-x-auto"
+      >
         {logTab === 'usage' && (
           <>
             <table aria-label="全局调用明细日志" className="w-full text-left border-collapse text-[13px]">
@@ -1226,7 +1639,8 @@ function AdminLogsView() {
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                   <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium">状态 / 阶段</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">账号 / 代理</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">状态与分类</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">端点 / 模型</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">内部诊断详情</th>
                 </tr>
@@ -1234,7 +1648,7 @@ function AdminLogsView() {
               <tbody className="divide-y divide-[var(--border-hairline)]">
                 {errError ? (
                   <tr>
-                    <td colSpan={4} className="py-10 text-center text-[var(--sem-red)]">
+                    <td colSpan={5} className="py-10 text-center text-[var(--sem-red)]">
                       加载异常诊断失败：{errErrObj instanceof Error ? errErrObj.message : '请重试'}{' '}
                       <button type="button" onClick={() => void refetchErrLogs()} className="underline ml-2 cursor-pointer">
                         重试
@@ -1243,13 +1657,13 @@ function AdminLogsView() {
                   </tr>
                 ) : errLoading ? (
                   <tr>
-                    <td colSpan={4} className="py-10 text-center text-[var(--text-secondary)]">
+                    <td colSpan={5} className="py-10 text-center text-[var(--text-secondary)]">
                       加载异常诊断中…
                     </td>
                   </tr>
                 ) : (errLogs?.items ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={4}>
+                    <td colSpan={5}>
                       <EmptyState
                         icon={<FileText className="w-5 h-5" />}
                         title="暂无异常记录"
@@ -1258,24 +1672,72 @@ function AdminLogsView() {
                     </td>
                   </tr>
                 ) : (
-                  (errLogs?.items ?? []).map((e) => (
-                    <tr key={e.id}>
-                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                        <RelativeTime iso={e.created_at} />
-                      </td>
-                      <td className="py-2.5 px-4 whitespace-nowrap">
-                        <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
-                          {e.status_code} · {e.error_phase || e.category || 'error'}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
-                        {e.endpoint || '—'} · {e.model || '—'}
-                      </td>
-                      <td className="py-2.5 px-4 text-[12px] font-mono-num break-all">
-                        {e.internal_message || e.user_safe_message || e.message || '—'}
-                      </td>
-                    </tr>
-                  ))
+                  (errLogs?.items ?? []).map((e) => {
+                    const accLabel =
+                      e.account_name || (e.account_id != null ? `#${e.account_id}` : '—');
+                    const proxyLabel =
+                      e.proxy_name ||
+                      (e.proxy_id != null ? `代理 #${e.proxy_id}` : e.account_id != null ? '直连' : '—');
+                    const catLabel = e.error_category || e.error_phase || e.category || 'error';
+                    return (
+                      <tr key={e.id} className="hover:bg-[var(--bg-surface-hover)]">
+                        <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                          <RelativeTime iso={e.created_at} />
+                        </td>
+                        <td className="py-2.5 px-4 text-[12px] whitespace-nowrap">
+                          <div className="font-medium text-[var(--text-primary)]">{accLabel}</div>
+                          <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                            {proxyLabel}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          <div className="flex flex-col gap-1">
+                            <div className="inline-flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
+                                {e.status_code} · {catLabel}
+                              </span>
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                                  e.count_in_sla === false
+                                    ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]'
+                                    : 'bg-[var(--sem-red-bg)] text-[var(--sem-red)]'
+                                }`}
+                              >
+                                {e.count_in_sla === false ? '自动重试跳（非 SLA）' : '终端失败'}
+                              </span>
+                              {e.upstream_status_code != null && e.upstream_status_code !== e.status_code && (
+                                <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                                  上游 {e.upstream_status_code}
+                                </span>
+                              )}
+                            </div>
+                            <div className="inline-flex items-center gap-1.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                              <span>{e.error_phase || '—'}</span>
+                              {typeof e.duration_ms === 'number' && e.duration_ms > 0 && (
+                                <span>· {formatDurationMs(e.duration_ms)}</span>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
+                          <div>{e.endpoint || '—'}</div>
+                          <div className="text-[11px] text-[var(--text-tertiary)]">
+                            {e.model || '—'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 text-[12px] font-mono-num break-all">
+                          <div>{e.internal_message || e.user_safe_message || e.message || '—'}</div>
+                          {(e.request_id || e.cf_ray) && (
+                            <div className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
+                              {[e.request_id, e.cf_ray ? `CF-Ray ${e.cf_ray}` : null]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

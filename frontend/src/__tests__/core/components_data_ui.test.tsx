@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AccountStatusBadge } from '../../components/AccountStatusBadge';
 import { EmptyState } from '../../components/EmptyState';
@@ -430,6 +430,89 @@ describe('Switch, KpiCard, EmptyState, PageSkeleton & RelativeTime', () => {
     // Invalid date string renders raw safely
     rerender(<RelativeTime iso="bad-ts" />);
     expect(screen.getByText('bad-ts').tagName).toBe('TIME');
+  });
+
+  it('auto-ticks future timestamps within 24h across tiers, stops after expiry, skips >=24h, and cleans up on unmount', () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse('2026-06-01T12:00:00.000Z');
+    vi.setSystemTime(baseMs);
+
+    // 1. Short-window future timestamp (<60s): ticks every 1s and stops once expired
+    const shortIso = new Date(baseMs + 12_000).toISOString();
+    const { rerender, unmount } = render(<RelativeTime iso={shortIso} />);
+    expect(screen.getByText('12 秒后')).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(screen.getByText('11 秒后')).toBeInTheDocument();
+
+    // Advance 2 more seconds to cross into '即将' (<10s)
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(screen.getByText('即将')).toBeInTheDocument();
+
+    // Advance past target timestamp -> stops scheduling further timers
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 2. Medium-window future timestamp (<1h): 15s tick tier
+    const medIso = new Date(Date.now() + 2 * 60_000).toISOString();
+    rerender(<RelativeTime iso={medIso} />);
+    expect(screen.getByText('2 分钟后')).toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(1);
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(vi.getTimerCount()).toBe(1);
+
+    // 3. Long-window future timestamp (<24h): 60s tick tier
+    const longIso = new Date(Date.now() + 2 * 3_600_000).toISOString();
+    rerender(<RelativeTime iso={longIso} />);
+    expect(screen.getByText('2 小时后')).toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(1);
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(vi.getTimerCount()).toBe(1);
+
+    // 4. >=24h future timestamp: no active timer created
+    const farIso = new Date(Date.now() + 26 * 3_600_000).toISOString();
+    rerender(<RelativeTime iso={farIso} />);
+    expect(screen.getByText('1 天后')).toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 5. Re-arm <60s timer and unmount -> clears pending timeout cleanly
+    const unmountIso = new Date(Date.now() + 30_000).toISOString();
+    rerender(<RelativeTime iso={unmountIso} />);
+    expect(vi.getTimerCount()).toBe(1);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 6. futureOnly: crossing 0 switches cleanly to expiredText (never past-tense '刚刚' / '秒前')
+    const now2 = Date.parse('2026-06-01T13:00:00.000Z');
+    vi.setSystemTime(now2);
+    const coolIso = new Date(now2 + 2_500).toISOString();
+    const view2 = render(<RelativeTime iso={coolIso} futureOnly />);
+    expect(screen.getByText('即将')).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(2_600);
+    });
+    expect(screen.getByText('即将恢复')).toBeInTheDocument();
+    expect(screen.queryByText(/刚刚|秒前/)).not.toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Already-expired futureOnly timestamp with custom expiredText renders without past tense or timer
+    view2.rerender(
+      <RelativeTime iso={new Date(now2 - 120_000).toISOString()} futureOnly expiredText="已到期" />,
+    );
+    expect(screen.getByText('已到期')).toBeInTheDocument();
+    expect(screen.queryByText(/分钟前|刚刚/)).not.toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(0);
+    view2.unmount();
   });
 
   it('resets selectedSlot when range changes and syncs/clears selectedSlot on observed_at refresh (FE-12)', () => {

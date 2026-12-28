@@ -6,7 +6,7 @@ Checks:
   C2  API routes & Vite proxy contract (frontend apiFetch/prefetchPrivate <-> backend .route(), Vite proxy keys)
   C3  Environment variables three-way alignment (backend ops env vars <-> .env.example / compose / test compose)
   C4  Version, Node version, and crawler policy docs alignment (Cargo.toml, package.json, robots.txt, tdmrep.json, Dockerfile, workflow, READMEs)
-  C5  RuntimeSettings non-bool fields in sanitize_clamped & validate_runtime_settings, plus log_level options in UI
+  C5  RuntimeSettings alignment (sanitize_clamped, validate_runtime_settings, RuntimeSettingsResponse in types.ts) & UI log_level options
   C6  Built frontend dist security & optional pre-compression check (--check-frontend-dist <dir> [--require-precompressed])
 
 Usage:
@@ -39,7 +39,9 @@ C1_BACKEND_FILES = [
     "backend/crates/apicloud-server/src/routes/public_routes.rs",
     "backend/crates/apicloud-server/src/routes/team_routes.rs",
     "backend/crates/apicloud-core/src/validation.rs",
+    "backend/crates/apicloud-db/src/repos.rs",
     "backend/crates/apicloud-openai/src/oauth.rs",
+    "backend/crates/apicloud-openai/src/pool.rs",
     "backend/crates/apicloud-openai/src/transform.rs",
 ]
 
@@ -993,6 +995,403 @@ def parse_rust_struct_fields(src: str, struct_name: str) -> List[Tuple[str, str,
     return fields
 
 
+def strip_ts_comments_keep_newlines(src: str) -> str:
+    """Replace TS line/block comments with spaces while preserving line numbers and strings."""
+    n = len(src)
+    out: List[str] = []
+    i = 0
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch in ('"', "'", "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    i += 1
+                    out.append(src[i])
+                    i += 1
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if i + 1 < n and src[i] == "*" and src[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _skip_ts_balanced_angles(cleaned_src: str, start_idx: int, limit: int) -> int:
+    """Skip balanced `<...>` starting at `start_idx` (`cleaned_src[start_idx] == '<'`),
+    respecting strings, `=>` arrows, and nested delimiters. Returns index after closing `>` or -1."""
+    if start_idx >= limit or cleaned_src[start_idx] != "<":
+        return -1
+    depth_angle = 0
+    depth_paren = depth_brack = depth_brace = 0
+    i = start_idx
+    while i < limit:
+        c = cleaned_src[i]
+        if c in ('"', "'", "`"):
+            quote = c
+            i += 1
+            while i < limit:
+                if cleaned_src[i] == "\\" and i + 1 < limit:
+                    i += 2
+                    continue
+                if cleaned_src[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "(":
+            depth_paren += 1
+        elif c == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif c == "[":
+            depth_brack += 1
+        elif c == "]":
+            depth_brack = max(0, depth_brack - 1)
+        elif c == "{":
+            depth_brace += 1
+        elif c == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif depth_paren == 0 and depth_brack == 0 and depth_brace == 0:
+            if c == "<":
+                depth_angle += 1
+            elif c == ">" and not (i > 0 and cleaned_src[i - 1] == "="):
+                depth_angle -= 1
+                if depth_angle == 0:
+                    return i + 1
+        i += 1
+    return -1
+
+
+def find_ts_interface_span(cleaned_src: str, type_name: str) -> Optional[Tuple[int, int, int]]:
+    """Return `(decl_line, open_brace_idx, close_brace_idx)` for `interface <name>[<...>][extends ...] { ... }`
+    or `type <name>[<...>] = { ... }`."""
+    n = len(cleaned_src)
+
+    # 1. `interface <Name>[<...>][extends ...] { ... }`
+    for m in re.finditer(rf"\b(?:export\s+)?interface\s+{re.escape(type_name)}\b", cleaned_src):
+        i = m.end()
+        open_idx = -1
+        while i < n:
+            c = cleaned_src[i]
+            if c in (" ", "\t", "\r", "\n"):
+                i += 1
+                continue
+            if c == "<":
+                nxt = _skip_ts_balanced_angles(cleaned_src, i, n)
+                if nxt == -1:
+                    break
+                i = nxt
+                continue
+            if c == "{":
+                open_idx = i
+                break
+            if c == ";":
+                break
+            i += 1
+        if open_idx != -1:
+            close_idx = find_balanced_span(cleaned_src, open_idx, "{", "}")
+            if close_idx != -1:
+                return line_number_at(cleaned_src, m.start()), open_idx, close_idx
+
+    # 2. `type <Name>[<...>] = { ... }` (also allows leading `(` around `{ ... }`)
+    for m in re.finditer(rf"\b(?:export\s+)?type\s+{re.escape(type_name)}\b", cleaned_src):
+        i = m.end()
+        while i < n and cleaned_src[i] in (" ", "\t", "\r", "\n"):
+            i += 1
+        if i < n and cleaned_src[i] == "<":
+            nxt = _skip_ts_balanced_angles(cleaned_src, i, n)
+            if nxt == -1:
+                continue
+            i = nxt
+        while i < n and cleaned_src[i] in (" ", "\t", "\r", "\n"):
+            i += 1
+        if i >= n or cleaned_src[i] != "=":
+            continue
+        i += 1
+        while i < n and cleaned_src[i] in (" ", "\t", "\r", "\n", "("):
+            i += 1
+        if i < n and cleaned_src[i] == "{":
+            close_idx = find_balanced_span(cleaned_src, i, "{", "}")
+            if close_idx != -1:
+                return line_number_at(cleaned_src, m.start()), i, close_idx
+
+    return None
+
+
+def _split_ts_top_level_union_intersection(
+    cleaned_src: str, start_idx: int, end_idx: int
+) -> List[Tuple[int, int]]:
+    """Split a TS type expression slice on top-level `|` and `&` into `(sub_start, sub_end)` spans."""
+    spans: List[Tuple[int, int]] = []
+    cur_start = start_idx
+    depth_paren = depth_brack = depth_brace = depth_angle = 0
+    i = start_idx
+    while i < end_idx:
+        c = cleaned_src[i]
+        if c in ('"', "'", "`"):
+            quote = c
+            i += 1
+            while i < end_idx:
+                if cleaned_src[i] == "\\" and i + 1 < end_idx:
+                    i += 2
+                    continue
+                if cleaned_src[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == "(":
+            depth_paren += 1
+        elif c == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif c == "[":
+            depth_brack += 1
+        elif c == "]":
+            depth_brack = max(0, depth_brack - 1)
+        elif c == "{":
+            depth_brace += 1
+        elif c == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif c == "<":
+            depth_angle += 1
+        elif c == ">" and not (i > 0 and cleaned_src[i - 1] == "="):
+            depth_angle = max(0, depth_angle - 1)
+        elif depth_paren == 0 and depth_brack == 0 and depth_brace == 0 and depth_angle == 0:
+            if c in ("|", "&"):
+                if i > cur_start:
+                    spans.append((cur_start, i))
+                cur_start = i + 1
+        i += 1
+    if end_idx > cur_start:
+        spans.append((cur_start, end_idx))
+    return spans
+
+
+def _extract_ts_nested_fields_from_type_expr(
+    cleaned_src: str,
+    start_idx: int,
+    end_idx: int,
+    seen_ifaces: Set[str],
+) -> Optional[Dict[str, int]]:
+    """Extract nested object fields from a complete TS member type expression.
+
+    Handles inline `{ ... }`, `null | { ... }`, `({ ... })`, `Base & { ... }`,
+    utility wrappers (`Partial<T>`, `Required<T>`, `Readonly<T>`), and local
+    `interface` / `type` object alias references while ignoring arrays (`T[]`, `Array<T>`).
+    """
+    branches = _split_ts_top_level_union_intersection(cleaned_src, start_idx, end_idx)
+    if not branches:
+        return None
+
+    combined: Dict[str, int] = {}
+    found_object = False
+
+    for b_start, b_end in branches:
+        # Trim surrounding whitespace and redundant outer parentheses
+        while True:
+            while b_start < b_end and cleaned_src[b_start] in (" ", "\t", "\r", "\n"):
+                b_start += 1
+            while b_end > b_start and cleaned_src[b_end - 1] in (" ", "\t", "\r", "\n"):
+                b_end -= 1
+            if b_start < b_end and cleaned_src[b_start] == "(":
+                p_close = find_balanced_span(cleaned_src, b_start, "(", ")")
+                if p_close == b_end - 1:
+                    b_start += 1
+                    b_end -= 1
+                    continue
+            break
+
+        if b_start >= b_end:
+            continue
+
+        branch_txt = cleaned_src[b_start:b_end]
+        if branch_txt in ("null", "undefined", "never", "void"):
+            continue
+
+        # Re-split if unwrapping outer parentheses exposed top-level `|` or `&`
+        inner_branches = _split_ts_top_level_union_intersection(cleaned_src, b_start, b_end)
+        if len(inner_branches) > 1:
+            sub = _extract_ts_nested_fields_from_type_expr(cleaned_src, b_start, b_end, seen_ifaces)
+            if sub is not None:
+                found_object = True
+                combined.update(sub)
+            continue
+
+        # 1. Inline object literal `{ ... }` spanning the entire branch
+        if cleaned_src[b_start] == "{":
+            sub_close = find_balanced_span(cleaned_src, b_start, "{", "}")
+            if sub_close == b_end - 1:
+                sub_members = parse_ts_object_members(cleaned_src, b_start, sub_close, seen_ifaces)
+                found_object = True
+                combined.update({k: ln for k, (ln, _child) in sub_members.items()})
+                continue
+
+        # 2. Utility wrappers `Partial<...>`, `Required<...>`, `Readonly<...>`
+        wrap_m = re.match(r"(Partial|Required|Readonly)\s*<", branch_txt)
+        if wrap_m:
+            angle_start = b_start + wrap_m.end() - 1
+            angle_after = _skip_ts_balanced_angles(cleaned_src, angle_start, b_end)
+            if angle_after == b_end:
+                sub = _extract_ts_nested_fields_from_type_expr(
+                    cleaned_src, angle_start + 1, angle_after - 1, seen_ifaces
+                )
+                if sub is not None:
+                    found_object = True
+                    combined.update(sub)
+                continue
+
+        # 3. Direct reference to a local `interface` or `type` object alias (not an array `T[]`)
+        if re.fullmatch(r"[A-Z][A-Za-z0-9_]*", branch_txt) and branch_txt not in seen_ifaces:
+            ref_span = find_ts_interface_span(cleaned_src, branch_txt)
+            if ref_span is not None:
+                _rln, ropen, rclose = ref_span
+                sub_members = parse_ts_object_members(
+                    cleaned_src, ropen, rclose, seen_ifaces | {branch_txt}
+                )
+                found_object = True
+                combined.update({k: ln for k, (ln, _child) in sub_members.items()})
+
+    return combined if found_object else None
+
+
+def parse_ts_object_members(
+    cleaned_src: str,
+    open_brace_idx: int,
+    close_brace_idx: int,
+    visited: Optional[Set[str]] = None,
+) -> Dict[str, Tuple[int, Optional[Dict[str, int]]]]:
+    """Parse direct members of a TS `{ ... }` interface/object block.
+
+    Returns `{field_name: (line_no, nested_fields_or_None)}`.
+    """
+    seen_ifaces = set(visited) if visited else set()
+    members: Dict[str, Tuple[int, Optional[Dict[str, int]]]] = {}
+    i = open_brace_idx + 1
+    prop_re = re.compile(
+        r"(?:readonly\s+)?(?:([A-Za-z_$][A-Za-z0-9_$]*)|'([^']+)'|\"([^\"]+)\")\s*\??\s*:"
+    )
+
+    while i < close_brace_idx:
+        # Skip whitespace and separators
+        while i < close_brace_idx and cleaned_src[i] in (" ", "\t", "\r", "\n", ";", ","):
+            i += 1
+        if i >= close_brace_idx:
+            break
+
+        pm = prop_re.match(cleaned_src, i)
+        if not pm:
+            # Skip unrecognized token line to stay resilient
+            nl = cleaned_src.find("\n", i, close_brace_idx)
+            i = close_brace_idx if nl == -1 else nl + 1
+            continue
+
+        fname = pm.group(1) or pm.group(2) or pm.group(3)
+        fln = line_number_at(cleaned_src, pm.start())
+        i = pm.end()
+        while i < close_brace_idx and cleaned_src[i] in (" ", "\t", "\r", "\n"):
+            i += 1
+
+        # Phase 1: Collect the full member type expression span `[type_start, type_end)`
+        # handling both leading and trailing `|`/`&` multiline continuations.
+        type_start = i
+        type_end = close_brace_idx
+        depth_paren = depth_brack = depth_brace = depth_angle = 0
+        last_non_ws = ""
+        while i < close_brace_idx:
+            c = cleaned_src[i]
+            if c in ('"', "'", "`"):
+                quote = c
+                i += 1
+                while i < close_brace_idx:
+                    if cleaned_src[i] == "\\" and i + 1 < close_brace_idx:
+                        i += 2
+                        continue
+                    if cleaned_src[i] == quote:
+                        i += 1
+                        break
+                    i += 1
+                last_non_ws = quote
+                continue
+            if c == "(":
+                depth_paren += 1
+                last_non_ws = c
+            elif c == ")":
+                depth_paren = max(0, depth_paren - 1)
+                last_non_ws = c
+            elif c == "[":
+                depth_brack += 1
+                last_non_ws = c
+            elif c == "]":
+                depth_brack = max(0, depth_brack - 1)
+                last_non_ws = c
+            elif c == "{":
+                depth_brace += 1
+                last_non_ws = c
+            elif c == "}":
+                depth_brace = max(0, depth_brace - 1)
+                last_non_ws = c
+            elif c == "<":
+                depth_angle += 1
+                last_non_ws = c
+            elif c == ">" and not (i > 0 and cleaned_src[i - 1] == "="):
+                depth_angle = max(0, depth_angle - 1)
+                last_non_ws = c
+            elif depth_paren == 0 and depth_brack == 0 and depth_brace == 0 and depth_angle == 0:
+                if c in (";", ","):
+                    type_end = i
+                    i += 1
+                    break
+                if c == "\n":
+                    if last_non_ws in ("|", "&", "=", ":", "?", "<"):
+                        i += 1
+                        continue
+                    j = i + 1
+                    while j < close_brace_idx and cleaned_src[j] in (" ", "\t", "\r", "\n"):
+                        j += 1
+                    if j < close_brace_idx and cleaned_src[j] in ("|", "&"):
+                        i = j
+                        continue
+                    type_end = i
+                    i += 1
+                    break
+                if c not in (" ", "\t", "\r"):
+                    last_non_ws = c
+            elif c not in (" ", "\t", "\r", "\n"):
+                last_non_ws = c
+            i += 1
+
+        # Phase 2: Resolve nested object fields from the complete type expression
+        nested = _extract_ts_nested_fields_from_type_expr(
+            cleaned_src, type_start, type_end, seen_ifaces
+        )
+        members[fname] = (fln, nested)
+
+    return members
+
+
 def check_c5_runtime_settings_and_log_level() -> List[str]:
     errors: List[str] = []
     cfg_rel = "backend/crates/apicloud-core/src/config.rs"
@@ -1012,20 +1411,18 @@ def check_c5_runtime_settings_and_log_level() -> List[str]:
     validate_explicit = re.sub(r"\bs\.sanitize_clamped\s*\(\s*\)\s*;?", "", validate_body)
     validate_combined = validate_explicit + "\n" + validate_sched_body
 
+    local_structs = set(re.findall(r"\bpub\s+struct\s+([A-Z][A-Za-z0-9_]*)\s*\{", cfg_cleaned))
     top_fields = parse_rust_struct_fields(cfg_cleaned, "RuntimeSettings")
-    nested_types = {
-        "RegistrationPolicy",
-        "SchedulerSettings",
-        "QuotaAutoPauseDefaults",
-        "CodexClientPolicy",
-        "TransportCooldownSettings",
-        "ModelsCacheSettings",
-    }
 
     fields_to_check: List[Tuple[str, str, int]] = []
+    backend_nested_fields: Dict[str, Tuple[str, int, List[Tuple[str, str, int]]]] = {}
+    backend_top_map: Dict[str, Tuple[str, int]] = {}
     for fname, ftype, fln in top_fields:
-        if ftype in nested_types:
-            for sub_name, sub_type, sub_ln in parse_rust_struct_fields(cfg_cleaned, ftype):
+        backend_top_map[fname] = (ftype, fln)
+        if ftype in local_structs and ftype != "RuntimeSettings":
+            sub_fields = parse_rust_struct_fields(cfg_cleaned, ftype)
+            backend_nested_fields[fname] = (ftype, fln, sub_fields)
+            for sub_name, sub_type, sub_ln in sub_fields:
                 if sub_type != "bool":
                     fields_to_check.append((f"{ftype}.{sub_name}", sub_name, sub_ln))
         elif ftype != "bool":
@@ -1042,6 +1439,64 @@ def check_c5_runtime_settings_and_log_level() -> List[str]:
                 f"C5 {cfg_rel}:{fln} non-bool field '{qual_name}' is not explicitly validated/clamped in "
                 f"{admin_rel} validate_runtime_settings()/validate_scheduler_settings()"
             )
+
+    # Bidirectional RuntimeSettings (config.rs) <-> RuntimeSettingsResponse (frontend/src/types.ts) field coverage
+    types_rel = "frontend/src/types.ts"
+    types_cleaned = strip_ts_comments_keep_newlines((ROOT / types_rel).read_text(encoding="utf-8"))
+    ts_span = find_ts_interface_span(types_cleaned, "RuntimeSettingsResponse")
+    if ts_span is None:
+        errors.append(f"C5 {types_rel}:1 could not locate interface RuntimeSettingsResponse")
+    else:
+        ts_iface_ln, ts_open, ts_close = ts_span
+        ts_members = parse_ts_object_members(
+            types_cleaned, ts_open, ts_close, {"RuntimeSettingsResponse"}
+        )
+
+        # Forward: every backend RuntimeSettings top-level & nested field (including bool) must exist in TS
+        for fname, (ftype, fln) in backend_top_map.items():
+            if fname not in ts_members:
+                errors.append(
+                    f"C5 {types_rel}:{ts_iface_ln} RuntimeSettingsResponse is missing backend "
+                    f"RuntimeSettings field '{fname}' ({cfg_rel}:{fln})"
+                )
+                continue
+            ts_field_ln, ts_nested = ts_members[fname]
+            if fname in backend_nested_fields:
+                sub_struct, _parent_ln, sub_fields = backend_nested_fields[fname]
+                if ts_nested is None:
+                    errors.append(
+                        f"C5 {types_rel}:{ts_field_ln} RuntimeSettingsResponse.{fname} must declare nested "
+                        f"object fields matching {cfg_rel} {sub_struct}"
+                    )
+                    continue
+                backend_sub_names: Set[str] = set()
+                for sub_name, _sub_type, sub_ln in sub_fields:
+                    backend_sub_names.add(sub_name)
+                    if sub_name not in ts_nested:
+                        errors.append(
+                            f"C5 {types_rel}:{ts_field_ln} RuntimeSettingsResponse.{fname} is missing backend "
+                            f"{sub_struct} field '{sub_name}' ({cfg_rel}:{sub_ln})"
+                        )
+                # Reverse for nested fields: catch typos / removed backend fields
+                for ts_sub_name, ts_sub_ln in sorted(ts_nested.items()):
+                    if ts_sub_name not in backend_sub_names:
+                        errors.append(
+                            f"C5 {types_rel}:{ts_sub_ln} RuntimeSettingsResponse.{fname} declares unknown "
+                            f"field '{ts_sub_name}' not present in {cfg_rel} {sub_struct}"
+                        )
+            elif ts_nested is not None:
+                errors.append(
+                    f"C5 {types_rel}:{ts_field_ln} RuntimeSettingsResponse.{fname} declares a nested object, "
+                    f"but {cfg_rel}:{fln} RuntimeSettings.{fname} has non-struct type '{ftype}'"
+                )
+
+        # Reverse for top-level fields: catch typos / removed backend fields
+        for ts_name, (ts_field_ln, _ts_nested) in sorted(ts_members.items()):
+            if ts_name not in backend_top_map:
+                errors.append(
+                    f"C5 {types_rel}:{ts_field_ln} RuntimeSettingsResponse declares unknown top-level "
+                    f"field '{ts_name}' not present in {cfg_rel} RuntimeSettings"
+                )
 
     # log_level enum alignment between config.rs and AdminSettingsLogsPage.tsx
     lvl_m = re.search(

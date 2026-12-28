@@ -1537,6 +1537,17 @@ function AdminProxiesView() {
                   <tr key={p.id} className="hover:bg-[var(--bg-surface-hover)]">
                     <td className="py-3 px-4 font-medium">
                       <div>{p.name}</div>
+                      {p.h1_fallback_remaining_secs != null && p.h1_fallback_remaining_secs > 0 && (
+                        <div className="mt-1">
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono-num font-medium bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]"
+                            title="该出口代理近期触发多次 HTTP/2 协议异常，已临时降级为 HTTP/1.1 通信"
+                          >
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            H1 降级中（剩 {Math.ceil(p.h1_fallback_remaining_secs)}s）
+                          </span>
+                        </div>
+                      )}
                       {p.fallback_mode && p.fallback_mode !== 'none' && (
                         <div className="text-[10px] text-[var(--text-tertiary)] mt-0.5">
                           容灾回退：{p.fallback_mode === 'proxy' ? `备用代理 #${p.backup_proxy_id ?? '—'}` : '直连'}
