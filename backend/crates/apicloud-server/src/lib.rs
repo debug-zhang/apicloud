@@ -289,6 +289,7 @@ pub async fn init_app_state(
                         }
                         InvalidationEvent::Settings => {
                             st.reload_runtime_settings().await;
+                            st.channel_monitor_l1.invalidate_all();
                             // R2-060: Global fingerprint mode change evicts idle WS connections.
                             st.ws_pool.evict_all();
                         }
@@ -316,6 +317,7 @@ pub async fn init_app_state(
                     st.reload_scheduler_snapshot().await;
                     st.account_usage_l1.invalidate_all();
                     st.reload_runtime_settings().await;
+                    st.channel_monitor_l1.invalidate_all();
                     st.reload_pricing_overrides().await;
                     st.models_l1.invalidate_all();
                 });

@@ -37,6 +37,70 @@ pub struct PoolKey {
     pub mode: UpstreamProtocolMode,
 }
 
+/// Delimited token matcher: requires a non-alphanumeric ASCII left boundary (or start-of-string),
+/// and when `token` ends with an ASCII alphanumeric byte (e.g. `"stream error"`), also requires a
+/// non-alphanumeric ASCII right boundary (or end-of-string). Prevents false positives such as
+/// `"upstream error"`, `"downstream error"`, `"stream errorcode"`, or `"oauth2"`.
+fn contains_delimited_h2_token(lower: &str, token: &str) -> bool {
+    let Some(first_ch) = token.chars().next() else {
+        return false;
+    };
+    let step = first_ch.len_utf8();
+    let bytes = lower.as_bytes();
+    let check_right = token.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric);
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = !check_right || end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + step;
+    }
+    false
+}
+
+/// Strict HTTP/2 protocol error detector shared across gateway data plane, OAuth, and WHAM calls.
+/// Excludes generic TCP resets, timeouts, DNS/refused/canceled errors, and non-delimited substrings.
+pub fn is_h2_protocol_error_message(err_str: &str) -> bool {
+    let lower = err_str.to_ascii_lowercase();
+    let has_hard_h2_proto = [
+        "goaway",
+        "rst_stream",
+        "refused_stream",
+        "protocol_error",
+        "protocol error",
+        "frame_size_error",
+        "frame too large",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if has_hard_h2_proto {
+        return true;
+    }
+    if [
+        "timed out",
+        "timeout",
+        "connection refused",
+        "dns",
+        "canceled",
+        "cancelled",
+    ]
+    .iter()
+    .any(|excl| lower.contains(excl))
+    {
+        return false;
+    }
+    lower.contains("http2")
+        || lower.contains("http/2")
+        || contains_delimited_h2_token(&lower, "stream error")
+        || lower.contains("alpn")
+        || contains_delimited_h2_token(&lower, "h2:")
+        || contains_delimited_h2_token(&lower, "h2 ")
+}
+
 /// Stable fingerprint of proxy connection fields so proxy host/port/password edits
 /// immediately isolate new clients across all nodes without stale credential reuse (R2-023).
 pub fn proxy_config_fingerprint(proxy: Option<&ProxySnapshot>) -> u64 {
@@ -190,6 +254,53 @@ impl UpstreamClientPool {
     /// Record an HTTP/2 stream/protocol error on a proxy; trips H2 -> H1 fallback if threshold met.
     pub fn record_proxy_h2_error(&self, proxy_id: i64, cfg: &TransportCooldownSettings) {
         self.record_proxy_h2_error_at(proxy_id, cfg, Instant::now());
+    }
+
+    /// Inspect an error message and, if `proxy_id` is `Some` and the message matches a strict
+    /// HTTP/2 protocol failure, record it against `proxy_id` (using `transport_cfg` or defaults).
+    pub fn record_proxy_h2_error_if_detected(
+        &self,
+        proxy_id: Option<i64>,
+        err_msg: &str,
+        transport_cfg: Option<&TransportCooldownSettings>,
+    ) -> bool {
+        let Some(pid) = proxy_id else {
+            return false;
+        };
+        if !is_h2_protocol_error_message(err_msg) {
+            return false;
+        }
+        let defaults;
+        let cfg = match transport_cfg {
+            Some(c) => c,
+            None => {
+                defaults = TransportCooldownSettings::default();
+                &defaults
+            }
+        };
+        self.record_proxy_h2_error(pid, cfg);
+        true
+    }
+
+    /// Inspect an `std::error::Error` and its full `.source()` chain for strict HTTP/2 protocol
+    /// failures, recording the proxy H2 error when detected.
+    pub fn record_proxy_h2_transport_error(
+        &self,
+        proxy_id: Option<i64>,
+        err: &(dyn std::error::Error + 'static),
+        transport_cfg: Option<&TransportCooldownSettings>,
+    ) -> bool {
+        let Some(pid) = proxy_id else {
+            return false;
+        };
+        let mut chain = err.to_string();
+        let mut cur = err.source();
+        while let Some(src) = cur {
+            chain.push_str(": ");
+            chain.push_str(&src.to_string());
+            cur = src.source();
+        }
+        self.record_proxy_h2_error_if_detected(Some(pid), &chain, transport_cfg)
     }
 
     pub(crate) fn record_proxy_h2_error_at(

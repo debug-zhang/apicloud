@@ -987,6 +987,34 @@ async fn recv_ws_json_until_terminal_with_timeout(
     frames
 }
 
+async fn assert_no_extra_terminal_frame(
+    ws: &mut wreq::ws::WebSocket,
+    wait: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, ws.next()).await {
+            Ok(Some(Ok(WreqWsMsg::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                panic!(
+                    "Expected NO extra frame after terminal frame, but received type={ty:?} payload={t:?}"
+                );
+            }
+            Ok(Some(Ok(WreqWsMsg::Ping(p)))) => {
+                let _ = ws.send(WreqWsMsg::Pong(p)).await;
+            }
+            Ok(Some(Ok(WreqWsMsg::Pong(_)))) => continue,
+            Ok(Some(Ok(WreqWsMsg::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => break,
+            _ => continue,
+        }
+    }
+}
+
 // =============================================================================
 // Test 1: WS Handshake Gates (Valid Key + Protocol Negotiation, Invalid Key, Bad Client,
 //         Codex-CLI-Only 403, Unavailable Pool 426 Upgrade Required)
@@ -996,6 +1024,11 @@ async fn recv_ws_json_until_terminal_with_timeout(
 async fn test_ws_handshake_gates_and_protocol_negotiation() {
     let _lock = WS_TEST_MUTEX.lock().await;
     let env = WsTestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     let (up_url, _up_state) = spawn_mock_ws_upstream(MockWsTurn::Normal {
         resp_id: "resp_hs_1".into(),
@@ -1562,6 +1595,11 @@ async fn test_ws_per_turn_reauth_security_invariants() {
 async fn test_ws_bidirectional_close_upstream_faults_and_failover() {
     let _lock = WS_TEST_MUTEX.lock().await;
     let env = WsTestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     let (up1_url, up1) = spawn_mock_ws_upstream(MockWsTurn::Normal {
         resp_id: "resp_up1".into(),
@@ -1698,6 +1736,7 @@ async fn test_ws_bidirectional_close_upstream_faults_and_failover() {
             "UPSTREAM_WS_INTERRUPTED",
             "R2-038: Post-commit upstream EOF must notify client instead of hanging: {frames:?}"
         );
+        assert_no_extra_terminal_frame(&mut ws, std::time::Duration::from_millis(80)).await;
         let _ = ws.close(CloseCode::NORMAL, "").await;
     }
     env.assert_ws_leases_zero(uid, &[kid], &[aid1, aid2]).await;
@@ -2298,6 +2337,11 @@ async fn test_ws_lease_param_order_concurrency_cap_and_high_concurrency_chaos() 
 async fn test_ws_post_commit_faults_handshake_variants_and_exhaustion() {
     let _lock = WS_TEST_MUTEX.lock().await;
     let env = WsTestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     let (up1_url, up1) = spawn_mock_ws_upstream(MockWsTurn::Normal {
         resp_id: "resp_ws6_1".into(),
@@ -2414,6 +2458,7 @@ async fn test_ws_post_commit_faults_handshake_variants_and_exhaustion() {
         .unwrap();
         let frames = recv_ws_json_until_terminal(&mut ws).await;
         assert_eq!(frames.last().unwrap()["type"], "response.failed");
+        assert_no_extra_terminal_frame(&mut ws, std::time::Duration::from_millis(80)).await;
         let _ = ws.close(CloseCode::NORMAL, "").await;
         env.assert_ws_leases_zero(uid, &[kid], &[aid1, aid2]).await;
     }
@@ -3495,6 +3540,7 @@ async fn test_ws_midturn_ping_explicit_close_capacity_content_part_reused_redial
         .unwrap();
         let f_post = recv_ws_json_until_terminal(&mut ws2).await;
         assert_eq!(f_post.last().unwrap()["type"], "error");
+        assert_no_extra_terminal_frame(&mut ws2, std::time::Duration::from_millis(80)).await;
         let _ = ws2.close(CloseCode::NORMAL, "").await;
     }
 
@@ -3998,6 +4044,11 @@ async fn test_ws_cr_regressions_overloaded_type_second_conn_limit_and_prev_resp_
     .await;
 
     let env = WsTestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
     let g1 = env
         .create_group("ws-cr-pool-1", ModelAllowlist::default(), false, false)
         .await;
@@ -4544,6 +4595,7 @@ async fn test_wave2b_ws_high_reasoning_timeout_pre_output_eof_sync_settle_and_ca
             recv_ws_json_until_terminal_with_timeout(&mut ws_pcap, std::time::Duration::from_secs(10))
                 .await;
         assert_eq!(f_pcap.last().unwrap()["type"], "response.failed");
+        assert_no_extra_terminal_frame(&mut ws_pcap, std::time::Duration::from_millis(80)).await;
         let _ = ws_pcap.close(CloseCode::NORMAL, "").await;
     }
     {

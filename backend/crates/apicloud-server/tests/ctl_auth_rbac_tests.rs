@@ -2201,6 +2201,7 @@ async fn test_cross_pool_prevention_and_api_key_auth_invalidation_matrix() {
     bootstrap_initial_admin_and_group(&h.state.db, &h.cfg).await.unwrap();
 }
 
+// WEIGHTED-SAFE: background expiry sweep, proactive OAuth filter, and PubSub test with no data-plane scheduling
 #[tokio::test]
 async fn test_round2_lib_background_tasks_pubsub_readyz_cors_smtp_and_auth_rate_limits() {
     // -------------------------------------------------------------------------

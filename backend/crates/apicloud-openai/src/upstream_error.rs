@@ -326,10 +326,12 @@ pub fn classify_upstream_error(
         };
     }
 
-    // 8. Server overload / transient 5xx (R2-039: include Cloudflare 520..=530; never match 400 err_msg substrings).
+    // 8. Server overload / transient 5xx (R2-039: include Cloudflare 520..=530; never penalize HTTP 400).
     let structured_overload_code =
         err_code == "engine_overloaded_error" || err_type == "server_error";
-    if matches!(status, 500 | 502 | 503 | 504 | 520..=530) || structured_overload_code {
+    if matches!(status, 500 | 502 | 503 | 504 | 520..=530)
+        || (status != 400 && structured_overload_code)
+    {
         return UpstreamErrorAction::ServerOverloaded {
             retry_after_secs: retry_after,
         };

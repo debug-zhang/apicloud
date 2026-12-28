@@ -328,6 +328,11 @@ async fn test_full_stack_pg19_redis8_rbac_lua_and_gateway_e2e() {
         .await
         .unwrap();
     state.reload_runtime_settings().await;
+    {
+        let mut s = (**state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        state.settings.store(Arc::new(s));
+    }
     state.reload_scheduler_snapshot().await;
 
     let app = build_router(state.clone());

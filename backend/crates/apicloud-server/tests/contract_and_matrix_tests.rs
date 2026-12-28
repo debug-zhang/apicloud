@@ -447,6 +447,224 @@ fn test_runtime_settings_sanitize_validate_fuzz_equivalence() {
             "round={round}: sanitize_clamped() must be idempotent"
         );
     }
+
+    // =========================================================================
+    // Direction B: Exhaustive per-field {min-1, min, max, max+1} boundary matrix
+    // Guarantees:
+    //  1. Every validated output satisfies `validate_runtime_settings(x).is_ok() => sanitize_clamped(x) == x`
+    //  2. Every rejected field fails cleanly on min-1 / max+1 / non-finite / illegal values
+    //  3. Every clamped numeric field has identical [min, max] bounds in BOTH validate_runtime_settings and sanitize_clamped
+    // =========================================================================
+    let assert_valid_and_fixed_point = |label: &str, mut cfg: RuntimeSettings| {
+        validate_runtime_settings(&mut cfg).unwrap_or_else(|e| {
+            panic!("Direction B [{label}]: expected valid boundary to pass validate_runtime_settings, got {e:?}")
+        });
+        let validated_json = serde_json::to_value(&cfg).unwrap();
+        cfg.sanitize_clamped();
+        let sanitized_json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            validated_json, sanitized_json,
+            "Direction B [{label}]: validate_runtime_settings(x).is_ok() must imply sanitize_clamped(x) == x"
+        );
+    };
+
+    let assert_rejected = |label: &str, mut cfg: RuntimeSettings| {
+        assert!(
+            validate_runtime_settings(&mut cfg).is_err(),
+            "Direction B [{label}]: expected illegal boundary to be rejected by validate_runtime_settings"
+        );
+    };
+
+    // B1. Strictly validated float fields (reject min-1 / max+1 / NaN / +/-Inf; accept min & max)
+    type FloatFieldSetter = (&'static str, f64, f64, fn(&mut RuntimeSettings, f64));
+    let strict_float_fields: &[FloatFieldSetter] = &[
+        ("scheduler.weight_priority", 0.0, 100.0, |s, v| s.scheduler.weight_priority = v),
+        ("scheduler.weight_load", 0.0, 100.0, |s, v| s.scheduler.weight_load = v),
+        ("scheduler.weight_queue", 0.0, 100.0, |s, v| s.scheduler.weight_queue = v),
+        ("scheduler.weight_error_rate", 0.0, 100.0, |s, v| s.scheduler.weight_error_rate = v),
+        ("scheduler.weight_ttft", 0.0, 100.0, |s, v| s.scheduler.weight_ttft = v),
+        ("scheduler.weight_reset", 0.0, 100.0, |s, v| s.scheduler.weight_reset = v),
+        ("scheduler.weight_quota_headroom", 0.0, 100.0, |s, v| s.scheduler.weight_quota_headroom = v),
+        ("scheduler.weight_upstream_cost", 0.0, 100.0, |s, v| s.scheduler.weight_upstream_cost = v),
+        ("scheduler.sticky_escape_ttft_ms", 0.0, 300_000.0, |s, v| s.scheduler.sticky_escape_ttft_ms = v),
+        ("scheduler.sticky_escape_error_rate", 0.0, 1.0, |s, v| s.scheduler.sticky_escape_error_rate = v),
+        ("quota_auto_pause.default_threshold_5h", 0.0, 100.0, |s, v| s.quota_auto_pause.default_threshold_5h = v),
+        ("quota_auto_pause.default_threshold_7d", 0.0, 100.0, |s, v| s.quota_auto_pause.default_threshold_7d = v),
+    ];
+    for &(name, min_v, max_v, set_f) in strict_float_fields {
+        for (tag, val) in [("min", min_v), ("max", max_v)] {
+            let mut s = RuntimeSettings::default();
+            set_f(&mut s, val);
+            assert_valid_and_fixed_point(&format!("{name}:{tag}"), s);
+        }
+        for (tag, val) in [
+            ("min-1", min_v - 0.001),
+            ("max+1", max_v + 0.001),
+            ("NaN", f64::NAN),
+            ("+Inf", f64::INFINITY),
+            ("-Inf", f64::NEG_INFINITY),
+        ] {
+            let mut s = RuntimeSettings::default();
+            set_f(&mut s, val);
+            assert_rejected(&format!("{name}:{tag}"), s);
+        }
+    }
+
+    // B2. Strictly validated integer / string / enum / collection bounds
+    for (tag, val, ok) in [("min-1", 0usize, false), ("min", 1, true), ("max", 8, true), ("max+1", 9, false)] {
+        let mut s = RuntimeSettings::default();
+        s.scheduler.lb_top_k = val;
+        if ok {
+            assert_valid_and_fixed_point(&format!("scheduler.lb_top_k:{tag}"), s);
+        } else {
+            assert_rejected(&format!("scheduler.lb_top_k:{tag}"), s);
+        }
+    }
+    for (label, max_len, set_s) in [
+        ("site_name", 64usize, (|s: &mut RuntimeSettings, v: String| s.site_name = v) as fn(&mut RuntimeSettings, String)),
+        ("codex_client.canonical_client_version", 64, |s, v| s.codex_client.canonical_client_version = v),
+        ("codex_client.canonical_originator", 64, |s, v| s.codex_client.canonical_originator = v),
+        ("codex_client.compact_fallback_model", 128, |s, v| s.codex_client.compact_fallback_model = v),
+    ] {
+        for (tag, val, ok) in [
+            ("min-1(empty)", String::new(), false),
+            ("min(1)", "a".to_string(), true),
+            ("max", "x".repeat(max_len), true),
+            ("max+1", "x".repeat(max_len + 1), false),
+            ("nul", "ok\0bad".to_string(), false),
+        ] {
+            let mut s = RuntimeSettings::default();
+            set_s(&mut s, val);
+            if ok {
+                assert_valid_and_fixed_point(&format!("{label}:{tag}"), s);
+            } else {
+                assert_rejected(&format!("{label}:{tag}"), s);
+            }
+        }
+    }
+    for (lvl, ok) in [("trace", true), ("debug", true), ("info", true), ("warn", true), ("error", true), ("", false), ("fatal", false)] {
+        let s = RuntimeSettings {
+            log_level: lvl.to_string(),
+            ..Default::default()
+        };
+        if ok {
+            assert_valid_and_fixed_point(&format!("log_level:{lvl}"), s);
+        } else {
+            assert_rejected(&format!("log_level:{lvl}"), s);
+        }
+    }
+    for (fp, ok) in [("off", true), ("device", true), ("session", true), ("full", true), ("", false), ("strict", false)] {
+        let mut s = RuntimeSettings::default();
+        s.codex_client.default_fingerprint_mode = fp.to_string();
+        if ok {
+            assert_valid_and_fixed_point(&format!("default_fingerprint_mode:{fp}"), s);
+        } else {
+            assert_rejected(&format!("default_fingerprint_mode:{fp}"), s);
+        }
+    }
+    // Domains count boundary {0, 200, 201}
+    for (count, ok) in [(0usize, true), (200, true), (201, false)] {
+        let mut s = RuntimeSettings::default();
+        s.registration.allowed_email_domains = (0..count).map(|i| format!("d{i}.example.com")).collect();
+        if ok {
+            assert_valid_and_fixed_point(&format!("allowed_email_domains:count={count}"), s);
+        } else {
+            assert_rejected(&format!("allowed_email_domains:count={count}"), s);
+        }
+    }
+    // Curated monitor models count {0, 64, 65} and item length {128, 129}
+    for (count, ok) in [(0usize, true), (64, true), (65, false)] {
+        let s = RuntimeSettings {
+            curated_monitor_models: (0..count).map(|i| format!("m-{i}")).collect(),
+            ..Default::default()
+        };
+        if ok {
+            assert_valid_and_fixed_point(&format!("curated_monitor_models:count={count}"), s);
+        } else {
+            assert_rejected(&format!("curated_monitor_models:count={count}"), s);
+        }
+    }
+    {
+        let s_ok = RuntimeSettings {
+            curated_monitor_models: vec!["m".repeat(128)],
+            ..Default::default()
+        };
+        assert_valid_and_fixed_point("curated_monitor_models:item_len=128", s_ok);
+        let s_bad = RuntimeSettings {
+            curated_monitor_models: vec!["m".repeat(129)],
+            ..Default::default()
+        };
+        assert_rejected("curated_monitor_models:item_len=129", s_bad);
+    }
+
+    // B3. Clamped integer fields: verify identical [min, max] bounds across BOTH validate_runtime_settings
+    // and sanitize_clamped using {min-1, min, max, max+1}
+    type U64ClampSpec = (
+        &'static str,
+        u64,
+        u64,
+        fn(&mut RuntimeSettings, u64),
+        fn(&RuntimeSettings) -> u64,
+    );
+    let clamped_u64_fields: &[U64ClampSpec] = &[
+        ("scheduler.sticky_session_ttl_seconds", 30, 86_400, |s, v| s.scheduler.sticky_session_ttl_seconds = v, |s| s.scheduler.sticky_session_ttl_seconds),
+        ("scheduler.sticky_session_max_waiting", 0, 1000, |s, v| s.scheduler.sticky_session_max_waiting = v as usize, |s| s.scheduler.sticky_session_max_waiting as u64),
+        ("scheduler.sticky_session_wait_timeout_seconds", 0, 600, |s, v| s.scheduler.sticky_session_wait_timeout_seconds = v, |s| s.scheduler.sticky_session_wait_timeout_seconds),
+        ("scheduler.response_id_ttl_seconds", 60, 604_800, |s, v| s.scheduler.response_id_ttl_seconds = v, |s| s.scheduler.response_id_ttl_seconds),
+        ("quota_auto_pause.stale_snapshot_seconds", 60, 86_400, |s, v| s.quota_auto_pause.stale_snapshot_seconds = v, |s| s.quota_auto_pause.stale_snapshot_seconds),
+        ("codex_client.first_output_timeout_seconds", 5, 900, |s, v| s.codex_client.first_output_timeout_seconds = v, |s| s.codex_client.first_output_timeout_seconds),
+        ("codex_client.high_reasoning_first_output_timeout_seconds", 10, 1800, |s, v| s.codex_client.high_reasoning_first_output_timeout_seconds = v, |s| s.codex_client.high_reasoning_first_output_timeout_seconds),
+        ("cooldowns.reachability_cooldown_seconds", 1, 3600, |s, v| s.cooldowns.reachability_cooldown_seconds = v, |s| s.cooldowns.reachability_cooldown_seconds),
+        ("cooldowns.proxy_auth_cooldown_seconds", 5, 86_400, |s, v| s.cooldowns.proxy_auth_cooldown_seconds = v, |s| s.cooldowns.proxy_auth_cooldown_seconds),
+        ("cooldowns.rate_limit_429_default_seconds", 1, 86_400, |s, v| s.cooldowns.rate_limit_429_default_seconds = v, |s| s.cooldowns.rate_limit_429_default_seconds),
+        ("cooldowns.overload_529_default_seconds", 1, 86_400, |s, v| s.cooldowns.overload_529_default_seconds = v, |s| s.cooldowns.overload_529_default_seconds),
+        ("cooldowns.retry_after_max_seconds", 1, 86_400, |s, v| s.cooldowns.retry_after_max_seconds = v, |s| s.cooldowns.retry_after_max_seconds),
+        ("cooldowns.h2_fallback_error_threshold", 1, 100, |s, v| s.cooldowns.h2_fallback_error_threshold = v as u32, |s| s.cooldowns.h2_fallback_error_threshold as u64),
+        ("cooldowns.h2_fallback_window_seconds", 10, 3600, |s, v| s.cooldowns.h2_fallback_window_seconds = v, |s| s.cooldowns.h2_fallback_window_seconds),
+        ("cooldowns.h2_fallback_ttl_seconds", 10, 86_400, |s, v| s.cooldowns.h2_fallback_ttl_seconds = v, |s| s.cooldowns.h2_fallback_ttl_seconds),
+        ("models_cache.ttl_seconds", 10, 86_400, |s, v| s.models_cache.ttl_seconds = v, |s| s.models_cache.ttl_seconds),
+        ("models_cache.stale_while_revalidate_seconds", 0, 604_800, |s, v| s.models_cache.stale_while_revalidate_seconds = v, |s| s.models_cache.stale_while_revalidate_seconds),
+        ("models_cache.min_codex_models", 1, 100, |s, v| s.models_cache.min_codex_models = v as usize, |s| s.models_cache.min_codex_models as u64),
+        ("models_cache.min_visible_codex_models", 1, 100, |s, v| s.models_cache.min_visible_codex_models = v as usize, |s| s.models_cache.min_visible_codex_models as u64),
+    ];
+    for &(name, min_v, max_v, set_f, get_f) in clamped_u64_fields {
+        // Exact bounds must survive untouched in both validate and sanitize
+        for (tag, val) in [("min", min_v), ("max", max_v)] {
+            let mut s = RuntimeSettings::default();
+            set_f(&mut s, val);
+            assert_valid_and_fixed_point(&format!("{name}:{tag}"), s.clone());
+            validate_runtime_settings(&mut s).unwrap();
+            assert_eq!(get_f(&s), val, "Direction B [{name}:{tag}] must stay exact");
+        }
+        // Out-of-range boundaries: min-1 (when min > 0) clamps to min; max+1 clamps to max in BOTH functions
+        let mut cases = vec![("max+1", max_v + 1, max_v)];
+        if min_v > 0 {
+            cases.push(("min-1", min_v - 1, min_v));
+        }
+        for (tag, input_v, expected_v) in cases {
+            let mut s_val = RuntimeSettings::default();
+            set_f(&mut s_val, input_v);
+            validate_runtime_settings(&mut s_val).unwrap();
+            let mut s_san = RuntimeSettings::default();
+            set_f(&mut s_san, input_v);
+            s_san.sanitize_clamped();
+            assert_eq!(
+                get_f(&s_val),
+                expected_v,
+                "Direction B [{name}:{tag}] validate_runtime_settings mismatch"
+            );
+            assert_eq!(
+                get_f(&s_san),
+                expected_v,
+                "Direction B [{name}:{tag}] sanitize_clamped mismatch"
+            );
+            assert_eq!(
+                serde_json::to_value(&s_val).unwrap(),
+                serde_json::to_value(&s_san).unwrap(),
+                "Direction B [{name}:{tag}] validate vs sanitize divergence"
+            );
+        }
+    }
 }
 
 // =============================================================================
@@ -873,6 +1091,11 @@ async fn test_gateway_multi_endpoint_security_and_sla_conservation_matrix() {
     });
 
     let env = ContractEnv::setup(TestUpstreamOverrides::default(), true).await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
     let client = plain_http_client();
 
     let gid: i64 = sqlx::query_scalar(

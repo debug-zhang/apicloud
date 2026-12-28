@@ -565,8 +565,12 @@ async fn read_ws_rejection_body_bounded(
 }
 
 /// Rewrite an upstream WebSocket JSON text frame carrying a capacity-shed error so clients
-/// receive `server_error` without account-specific retry hints. Returns `None` if unchanged.
+/// receive `server_error` without account-specific retry hints. Returns `None` with zero heap
+/// allocation on the hot path when no capacity-shed marker is present.
 pub fn rewrite_capacity_shed_ws_frame(raw_text: &str) -> Option<String> {
+    if !crate::sse::may_contain_capacity_shed_marker(raw_text.as_bytes()) {
+        return None;
+    }
     let mut val = serde_json::from_str::<serde_json::Value>(raw_text).ok()?;
     if crate::sse::rewrite_capacity_shed_json_event(&mut val) {
         serde_json::to_string(&val).ok()

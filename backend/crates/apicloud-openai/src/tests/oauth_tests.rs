@@ -958,3 +958,181 @@ async fn wham_reset_credits_query_and_consume_cover_all_paths() {
     .unwrap();
     assert_eq!(snap_cnt.available_count, 4);
 }
+
+#[tokio::test]
+async fn test_wham_with_policy_propagates_custom_codex_client_headers_across_all_4_endpoints() {
+    let captured: Arc<Mutex<HashMap<String, HashMap<String, String>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let captured_srv = captured.clone();
+
+    let server = spawn_mock_http_server(move |req| {
+        let path = req.path.split('?').next().unwrap_or("").to_string();
+        captured_srv
+            .lock()
+            .unwrap()
+            .insert(path.clone(), req.headers.clone());
+        match path.as_str() {
+            "/usage" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({"plan_type": "pro"}).to_string().into_bytes(),
+            },
+            "/credits" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({"available_count": 1, "credits": []})
+                    .to_string()
+                    .into_bytes(),
+            },
+            "/consume" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({"code": "reset", "windows_reset": 1})
+                    .to_string()
+                    .into_bytes(),
+            },
+            "/sub" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({"plan_type": "plus"}).to_string().into_bytes(),
+            },
+            _ => MockHttpAction::Respond {
+                status: 404,
+                headers: vec![],
+                body: b"{}".to_vec(),
+            },
+        }
+    })
+    .await;
+
+    let pool = UpstreamClientPool::new();
+    let to = Duration::from_secs(5);
+    let custom_policy = CodexClientPolicy {
+        canonical_client_version: "0.242.0".into(),
+        canonical_originator: "codex_cli_custom".into(),
+        ..Default::default()
+    };
+
+    let _ = fetch_wham_usage_at_with_policy(
+        &pool,
+        31,
+        None,
+        "dummy-tok",
+        Some("cid_31"),
+        &server.http_url("/usage"),
+        to,
+        Some(&custom_policy),
+    )
+    .await
+    .unwrap();
+    let _ = fetch_wham_reset_credits_at_with_policy(
+        &pool,
+        31,
+        None,
+        "dummy-tok",
+        Some("cid_31"),
+        &server.http_url("/credits"),
+        to,
+        Some(&custom_policy),
+    )
+    .await
+    .unwrap();
+    let _ = consume_wham_reset_credit_at_with_policy(
+        &pool,
+        31,
+        None,
+        "dummy-tok",
+        Some("cid_31"),
+        Some("rc_31"),
+        "redeem-31",
+        &server.http_url("/consume"),
+        to,
+        Some(&custom_policy),
+    )
+    .await
+    .unwrap();
+    let (plan, _) = fetch_subscription_expiry_at_with_policy(
+        &pool,
+        31,
+        None,
+        "dummy-tok",
+        Some("cid_31"),
+        &server.http_url("/sub"),
+        to,
+        Some(&custom_policy),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.as_deref(), Some("plus"));
+
+    let expected_ua = "codex_cli_custom/0.242.0 (Ubuntu 22.04; x86_64) xterm-256color";
+    {
+        let cap = captured.lock().unwrap();
+        for path in ["/usage", "/credits", "/consume", "/sub"] {
+            let hdrs = cap
+                .get(path)
+                .unwrap_or_else(|| panic!("missing captured headers for {path}"));
+            assert_eq!(
+                hdrs.get("version").map(String::as_str),
+                Some("0.242.0"),
+                "path={path}"
+            );
+            assert_eq!(
+                hdrs.get("originator").map(String::as_str),
+                Some("codex_cli_custom"),
+                "path={path}"
+            );
+            assert_eq!(
+                hdrs.get("user-agent").map(String::as_str),
+                Some(expected_ua),
+                "path={path}"
+            );
+        }
+    }
+
+    // Exercise public non-`_at` `*_with_policy` wrappers via invalid proxy (zero external traffic)
+    let bad_proxy = mk_test_proxy(98, "http", "bad host\r\n", -1, None, None);
+    assert!(
+        fetch_wham_usage_with_policy(&pool, 32, Some(&bad_proxy), "t", None, Some(&custom_policy))
+            .await
+            .is_err()
+    );
+    assert!(
+        fetch_wham_reset_credits_with_policy(
+            &pool,
+            32,
+            Some(&bad_proxy),
+            "t",
+            None,
+            Some(&custom_policy),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        consume_wham_reset_credit_with_policy(
+            &pool,
+            32,
+            Some(&bad_proxy),
+            "t",
+            None,
+            Some("rc_1"),
+            "req_1",
+            Some(&custom_policy),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        fetch_subscription_expiry_with_policy(
+            &pool,
+            32,
+            Some(&bad_proxy),
+            "t",
+            None,
+            Some(&custom_policy),
+        )
+        .await
+        .is_err()
+    );
+}

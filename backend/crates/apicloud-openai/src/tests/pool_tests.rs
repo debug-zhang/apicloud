@@ -440,3 +440,106 @@ async fn test_bounded_readers_redirects_decompression_bomb_and_truncation() {
         other => panic!("expected UPSTREAM_BODY_READ_TIMEOUT, got {other:?}"),
     }
 }
+
+#[test]
+fn test_shared_is_h2_protocol_error_message_strict_boundaries_and_pool_recording() {
+    // Must NOT trigger H2 fallback on TCP reset, timeouts, oauth2, upstream/downstream error, DNS, or canceled
+    for non_h2 in [
+        "tcp connection reset by peer",
+        "read error: reset",
+        "operation timed out",
+        "http2 request timeout",
+        "stream error: timed out",
+        "upstream error: connection dropped",
+        "downstream error",
+        "stream errorcode 500",
+        "alpn negotiation timeout",
+        "alpn: connection refused",
+        "proxyconnect tcp: h2",
+        "oauth2 handshake failed",
+        "oauth2: invalid_grant",
+        "connection refused",
+        "dns lookup failed",
+        "request canceled",
+        "context cancelled",
+    ] {
+        assert!(
+            !is_h2_protocol_error_message(non_h2),
+            "must NOT classify as H2 protocol error: {non_h2}"
+        );
+    }
+
+    // Genuine HTTP/2 protocol errors MUST match (including Connect-wrapped errors)
+    for h2_err in [
+        "client error (Connect): http2 protocol error",
+        "error trying to connect: received GOAWAY",
+        "connect error: http2",
+        "http2 protocol error",
+        "HTTP/2 stream error: REFUSED_STREAM",
+        "received GOAWAY frame",
+        "RST_STREAM error code 0x2",
+        "FRAME_SIZE_ERROR",
+        "frame too large",
+        "ALPN negotiation failed",
+        "h2 handshake failed",
+        "h2: protocol error",
+        "stream error: INTERNAL_ERROR",
+    ] {
+        assert!(
+            is_h2_protocol_error_message(h2_err),
+            "MUST classify as H2 protocol error: {h2_err}"
+        );
+    }
+
+    // Pool helper: proxy_id = None is a safe no-op; non-H2 message is ignored; H2 error trips fallback
+    let pool = UpstreamClientPool::new();
+    let cfg = TransportCooldownSettings {
+        h2_fallback_error_threshold: 2,
+        h2_fallback_window_seconds: 60,
+        h2_fallback_ttl_seconds: 120,
+        ..Default::default()
+    };
+    assert!(!pool.record_proxy_h2_error_if_detected(None, "received GOAWAY", Some(&cfg)));
+    assert!(!pool.record_proxy_h2_error_if_detected(
+        Some(501),
+        "tcp connection reset by peer",
+        Some(&cfg),
+    ));
+    assert_eq!(pool.proxy_h1_fallback_remaining_secs(501), None);
+
+    // Nested std::error::Error chain walks `.source()` to detect H2 errors wrapped by transport layer
+    #[derive(Debug)]
+    struct InnerErr(&'static str);
+    impl std::fmt::Display for InnerErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for InnerErr {}
+
+    #[derive(Debug)]
+    struct OuterErr(&'static str, InnerErr);
+    impl std::fmt::Display for OuterErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for OuterErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.1)
+        }
+    }
+
+    let non_h2_wrapped = OuterErr("error sending request", InnerErr("operation timed out"));
+    assert!(!pool.record_proxy_h2_transport_error(Some(501), &non_h2_wrapped, Some(&cfg)));
+    assert!(!pool.record_proxy_h2_transport_error(None, &non_h2_wrapped, Some(&cfg)));
+
+    let h2_wrapped = OuterErr("error sending request", InnerErr("http2 error: received GOAWAY"));
+    assert!(pool.record_proxy_h2_transport_error(Some(501), &h2_wrapped, Some(&cfg)));
+    assert_eq!(pool.proxy_h1_fallback_remaining_secs(501), None);
+    assert!(pool.record_proxy_h2_transport_error(Some(501), &h2_wrapped, Some(&cfg)));
+    assert!(pool.proxy_h1_fallback_remaining_secs(501).is_some());
+
+    // Default `transport_cfg = None` uses TransportCooldownSettings::default() without panic
+    assert!(pool.record_proxy_h2_transport_error(Some(502), &h2_wrapped, None));
+}

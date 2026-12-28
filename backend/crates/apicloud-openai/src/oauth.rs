@@ -59,11 +59,12 @@ fn with_codex_wham_headers(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
     include_account_header: bool,
+    codex_cfg: Option<&CodexClientPolicy>,
 ) -> wreq::RequestBuilder {
     req = req
         .header("Authorization", format!("Bearer {access_token}"))
         .header("Accept", "application/json");
-    for (k, v) in build_codex_oauth_client_headers(None) {
+    for (k, v) in build_codex_oauth_client_headers(codex_cfg) {
         req = req.header(k, v);
     }
     if include_account_header
@@ -73,6 +74,16 @@ fn with_codex_wham_headers(
         req = req.header("chatgpt-account-id", cid);
     }
     req
+}
+
+/// Record HTTP/2 protocol failures encountered on OAuth/WHAM transport `.send()` errors against
+/// the bound proxy using `TransportCooldownSettings::default()` (preserving existing endpoint signatures).
+fn record_oauth_h2_transport_error(
+    pool: &UpstreamClientPool,
+    proxy: Option<&ProxySnapshot>,
+    err: &(dyn std::error::Error + 'static),
+) {
+    pool.record_proxy_h2_transport_error(proxy.map(|p| p.id), err, None);
 }
 
 /// Enforce that `*_at` OAuth endpoint overrides either match the exact official URL constant
@@ -393,6 +404,7 @@ pub async fn exchange_oauth_code_at(
             AppError::gateway_timeout("OAUTH_EXCHANGE_TIMEOUT", "OAuth token exchange timed out")
         })?
         .map_err(|e| {
+            record_oauth_h2_transport_error(pool, proxy, &e);
             warn!(account_id, error = %e, "OAuth token exchange network error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
@@ -477,6 +489,7 @@ pub async fn refresh_oauth_token_at(
             )
         })?
         .map_err(|e| {
+            record_oauth_h2_transport_error(pool, proxy, &e);
             warn!(account_id, error = %e, "OAuth token refresh transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
@@ -523,7 +536,20 @@ pub async fn fetch_wham_usage(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> AppResult<CodexQuotaSnapshot> {
-    fetch_wham_usage_at(
+    fetch_wham_usage_with_policy(pool, account_id, proxy, access_token, chatgpt_account_id, None)
+        .await
+}
+
+/// Fetch live 5h/7d quota & credits from `chatgpt.com/backend-api/wham/usage` with explicit runtime `CodexClientPolicy`.
+pub async fn fetch_wham_usage_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> AppResult<CodexQuotaSnapshot> {
+    fetch_wham_usage_at_with_policy(
         pool,
         account_id,
         proxy,
@@ -531,6 +557,7 @@ pub async fn fetch_wham_usage(
         chatgpt_account_id,
         CHATGPT_WHAM_USAGE_URL,
         OAUTH_REQUEST_TIMEOUT,
+        codex_cfg,
     )
     .await
 }
@@ -546,6 +573,31 @@ pub async fn fetch_wham_usage_at(
     wham_url: &str,
     timeout: Duration,
 ) -> AppResult<CodexQuotaSnapshot> {
+    fetch_wham_usage_at_with_policy(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        wham_url,
+        timeout,
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_wham_usage_at_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    wham_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> AppResult<CodexQuotaSnapshot> {
     validate_oauth_endpoint_url(wham_url, CHATGPT_WHAM_USAGE_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let req = with_codex_wham_headers(
@@ -553,6 +605,7 @@ pub async fn fetch_wham_usage_at(
         access_token,
         chatgpt_account_id,
         true,
+        codex_cfg,
     );
     let resp = tokio::time::timeout(timeout, req.send())
         .await
@@ -560,6 +613,7 @@ pub async fn fetch_wham_usage_at(
             AppError::gateway_timeout("WHAM_USAGE_TIMEOUT", "wham/usage request timed out")
         })?
         .map_err(|e| {
+            record_oauth_h2_transport_error(pool, proxy, &e);
             warn!(account_id, error = %e, "wham/usage transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
@@ -705,7 +759,27 @@ pub async fn fetch_wham_reset_credits(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> AppResult<ResetCreditsSnapshot> {
-    fetch_wham_reset_credits_at(
+    fetch_wham_reset_credits_with_policy(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        None,
+    )
+    .await
+}
+
+/// Fetch banked rate-limit reset credits with explicit runtime `CodexClientPolicy`.
+pub async fn fetch_wham_reset_credits_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> AppResult<ResetCreditsSnapshot> {
+    fetch_wham_reset_credits_at_with_policy(
         pool,
         account_id,
         proxy,
@@ -713,6 +787,7 @@ pub async fn fetch_wham_reset_credits(
         chatgpt_account_id,
         CHATGPT_WHAM_RESET_CREDITS_URL,
         OAUTH_REQUEST_TIMEOUT,
+        codex_cfg,
     )
     .await
 }
@@ -728,6 +803,31 @@ pub async fn fetch_wham_reset_credits_at(
     reset_credits_url: &str,
     timeout: Duration,
 ) -> AppResult<ResetCreditsSnapshot> {
+    fetch_wham_reset_credits_at_with_policy(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        reset_credits_url,
+        timeout,
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_wham_reset_credits_at_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    reset_credits_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> AppResult<ResetCreditsSnapshot> {
     validate_oauth_endpoint_url(reset_credits_url, CHATGPT_WHAM_RESET_CREDITS_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let req = with_codex_wham_headers(
@@ -735,6 +835,7 @@ pub async fn fetch_wham_reset_credits_at(
         access_token,
         chatgpt_account_id,
         true,
+        codex_cfg,
     );
     let resp = tokio::time::timeout(timeout, req.send())
         .await
@@ -745,6 +846,7 @@ pub async fn fetch_wham_reset_credits_at(
             )
         })?
         .map_err(|e| {
+            record_oauth_h2_transport_error(pool, proxy, &e);
             warn!(account_id, error = %e, "wham/rate-limit-reset-credits transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
@@ -883,7 +985,32 @@ pub async fn consume_wham_reset_credit(
     credit_id: Option<&str>,
     redeem_request_id: &str,
 ) -> AppResult<ResetCreditConsumeResult> {
-    consume_wham_reset_credit_at(
+    consume_wham_reset_credit_with_policy(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        credit_id,
+        redeem_request_id,
+        None,
+    )
+    .await
+}
+
+/// Consume one banked rate-limit reset credit with explicit runtime `CodexClientPolicy`.
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_wham_reset_credit_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    credit_id: Option<&str>,
+    redeem_request_id: &str,
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> AppResult<ResetCreditConsumeResult> {
+    consume_wham_reset_credit_at_with_policy(
         pool,
         account_id,
         proxy,
@@ -893,6 +1020,7 @@ pub async fn consume_wham_reset_credit(
         redeem_request_id,
         CHATGPT_WHAM_RESET_CREDITS_CONSUME_URL,
         OAUTH_REQUEST_TIMEOUT,
+        codex_cfg,
     )
     .await
 }
@@ -909,6 +1037,35 @@ pub async fn consume_wham_reset_credit_at(
     redeem_request_id: &str,
     consume_url: &str,
     timeout: Duration,
+) -> AppResult<ResetCreditConsumeResult> {
+    consume_wham_reset_credit_at_with_policy(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        credit_id,
+        redeem_request_id,
+        consume_url,
+        timeout,
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_wham_reset_credit_at_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    credit_id: Option<&str>,
+    redeem_request_id: &str,
+    consume_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
 ) -> AppResult<ResetCreditConsumeResult> {
     validate_oauth_endpoint_url(consume_url, CHATGPT_WHAM_RESET_CREDITS_CONSUME_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
@@ -930,6 +1087,7 @@ pub async fn consume_wham_reset_credit_at(
         access_token,
         chatgpt_account_id,
         true,
+        codex_cfg,
     );
 
     let resp = tokio::time::timeout(timeout, req.send())
@@ -941,6 +1099,7 @@ pub async fn consume_wham_reset_credit_at(
             )
         })?
         .map_err(|e| {
+            record_oauth_h2_transport_error(pool, proxy, &e);
             warn!(account_id, error = %e, "wham/rate-limit-reset-credits/consume transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
@@ -989,7 +1148,27 @@ pub async fn fetch_subscription_expiry(
     access_token: &str,
     chatgpt_account_id: Option<&str>,
 ) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
-    fetch_subscription_expiry_at(
+    fetch_subscription_expiry_with_policy(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        None,
+    )
+    .await
+}
+
+/// Fetch subscription expiry timestamp & plan type with explicit runtime `CodexClientPolicy`.
+pub async fn fetch_subscription_expiry_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
+    fetch_subscription_expiry_at_with_policy(
         pool,
         account_id,
         proxy,
@@ -997,6 +1176,7 @@ pub async fn fetch_subscription_expiry(
         chatgpt_account_id,
         CHATGPT_SUBSCRIPTIONS_URL,
         OAUTH_REQUEST_TIMEOUT,
+        codex_cfg,
     )
     .await
 }
@@ -1012,6 +1192,31 @@ pub async fn fetch_subscription_expiry_at(
     subscriptions_url: &str,
     timeout: Duration,
 ) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
+    fetch_subscription_expiry_at_with_policy(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        subscriptions_url,
+        timeout,
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_subscription_expiry_at_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    subscriptions_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
     validate_oauth_endpoint_url(subscriptions_url, CHATGPT_SUBSCRIPTIONS_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let mut url = url::Url::parse(subscriptions_url).expect("valid subscriptions URL");
@@ -1026,6 +1231,7 @@ pub async fn fetch_subscription_expiry_at(
         access_token,
         chatgpt_account_id,
         false,
+        codex_cfg,
     );
     let resp = tokio::time::timeout(timeout, req.send())
         .await
@@ -1033,6 +1239,7 @@ pub async fn fetch_subscription_expiry_at(
             AppError::gateway_timeout("SUBSCRIPTIONS_TIMEOUT", "subscriptions fetch timed out")
         })?
         .map_err(|e| {
+            record_oauth_h2_transport_error(pool, proxy, &e);
             warn!(account_id, error = %e, "subscriptions fetch transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,

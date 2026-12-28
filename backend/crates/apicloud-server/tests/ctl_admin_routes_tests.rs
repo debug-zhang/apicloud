@@ -3995,6 +3995,7 @@ async fn test_admin_round2_pure_local_validation_and_edge_branches() {
     assert_eq!(v["error"]["code"], "TOO_MANY_DOMAINS");
 }
 
+// WEIGHTED-SAFE: pure admin control-plane CRUD/validation test with no data-plane scheduling
 #[tokio::test]
 async fn test_admin_control_plane_be09_be12_be13_be14_be18_be19_be20_be22_be23() {
     let h = AdminHarness::new().await.with_overrides(TestUpstreamOverrides {

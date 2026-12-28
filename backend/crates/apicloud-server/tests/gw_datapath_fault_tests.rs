@@ -1530,6 +1530,11 @@ async fn test_models_cache_allowlist_and_single_model() {
 async fn test_group_capability_gates_and_pricing_branches() {
     let _lock = TEST_MUTEX.lock().await;
     let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     let (mock_url, mock) = spawn_mock_upstream(MockAction::JsonOk {
         body: ok_response_json("resp_cap_1", "gpt-5.4", 1000, 500, 0),
@@ -2324,6 +2329,11 @@ async fn test_non_stream_and_sse_billing_chat_passthrough_and_batcher() {
 async fn test_upstream_fault_injection_401_429_5xx_tcp_reset_and_oauth_refresh() {
     let _lock = TEST_MUTEX.lock().await;
     let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     let (mock1_url, mock1) = spawn_mock_upstream(MockAction::JsonOk {
         body: ok_response_json("resp_from_1", "gpt-5.4", 100, 20, 0),
@@ -3005,6 +3015,11 @@ async fn test_upstream_fault_injection_401_429_5xx_tcp_reset_and_oauth_refresh()
 async fn test_non_stream_retry_invariants_no_double_rpm_no_slot_leak() {
     let _lock = TEST_MUTEX.lock().await;
     let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     let (mock1_url, mock1) = spawn_mock_upstream(MockAction::JsonOk {
         body: ok_response_json("resp_m1", "gpt-5.4", 100, 20, 0),
@@ -3323,6 +3338,11 @@ async fn test_non_stream_retry_invariants_no_double_rpm_no_slot_leak() {
 async fn test_midstream_abort_client_disconnect_and_nonstream_disconnect_billing() {
     let _lock = TEST_MUTEX.lock().await;
     let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     let (mock1_url, mock1) = spawn_mock_upstream(MockAction::Sse {
         headers: vec![],
@@ -3807,6 +3827,11 @@ async fn test_midstream_abort_client_disconnect_and_nonstream_disconnect_billing
 async fn test_quota_exhaustion_concurrency_cap_and_sticky_escape() {
     let _lock = TEST_MUTEX.lock().await;
     let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     let (mock1_url, mock1) = spawn_mock_upstream(MockAction::JsonOk {
         body: ok_response_json("resp_sticky_1", "gpt-5.4", 1000, 200, 0),
@@ -4679,6 +4704,11 @@ async fn test_embeddings_and_images_upstream_fault_injection_matrix() {
 async fn test_http_sse_advanced_failover_exhaustion_nonstream_sse_retries_and_usage_errors() {
     let _lock = TEST_MUTEX.lock().await;
     let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     let (mock1_url, mock1) = spawn_mock_upstream(MockAction::JsonOk {
         body: ok_response_json("resp_adv_1", "gpt-5.4", 200, 50, 0),
@@ -5045,9 +5075,10 @@ async fn test_upstream_first_output_timeout_and_sse_staging_timeout() {
     let _lock = TEST_MUTEX.lock().await;
     let env = TestEnv::setup().await;
 
-    // Lower runtime first_output_timeout_seconds to minimum clamp (10s)
+    // Lower runtime first_output_timeout_seconds and disable weighted LB for deterministic failover
     {
         let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
         s.codex_client.first_output_timeout_seconds = 10;
         env.state.settings.store(Arc::new(s));
     }
@@ -8437,6 +8468,11 @@ async fn test_phase2_gateway_hardening_slow_reasoning_capacity_shed_headers_and_
         ..Default::default()
     })
     .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
 
     // Scenario A: High-reasoning SSE (17s delayed first delta) commits at 15s with `: keepalive\n\n`
     let (slow_url, slow_mock) = spawn_mock_upstream(MockAction::Sse {
@@ -8956,6 +8992,7 @@ async fn test_wave2b_compaction_keepalive_abort_4xx_quota_throttle_and_capacity_
     // - high_reasoning_first_output_timeout_seconds = 20s (commits at 15s, post-commit timeout at 20s!)
     {
         let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
         s.codex_client.first_output_timeout_seconds = 10;
         s.codex_client.high_reasoning_first_output_timeout_seconds = 20;
         s.quota_auto_pause.default_threshold_5h = 90.0;

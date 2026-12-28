@@ -35,18 +35,25 @@ fn test_parse_unique_json_object_and_ingress_meta_all_branches() {
     assert!(!meta2.stream);
     assert_eq!(meta2.reasoning_effort.as_deref(), Some("medium"));
 
-    // 3. F-046 / R2-004 / R2-031 / R2-243: Duplicate top-level key rejected with DUPLICATE_JSON_KEY
+    // 3. F-046 / R2-004 / R2-031 / R2-243: Duplicate top-level key rejected with DUPLICATE_JSON_KEY (sanitized message)
     let dup = br#"{"model":"gpt-5.4-mini","model":"forbidden-model"}"#;
     let err = parse_and_validate_ingress(dup).unwrap_err();
     match err {
-        AppError::Api { status, code, .. } => {
+        AppError::Api {
+            status,
+            code,
+            message,
+            ..
+        } => {
             assert_eq!(status, 400);
             assert_eq!(code, "DUPLICATE_JSON_KEY");
+            assert_eq!(message, "Invalid JSON body: duplicate top-level key");
+            assert!(!message.contains("at line"));
         }
         other => panic!("expected DUPLICATE_JSON_KEY, got {other:?}"),
     }
 
-    // 4. Malformed JSON and non-object top-level values rejected with INVALID_JSON
+    // 4. Malformed JSON and non-object top-level values rejected with INVALID_JSON (sanitized message)
     for bad in [
         b"{broken" as &[u8],
         b"123",
@@ -58,9 +65,16 @@ fn test_parse_unique_json_object_and_ingress_meta_all_branches() {
     ] {
         let err = parse_unique_json_object(bad).unwrap_err();
         match err {
-            AppError::Api { status, code, .. } => {
+            AppError::Api {
+                status,
+                code,
+                message,
+                ..
+            } => {
                 assert_eq!(status, 400);
                 assert_eq!(code, "INVALID_JSON");
+                assert_eq!(message, "Malformed JSON body: expected a valid JSON object");
+                assert!(!message.contains("at line"));
             }
             other => panic!("expected INVALID_JSON for {:?}, got {other:?}", bad),
         }

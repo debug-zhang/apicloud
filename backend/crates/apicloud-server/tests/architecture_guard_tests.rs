@@ -1,4 +1,4 @@
-//! Hard static architecture invariants (G1..G10) covering the Rust backend workspace.
+//! Hard static architecture invariants (G1..G15) covering the Rust backend workspace.
 //! Every rule runs as an independent `#[test]` and reports exact `relative/path:line` locations.
 
 use std::path::{Path, PathBuf};
@@ -538,33 +538,20 @@ fn extract_struct_pub_fields(src: &str, struct_name: &str) -> Vec<String> {
 }
 
 /// Returns `(code_without_strings_or_comments, comment_text)` for a single Rust source line,
-/// respecting string literals (so `"http://..."` never truncates code) and line comments.
+/// reusing `skip_rust_literal` (handling char `'\"'`, byte `b'\"'`, raw `r#"..."#`, and normal
+/// `"..."` literals) so literals never corrupt string state or truncate code at `//`.
 fn split_code_and_comment(line: &str) -> (String, String) {
     let bytes = line.as_bytes();
     let mut code = String::with_capacity(line.len());
     let mut i = 0usize;
-    let mut in_str = false;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_str {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-            code.push(' ');
-            i += 1;
-            continue;
-        }
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             return (code, line[i + 2..].to_string());
         }
-        if b == b'"' {
-            in_str = true;
-            code.push(' ');
-            i += 1;
+        if let Some(end) = skip_rust_literal(line, i) {
+            code.push_str(&" ".repeat(end - i));
+            i = end;
             continue;
         }
         let ch = line[i..].chars().next().unwrap();
@@ -792,26 +779,365 @@ fn g1_no_private_upstream_bypass_and_env_var_whitelist() {
         "G1 violations:\n{}",
         violations.join("\n")
     );
+
+    // Self-check: char literal `'"'` and raw string `r#"http://..."#` must not corrupt code/comment split
+    let (code_q, cmt_q) = split_code_and_comment(r#"let q = '"'; let _ = env::var("X"); // note"#);
+    assert!(
+        code_q.contains("env::var") && cmt_q.trim() == "note",
+        "split_code_and_comment must handle char literal '\"': code={code_q:?}, cmt={cmt_q:?}"
+    );
+    let (code_r, cmt_r) = split_code_and_comment(r###"let u = r#"http://example.com"#; let _ = env::var("Y"); // raw"###);
+    assert!(
+        code_r.contains("env::var") && cmt_r.trim() == "raw",
+        "split_code_and_comment must handle raw strings: code={code_r:?}, cmt={cmt_r:?}"
+    );
 }
 
 // =============================================================================
-// G2: Client-facing AppError messages must never interpolate raw error `e`
+// G2+: Client-facing AppError messages must never interpolate raw error `e`
+//      (covers full workspace src, AppError::Api/quota_exceeded, positional {}
+//       and single-hop local variable leaks)
 // =============================================================================
-#[test]
-fn g2_no_raw_error_leak_in_client_app_error_messages() {
-    let routes_dir = repo_root().join("backend/crates/apicloud-server/src/routes");
-    let mut files = Vec::new();
-    collect_files_with_ext(&routes_dir, "rs", &mut files);
-    let openai_src_dir = repo_root().join("backend/crates/apicloud-openai/src");
-    collect_files_with_ext(&openai_src_dir, "rs", &mut files);
-    let repos_rs = repo_root().join("backend/crates/apicloud-db/src/repos.rs");
-    if repos_rs.exists() {
-        files.push(repos_rs);
-    }
-    files.retain(|f| !is_test_only_file(&rel_path(f)));
-    files.sort();
+fn is_raw_error_ident(ident: &str) -> bool {
+    matches!(ident, "e" | "err" | "error" | "_e")
+}
 
-    let constructors = [
+fn contains_raw_err_to_string(expr: &str) -> bool {
+    for var in ["e", "err", "error", "_e"] {
+        let pat = format!("{var}.to_string()");
+        let mut off = 0usize;
+        while let Some(pos) = expr[off..].find(&pat) {
+            let abs = off + pos;
+            let left_ok = abs == 0 || !is_ident_char(expr.as_bytes()[abs - 1]);
+            if left_ok {
+                return true;
+            }
+            off = abs + pat.len();
+        }
+    }
+    false
+}
+
+fn has_positional_placeholder(fmt: &str) -> bool {
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            if let Some(rel_end) = fmt[i + 1..].find('}') {
+                let inner = &fmt[i + 1..i + 1 + rel_end];
+                let is_numeric_pos = !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit());
+                let is_numeric_with_spec = inner
+                    .split_once(':')
+                    .is_some_and(|(idx, _)| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()));
+                if inner.is_empty()
+                    || inner.starts_with(':')
+                    || is_numeric_pos
+                    || is_numeric_with_spec
+                {
+                    return true;
+                }
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+        } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn arg_references_raw_error(arg: &str) -> bool {
+    let t = arg.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let stripped = t.trim_start_matches('&').trim_start_matches("mut ").trim();
+    if is_raw_error_ident(stripped) {
+        return true;
+    }
+    if contains_raw_err_to_string(t) {
+        return true;
+    }
+    // Check simple wrappers like `e.as_ref()`, `format!("{e}")`, `&*err`, `?err`
+    for var in ["e", "err", "error", "_e"] {
+        let dot_ref = format!("{var}.");
+        if stripped.starts_with(&dot_ref)
+            && !stripped.starts_with(&format!("{var}.code"))
+            && !stripped.starts_with(&format!("{var}.status"))
+        {
+            return true;
+        }
+    }
+    stripped.contains("format!(") && expr_leaks_raw_error(stripped)
+}
+
+fn expr_leaks_raw_error(expr: &str) -> bool {
+    if contains_raw_err_to_string(expr) {
+        return true;
+    }
+    for (_, lit) in extract_string_literals(expr) {
+        if lit.contains("{e}")
+            || lit.contains("{e:")
+            || lit.contains("{err}")
+            || lit.contains("{err:")
+            || lit.contains("{error}")
+            || lit.contains("{error:")
+            || lit.contains("{_e}")
+            || lit.contains("{_e:")
+        {
+            return true;
+        }
+    }
+    // Inspect `format!(...)` calls for positional `{}` / `{:?}` bound to raw error args
+    let needle = "format!(";
+    let bytes = expr.as_bytes();
+    let mut off = 0usize;
+    while let Some(pos) = expr[off..].find(needle) {
+        let abs = off + pos;
+        let left_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+        if left_ok {
+            let open_idx = abs + "format!".len();
+            if let Some(close_idx) = find_balanced_rust_delimiter(expr, open_idx, b'(', b')') {
+                let parts = split_top_level_rust_args(&expr[open_idx + 1..close_idx]);
+                if parts.len() >= 2 {
+                    let fmt_lits = extract_string_literals(parts[0]);
+                    if fmt_lits
+                        .iter()
+                        .any(|(_, s)| has_positional_placeholder(s))
+                        && parts[1..].iter().any(|arg| arg_references_raw_error(arg))
+                    {
+                        return true;
+                    }
+                }
+                off = close_idx + 1;
+                continue;
+            }
+        }
+        off = abs + needle.len();
+    }
+    false
+}
+
+fn has_safe_client_err_marker(src_lines: &[&str], start_idx: usize, end_idx: usize) -> bool {
+    if src_lines.is_empty() {
+        return false;
+    }
+    let lo = start_idx.saturating_sub(1);
+    let hi = end_idx.min(src_lines.len() - 1);
+    if lo > hi {
+        return false;
+    }
+    src_lines[lo..=hi]
+        .iter()
+        .any(|l| split_code_and_comment(l).1.contains("SAFE-CLIENT-ERR:"))
+}
+
+/// Remove `.map_err(...)` balanced call segments from a `let` RHS when the expression
+/// unwraps with `?` (the bound variable receives the `Ok` value, never the mapped `Err`).
+fn strip_map_err_calls(expr: &str) -> String {
+    let mut out = String::with_capacity(expr.len());
+    let needle = ".map_err(";
+    let mut i = 0usize;
+    while let Some(rel) = expr[i..].find(needle) {
+        let abs = i + rel;
+        out.push_str(&expr[i..abs]);
+        let open_idx = abs + ".map_err".len();
+        if let Some(close_idx) = find_balanced_rust_delimiter(expr, open_idx, b'(', b')') {
+            i = close_idx + 1;
+        } else {
+            out.push_str(&expr[abs..abs + needle.len()]);
+            i = abs + needle.len();
+        }
+    }
+    out.push_str(&expr[i..]);
+    out
+}
+
+/// Remove string literals from `src`, replacing each with spaces (for code-token matching).
+fn strip_string_literals_to_spaces(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if (bytes[i] == b'"'
+            || ((bytes[i] == b'r' || bytes[i] == b'b' || bytes[i] == b'c')
+                && (i == 0 || !is_ident_char(bytes[i - 1]))))
+            && let Some(end) = skip_rust_literal(src, i)
+            && bytes[i..end].contains(&b'"')
+        {
+            out.push(' ');
+            i = end;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn args_use_tainted_local(args: &str, name: &str) -> bool {
+    let code_only = strip_string_literals_to_spaces(args);
+    if contains_word(&code_only, name) {
+        return true;
+    }
+    let brace_exact = format!("{{{name}}}");
+    let brace_fmt = format!("{{{name}:");
+    for (_, lit) in extract_string_literals(args) {
+        if lit.contains(&brace_exact) || lit.contains(&brace_fmt) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_tainted_err_locals(
+    cleaned_fn: &str,
+    fn_start_line: usize,
+    src_lines: &[&str],
+) -> Vec<(usize, usize, String, bool)> {
+    // Returns `(decl_end_byte, scope_end_byte, var_name, is_tainted)` in declaration order.
+    let mut events = Vec::new();
+    let bytes = cleaned_fn.as_bytes();
+    let len = bytes.len();
+    let mut scope_ends: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        if let Some(end) = skip_rust_literal(cleaned_fn, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            if let Some(close) = find_balanced_rust_delimiter(cleaned_fn, i, b'{', b'}') {
+                scope_ends.push(close);
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            if scope_ends.last().copied() == Some(i) {
+                scope_ends.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if cleaned_fn[i..].starts_with("let") {
+            let left_ok = i == 0 || !is_ident_char(bytes[i - 1]);
+            let after_let = i + 3;
+            let right_ok = after_let < len && bytes[after_let].is_ascii_whitespace();
+            if left_ok && right_ok {
+                let mut k = after_let;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if cleaned_fn[k..].starts_with("mut")
+                    && k + 3 < len
+                    && bytes[k + 3].is_ascii_whitespace()
+                {
+                    k += 3;
+                    while k < len && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                }
+                let name_start = k;
+                while k < len && is_ident_char(bytes[k]) {
+                    k += 1;
+                }
+                let var_name = &cleaned_fn[name_start..k];
+                if !var_name.is_empty() && var_name != "_" {
+                    // Find `=` before `;` at depth 0
+                    let mut j = k;
+                    let mut dp = 0i32;
+                    let mut dbk = 0i32;
+                    let mut dbr = 0i32;
+                    let mut eq_pos = None;
+                    while j < len {
+                        if let Some(end) = skip_rust_literal(cleaned_fn, j) {
+                            j = end;
+                            continue;
+                        }
+                        match bytes[j] {
+                            b'(' => dp += 1,
+                            b')' => dp -= 1,
+                            b'[' => dbk += 1,
+                            b']' => dbk -= 1,
+                            b'{' => dbr += 1,
+                            b'}' => dbr -= 1,
+                            b'=' if dp == 0 && dbk == 0 && dbr == 0 => {
+                                let next_is_eq_or_gt = j + 1 < len
+                                    && (bytes[j + 1] == b'=' || bytes[j + 1] == b'>');
+                                if !next_is_eq_or_gt {
+                                    eq_pos = Some(j);
+                                }
+                                break;
+                            }
+                            b';' if dp == 0 && dbk == 0 && dbr == 0 => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if let Some(eq) = eq_pos {
+                        let mut r = eq + 1;
+                        let mut rdp = 0i32;
+                        let mut rdbk = 0i32;
+                        let mut rdbr = 0i32;
+                        while r < len {
+                            if let Some(end) = skip_rust_literal(cleaned_fn, r) {
+                                r = end;
+                                continue;
+                            }
+                            match bytes[r] {
+                                b'(' => rdp += 1,
+                                b')' => rdp -= 1,
+                                b'[' => rdbk += 1,
+                                b']' => rdbk -= 1,
+                                b'{' => rdbr += 1,
+                                b'}' => rdbr -= 1,
+                                b';' if rdp == 0 && rdbk == 0 && rdbr == 0 => break,
+                                _ => {}
+                            }
+                            r += 1;
+                        }
+                        let rhs = &cleaned_fn[eq + 1..r];
+                        let rhs_checked = if rhs.trim_end().ends_with('?') {
+                            strip_map_err_calls(rhs)
+                        } else {
+                            rhs.to_string()
+                        };
+                        let rel_line_start = cleaned_fn[..i].bytes().filter(|&b| b == b'\n').count();
+                        let rel_line_end = cleaned_fn[..r].bytes().filter(|&b| b == b'\n').count();
+                        let abs_line_start_idx = fn_start_line.saturating_sub(1) + rel_line_start;
+                        let abs_line_end_idx = fn_start_line.saturating_sub(1) + rel_line_end;
+                        let safe = has_safe_client_err_marker(
+                            src_lines,
+                            abs_line_start_idx,
+                            abs_line_end_idx,
+                        );
+                        let tainted = !safe && expr_leaks_raw_error(&rhs_checked);
+                        let scope_end = scope_ends.last().copied().unwrap_or(len);
+                        events.push((r, scope_end, var_name.to_string(), tainted));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    events
+}
+
+fn check_g2_source(rel: &str, non_test_src: &str) -> (usize, Vec<String>) {
+    let src_lines: Vec<&str> = non_test_src.lines().collect();
+    let cleaned = strip_rust_comments(non_test_src);
+    let mut violations = Vec::new();
+    let mut ctor_hits = 0usize;
+
+    let paren_constructors = [
         "AppError::bad_request(",
         "AppError::unauthorized(",
         "AppError::forbidden(",
@@ -823,85 +1149,318 @@ fn g2_no_raw_error_leak_in_client_app_error_messages() {
         "AppError::gateway_timeout(",
         "AppError::upstream_service_unavailable(",
         "AppError::upstream_rate_limited(",
+        "AppError::quota_exceeded(",
     ];
-    let mut violations = Vec::new();
 
-    for file in files {
-        let rel = rel_path(&file);
-        let content = std::fs::read_to_string(&file).expect("read route rs");
-        let src = extract_non_test_source(&content);
-        let src_lines: Vec<&str> = src.lines().collect();
-        for ctor in constructors {
+    let fn_spans = extract_fn_spans(&cleaned);
+
+    let check_scope = |scope_src: &str,
+                       scope_start_line: usize,
+                       tainted_events: &[(usize, usize, String, bool)],
+                       ctor_hits: &mut usize,
+                       violations: &mut Vec<String>| {
+        // 1. Paren constructors
+        for ctor in paren_constructors {
             let mut offset = 0usize;
-            while let Some(pos) = src[offset..].find(ctor) {
+            while let Some(pos) = scope_src[offset..].find(ctor) {
                 let abs = offset + pos;
-                let line_idx = src[..abs].bytes().filter(|&b| b == b'\n').count();
-                let line_no = line_idx + 1;
-                let args_start = abs + ctor.len();
-                let mut depth = 1i32;
-                let mut end = args_start;
-                let mut in_str = false;
-                let mut escaped = false;
-                for (k, ch) in src[args_start..].char_indices() {
-                    if in_str {
-                        if escaped {
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            in_str = false;
-                        }
-                        continue;
-                    }
-                    if ch == '"' {
-                        in_str = true;
-                    } else if ch == '(' {
-                        depth += 1;
-                    } else if ch == ')' {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = args_start + k;
-                            break;
+                let open_idx = abs + ctor.len() - 1;
+                let Some(close_idx) =
+                    find_balanced_rust_delimiter(scope_src, open_idx, b'(', b')')
+                else {
+                    offset = abs + ctor.len();
+                    continue;
+                };
+                *ctor_hits += 1;
+                let args = &scope_src[open_idx + 1..close_idx];
+                let rel_start_idx = scope_src[..abs].bytes().filter(|&b| b == b'\n').count();
+                let rel_end_idx = scope_src[..close_idx].bytes().filter(|&b| b == b'\n').count();
+                let abs_start_idx = scope_start_line.saturating_sub(1) + rel_start_idx;
+                let abs_end_idx = scope_start_line.saturating_sub(1) + rel_end_idx;
+                let line_no = abs_start_idx + 1;
+                if !has_safe_client_err_marker(&src_lines, abs_start_idx, abs_end_idx) {
+                    let mut active_tainted: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for (decl_end, scope_end, name, is_tainted) in tainted_events {
+                        if *decl_end <= abs && abs <= *scope_end {
+                            if *is_tainted {
+                                active_tainted.insert(name.as_str());
+                            } else {
+                                active_tainted.remove(name.as_str());
+                            }
                         }
                     }
+                    let direct_leak = expr_leaks_raw_error(args);
+                    let local_leak = active_tainted
+                        .iter()
+                        .copied()
+                        .find(|name| args_use_tainted_local(args, name));
+                    if direct_leak || local_leak.is_some() {
+                        let reason = if let Some(var) = local_leak {
+                            format!("via local `{var}`")
+                        } else {
+                            "directly".to_string()
+                        };
+                        violations.push(format!(
+                            "{rel}:{line_no}: raw error leaked {reason} in {ctor}...): {}",
+                            args.trim().replace('\n', " ")
+                        ));
+                    }
                 }
-                let args = &src[args_start..end];
-                let end_line_idx = src[..end].bytes().filter(|&b| b == b'\n').count();
-                let has_safe_marker = src_lines
-                    .get(line_idx.saturating_sub(1)..=end_line_idx.min(src_lines.len() - 1))
-                    .map(|slice| {
-                        slice
-                            .iter()
-                            .any(|l| split_code_and_comment(l).1.contains("SAFE-CLIENT-ERR:"))
-                    })
-                    .unwrap_or(false);
-                let leaks_raw = args.contains("e.to_string()")
-                    || args.contains("err.to_string()")
-                    || args.contains("{e}")
-                    || args.contains("{e:")
-                    || args.contains("{err}")
-                    || args.contains("{err:")
-                    || args.contains("{error}")
-                    || args.contains("{error:")
-                    || args.contains("{_e}");
-                if !has_safe_marker && leaks_raw {
-                    violations.push(format!(
-                        "{rel}:{line_no}: raw error leaked in {ctor}...): {}",
-                        args.trim().replace('\n', " ")
-                    ));
-                }
-                offset = end.saturating_add(1).min(src.len());
-                if offset >= src.len() {
-                    break;
-                }
+                offset = close_idx + 1;
             }
         }
+
+        // 2. Struct constructor `AppError::Api { ... }`
+        let api_needle = "AppError::Api";
+        let bytes = scope_src.as_bytes();
+        let mut offset = 0usize;
+        while let Some(pos) = scope_src[offset..].find(api_needle) {
+            let abs = offset + pos;
+            let after = abs + api_needle.len();
+            if after < bytes.len() && is_ident_char(bytes[after]) {
+                offset = after;
+                continue;
+            }
+            let rest = &scope_src[after..];
+            let ws_len = rest.len() - rest.trim_start().len();
+            let open_idx = after + ws_len;
+            if open_idx >= bytes.len() || bytes[open_idx] != b'{' {
+                offset = after;
+                continue;
+            }
+            let Some(close_idx) = find_balanced_rust_delimiter(scope_src, open_idx, b'{', b'}')
+            else {
+                offset = open_idx + 1;
+                continue;
+            };
+            *ctor_hits += 1;
+            let body = &scope_src[open_idx + 1..close_idx];
+            let rel_start_idx = scope_src[..abs].bytes().filter(|&b| b == b'\n').count();
+            let rel_end_idx = scope_src[..close_idx].bytes().filter(|&b| b == b'\n').count();
+            let abs_start_idx = scope_start_line.saturating_sub(1) + rel_start_idx;
+            let abs_end_idx = scope_start_line.saturating_sub(1) + rel_end_idx;
+            let line_no = abs_start_idx + 1;
+            if !has_safe_client_err_marker(&src_lines, abs_start_idx, abs_end_idx) {
+                let mut active_tainted: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                for (decl_end, scope_end, name, is_tainted) in tainted_events {
+                    if *decl_end <= abs && abs <= *scope_end {
+                        if *is_tainted {
+                            active_tainted.insert(name.as_str());
+                        } else {
+                            active_tainted.remove(name.as_str());
+                        }
+                    }
+                }
+                let direct_leak = expr_leaks_raw_error(body);
+                let local_leak = active_tainted
+                    .iter()
+                    .copied()
+                    .find(|name| args_use_tainted_local(body, name));
+                if direct_leak || local_leak.is_some() {
+                    let reason = if let Some(var) = local_leak {
+                        format!("via local `{var}`")
+                    } else {
+                        "directly".to_string()
+                    };
+                    violations.push(format!(
+                        "{rel}:{line_no}: raw error leaked {reason} in AppError::Api {{...}}: {}",
+                        body.trim().replace('\n', " ")
+                    ));
+                }
+            }
+            offset = close_idx + 1;
+        }
+    };
+
+    for (_, start_line, byte_start, byte_end) in &fn_spans {
+        let fn_slice = &cleaned[*byte_start..*byte_end];
+        let tainted_events = collect_tainted_err_locals(fn_slice, *start_line, &src_lines);
+        check_scope(
+            fn_slice,
+            *start_line,
+            &tainted_events,
+            &mut ctor_hits,
+            &mut violations,
+        );
     }
 
+    (ctor_hits, violations)
+}
+
+fn extract_fn_spans(src: &str) -> Vec<(String, usize, usize, usize)> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut spans = Vec::new();
+    let mut line_starts = Vec::new();
+    line_starts.push(0usize);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' && idx < len {
+            line_starts.push(idx + 1);
+        }
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut lex = RustBraceLexerState::default();
+    let mut i = 0usize;
+    let mut brace_depth: i32 = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        let outside_lit =
+            !lex.in_string && lex.raw_string_hashes.is_none() && lex.block_comment_depth == 0;
+        let starts_fn = outside_lit
+            && (trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("pub(crate) fn ")
+                || trimmed.starts_with("pub(super) fn ")
+                || trimmed.starts_with("async fn ")
+                || trimmed.starts_with("pub async fn ")
+                || trimmed.starts_with("pub(crate) async fn ")
+                || trimmed.starts_with("pub(super) async fn ")
+                || trimmed.starts_with("const fn ")
+                || trimmed.starts_with("pub const fn "));
+
+        if starts_fn {
+            let fn_name = trimmed
+                .split("fn ")
+                .nth(1)
+                .and_then(|rest| rest.split(['(', '<', ' ']).next())
+                .unwrap_or("unknown")
+                .to_string();
+            let start_line = i + 1;
+            let fn_base_depth = brace_depth;
+            let mut local_lex = lex_clone(&lex);
+            let mut j = i;
+            let mut entered_body = false;
+            let mut cur_depth = fn_base_depth;
+            let byte_start = line_starts[i];
+            while j < lines.len() {
+                let (o, c, semi) = scan_line_code_braces(lines[j], &mut local_lex);
+                cur_depth += o - c;
+                if o > 0 && cur_depth > fn_base_depth {
+                    entered_body = true;
+                }
+                if !entered_body && semi && o == 0 {
+                    break;
+                }
+                if entered_body && cur_depth <= fn_base_depth {
+                    let byte_end = if j + 1 < line_starts.len() {
+                        line_starts[j + 1]
+                    } else {
+                        len
+                    };
+                    spans.push((fn_name, start_line, byte_start, byte_end));
+                    break;
+                }
+                j += 1;
+            }
+        }
+
+        let (o, c, _) = scan_line_code_braces(line, &mut lex);
+        brace_depth += o - c;
+        i += 1;
+    }
+
+    spans
+}
+
+#[test]
+fn g2_no_raw_error_leak_in_client_app_error_messages() {
+    let mut files = collect_crate_src_rs_files();
+    files.retain(|f| !is_test_only_file(&rel_path(f)));
+    assert!(
+        files.len() >= 20,
+        "G2 non-vacuous guard: expected >= 20 non-test .rs files, found {}",
+        files.len()
+    );
+
+    let mut total_ctors = 0usize;
+    let mut violations = Vec::new();
+    for file in files {
+        let rel = rel_path(&file);
+        let content = std::fs::read_to_string(&file).expect("read rs");
+        let src = extract_non_test_source(&content);
+        let (hits, mut file_viols) = check_g2_source(&rel, &src);
+        total_ctors += hits;
+        violations.append(&mut file_viols);
+    }
+
+    assert!(
+        total_ctors >= 50,
+        "G2 non-vacuous guard: expected >= 50 AppError constructor calls, found {total_ctors}"
+    );
     assert!(
         violations.is_empty(),
         "G2 violations:\n{}",
         violations.join("\n")
+    );
+
+    // Negative & positive self-checks
+    let bad_api = r#"
+        fn handler(e: std::io::Error) -> AppError {
+            AppError::Api {
+                status: 500,
+                code: "BOOM".into(),
+                message: format!("{e}"),
+                category: ErrorCategory::Internal,
+                retry_after: None,
+            }
+        }
+    "#;
+    assert_eq!(check_g2_source("syn_api.rs", bad_api).1.len(), 1);
+
+    let bad_pos = r#"
+        fn handler(e: std::io::Error, err: String) -> AppError {
+            let _ = AppError::bad_request("X", format!("boom: {}", e));
+            let _ = AppError::bad_request("X0", format!("boom: {0}", e));
+            let _ = AppError::bad_request("X1", format!("boom: {0:?}", err));
+            AppError::quota_exceeded("Q", format!("limit debug: {:?}", err))
+        }
+    "#;
+    assert_eq!(check_g2_source("syn_pos.rs", bad_pos).1.len(), 4);
+
+    let bad_local = r#"
+        fn handler(err: std::io::Error) -> AppError {
+            let msg = format!("db failed: {}", err);
+            AppError::service_unavailable("DB", msg)
+        }
+    "#;
+    assert_eq!(check_g2_source("syn_local.rs", bad_local).1.len(), 1);
+
+    let bad_shadow = r#"
+        fn handler(e: std::io::Error, cond: bool) -> AppError {
+            let msg = e.to_string();
+            if cond {
+                let msg = "safe";
+                let _ = AppError::bad_request("INNER_OK", msg);
+            }
+            AppError::bad_request("OUTER_LEAK", msg)
+        }
+    "#;
+    let shadow_hits = check_g2_source("syn_shadow.rs", bad_shadow).1;
+    assert_eq!(
+        shadow_hits.len(),
+        1,
+        "G2 must keep outer tainted local across inner-block shadow: {shadow_hits:?}"
+    );
+    assert!(shadow_hits[0].contains("OUTER_LEAK"));
+
+    let good = r#"
+        fn handler(value: usize, e: std::io::Error) -> AppError {
+            let permitted: i64 = sqlx::query_scalar("SELECT 1")
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let safe_local = format!("invalid value: {}", value);
+            let _ = AppError::bad_request("X", safe_local);
+            let _ = AppError::conflict("P", "not permitted for this team");
+            // SAFE-CLIENT-ERR: sanitized internal diagnostic for unit test
+            AppError::bad_request("Y", format!("detail: {}", e))
+        }
+    "#;
+    assert!(
+        check_g2_source("syn_ok.rs", good).1.is_empty(),
+        "G2 self-check must allow non-error values and SAFE-CLIENT-ERR exemptions"
     );
 }
 
@@ -1167,8 +1726,136 @@ fn g6_singleflight_clear_and_reload_then_load_race_guard() {
 }
 
 // =============================================================================
-// G7: Dead-field drift guard for RuntimeSettings and Snapshot structs
+// G7+: Dead-field drift guard for RuntimeSettings (recursive nested structs)
+//      and Snapshot structs
 // =============================================================================
+fn try_extract_struct_pub_fields_with_types(
+    src: &str,
+    struct_name: &str,
+) -> Option<Vec<(String, String)>> {
+    let marker = format!("pub struct {struct_name}");
+    let bytes = src.as_bytes();
+    let mut off = 0usize;
+    let found_pos = loop {
+        let rel_pos = src[off..].find(&marker)?;
+        let abs = off + rel_pos;
+        let after_idx = abs + marker.len();
+        if after_idx < bytes.len() && is_ident_char(bytes[after_idx]) {
+            off = after_idx;
+            continue;
+        }
+        break abs;
+    };
+    let after = &src[found_pos + marker.len()..];
+    let rest_ws = after.len() - after.trim_start().len();
+    if after.as_bytes().get(rest_ws) != Some(&b'{') {
+        return None;
+    }
+    let open = rest_ws;
+    let close = find_balanced_rust_delimiter(after, open, b'{', b'}')?;
+    let body = &after[open + 1..close];
+    let mut fields = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("pub ")
+            && let Some((name, ty)) = rest.split_once(':')
+        {
+            let name = name.trim();
+            let ty = ty.trim().trim_end_matches(',').trim();
+            if !name.is_empty() && name.bytes().all(is_ident_char) {
+                fields.push((name.to_string(), ty.to_string()));
+            }
+        }
+    }
+    Some(fields)
+}
+
+fn unwrap_type_idents(ty: &str) -> Vec<String> {
+    let mut idents = Vec::new();
+    let bytes = ty.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            let word = &ty[start..i];
+            if !matches!(
+                word,
+                "bool"
+                    | "char"
+                    | "str"
+                    | "String"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "f32"
+                    | "f64"
+                    | "Option"
+                    | "Vec"
+                    | "Box"
+                    | "Arc"
+                    | "Rc"
+                    | "HashMap"
+                    | "BTreeMap"
+                    | "HashSet"
+                    | "BTreeSet"
+                    | "PathBuf"
+                    | "Duration"
+            ) {
+                idents.push(word.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    idents
+}
+
+fn collect_nested_runtime_structs(
+    config_src: &str,
+    root_name: &str,
+) -> Vec<(String, Vec<String>)> {
+    let mut result = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root_name.to_string());
+    visited.insert(root_name.to_string());
+
+    while let Some(cur) = queue.pop_front() {
+        let Some(fields_with_types) = try_extract_struct_pub_fields_with_types(config_src, &cur)
+        else {
+            continue;
+        };
+        let field_names: Vec<String> = fields_with_types.iter().map(|(n, _)| n.clone()).collect();
+        if cur != root_name {
+            result.push((cur.clone(), field_names));
+        }
+        for (_, ty) in fields_with_types {
+            for ident in unwrap_type_idents(&ty) {
+                if !visited.contains(&ident)
+                    && try_extract_struct_pub_fields_with_types(config_src, &ident).is_some()
+                {
+                    visited.insert(ident.clone());
+                    queue.push_back(ident);
+                }
+            }
+        }
+    }
+    result
+}
+
 #[test]
 fn g7_no_dead_fields_in_runtime_settings_and_snapshots() {
     const KNOWN_LEGACY_DB_COLUMNS: &[&str] = &[
@@ -1193,11 +1880,25 @@ fn g7_no_dead_fields_in_runtime_settings_and_snapshots() {
     let config_rs =
         std::fs::read_to_string(repo_root().join("backend/crates/apicloud-core/src/config.rs"))
             .expect("read config.rs");
+    let config_cleaned = strip_rust_comments(&extract_non_test_source(&config_rs));
     let domain_rs =
         std::fs::read_to_string(repo_root().join("backend/crates/apicloud-core/src/domain.rs"))
             .expect("read domain.rs");
 
-    let rs_fields = extract_struct_pub_fields(&config_rs, "RuntimeSettings");
+    let rs_fields = extract_struct_pub_fields(&config_cleaned, "RuntimeSettings");
+    assert!(
+        rs_fields.len() >= 8,
+        "G7 non-vacuous guard: expected >= 8 RuntimeSettings fields, found {}",
+        rs_fields.len()
+    );
+    let nested_structs = collect_nested_runtime_structs(&config_cleaned, "RuntimeSettings");
+    assert!(
+        nested_structs.len() >= 6,
+        "G7 non-vacuous guard: expected >= 6 nested RuntimeSettings structs, found {}: {:?}",
+        nested_structs.len(),
+        nested_structs.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+
     let snap_groups = [
         ("GroupSnapshot", extract_struct_pub_fields(&domain_rs, "GroupSnapshot")),
         ("AccountSnapshot", extract_struct_pub_fields(&domain_rs, "AccountSnapshot")),
@@ -1217,20 +1918,41 @@ fn g7_no_dead_fields_in_runtime_settings_and_snapshots() {
 
     let mut violations = Vec::new();
 
-    for field in &rs_fields {
-        let used = prod_sources.iter().any(|(rel, src)| {
+    let field_used = |field: &str| -> bool {
+        let dot_pat = format!(".{field}");
+        prod_sources.iter().any(|(rel, src)| {
             if rel.ends_with("/apicloud-core/src/config.rs") {
-                // Must appear outside its single struct declaration line
-                let dot_ref = format!(".{field}");
-                src.contains(&dot_ref)
+                let mut offset = 0usize;
+                while let Some(pos) = src[offset..].find(&dot_pat) {
+                    let abs = offset + pos;
+                    let after = abs + dot_pat.len();
+                    if after == src.len() || !is_ident_char(src.as_bytes()[after]) {
+                        return true;
+                    }
+                    offset = after;
+                }
+                false
             } else {
                 contains_word(src, field)
             }
-        });
-        if !used {
+        })
+    };
+
+    for field in &rs_fields {
+        if !field_used(field) {
             violations.push(format!(
                 "backend/crates/apicloud-core/src/config.rs: RuntimeSettings.{field} is never referenced in non-test production code"
             ));
+        }
+    }
+
+    for (sname, fields) in &nested_structs {
+        for field in fields {
+            if !field_used(field) {
+                violations.push(format!(
+                    "backend/crates/apicloud-core/src/config.rs: {sname}.{field} (nested in RuntimeSettings) is never referenced in non-test production code"
+                ));
+            }
         }
     }
 
@@ -1278,6 +2000,18 @@ fn g7_no_dead_fields_in_runtime_settings_and_snapshots() {
         "G7 violations:\n{}",
         violations.join("\n")
     );
+
+    // Self-check: Option<T>/Vec<T> unwrapping & recursive nested discovery
+    let syn_cfg = r#"
+        pub struct RuntimeSettings {
+            pub opt_sub: Option<SubA>,
+            pub vec_sub: Vec<SubB>,
+        }
+        pub struct SubA { pub field_a: u64, }
+        pub struct SubB { pub field_b: String, }
+    "#;
+    let discovered = collect_nested_runtime_structs(syn_cfg, "RuntimeSettings");
+    assert_eq!(discovered.len(), 2, "G7 self-check must unwrap Option/Vec nested structs: {discovered:?}");
 }
 
 // =============================================================================
@@ -1474,8 +2208,8 @@ fn split_top_level_rust_args(args_str: &str) -> Vec<&str> {
     parts
 }
 
-/// Extract `(1-based start_line, inner_block_slice)` for every `tokio::select! { ... }`.
-fn extract_tokio_select_blocks(src: &str) -> Vec<(usize, &str)> {
+/// Extract `(1-based start_line, inner_start_byte, inner_block_slice)` for every `tokio::select! { ... }`.
+fn extract_tokio_select_blocks(src: &str) -> Vec<(usize, usize, &str)> {
     let mut blocks = Vec::new();
     let needle = "tokio::select!";
     let mut offset = 0usize;
@@ -1487,7 +2221,7 @@ fn extract_tokio_select_blocks(src: &str) -> Vec<(usize, &str)> {
         let open_idx = after + ws_len;
         if let Some(close_idx) = find_balanced_rust_delimiter(src, open_idx, b'{', b'}') {
             let line_no = src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
-            blocks.push((line_no, &src[open_idx + 1..close_idx]));
+            blocks.push((line_no, open_idx + 1, &src[open_idx + 1..close_idx]));
             offset = close_idx + 1;
         } else {
             offset = after;
@@ -1607,11 +2341,172 @@ fn parse_select_arms(block: &str) -> Vec<(usize, &str, &str)> {
     arms
 }
 
-fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, Vec<String>) {
+fn is_simple_ident(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && (t.as_bytes()[0].is_ascii_alphabetic() || t.as_bytes()[0] == b'_')
+        && t.bytes().all(is_ident_char)
+}
+
+/// Find the opening byte index of the innermost `loop {` or `while ... {` block strictly
+/// containing `target_idx`, returning the prefix slice `src[loop_open+1..target_idx]`.
+fn enclosing_loop_prefix(src: &str, target_idx: usize) -> Option<&str> {
+    let prefix = &src[..target_idx];
+    let mut best_open: Option<usize> = None;
+    let bytes = prefix.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_rust_literal(prefix, i) {
+            i = end;
+            continue;
+        }
+        let is_kw = (prefix[i..].starts_with("loop")
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && i + 4 < bytes.len()
+            && !is_ident_char(bytes[i + 4]))
+            || (prefix[i..].starts_with("while")
+                && (i == 0 || !is_ident_char(bytes[i - 1]))
+                && i + 5 < bytes.len()
+                && !is_ident_char(bytes[i + 5]));
+        if is_kw {
+            // Scan forward to the loop's opening `{`
+            let mut k = i;
+            let mut dp = 0i32;
+            while k < bytes.len() {
+                if let Some(end) = skip_rust_literal(prefix, k) {
+                    k = end;
+                    continue;
+                }
+                match bytes[k] {
+                    b'(' => dp += 1,
+                    b')' => dp -= 1,
+                    b'{' if dp == 0 => {
+                        if let Some(close) = find_balanced_rust_delimiter(src, k, b'{', b'}')
+                            && close > target_idx
+                        {
+                            best_open = Some(k);
+                        }
+                        break;
+                    }
+                    b';' if dp == 0 => break,
+                    _ => {}
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    best_open.map(|open| &src[open + 1..target_idx])
+}
+
+fn is_loop_local_budget_var(src: &str, select_inner_start: usize, var_name: &str) -> bool {
+    let Some(loop_prefix) = enclosing_loop_prefix(src, select_inner_start) else {
+        return false;
+    };
+    // Look for a binding (`let var_name = ...` or `let (var_name, ...) = ...`) in loop_prefix
+    // whose statement computes a remaining budget via `saturating_duration_since`, `Instant::`, or `deadline`.
+    let mut off = 0usize;
+    let bytes = loop_prefix.as_bytes();
+    while let Some(pos) = loop_prefix[off..].find("let") {
+        let abs = off + pos;
+        let left_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+        let after = abs + 3;
+        let right_ok = after < bytes.len() && bytes[after].is_ascii_whitespace();
+        if left_ok && right_ok {
+            let mut j = after;
+            let mut dp = 0i32;
+            let mut dbk = 0i32;
+            let mut dbr = 0i32;
+            while j < bytes.len() {
+                if let Some(end) = skip_rust_literal(loop_prefix, j) {
+                    j = end;
+                    continue;
+                }
+                match bytes[j] {
+                    b'(' => dp += 1,
+                    b')' => dp -= 1,
+                    b'[' => dbk += 1,
+                    b']' => dbk -= 1,
+                    b'{' => dbr += 1,
+                    b'}' => dbr -= 1,
+                    b';' if dp == 0 && dbk == 0 && dbr == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let stmt = &loop_prefix[after..j];
+            if let Some((lhs, rhs)) = stmt.split_once('=')
+                && contains_word(lhs, var_name)
+                && (rhs.contains("saturating_duration_since")
+                    || rhs.contains("Instant::")
+                    || rhs.contains("deadline"))
+            {
+                return true;
+            }
+            off = j + 1;
+            continue;
+        }
+        off = after;
+    }
+    false
+}
+
+fn arm_ends_with_unconditional_break_or_return(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut stmts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut dp = 0i32;
+    let mut dbk = 0i32;
+    let mut dbr = 0i32;
+    while i < bytes.len() {
+        if let Some(end) = skip_rust_literal(body, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => dp += 1,
+            b')' => dp -= 1,
+            b'[' => dbk += 1,
+            b']' => dbk -= 1,
+            b'{' => dbr += 1,
+            b'}' => dbr -= 1,
+            b';' if dp == 0 && dbk == 0 && dbr == 0 => {
+                let s = body[start..i].trim();
+                if !s.is_empty() {
+                    stmts.push(s);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = body[start..].trim();
+    if !tail.is_empty() {
+        stmts.push(tail);
+    }
+    let Some(last) = stmts.last() else {
+        return false;
+    };
+    let last_trim = last.trim();
+    (last_trim == "break"
+        || last_trim.starts_with("break ")
+        || last_trim.starts_with("break\t")
+        || last_trim.starts_with("break'"))
+        || (last_trim == "return"
+            || last_trim.starts_with("return ")
+            || last_trim.starts_with("return\t")
+            || last_trim.starts_with("return("))
+}
+
+fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, usize, Vec<String>) {
     let mut violations = Vec::new();
+    let mut total_select_count = 0usize;
     let mut keepalive_select_count = 0usize;
 
-    for (select_line, block) in extract_tokio_select_blocks(cleaned_src) {
+    for (select_line, select_inner_start, block) in extract_tokio_select_blocks(cleaned_src) {
+        total_select_count += 1;
         let has_keepalive = block.contains("keepalive_ticker");
         if has_keepalive {
             keepalive_select_count += 1;
@@ -1620,8 +2515,9 @@ fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, Vec<String>) {
         for (arm_line_off, header, body) in parse_select_arms(block) {
             let arm_line = select_line + arm_line_off;
 
-            // Rule 1: Inside a keepalive_ticker select!, forbid fixed Duration::from_* passed directly
-            // into `tokio::time::timeout(..., ...next())` or `tokio::time::sleep(...)` arm future.
+            // Rule 1: Inside a keepalive_ticker select!, forbid fixed Duration literals OR
+            // loop-outside fixed Duration variables passed to `tokio::time::timeout(..., ...next())`
+            // or `tokio::time::sleep(...)`.
             if has_keepalive {
                 let mut t_off = 0usize;
                 while let Some(pos) = header[t_off..].find("tokio::time::timeout(") {
@@ -1632,13 +2528,19 @@ fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, Vec<String>) {
                     {
                         let args = split_top_level_rust_args(&header[open_idx + 1..close_idx]);
                         if args.len() >= 2 {
-                            let dur_arg = args[0];
+                            let dur_arg = args[0].trim();
                             let fut_arg = args[1];
-                            let fixed_dur = dur_arg.contains("Duration::from_secs(")
+                            let fixed_lit = dur_arg.contains("Duration::from_secs(")
                                 || dur_arg.contains("Duration::from_millis(");
-                            if fixed_dur && fut_arg.contains(".next()") {
+                            let fixed_var = is_simple_ident(dur_arg)
+                                && !is_loop_local_budget_var(
+                                    cleaned_src,
+                                    select_inner_start,
+                                    dur_arg,
+                                );
+                            if (fixed_lit || fixed_var) && fut_arg.contains(".next()") {
                                 violations.push(format!(
-                                    "{rel}:{arm_line}: keepalive select! arm passes fixed Duration directly to tokio::time::timeout(..., .next()); compute remaining budget from an Instant deadline instead"
+                                    "{rel}:{arm_line}: keepalive select! arm passes fixed Duration `{dur_arg}` to tokio::time::timeout(..., .next()); compute remaining budget from an Instant deadline inside the loop"
                                 ));
                             }
                         }
@@ -1655,12 +2557,18 @@ fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, Vec<String>) {
                     if let Some(close_idx) =
                         find_balanced_rust_delimiter(header, open_idx, b'(', b')')
                     {
-                        let dur_arg = &header[open_idx + 1..close_idx];
-                        if dur_arg.contains("Duration::from_secs(")
-                            || dur_arg.contains("Duration::from_millis(")
-                        {
+                        let dur_arg = header[open_idx + 1..close_idx].trim();
+                        let fixed_lit = dur_arg.contains("Duration::from_secs(")
+                            || dur_arg.contains("Duration::from_millis(");
+                        let fixed_var = is_simple_ident(dur_arg)
+                            && !is_loop_local_budget_var(
+                                cleaned_src,
+                                select_inner_start,
+                                dur_arg,
+                            );
+                        if fixed_lit || fixed_var {
                             violations.push(format!(
-                                "{rel}:{arm_line}: keepalive select! arm passes fixed Duration directly to tokio::time::sleep(...); compute remaining budget from an Instant deadline instead"
+                                "{rel}:{arm_line}: keepalive select! arm passes fixed Duration `{dur_arg}` to tokio::time::sleep(...); compute remaining budget from an Instant deadline inside the loop"
                             ));
                         }
                         s_off = close_idx + 1;
@@ -1670,39 +2578,54 @@ fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, Vec<String>) {
                 }
             }
 
-            // Rule 2: Forbid unguarded `shutdown_token.cancelled() => { if !client_alive { ... } }`
-            // which busy-spins at 100% CPU during graceful shutdown while a client is still connected.
+            // Rule 2: Forbid unguarded `shutdown_token.cancelled() => { ... }` unless the last
+            // top-level statement in the arm body is an unconditional `break` or `return`.
             if let Some(cancel_pos) = header.find("shutdown_token.cancelled()") {
                 let after_cancel = &header[cancel_pos + "shutdown_token.cancelled()".len()..];
                 let compact_after: String =
                     after_cancel.chars().filter(|c| !c.is_whitespace()).collect();
                 let has_branch_guard = compact_after.contains(",if");
-                let compact_body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-                if !has_branch_guard && compact_body.contains("if!client_alive") {
+                if !has_branch_guard && !arm_ends_with_unconditional_break_or_return(body) {
                     violations.push(format!(
-                        "{rel}:{arm_line}: unguarded `shutdown_token.cancelled() =>` nests `if !client_alive` inside the arm body (SIGTERM 100% CPU busy-spin); move guard to `, if !client_alive =>`"
+                        "{rel}:{arm_line}: unguarded `shutdown_token.cancelled() =>` does not end with unconditional `break`/`return` (SIGTERM 100% CPU busy-spin risk); add `, if ...` branch guard or unconditional break/return"
                     ));
                 }
             }
         }
     }
 
-    (keepalive_select_count, violations)
+    (total_select_count, keepalive_select_count, violations)
 }
 
 // =============================================================================
-// G9: Keepalive select! timeout starvation & SIGTERM shutdown branch guard
+// G9+: Keepalive select! timeout starvation & SIGTERM shutdown branch guard
+//      (scans all non-test crate src .rs files)
 // =============================================================================
 #[test]
 fn g9_select_keepalive_and_shutdown_guard() {
-    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
-    let content = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
-    let cleaned = strip_rust_comments(&extract_non_test_source(&content));
+    let mut files = collect_crate_src_rs_files();
+    files.retain(|f| !is_test_only_file(&rel_path(f)));
 
-    let (keepalive_select_count, violations) = check_g9_source(gw_rel, &cleaned);
+    let mut total_select_count = 0usize;
+    let mut keepalive_select_count = 0usize;
+    let mut violations = Vec::new();
+    for file in files {
+        let rel = rel_path(&file);
+        let content = std::fs::read_to_string(&file).expect("read rs");
+        let cleaned = strip_rust_comments(&extract_non_test_source(&content));
+        let (sel, ka, mut file_viols) = check_g9_source(&rel, &cleaned);
+        total_select_count += sel;
+        keepalive_select_count += ka;
+        violations.append(&mut file_viols);
+    }
+
+    assert!(
+        total_select_count >= 8,
+        "G9 non-vacuous guard: expected >= 8 tokio::select! blocks across workspace, found {total_select_count}"
+    );
     assert!(
         keepalive_select_count >= 2,
-        "G9 non-vacuous guard: expected at least 2 keepalive_ticker tokio::select! blocks in {gw_rel}, found {keepalive_select_count}"
+        "G9 non-vacuous guard: expected >= 2 keepalive_ticker tokio::select! blocks across workspace, found {keepalive_select_count}"
     );
     assert!(
         violations.is_empty(),
@@ -1712,6 +2635,7 @@ fn g9_select_keepalive_and_shutdown_guard() {
 
     // Self-check non-vacuity against synthetic anti-patterns
     let bad_sample = r#"
+        let fixed_to = std::time::Duration::from_secs(300);
         loop {
             tokio::select! {
                 _ = keepalive_ticker.tick() => { tick(); }
@@ -1723,21 +2647,43 @@ fn g9_select_keepalive_and_shutdown_guard() {
                 res = tokio::time::timeout(std::time::Duration::from_secs(300), stream.next()) => {
                     let _ = res;
                 }
+                res2 = tokio::time::timeout(fixed_to, stream.next()) => {
+                    let _ = res2;
+                }
+                _ = tokio::time::sleep(fixed_to) => {}
             }
         }
     "#;
-    let (_, bad_hits) = check_g9_source("synthetic.rs", bad_sample);
+    let (_, _, bad_hits) = check_g9_source("synthetic.rs", bad_sample);
     assert_eq!(
         bad_hits.len(),
-        2,
-        "G9 self-check must catch both fixed timeout starvation and unguarded shutdown busy-spin: {bad_hits:?}"
+        4,
+        "G9 self-check must catch fixed literal timeout, loop-outside fixed Duration var timeout/sleep, and unguarded non-break shutdown arm: {bad_hits:?}"
+    );
+
+    let good_sample = r#"
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            tokio::select! {
+                _ = keepalive_ticker.tick() => { tick(); }
+                _ = state.shutdown_token.cancelled() => {
+                    cleanup();
+                    break 'session;
+                }
+                res = tokio::time::timeout(rem, stream.next()) => { let _ = res; }
+            }
+        }
+    "#;
+    let (_, _, good_hits) = check_g9_source("synthetic_ok.rs", good_sample);
+    assert!(
+        good_hits.is_empty(),
+        "G9 self-check must accept loop-local Instant budget and unconditional break shutdown arm: {good_hits:?}"
     );
 }
 
-/// Extract `(1-based start_line, arm_body)` for every match arm matching `UpstreamErrorAction::CapacityShed`.
-/// Automatically skips `matches!(expr, UpstreamErrorAction::CapacityShed ...)` expressions (no `=>`).
-fn extract_capacity_shed_match_arms(src: &str) -> Vec<(usize, &str)> {
-    let needle = "UpstreamErrorAction::CapacityShed";
+/// Extract `(1-based start_line, arm_body)` for every match arm matching `needle`.
+/// Automatically skips `matches!(expr, needle ...)` expressions (no `=>`).
+fn extract_match_arms_for_pattern<'a>(src: &'a str, needle: &str) -> Vec<(usize, &'a str)> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut arms = Vec::new();
@@ -1833,6 +2779,51 @@ fn extract_capacity_shed_match_arms(src: &str) -> Vec<(usize, &str)> {
     arms
 }
 
+/// Extract `(1-based start_line, branch_body)` for every `if <cond_var> { ... }` or
+/// `else if <cond_var> { ... }` block (ignoring negated `!cond_var` or compound conditions).
+fn extract_if_branch_bodies<'a>(src: &'a str, cond_var: &str) -> Vec<(usize, &'a str)> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut branches = Vec::new();
+    let mut off = 0usize;
+    while let Some(pos) = src[off..].find("if") {
+        let abs = off + pos;
+        let left_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+        let after_if = abs + 2;
+        let right_ok = after_if < len && bytes[after_if].is_ascii_whitespace();
+        if !left_ok || !right_ok {
+            off = after_if;
+            continue;
+        }
+        let rest = &src[after_if..];
+        let ws = rest.len() - rest.trim_start().len();
+        let cond_start = after_if + ws;
+        if !src[cond_start..].starts_with(cond_var) {
+            off = after_if;
+            continue;
+        }
+        let after_cond = cond_start + cond_var.len();
+        if after_cond < len && is_ident_char(bytes[after_cond]) {
+            off = after_if;
+            continue;
+        }
+        let after_cond_rest = &src[after_cond..];
+        let ws2 = after_cond_rest.len() - after_cond_rest.trim_start().len();
+        let open_idx = after_cond + ws2;
+        if open_idx < len
+            && bytes[open_idx] == b'{'
+            && let Some(close_idx) = find_balanced_rust_delimiter(src, open_idx, b'{', b'}')
+        {
+            let line_no = src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+            branches.push((line_no, &src[open_idx + 1..close_idx]));
+            off = close_idx + 1;
+            continue;
+        }
+        off = after_cond;
+    }
+    branches
+}
+
 fn check_g10_h2_fn_body(rel: &str, start_line: usize, fn_body: &str, violations: &mut Vec<String>) {
     // 1. Direct bare `.contains("h2")`, `.contains("reset")`, `.contains("stream error")`
     for forbidden_call in [
@@ -1900,7 +2891,9 @@ fn check_g10_h2_fn_body(rel: &str, start_line: usize, fn_body: &str, violations:
 }
 
 // =============================================================================
-// G10: CapacityShed isolation, H2 protocol error strictness & legacy beta header ban
+// G10+: CapacityShed isolation (incl. InStreamCapacityShed & WS failover +
+//       sticky session bans), H2 protocol error strictness (gateway_routes +
+//       pool.rs) & legacy beta header ban
 // =============================================================================
 #[test]
 fn g10_capacity_shed_isolation_and_protocol_headers() {
@@ -1909,6 +2902,10 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
     let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
     let gw_raw = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
     let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    let pool_rel = "backend/crates/apicloud-openai/src/pool.rs";
+    let pool_raw = std::fs::read_to_string(repo_root().join(pool_rel)).expect("read pool.rs");
+    let pool_cleaned = strip_rust_comments(&extract_non_test_source(&pool_raw));
 
     // 1. Forbid deprecated `"responses=experimental"` in non-test gateway_routes.rs & apicloud-openai/src
     let mut header_scan_files = vec![repo_root().join(gw_rel)];
@@ -1933,26 +2930,54 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
         }
     }
 
-    // 2. Inspect `is_h2_protocol_error` body for bare substring regressions
-    let mut found_h2_fn = false;
+    // 2. Inspect `is_h2_protocol_error*` bodies in both gateway_routes.rs and apicloud-openai/src/pool.rs
+    let mut found_gw_h2 = false;
     for (fn_name, start_line, body) in extract_fn_bodies(&gw_cleaned) {
-        if fn_name == "is_h2_protocol_error" {
-            found_h2_fn = true;
+        if fn_name.starts_with("is_h2_protocol_error") {
+            found_gw_h2 = true;
             check_g10_h2_fn_body(gw_rel, start_line, &body, &mut violations);
         }
     }
     assert!(
-        found_h2_fn,
-        "G10 non-vacuous guard: `is_h2_protocol_error` not found in {gw_rel}"
+        found_gw_h2,
+        "G10 non-vacuous guard: `is_h2_protocol_error*` not found in {gw_rel}"
     );
 
-    // 3. Inspect every `UpstreamErrorAction::CapacityShed` match arm in gateway_routes.rs
-    let cs_arms = extract_capacity_shed_match_arms(&gw_cleaned);
+    let mut found_pool_h2 = false;
+    for (fn_name, start_line, body) in extract_fn_bodies(&pool_cleaned) {
+        if fn_name.starts_with("is_h2_protocol_error") {
+            found_pool_h2 = true;
+            check_g10_h2_fn_body(pool_rel, start_line, &body, &mut violations);
+        }
+    }
+    assert!(
+        found_pool_h2,
+        "G10 non-vacuous guard: `is_h2_protocol_error_message` not found in {pool_rel}"
+    );
+
+    // 3. Inspect CapacityShed arms across:
+    //    - `UpstreamErrorAction::CapacityShed`
+    //    - `SseStageExit::InStreamCapacityShed`
+    //    - `if ws_need_capacity_shed_failover { ... }`
+    let cs_arms = extract_match_arms_for_pattern(&gw_cleaned, "UpstreamErrorAction::CapacityShed");
     assert!(
         cs_arms.len() >= 5,
-        "G10 non-vacuous guard: expected at least 5 UpstreamErrorAction::CapacityShed match arms in {gw_rel}, found {}",
+        "G10 non-vacuous guard: expected >= 5 UpstreamErrorAction::CapacityShed match arms in {gw_rel}, found {}",
         cs_arms.len()
     );
+    let in_stream_arms =
+        extract_match_arms_for_pattern(&gw_cleaned, "SseStageExit::InStreamCapacityShed");
+    assert!(
+        !in_stream_arms.is_empty(),
+        "G10 non-vacuous guard: expected >= 1 SseStageExit::InStreamCapacityShed match arm in {gw_rel}"
+    );
+    let ws_cs_branches = extract_if_branch_bodies(&gw_cleaned, "ws_need_capacity_shed_failover");
+    assert!(
+        ws_cs_branches.len() >= 2,
+        "G10 non-vacuous guard: expected >= 2 `if ws_need_capacity_shed_failover` branches in {gw_rel}, found {}",
+        ws_cs_branches.len()
+    );
+
     let forbidden_cs_calls = [
         "set_account_overload",
         "set_account_rate_limited",
@@ -1963,13 +2988,21 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
         "record_stream_timeout",
         "record_forbidden_403",
         "trigger_scheduler_reload_and_broadcast",
+        "clear_sticky_session",
+        "skip_sticky_update",
     ];
-    for (arm_line, arm_body) in cs_arms {
-        for forbidden in forbidden_cs_calls {
-            if contains_word(arm_body, forbidden) {
-                violations.push(format!(
-                    "{gw_rel}:{arm_line}: UpstreamErrorAction::CapacityShed arm must never call `{forbidden}`"
-                ));
+    for (label, arms) in [
+        ("UpstreamErrorAction::CapacityShed", cs_arms),
+        ("SseStageExit::InStreamCapacityShed", in_stream_arms),
+        ("if ws_need_capacity_shed_failover", ws_cs_branches),
+    ] {
+        for (arm_line, arm_body) in arms {
+            for forbidden in forbidden_cs_calls {
+                if contains_word(arm_body, forbidden) {
+                    violations.push(format!(
+                        "{gw_rel}:{arm_line}: {label} branch must never call `{forbidden}`"
+                    ));
+                }
             }
         }
     }
@@ -1985,7 +3018,7 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
     check_g10_h2_fn_body(
         "synthetic_ok.rs",
         1,
-        r#"fn is_h2_protocol_error(s: &str) -> bool { contains_delimited_h2_token(&s.to_ascii_lowercase(), "stream error") }"#,
+        r#"fn is_h2_protocol_error_message(s: &str) -> bool { contains_delimited_h2_token(&s.to_ascii_lowercase(), "stream error") }"#,
         &mut good_h2_hits,
     );
     assert!(
@@ -1997,7 +3030,7 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
     check_g10_h2_fn_body(
         "synthetic.rs",
         1,
-        r#"fn is_h2_protocol_error(s: &str) -> bool { s.contains("h2") || s.contains("reset") || s.contains("stream error") }"#,
+        r#"fn is_h2_protocol_error_message(s: &str) -> bool { s.contains("h2") || s.contains("reset") || s.contains("stream error") }"#,
         &mut bad_h2_hits,
     );
     assert!(
@@ -2017,11 +3050,22 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
                 let _ = set_account_temp_unschedulable(&state.db, acc.id, until, "x").await;
                 let _ = set_account_error(&state.db, acc.id, "err").await;
                 state.trigger_scheduler_reload_and_broadcast();
+                let _ = clear_sticky_session(&state.redis, 1, "h", Some(acc.id)).await;
+                guard.skip_sticky_update();
             }
             _ => {}
         }
+        match stage_exit {
+            SseStageExit::InStreamCapacityShed(_) => {
+                let _ = clear_sticky_session(&state.redis, 1, "h", Some(acc.id)).await;
+            }
+            _ => {}
+        }
+        if ws_need_capacity_shed_failover {
+            guard.skip_sticky_update();
+        }
     "#;
-    let bad_arms = extract_capacity_shed_match_arms(bad_cs_src);
+    let bad_arms = extract_match_arms_for_pattern(bad_cs_src, "UpstreamErrorAction::CapacityShed");
     assert_eq!(bad_arms.len(), 1);
     for forbidden in forbidden_cs_calls {
         assert!(
@@ -2029,4 +3073,993 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
             "G10 self-check must detect `{forbidden}` inside CapacityShed arm"
         );
     }
+    let bad_in_stream = extract_match_arms_for_pattern(bad_cs_src, "SseStageExit::InStreamCapacityShed");
+    assert_eq!(bad_in_stream.len(), 1);
+    assert!(contains_word(bad_in_stream[0].1, "clear_sticky_session"));
+    let bad_ws_cs = extract_if_branch_bodies(bad_cs_src, "ws_need_capacity_shed_failover");
+    assert_eq!(bad_ws_cs.len(), 1);
+    assert!(contains_word(bad_ws_cs[0].1, "skip_sticky_update"));
+}
+
+// =============================================================================
+// G11: `UPDATE accounts SET ... credentials_encrypted` CAS & whitelist guard
+// =============================================================================
+fn strip_sql_comments(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    while i < len {
+        if block_depth > 0 {
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn check_g11_sql_update(rel: &str, line_no: usize, sql: &str, violations: &mut Vec<String>) -> bool {
+    const WHITELIST_PATHS: &[&str] = &["backend/crates/apicloud-server/src/state.rs"];
+    let cleaned = strip_sql_comments(sql);
+    let low = cleaned.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let mut matched = false;
+    let mut off = 0usize;
+
+    while let Some(rel_pos) = low[off..].find("update") {
+        let abs = off + rel_pos;
+        let next_off = abs + "update".len();
+        let left_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+        let right_ok = next_off < bytes.len() && !is_ident_char(bytes[next_off]);
+        off = next_off;
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let after_upd = low[next_off..].trim_start();
+        if !after_upd.starts_with("accounts") {
+            continue;
+        }
+        let rest_after_table = &after_upd["accounts".len()..];
+        if rest_after_table
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| is_ident_char(b))
+        {
+            continue;
+        }
+        let Some(set_pos) = rest_after_table.find("set") else {
+            continue;
+        };
+        let after_set = &rest_after_table[set_pos + "set".len()..];
+        // Distinguish SET assignment from WHERE-only mention
+        let (set_clause, where_clause) = match after_set.find("where") {
+            Some(w) => (&after_set[..w], &after_set[w + "where".len()..]),
+            None => (after_set, ""),
+        };
+        if !set_clause.contains("credentials_encrypted") {
+            continue;
+        }
+        matched = true;
+        if !WHITELIST_PATHS.contains(&rel) {
+            violations.push(format!(
+                "{rel}:{line_no}: `UPDATE accounts SET ... credentials_encrypted` is outside whitelist {WHITELIST_PATHS:?}"
+            ));
+        }
+        let compact_where: String = where_clause
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if !compact_where.contains("credentials_encrypted=") {
+            violations.push(format!(
+                "{rel}:{line_no}: `UPDATE accounts SET ... credentials_encrypted` lacks atomic CAS predicate `credentials_encrypted = ...` in WHERE clause"
+            ));
+        }
+    }
+    matched
+}
+
+#[test]
+fn g11_credentials_encrypted_cas_whitelist() {
+    let mut violations = Vec::new();
+    let mut matched_updates = 0usize;
+
+    let mut rs_files = collect_crate_src_rs_files();
+    rs_files.retain(|f| !is_test_only_file(&rel_path(f)));
+    assert!(
+        rs_files.len() >= 20,
+        "G11 non-vacuous guard: expected >= 20 non-test .rs files"
+    );
+
+    for file in rs_files {
+        let rel = rel_path(&file);
+        let content = std::fs::read_to_string(&file).expect("read rs");
+        let src = extract_non_test_source(&content);
+        for (line_no, lit) in extract_string_literals(&src) {
+            if check_g11_sql_update(&rel, line_no, &lit, &mut violations) {
+                matched_updates += 1;
+            }
+        }
+    }
+
+    let mut sql_files = Vec::new();
+    collect_files_with_ext(&repo_root().join("backend/crates"), "sql", &mut sql_files);
+    sql_files.sort();
+    for file in sql_files {
+        let rel = rel_path(&file);
+        let content = std::fs::read_to_string(&file).expect("read sql");
+        for (stmt_idx, stmt) in content.split(';').enumerate() {
+            if check_g11_sql_update(&rel, stmt_idx + 1, stmt, &mut violations) {
+                matched_updates += 1;
+            }
+        }
+    }
+
+    assert!(
+        matched_updates >= 2,
+        "G11 non-vacuous guard: expected >= 2 whitelisted CAS `UPDATE accounts SET credentials_encrypted` statements, found {matched_updates}"
+    );
+    assert!(
+        violations.is_empty(),
+        "G11 violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Negative & positive self-checks
+    let mut bad_no_cas = Vec::new();
+    assert!(check_g11_sql_update(
+        "backend/crates/apicloud-server/src/state.rs",
+        10,
+        "UPDATE accounts SET credentials_encrypted = $1 WHERE id = $2",
+        &mut bad_no_cas
+    ));
+    assert_eq!(bad_no_cas.len(), 1, "G11 must catch missing CAS condition: {bad_no_cas:?}");
+
+    let mut bad_outside = Vec::new();
+    assert!(check_g11_sql_update(
+        "backend/crates/apicloud-server/src/routes/admin_routes.rs",
+        20,
+        "UPDATE accounts SET credentials_encrypted = $1 WHERE id = $2",
+        &mut bad_outside
+    ));
+    assert_eq!(bad_outside.len(), 2, "G11 must catch both non-whitelist path and missing CAS: {bad_outside:?}");
+
+    let mut good_cas = Vec::new();
+    assert!(check_g11_sql_update(
+        "backend/crates/apicloud-server/src/state.rs",
+        30,
+        "UPDATE accounts SET credentials_encrypted = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL AND credentials_encrypted = $3",
+        &mut good_cas
+    ));
+    assert!(good_cas.is_empty(), "G11 must allow whitelisted CAS update: {good_cas:?}");
+
+    let mut bad_cte = Vec::new();
+    assert!(check_g11_sql_update(
+        "backend/crates/apicloud-server/src/state.rs",
+        40,
+        "WITH updated_rows AS (SELECT 1) UPDATE accounts SET credentials_encrypted = $1 WHERE id = $2",
+        &mut bad_cte
+    ));
+    assert_eq!(bad_cte.len(), 1, "G11 must catch CTE prefix containing `update`: {bad_cte:?}");
+
+    let mut bad_cmt = Vec::new();
+    assert!(check_g11_sql_update(
+        "backend/crates/apicloud-server/src/state.rs",
+        50,
+        "-- update note\nUPDATE accounts SET credentials_encrypted = $1 WHERE id = $2",
+        &mut bad_cmt
+    ));
+    assert_eq!(bad_cmt.len(), 1, "G11 must catch SQL comment prefix containing `update`: {bad_cmt:?}");
+}
+
+// =============================================================================
+// G12: Hot-path zero-alloc capacity-shed fast-screen & no pointer-cast ABA keys
+// =============================================================================
+fn check_g12_fast_screen_fn(label: &str, fn_body: &str, violations: &mut Vec<String>) {
+    let fast_pos = fn_body.find("may_contain_capacity_shed_marker");
+    let parse_pos = fn_body.find("serde_json::from_");
+    match (fast_pos, parse_pos) {
+        (None, _) => violations.push(format!(
+            "{label}: missing `may_contain_capacity_shed_marker` zero-allocation fast-screen before JSON parsing"
+        )),
+        (Some(_), None) => violations.push(format!(
+            "{label}: expected `serde_json::from_*` call after fast-screen (check if refactored)"
+        )),
+        (Some(fp), Some(pp)) if fp >= pp => violations.push(format!(
+            "{label}: `may_contain_capacity_shed_marker` must run strictly BEFORE `serde_json::from_*`"
+        )),
+        _ => {}
+    }
+}
+
+fn check_g12_pointer_aba(rel: &str, cleaned_src: &str, violations: &mut Vec<String>) {
+    let bytes = cleaned_src.as_bytes();
+    let len = bytes.len();
+
+    // 1. `.as_ptr() as usize`
+    let mut off = 0usize;
+    while let Some(pos) = cleaned_src[off..].find("as_ptr()") {
+        let abs = off + pos;
+        let after = abs + "as_ptr()".len();
+        let line_no = cleaned_src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        let tail = cleaned_src[after..].trim_start();
+        if let Some(after_as) = tail.strip_prefix("as") {
+            let after_as_trim = after_as.trim_start();
+            if after_as_trim.starts_with("usize")
+                && after_as_trim
+                    .as_bytes()
+                    .get("usize".len())
+                    .is_none_or(|&b| !is_ident_char(b))
+            {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden `as_ptr() as usize` pointer-to-integer key (ABA hazard)"
+                ));
+            }
+        }
+        off = after;
+    }
+
+    // 2. `as *const <T> as usize` / `as *mut <T> as usize`
+    for ptr_kw in ["*const", "*mut"] {
+        let mut p_off = 0usize;
+        while let Some(pos) = cleaned_src[p_off..].find(ptr_kw) {
+            let abs = p_off + pos;
+            let before = cleaned_src[..abs].trim_end();
+            if let Some(before_as) = before.strip_suffix("as")
+                && before_as
+                    .as_bytes()
+                    .last()
+                    .is_none_or(|&b| !is_ident_char(b))
+            {
+                // Scan forward up to statement/expression terminator for `as usize`
+                let start = abs + ptr_kw.len();
+                let mut end = start;
+                while end < len && !matches!(bytes[end], b';' | b',' | b')' | b'{' | b'}' | b'\n') {
+                    end += 1;
+                }
+                let seg = &cleaned_src[start..end];
+                let compact: String = seg.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                if compact.contains("asusize") {
+                    let line_no = cleaned_src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden `as {ptr_kw} ... as usize` pointer-to-integer cast (ABA hazard)"
+                    ));
+                }
+            }
+            p_off = abs + ptr_kw.len();
+        }
+    }
+}
+
+#[test]
+fn g12_hotpath_fast_screen_and_no_pointer_aba_keys() {
+    let mut violations = Vec::new();
+
+    // (a) SSE & WS capacity-shed rewriters must fast-screen before serde_json::from_*
+    let targets = [
+        (
+            "backend/crates/apicloud-openai/src/sse.rs",
+            "rewrite_capacity_shed_sse_event",
+        ),
+        (
+            "backend/crates/apicloud-openai/src/ws.rs",
+            "rewrite_capacity_shed_ws_frame",
+        ),
+    ];
+    for (rel, target_fn) in targets {
+        let raw = std::fs::read_to_string(repo_root().join(rel)).expect("read rs");
+        let cleaned = strip_rust_comments(&extract_non_test_source(&raw));
+        let mut found = false;
+        for (fn_name, start_line, body) in extract_fn_bodies(&cleaned) {
+            if fn_name == target_fn {
+                found = true;
+                check_g12_fast_screen_fn(&format!("{rel}:{start_line} `{fn_name}`"), &body, &mut violations);
+            }
+        }
+        assert!(found, "G12 non-vacuous guard: `{target_fn}` not found in {rel}");
+    }
+
+    // (b) Ban pointer-to-usize ABA casts across all non-test crate src .rs files
+    let mut files = collect_crate_src_rs_files();
+    files.retain(|f| !is_test_only_file(&rel_path(f)));
+    assert!(
+        files.len() >= 20,
+        "G12 non-vacuous guard: expected >= 20 non-test .rs files"
+    );
+    for file in files {
+        let rel = rel_path(&file);
+        let raw = std::fs::read_to_string(&file).expect("read rs");
+        let cleaned = strip_rust_comments(&extract_non_test_source(&raw));
+        check_g12_pointer_aba(&rel, &cleaned, &mut violations);
+    }
+
+    assert!(
+        violations.is_empty(),
+        "G12 violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Negative self-checks
+    let mut bad_fast = Vec::new();
+    check_g12_fast_screen_fn(
+        "syn_ws.rs",
+        r#"fn rewrite_capacity_shed_ws_frame(s: &str) -> Option<String> { let v = serde_json::from_str::<Value>(s).ok()?; if !may_contain_capacity_shed_marker(s.as_bytes()) { return None; } Some(v.to_string()) }"#,
+        &mut bad_fast,
+    );
+    assert_eq!(bad_fast.len(), 1, "G12(a) must catch JSON parse before fast-screen: {bad_fast:?}");
+
+    let mut bad_aba = Vec::new();
+    let bad_aba_src = r#"
+        let k1 = state.as_ptr() as usize;
+        let k2 = self as *const _ as usize;
+        let k3 = ptr as *mut u8 as usize;
+    "#;
+    check_g12_pointer_aba("syn_aba.rs", bad_aba_src, &mut bad_aba);
+    assert_eq!(bad_aba.len(), 3, "G12(b) must catch all pointer-to-usize ABA casts: {bad_aba:?}");
+}
+
+// =============================================================================
+// G13: InvalidationEvent completeness, eviction pairing & channel_monitor_l1 resync
+// =============================================================================
+fn parse_invalidation_event_variants(cache_src: &str) -> Vec<String> {
+    let marker = "pub enum InvalidationEvent";
+    let pos = cache_src
+        .find(marker)
+        .expect("pub enum InvalidationEvent not found");
+    let after = &cache_src[pos + marker.len()..];
+    let open = after.find('{').expect("InvalidationEvent open brace");
+    let close = find_balanced_rust_delimiter(after, open, b'{', b'}')
+        .expect("InvalidationEvent close brace");
+    let body = &after[open + 1..close];
+    let mut variants = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with("#[") {
+            continue;
+        }
+        let ident: String = t
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !ident.is_empty() {
+            variants.push(ident);
+        }
+    }
+    variants
+}
+
+fn check_g13_eviction_pairing(
+    rel: &str,
+    fn_name: &str,
+    start_line: usize,
+    body: &str,
+    violations: &mut Vec<String>,
+) -> (bool, bool, bool) {
+    let mut saw_proxy_evict = false;
+    let mut saw_account_evict = false;
+    let mut saw_ewma_reset = false;
+
+    if body.contains("evict_proxy(") {
+        saw_proxy_evict = true;
+        if !body.contains("http_pool.evict_proxy(") || !body.contains("ws_pool.evict_proxy(") {
+            violations.push(format!(
+                "{rel}:{start_line}: fn `{fn_name}` must evict proxy from BOTH `http_pool` and `ws_pool`"
+            ));
+        }
+        if !body.contains("InvalidationEvent::ProxyEvict") {
+            violations.push(format!(
+                "{rel}:{start_line}: fn `{fn_name}` calls `evict_proxy` without broadcasting `InvalidationEvent::ProxyEvict`"
+            ));
+        }
+    }
+
+    // Ignore onboarding temp slot cleanup `evict_account(0)`
+    let evicts_real_account = body.contains("evict_account(")
+        && body
+            .split("evict_account(")
+            .skip(1)
+            .any(|after| !after.trim_start().starts_with("0)"));
+    if evicts_real_account {
+        saw_account_evict = true;
+        if !body.contains("http_pool.evict_account(") || !body.contains("ws_pool.evict_account(") {
+            violations.push(format!(
+                "{rel}:{start_line}: fn `{fn_name}` must evict account from BOTH `http_pool` and `ws_pool`"
+            ));
+        }
+        if !body.contains("InvalidationEvent::EwmaReset") {
+            violations.push(format!(
+                "{rel}:{start_line}: fn `{fn_name}` calls `evict_account` without broadcasting `InvalidationEvent::EwmaReset`"
+            ));
+        }
+    }
+
+    if body.contains("ewma.reset_account(") {
+        saw_ewma_reset = true;
+        if !body.contains("InvalidationEvent::EwmaReset") {
+            violations.push(format!(
+                "{rel}:{start_line}: fn `{fn_name}` calls `ewma.reset_account` without broadcasting `InvalidationEvent::EwmaReset`"
+            ));
+        }
+    }
+
+    (saw_proxy_evict, saw_account_evict, saw_ewma_reset)
+}
+
+fn check_g13_lib_channel_monitor_resync(lib_cleaned: &str, violations: &mut Vec<String>) {
+    // 1. `InvalidationEvent::Settings => { ... }` arm must invalidate channel_monitor_l1
+    let settings_arms = extract_match_arms_for_pattern(lib_cleaned, "InvalidationEvent::Settings");
+    if settings_arms.is_empty() {
+        violations.push("backend/crates/apicloud-server/src/lib.rs: missing `InvalidationEvent::Settings` match arm".to_string());
+    } else if !settings_arms
+        .iter()
+        .any(|(_, b)| b.contains("channel_monitor_l1.invalidate_all()"))
+    {
+        violations.push("backend/crates/apicloud-server/src/lib.rs: `InvalidationEvent::Settings` arm must call `channel_monitor_l1.invalidate_all()`".to_string());
+    }
+
+    // 2. Resync closure passed to `spawn_pubsub_listener_with_resync` must invalidate channel_monitor_l1
+    let Some(pos) = lib_cleaned.find("spawn_pubsub_listener_with_resync(") else {
+        violations.push("backend/crates/apicloud-server/src/lib.rs: missing `spawn_pubsub_listener_with_resync(` call".to_string());
+        return;
+    };
+    let open_idx = pos + "spawn_pubsub_listener_with_resync".len();
+    let Some(close_idx) = find_balanced_rust_delimiter(lib_cleaned, open_idx, b'(', b')') else {
+        violations.push("backend/crates/apicloud-server/src/lib.rs: unbalanced `spawn_pubsub_listener_with_resync(...)`".to_string());
+        return;
+    };
+    let args = split_top_level_rust_args(&lib_cleaned[open_idx + 1..close_idx]);
+    let Some(resync_arg) = args.last() else {
+        violations.push("backend/crates/apicloud-server/src/lib.rs: missing resync closure arg".to_string());
+        return;
+    };
+    if !resync_arg.contains("channel_monitor_l1.invalidate_all()") {
+        violations.push("backend/crates/apicloud-server/src/lib.rs: PubSub reconnect resync closure must call `channel_monitor_l1.invalidate_all()`".to_string());
+    }
+}
+
+#[test]
+fn g13_invalidation_event_and_cluster_eviction_completeness() {
+    let mut violations = Vec::new();
+
+    // (a) Every InvalidationEvent variant has a consumer arm and (except PricingOverrides) a producer publish
+    let cache_rel = "backend/crates/apicloud-redis/src/cache.rs";
+    let cache_raw = std::fs::read_to_string(repo_root().join(cache_rel)).expect("read cache.rs");
+    let cache_cleaned = strip_rust_comments(&extract_non_test_source(&cache_raw));
+    let variants = parse_invalidation_event_variants(&cache_cleaned);
+    assert!(
+        variants.len() >= 8,
+        "G13 non-vacuous guard: expected >= 8 InvalidationEvent variants, found {}: {variants:?}",
+        variants.len()
+    );
+
+    let mut prod_sources = Vec::new();
+    for file in collect_crate_src_rs_files() {
+        let rel = rel_path(&file);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&file).expect("read rs");
+        let cleaned = strip_rust_comments(&extract_non_test_source(&raw));
+        prod_sources.push((rel, cleaned));
+    }
+
+    for variant in &variants {
+        let pat = format!("InvalidationEvent::{variant}");
+        let consumed = prod_sources
+            .iter()
+            .any(|(_, src)| !extract_match_arms_for_pattern(src, &pat).is_empty());
+        if !consumed {
+            violations.push(format!(
+                "G13(a): `{pat}` has no match consumption arm in non-test production code"
+            ));
+        }
+        if variant == "PricingOverrides" {
+            // Explicitly ops hot-reload only (triggered via Redis PubSub externally).
+            continue;
+        }
+        let published = prod_sources.iter().any(|(_, src)| {
+            let mut off = 0usize;
+            while let Some(p) = src[off..].find("publish_invalidation") {
+                let abs = off + p;
+                if let Some(open_rel) = src[abs..].find('(') {
+                    let open_idx = abs + open_rel;
+                    if let Some(close_idx) =
+                        find_balanced_rust_delimiter(src, open_idx, b'(', b')')
+                    {
+                        let args = &src[open_idx + 1..close_idx];
+                        if contains_word(args, variant) && args.contains("InvalidationEvent::") {
+                            return true;
+                        }
+                        off = close_idx + 1;
+                        continue;
+                    }
+                }
+                off = abs + "publish_invalidation".len();
+            }
+            false
+        });
+        if !published {
+            violations.push(format!(
+                "G13(a): `{pat}` has no `publish_invalidation*` producer call in non-test production code"
+            ));
+        }
+    }
+
+    // (b) Eviction & cluster broadcast pairing in admin_routes.rs + state.rs OAuth refresh
+    let admin_rel = "backend/crates/apicloud-server/src/routes/admin_routes.rs";
+    let admin_raw = std::fs::read_to_string(repo_root().join(admin_rel)).expect("read admin_routes.rs");
+    let admin_cleaned = strip_rust_comments(&extract_non_test_source(&admin_raw));
+    let mut proxy_evict_fns = 0usize;
+    let mut account_evict_fns = 0usize;
+    let mut ewma_reset_fns = 0usize;
+    for (fn_name, start_line, body) in extract_fn_bodies(&admin_cleaned) {
+        let (pe, ae, er) =
+            check_g13_eviction_pairing(admin_rel, &fn_name, start_line, &body, &mut violations);
+        if pe {
+            proxy_evict_fns += 1;
+        }
+        if ae {
+            account_evict_fns += 1;
+        }
+        if er {
+            ewma_reset_fns += 1;
+        }
+    }
+    assert!(
+        proxy_evict_fns >= 2,
+        "G13(b) non-vacuous guard: expected >= 2 proxy eviction fns in admin_routes.rs, found {proxy_evict_fns}"
+    );
+    assert!(
+        account_evict_fns >= 3,
+        "G13(b) non-vacuous guard: expected >= 3 account eviction fns in admin_routes.rs, found {account_evict_fns}"
+    );
+    assert!(
+        ewma_reset_fns >= 4,
+        "G13(b) non-vacuous guard: expected >= 4 ewma.reset_account fns in admin_routes.rs, found {ewma_reset_fns}"
+    );
+
+    let state_rel = "backend/crates/apicloud-server/src/state.rs";
+    let state_raw = std::fs::read_to_string(repo_root().join(state_rel)).expect("read state.rs");
+    let state_cleaned = strip_rust_comments(&extract_non_test_source(&state_raw));
+    let mut found_state_evict = false;
+    for (fn_name, start_line, body) in extract_fn_bodies(&state_cleaned) {
+        if body.contains("self.ws_pool.evict_account(") {
+            found_state_evict = true;
+            if !body.contains("InvalidationEvent::Scheduler") {
+                violations.push(format!(
+                    "{state_rel}:{start_line}: fn `{fn_name}` calls `self.ws_pool.evict_account` without broadcasting `InvalidationEvent::Scheduler`"
+                ));
+            }
+        }
+    }
+    assert!(found_state_evict, "G13(b) non-vacuous guard: expected `self.ws_pool.evict_account` in state.rs");
+
+    // (c) lib.rs Settings consumer & reconnect resync invalidate channel_monitor_l1
+    let lib_rel = "backend/crates/apicloud-server/src/lib.rs";
+    let lib_raw = std::fs::read_to_string(repo_root().join(lib_rel)).expect("read lib.rs");
+    let lib_cleaned = strip_rust_comments(&extract_non_test_source(&lib_raw));
+    check_g13_lib_channel_monitor_resync(&lib_cleaned, &mut violations);
+
+    assert!(
+        violations.is_empty(),
+        "G13 violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Negative self-checks for (b) and (c)
+    let mut bad_pair = Vec::new();
+    check_g13_eviction_pairing(
+        "syn_admin.rs",
+        "bad_delete_proxy",
+        1,
+        "state.http_pool.evict_proxy(proxy_id);",
+        &mut bad_pair,
+    );
+    assert_eq!(bad_pair.len(), 2, "G13(b) must catch missing ws_pool evict and missing ProxyEvict broadcast: {bad_pair:?}");
+
+    let mut bad_lib = Vec::new();
+    check_g13_lib_channel_monitor_resync(
+        r#"
+        match ev {
+            InvalidationEvent::Settings => { st.reload_runtime_settings().await; }
+            _ => {}
+        }
+        spawn_pubsub_listener_with_resync(r, c, n, move |ev| {}, move || { st.reload_runtime_settings().await; });
+        "#,
+        &mut bad_lib,
+    );
+    assert_eq!(bad_lib.len(), 2, "G13(c) must catch missing channel_monitor_l1.invalidate_all() in both Settings and resync: {bad_lib:?}");
+}
+
+// =============================================================================
+// G14: WS/SSE protocol parity & WHAM CodexClientPolicy propagation
+// =============================================================================
+fn check_g14_ws_interrupted_guard(rel: &str, gw_cleaned: &str, violations: &mut Vec<String>) -> usize {
+    let mut hits = 0usize;
+    let needle = "\"UPSTREAM_WS_INTERRUPTED\"";
+    let mut off = 0usize;
+    while let Some(pos) = gw_cleaned[off..].find(needle) {
+        let abs = off + pos;
+        hits += 1;
+        let line_no = gw_cleaned[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        let lookback_start = abs.saturating_sub(600);
+        let window = &gw_cleaned[lookback_start..abs];
+        if !window.contains("!forwarded_terminal_frame") {
+            violations.push(format!(
+                "{rel}:{line_no}: `UPSTREAM_WS_INTERRUPTED` fallback must be guarded by `!forwarded_terminal_frame`"
+            ));
+        }
+        off = abs + needle.len();
+    }
+    hits
+}
+
+fn check_g14_wham_policy(
+    rel: &str,
+    cleaned_src: &str,
+    is_oauth_rs: bool,
+    violations: &mut Vec<String>,
+) {
+    // 1. Forbid `build_codex_oauth_client_headers(None)` in non-test production code
+    let mut off = 0usize;
+    while let Some(pos) = cleaned_src[off..].find("build_codex_oauth_client_headers(") {
+        let abs = off + pos;
+        let open_idx = abs + "build_codex_oauth_client_headers".len();
+        if let Some(close_idx) = find_balanced_rust_delimiter(cleaned_src, open_idx, b'(', b')') {
+            let arg = cleaned_src[open_idx + 1..close_idx].trim();
+            if arg == "None" {
+                let line_no = cleaned_src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden `build_codex_oauth_client_headers(None)` in non-test production code"
+                ));
+            }
+            off = close_idx + 1;
+            continue;
+        }
+        off = open_idx + 1;
+    }
+
+    // 2. Outside oauth.rs, forbid calling bare non-policy WHAM functions
+    if !is_oauth_rs {
+        for bare in [
+            "fetch_wham_usage(",
+            "fetch_wham_usage_at(",
+            "fetch_wham_reset_credits(",
+            "fetch_wham_reset_credits_at(",
+            "consume_wham_reset_credit(",
+            "consume_wham_reset_credit_at(",
+            "fetch_subscription_expiry(",
+            "fetch_subscription_expiry_at(",
+        ] {
+            let mut b_off = 0usize;
+            while let Some(pos) = cleaned_src[b_off..].find(bare) {
+                let abs = b_off + pos;
+                let line_no = cleaned_src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden bare WHAM call `{bare}...)`; use `*_with_policy` variant"
+                ));
+                b_off = abs + bare.len();
+            }
+        }
+    }
+}
+
+#[test]
+fn g14_ws_sse_protocol_parity_and_wham_policy() {
+    let mut violations = Vec::new();
+
+    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
+    let gw_raw = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    // (a) WS post-commit UPSTREAM_WS_INTERRUPTED must be guarded by `!forwarded_terminal_frame`
+    let ws_int_hits = check_g14_ws_interrupted_guard(gw_rel, &gw_cleaned, &mut violations);
+    assert!(
+        ws_int_hits >= 1,
+        "G14(a) non-vacuous guard: expected >= 1 `UPSTREAM_WS_INTERRUPTED` in {gw_rel}"
+    );
+
+    // (b) Shared ACTIVE_PROGRESS_EVENT_TYPES / is_active_progress_event_type & classify_in_stream_client_4xx
+    let sse_rel = "backend/crates/apicloud-openai/src/sse.rs";
+    let sse_raw = std::fs::read_to_string(repo_root().join(sse_rel)).expect("read sse.rs");
+    let sse_cleaned = strip_rust_comments(&extract_non_test_source(&sse_raw));
+    if !sse_cleaned.contains("pub const ACTIVE_PROGRESS_EVENT_TYPES")
+        || !sse_cleaned.contains("pub fn is_active_progress_event_type")
+    {
+        violations.push(format!(
+            "{sse_rel}: must export `ACTIVE_PROGRESS_EVENT_TYPES` and `is_active_progress_event_type`"
+        ));
+    }
+    if sse_cleaned.matches("is_active_progress_event_type(").count() < 2 {
+        violations.push(format!(
+            "{sse_rel}: must call `is_active_progress_event_type(...)` inside SSE inspection"
+        ));
+    }
+    if !gw_cleaned.contains("is_active_progress_event_type(") {
+        violations.push(format!(
+            "{gw_rel}: WS handler must reuse `is_active_progress_event_type(...)`"
+        ));
+    }
+    let c4xx_calls = gw_cleaned.matches("classify_in_stream_client_4xx(").count();
+    if c4xx_calls < 4 {
+        // 1 definition + >= 3 call sites (pre-commit SSE, post-commit SSE, WS)
+        violations.push(format!(
+            "{gw_rel}: expected `classify_in_stream_client_4xx(` def + >= 3 call sites (SSE & WS), found {c4xx_calls}"
+        ));
+    }
+
+    // (c) WHAM CodexClientPolicy propagation across oauth.rs & all other non-test src files
+    let oauth_rel = "backend/crates/apicloud-openai/src/oauth.rs";
+    let oauth_raw = std::fs::read_to_string(repo_root().join(oauth_rel)).expect("read oauth.rs");
+    let oauth_cleaned = strip_rust_comments(&extract_non_test_source(&oauth_raw));
+    let mut wham_at_policy_fns = 0usize;
+    for (fn_name, start_line, body) in extract_fn_bodies(&oauth_cleaned) {
+        if fn_name.ends_with("_at_with_policy") {
+            wham_at_policy_fns += 1;
+            if !body.contains("with_codex_wham_headers(") || !contains_word(&body, "codex_cfg") {
+                violations.push(format!(
+                    "{oauth_rel}:{start_line}: `{fn_name}` must forward `codex_cfg` into `with_codex_wham_headers`"
+                ));
+            }
+        }
+    }
+    assert!(
+        wham_at_policy_fns >= 4,
+        "G14(c) non-vacuous guard: expected >= 4 `*_at_with_policy` WHAM fns in oauth.rs, found {wham_at_policy_fns}"
+    );
+
+    let admin_rel = "backend/crates/apicloud-server/src/routes/admin_routes.rs";
+    let admin_raw = std::fs::read_to_string(repo_root().join(admin_rel)).expect("read admin_routes.rs");
+    let admin_cleaned = strip_rust_comments(&extract_non_test_source(&admin_raw));
+    let policy_calls = admin_cleaned.matches("_with_policy(").count();
+    assert!(
+        policy_calls >= 6,
+        "G14(c) non-vacuous guard: expected >= 6 `*_with_policy(` calls in admin_routes.rs, found {policy_calls}"
+    );
+
+    let mut files = collect_crate_src_rs_files();
+    files.retain(|f| !is_test_only_file(&rel_path(f)));
+    for file in files {
+        let rel = rel_path(&file);
+        let raw = std::fs::read_to_string(&file).expect("read rs");
+        let cleaned = strip_rust_comments(&extract_non_test_source(&raw));
+        check_g14_wham_policy(&rel, &cleaned, rel == oauth_rel, &mut violations);
+    }
+
+    assert!(
+        violations.is_empty(),
+        "G14 violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Negative self-checks
+    let mut bad_ws = Vec::new();
+    let bad_ws_hits = check_g14_ws_interrupted_guard(
+        "syn_gw.rs",
+        r#"if turn_failed && !turn_completed { let c = "UPSTREAM_WS_INTERRUPTED"; }"#,
+        &mut bad_ws,
+    );
+    assert_eq!(bad_ws_hits, 1);
+    assert_eq!(bad_ws.len(), 1, "G14(a) must catch missing `!forwarded_terminal_frame` guard");
+
+    let mut bad_wham = Vec::new();
+    check_g14_wham_policy(
+        "syn_admin.rs",
+        r#"let _ = build_codex_oauth_client_headers(None); let _ = fetch_wham_usage(&pool, 1, None, "t", None).await;"#,
+        false,
+        &mut bad_wham,
+    );
+    assert_eq!(bad_wham.len(), 2, "G14(c) must catch None policy header and bare WHAM call: {bad_wham:?}");
+}
+
+// =============================================================================
+// G15: Multi-account integration tests must disable weighted scheduling
+//      (or carry an explicit `// WEIGHTED-SAFE:` rationale comment)
+// =============================================================================
+fn count_account_creations(cleaned_body: &str) -> usize {
+    let mut cnt = 0usize;
+    for helper in ["create_account(", "seed_apikey_account(", "insert_account("] {
+        let mut off = 0usize;
+        while let Some(pos) = cleaned_body[off..].find(helper) {
+            let abs = off + pos;
+            let left_ok = abs == 0 || !is_ident_char(cleaned_body.as_bytes()[abs - 1]);
+            if left_ok {
+                cnt += 1;
+            }
+            off = abs + helper.len();
+        }
+    }
+    for (_, lit) in extract_string_literals(cleaned_body) {
+        let low = lit.to_ascii_lowercase();
+        let mut off = 0usize;
+        while let Some(pos) = low[off..].find("insert") {
+            let abs = off + pos;
+            let left_ok = abs == 0 || !is_ident_char(low.as_bytes()[abs - 1]);
+            let rest = low[abs + "insert".len()..].trim_start();
+            if left_ok
+                && let Some(after_into) = rest.strip_prefix("into")
+            {
+                let after_into_trim = after_into.trim_start();
+                if let Some(after_tbl) = after_into_trim.strip_prefix("accounts")
+                    && after_tbl
+                        .as_bytes()
+                        .first()
+                        .is_none_or(|&b| !is_ident_char(b))
+                {
+                    cnt += 1;
+                }
+            }
+            off = abs + "insert".len();
+        }
+    }
+    cnt
+}
+
+fn check_g15_source(rel: &str, content: &str) -> (usize, Vec<String>) {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut multi_account_tests = 0usize;
+    let mut violations = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("#[tokio::test") || trimmed.starts_with("#[test") {
+            let attr_start = i;
+            let mut comment_start = attr_start;
+            while comment_start > 0 {
+                let prev = lines[comment_start - 1].trim();
+                if prev.starts_with("//") || prev.starts_with("#[") {
+                    comment_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            let mut j = i + 1;
+            while j < lines.len() {
+                let t = lines[j].trim();
+                if t.is_empty() || t.starts_with("#[") || t.starts_with("//") {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j < lines.len()
+                && let Some(fn_pos) = lines[j].find("fn ")
+            {
+                let fn_name = lines[j][fn_pos + 3..]
+                    .split(['(', '<', ' '])
+                    .next()
+                    .unwrap_or("unknown");
+                let mut lex = RustBraceLexerState::default();
+                let mut depth = 0i32;
+                let mut entered = false;
+                let mut k = j;
+                while k < lines.len() {
+                    let (o, c, _) = scan_line_code_braces(lines[k], &mut lex);
+                    depth += o - c;
+                    if o > 0 {
+                        entered = true;
+                    }
+                    if entered && depth <= 0 {
+                        break;
+                    }
+                    k += 1;
+                }
+                let raw_with_comments = lines[comment_start..=k.min(lines.len() - 1)].join("\n");
+                let raw_body = lines[j..=k.min(lines.len() - 1)].join("\n");
+                let cleaned_body = strip_rust_comments(&raw_body);
+                let cnt = count_account_creations(&cleaned_body);
+                if cnt >= 2 {
+                    multi_account_tests += 1;
+                    let compact_code: String = cleaned_body
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    let disables_weighted = compact_code.contains("weighted_enabled=false")
+                        || compact_code.contains("weighted_enabled:false");
+                    let has_safe_marker = raw_with_comments.contains("WEIGHTED-SAFE:");
+                    if !disables_weighted && !has_safe_marker {
+                        violations.push(format!(
+                            "{rel}:{}: test `{fn_name}` creates {cnt} upstream accounts without `weighted_enabled = false` or `// WEIGHTED-SAFE:` rationale",
+                            j + 1
+                        ));
+                    }
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    (multi_account_tests, violations)
+}
+
+#[test]
+fn g15_multi_account_tests_disable_weighted_scheduling() {
+    let tests_dir = repo_root().join("backend/crates/apicloud-server/tests");
+    let mut files = Vec::new();
+    collect_files_with_ext(&tests_dir, "rs", &mut files);
+    files.retain(|f| !rel_path(f).ends_with("/architecture_guard_tests.rs"));
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "G15 non-vacuous guard: expected integration test files under {tests_dir:?}"
+    );
+
+    let mut total_multi = 0usize;
+    let mut violations = Vec::new();
+    for file in files {
+        let rel = rel_path(&file);
+        let content = std::fs::read_to_string(&file).expect("read test rs");
+        let (cnt, mut file_viols) = check_g15_source(&rel, &content);
+        total_multi += cnt;
+        violations.append(&mut file_viols);
+    }
+
+    assert!(
+        total_multi >= 10,
+        "G15 non-vacuous guard: expected >= 10 multi-account tests, found {total_multi}"
+    );
+
+    // Self-check non-vacuity before asserting repository violations
+    let bad_sample = r#"
+        #[tokio::test]
+        async fn test_multi_without_disable() {
+            let _a1 = create_account(&pool, "a1").await;
+            let _a2 = create_account(&pool, "a2").await;
+        }
+    "#;
+    let (bad_cnt, bad_hits) = check_g15_source("synthetic.rs", bad_sample);
+    assert_eq!(bad_cnt, 1);
+    assert_eq!(bad_hits.len(), 1, "G15 self-check must flag multi-account test without weighted_enabled = false");
+
+    let good_sample = r#"
+        // WEIGHTED-SAFE: asserts aggregate pool behavior independent of selection order
+        #[tokio::test]
+        async fn test_multi_with_marker() {
+            let _a1 = create_account(&pool, "a1").await;
+            let _a2 = create_account(&pool, "a2").await;
+        }
+        #[tokio::test]
+        async fn test_multi_with_disabled() {
+            settings.scheduler.weighted_enabled = false;
+            let _a1 = create_account(&pool, "a1").await;
+            let _a2 = create_account(&pool, "a2").await;
+        }
+    "#;
+    let (good_cnt, good_hits) = check_g15_source("synthetic_ok.rs", good_sample);
+    assert_eq!(good_cnt, 2);
+    assert!(good_hits.is_empty(), "G15 self-check must allow WEIGHTED-SAFE and weighted_enabled = false: {good_hits:?}");
+
+    assert!(
+        violations.is_empty(),
+        "G15 violations:\n{}",
+        violations.join("\n")
+    );
 }

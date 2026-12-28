@@ -473,3 +473,294 @@ fn test_p1_5_429_capacity_shed_precedence_and_json_403_cf_ray_hardening() {
         UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 }
     );
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyPatternKind {
+    InvalidEncryptedContent,
+    AccountDeactivatedWithCfRay,
+    IpNotAuthorized,
+    CfHtmlWithDeactivatedAndIp,
+    CfJsonExplicitWaf,
+    CapacitySlowDown,
+    CapacityServerOverloaded,
+    CapacityModelAtCapacity,
+    CapacityPolicyUnavailable,
+    QuotaRateLimitExceeded,
+    QuotaInsufficientQuota,
+    EngineOverloaded,
+    ClientPolicyEchoingCapacityWord,
+    PlainTextGeneric,
+}
+
+impl BodyPatternKind {
+    fn is_capacity_shed(self) -> bool {
+        matches!(
+            self,
+            Self::CapacitySlowDown
+                | Self::CapacityServerOverloaded
+                | Self::CapacityModelAtCapacity
+                | Self::CapacityPolicyUnavailable
+        )
+    }
+
+    fn is_structured_quota(self) -> bool {
+        matches!(
+            self,
+            Self::QuotaRateLimitExceeded | Self::QuotaInsufficientQuota
+        )
+    }
+}
+
+#[test]
+fn test_classify_upstream_error_560_cartesian_priority_matrix_and_7_invariants() {
+    let statuses: [u16; 10] = [400, 401, 403, 404, 408, 422, 429, 500, 503, 524];
+    let content_types: [Option<(&str, &str)>; 4] = [
+        None,
+        Some(("application/json; charset=utf-8", "APPLICATION/JSON; CHARSET=UTF-8")),
+        Some(("text/html; charset=utf-8", "TEXT/HTML; CHARSET=UTF-8")),
+        Some(("text/plain; charset=utf-8", "TEXT/PLAIN; CHARSET=UTF-8")),
+    ];
+    // (kind, canonical_body, mixed_case_body) — JSON keys stay lowercase while code/type/message/HTML vary in case.
+    let body_patterns: [(BodyPatternKind, &str, &str); 14] = [
+        (
+            BodyPatternKind::InvalidEncryptedContent,
+            r#"{"error":{"code":"invalid_encrypted_content","message":"cannot verify"}}"#,
+            r#"{"error":{"code":"Invalid_Encrypted_Content","message":"CANNOT VERIFY"}}"#,
+        ),
+        (
+            BodyPatternKind::AccountDeactivatedWithCfRay,
+            r#"{"error":{"code":"account_deactivated","message":"Account deactivated (cf-ray: 8a1b2c3d-SJC)"}}"#,
+            r#"{"error":{"code":"ACCOUNT_DEACTIVATED","message":"ACCOUNT DEACTIVATED (CF-RAY: 8A1B2C3D-SJC)"}}"#,
+        ),
+        (
+            BodyPatternKind::IpNotAuthorized,
+            r#"{"error":{"code":"unsupported_country_region_territory","message":"Your IP is not authorized"}}"#,
+            r#"{"error":{"code":"UNSUPPORTED_COUNTRY_REGION_TERRITORY","message":"YOUR IP IS NOT AUTHORIZED"}}"#,
+        ),
+        (
+            BodyPatternKind::CfHtmlWithDeactivatedAndIp,
+            "<!DOCTYPE html><html><body>Just a moment... account_deactivated, your IP is not authorized (cf-ray: 1122-NRT)</body></html>",
+            "<!doctype HTML><HTML><BODY>JUST A MOMENT... ACCOUNT_DEACTIVATED, YOUR IP IS NOT AUTHORIZED (CF-RAY: 1122-NRT)</BODY></HTML>",
+        ),
+        (
+            BodyPatternKind::CfJsonExplicitWaf,
+            r#"{"error":{"code":"browser_signature_banned","message":"error code: 1010"}}"#,
+            r#"{"error":{"code":"BROWSER_SIGNATURE_BANNED","message":"ERROR CODE: 1010"}}"#,
+        ),
+        (
+            BodyPatternKind::CapacitySlowDown,
+            r#"{"error":{"code":"slow_down","message":"please slow down","retry_after":15}}"#,
+            r#"{"error":{"code":"SlOw_DoWn","message":"PLEASE SLOW DOWN","retry_after":15}}"#,
+        ),
+        (
+            BodyPatternKind::CapacityServerOverloaded,
+            r#"{"error":{"code":"server_is_overloaded","type":"overloaded_error","message":"busy","retry_after":20}}"#,
+            r#"{"error":{"code":"SERVER_IS_OVERLOADED","type":"OVERLOADED_ERROR","message":"BUSY","retry_after":20}}"#,
+        ),
+        (
+            BodyPatternKind::CapacityModelAtCapacity,
+            r#"{"error":{"code":"model_at_capacity","message":"at capacity","retry_after":10}}"#,
+            r#"{"error":{"code":"Model_At_Capacity","message":"AT CAPACITY","retry_after":10}}"#,
+        ),
+        (
+            BodyPatternKind::CapacityPolicyUnavailable,
+            r#"{"error":{"code":"policy_capacity_unavailable","message":"unavailable","retry_after":12}}"#,
+            r#"{"error":{"code":"POLICY_CAPACITY_UNAVAILABLE","message":"UNAVAILABLE","retry_after":12}}"#,
+        ),
+        (
+            BodyPatternKind::QuotaRateLimitExceeded,
+            r#"{"error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"usage_limit_reached","retry_after":45}}"#,
+            r#"{"error":{"code":"RATE_LIMIT_EXCEEDED","type":"RATE_LIMIT_ERROR","message":"USAGE_LIMIT_REACHED","retry_after":45}}"#,
+        ),
+        (
+            BodyPatternKind::QuotaInsufficientQuota,
+            r#"{"error":{"code":"insufficient_quota","type":"insufficient_quota","message":"quota exhausted"}}"#,
+            r#"{"error":{"code":"INSUFFICIENT_QUOTA","type":"INSUFFICIENT_QUOTA","message":"QUOTA EXHAUSTED"}}"#,
+        ),
+        (
+            BodyPatternKind::EngineOverloaded,
+            r#"{"error":{"code":"engine_overloaded_error","type":"server_error","message":"engine overloaded","retry_after":8}}"#,
+            r#"{"error":{"code":"ENGINE_OVERLOADED_ERROR","type":"SERVER_ERROR","message":"ENGINE OVERLOADED","retry_after":8}}"#,
+        ),
+        (
+            BodyPatternKind::ClientPolicyEchoingCapacityWord,
+            r#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Unknown param: server_is_overloaded"}}"#,
+            r#"{"error":{"type":"INVALID_REQUEST_ERROR","code":"CONTEXT_LENGTH_EXCEEDED","message":"UNKNOWN PARAM: SERVER_IS_OVERLOADED"}}"#,
+        ),
+        (
+            BodyPatternKind::PlainTextGeneric,
+            "upstream service generic error",
+            "UPSTREAM SERVICE GENERIC ERROR",
+        ),
+    ];
+
+    let mut total_cells = 0usize;
+    for &status in &statuses {
+        for &ct in &content_types {
+            let is_html_ct = ct.is_some_and(|(lower, _)| lower.starts_with("text/html"));
+            let mut hdrs = HeaderMap::new();
+            let mut mixed_hdrs = HeaderMap::new();
+            if let Some((ct_lower, ct_upper)) = ct {
+                hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct_lower));
+                mixed_hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct_upper));
+            }
+
+            for &(kind, body, mixed_body) in &body_patterns {
+                total_cells += 1;
+                let action = classify_upstream_error(status, &hdrs, body);
+                let mixed_action = classify_upstream_error(status, &mixed_hdrs, mixed_body);
+
+                // Invariant 7: Mixed-case Content-Type & body codes/messages MUST produce the exact same action variant.
+                assert_eq!(
+                    std::mem::discriminant(&action),
+                    std::mem::discriminant(&mixed_action),
+                    "Invariant 7 (case equivalence) violated for status={status}, ct={ct:?}, kind={kind:?}: canon={action:?}, mixed={mixed_action:?}"
+                );
+
+                match status {
+                    // Invariant 1: HTTP 400 NEVER cools down, disables, or penalizes an account.
+                    400 => {
+                        if kind == BodyPatternKind::InvalidEncryptedContent {
+                            assert_eq!(
+                                action,
+                                UpstreamErrorAction::InvalidEncryptedContent,
+                                "400 invalid_encrypted_content mismatch: ct={ct:?}"
+                            );
+                        } else {
+                            assert_eq!(
+                                action,
+                                UpstreamErrorAction::ClientOrPolicyError,
+                                "Invariant 1 (400 never penalizes) violated for ct={ct:?}, kind={kind:?}: got {action:?}"
+                            );
+                        }
+                    }
+
+                    // Invariant 4 (401): Deactivation > IP restriction > OAuthTokenInvalid.
+                    401 => match kind {
+                        BodyPatternKind::AccountDeactivatedWithCfRay
+                        | BodyPatternKind::CfHtmlWithDeactivatedAndIp => {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::AccountDeactivated { .. }),
+                                "401 deactivation mismatch: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        }
+                        BodyPatternKind::IpNotAuthorized => {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::IpNotAuthorized { cooldown_secs: 600, .. }),
+                                "401 IP restriction mismatch: ct={ct:?}, got {action:?}"
+                            );
+                        }
+                        _ => {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::OAuthTokenInvalid { .. }),
+                                "401 OAuthTokenInvalid mismatch: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        }
+                    },
+
+                    // Invariant 3 & 4 (403): HTML/WAF 403 > JSON Deactivation (even with cf-ray!) > IP > CapacityShed > Quota > ForbiddenAccount.
+                    403 => {
+                        if is_html_ct
+                            || matches!(
+                                kind,
+                                BodyPatternKind::CfHtmlWithDeactivatedAndIp
+                                    | BodyPatternKind::CfJsonExplicitWaf
+                            )
+                        {
+                            assert_eq!(
+                                action,
+                                UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 },
+                                "Invariant 3 (HTML/explicit WAF 403) violated: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        } else if kind == BodyPatternKind::AccountDeactivatedWithCfRay {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::AccountDeactivated { .. }),
+                                "Invariant 3 (JSON 403 account_deactivated + cf-ray must NOT map to CloudflareHtml403) violated: ct={ct:?}, got {action:?}"
+                            );
+                        } else if kind == BodyPatternKind::IpNotAuthorized {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::IpNotAuthorized { cooldown_secs: 600, .. }),
+                                "403 IP mismatch: ct={ct:?}, got {action:?}"
+                            );
+                        } else if kind.is_capacity_shed() {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::CapacityShed { .. }),
+                                "403 CapacityShed mismatch: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        } else if kind.is_structured_quota() {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::UsageLimitOrQuota { .. }),
+                                "403 structured quota mismatch: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::ForbiddenAccount { cooldown_secs: 300, .. }),
+                                "403 remaining non-HTML mismatch: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        }
+                    }
+
+                    // Invariant 2: HTTP 429 + structured capacity-shed code/type ALWAYS maps to CapacityShed BEFORE UsageLimitOrQuota.
+                    429 => {
+                        if kind.is_capacity_shed() {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::CapacityShed { retry_after_secs: Some(_) }),
+                                "Invariant 2 (429 + capacity shed priority) violated: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::UsageLimitOrQuota { .. }),
+                                "429 non-capacity must remain UsageLimitOrQuota: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        }
+                    }
+
+                    // Invariant 5: 5xx/524 precedence: CapacityShed > UsageLimitOrQuota > ServerOverloaded (never ClientOrPolicyError).
+                    500 | 503 | 524 => {
+                        if kind.is_capacity_shed() {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::CapacityShed { .. }),
+                                "Invariant 5 (5xx CapacityShed priority) violated: status={status}, ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        } else if kind.is_structured_quota() {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::UsageLimitOrQuota { .. }),
+                                "Invariant 5 (5xx structured quota priority) violated: status={status}, ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::ServerOverloaded { .. }),
+                                "Invariant 5 (5xx fallback ServerOverloaded) violated: status={status}, ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        }
+                    }
+
+                    // Invariant 6: Client 4xx ({404, 408, 422}) only escalate on structured CapacityShed / EngineOverloaded, never on quota/deactivation/plain text.
+                    404 | 408 | 422 => {
+                        if kind.is_capacity_shed() {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::CapacityShed { .. }),
+                                "Invariant 6 ({status} structured CapacityShed) violated: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        } else if kind == BodyPatternKind::EngineOverloaded {
+                            assert!(
+                                matches!(action, UpstreamErrorAction::ServerOverloaded { .. }),
+                                "Invariant 6 ({status} structured EngineOverloaded) violated: ct={ct:?}, got {action:?}"
+                            );
+                        } else {
+                            assert_eq!(
+                                action,
+                                UpstreamErrorAction::ClientOrPolicyError,
+                                "Invariant 6 ({status} zero account penalty) violated: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        }
+                    }
+
+                    other => unreachable!("unexpected status {other}"),
+                }
+            }
+        }
+    }
+
+    assert_eq!(total_cells, 560, "Cartesian product must cover 10 x 4 x 14 = 560 cells");
+}

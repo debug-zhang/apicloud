@@ -1229,3 +1229,148 @@ fn test_sse_capacity_shed_rewriter_hot_path_coalescing_cr_cr_downstream_boundary
     assert!(!contains_subslice_ascii_case_insensitive(b"ab", b"abc"));
     assert!(contains_subslice_ascii_case_insensitive(b"xxSLOW_DOWNyy", b"slow_down"));
 }
+
+#[test]
+fn test_active_progress_event_types_shared_single_source_of_truth() {
+    assert_eq!(ACTIVE_PROGRESS_EVENT_TYPES.len(), 11);
+    for &ev_type in ACTIVE_PROGRESS_EVENT_TYPES {
+        assert!(
+            is_active_progress_event_type(ev_type),
+            "expected active progress event: {ev_type}"
+        );
+        let mut insp = SseFrameInspector::new();
+        insp.feed(format!("data: {{\"type\":\"{ev_type}\",\"item_id\":\"it_1\"}}\n\n").as_bytes());
+        assert!(
+            insp.saw_semantic_output,
+            "SseFrameInspector must commit stream for active progress event {ev_type}"
+        );
+    }
+
+    // Lifecycle / terminal / delta / unknown types are NOT in ACTIVE_PROGRESS_EVENT_TYPES
+    for non_progress in [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.output_text.delta",
+        "response.completed",
+        "response.failed",
+        "error",
+        "",
+    ] {
+        assert!(
+            !is_active_progress_event_type(non_progress),
+            "must NOT classify {non_progress} as active progress"
+        );
+    }
+}
+
+#[test]
+fn test_in_stream_capacity_shed_and_rewrite_parity_plus_rate_limit_types() {
+    // 1. Every structured frame that sets `in_stream_capacity_shed == true` MUST be rewritten by
+    //    `rewrite_capacity_shed_json_event` AND `rewrite_capacity_shed_sse_event` to `server_error`
+    //    with all retry hints (`retry_after`, `resets_in_seconds`, `resets_at`, retry headers) stripped.
+    let capacity_shed_frames = [
+        // Standard codes across nested `/error`, `/response/error`, and flat error shapes
+        r#"{"type":"error","error":{"code":"server_is_overloaded","message":"busy","retry_after":45,"resets_in_seconds":90,"resets_at":1999999999,"headers":{"Retry-After":"45","retry-after-ms":"45000","x-keep":"ok"}}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"model_at_capacity","message":"at cap","retry_after":30,"resets_in_seconds":60,"resets_at":1999999999}}}"#,
+        r#"{"type":"error","error":{"code":"slow_down","type":"rate_limit_error","message":"slow","retry_after":12,"resets_in_seconds":24,"resets_at":1999999999}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"policy_capacity_unavailable","retry_after":18,"resets_at":1999999999}}}"#,
+        // Mixed-case & surrounding whitespace normalization parity
+        r#"{"type":"error","error":{"code":"  SLOW_DOWN  ","message":"trimmed","retry_after":22,"resets_in_seconds":44}}"#,
+        r#"{"type":"response.failed","response":{"error":{"type":"  OVERLOADED_ERROR ","message":"busy","retry_after":15,"resets_at":1999999999}}}"#,
+        // Flat top-level error object
+        r#"{"type":"error","code":"SERVER_IS_OVERLOADED","retry_after":9,"resets_in_seconds":18,"resets_at":1999999999}"#,
+        // Message-only capacity-shed triggers (previously diverged between inspector and rewriter!)
+        r#"{"type":"error","error":{"message":"Upstream reported server_is_overloaded transiently","retry_after":33,"resets_in_seconds":66,"resets_at":1999999999}}"#,
+        r#"{"type":"response.failed","response":{"error":{"message":"Upstream MODEL_AT_CAPACITY right now","retry_after":19,"resets_at":1999999999}}}"#,
+    ];
+
+    for raw in capacity_shed_frames {
+        let mut insp = SseFrameInspector::new();
+        let sse_event = format!("event: error\ndata: {raw}\n\n");
+        insp.feed(sse_event.as_bytes());
+        assert!(insp.telemetry.failed, "raw={raw}");
+        assert!(
+            insp.telemetry.in_stream_capacity_shed,
+            "inspector must flag in_stream_capacity_shed for raw={raw}"
+        );
+        assert!(!insp.telemetry.in_stream_rate_limit, "raw={raw}");
+        assert!(!insp.telemetry.in_stream_overload, "raw={raw}");
+
+        // Direct JSON rewrite parity
+        let mut val: Value = serde_json::from_str(raw).unwrap();
+        assert!(
+            rewrite_capacity_shed_json_event(&mut val),
+            "rewrite_capacity_shed_json_event MUST rewrite every in_stream_capacity_shed frame: raw={raw}"
+        );
+        let err_obj = val
+            .pointer("/response/error")
+            .or_else(|| val.get("error"))
+            .filter(|v| v.is_object())
+            .unwrap_or(&val);
+        assert_eq!(err_obj["code"], "server_error", "raw={raw}");
+        assert!(err_obj.get("retry_after").is_none(), "raw={raw}");
+        assert!(err_obj.get("resets_in_seconds").is_none(), "raw={raw}");
+        assert!(err_obj.get("resets_at").is_none(), "raw={raw}");
+        if let Some(hdrs) = err_obj.get("headers").and_then(Value::as_object) {
+            assert!(
+                !hdrs.keys().any(|k| k.eq_ignore_ascii_case("retry-after")
+                    || k.eq_ignore_ascii_case("retry-after-ms")),
+                "retry headers must be stripped: raw={raw}"
+            );
+            assert_eq!(hdrs.get("x-keep").and_then(Value::as_str), Some("ok"));
+        }
+        if err_obj.get("type").and_then(Value::as_str).is_some() && val.get("type") != Some(err_obj) {
+            let t = err_obj.get("type").and_then(Value::as_str).unwrap();
+            assert_ne!(t.to_ascii_lowercase(), "overloaded_error", "raw={raw}");
+            assert_ne!(t.to_ascii_lowercase(), "rate_limit_error", "raw={raw}");
+        }
+
+        // SSE event rewrite parity (including ASCII fast-screen)
+        let rewritten_bytes = rewrite_capacity_shed_sse_event(sse_event.as_bytes())
+            .unwrap_or_else(|| panic!("rewrite_capacity_shed_sse_event MUST rewrite raw={raw}"));
+        let rewritten_str = std::str::from_utf8(&rewritten_bytes).unwrap();
+        assert!(rewritten_str.contains("\"server_error\""), "raw={raw}");
+        assert!(!rewritten_str.contains("retry_after"), "raw={raw}");
+        assert!(!rewritten_str.contains("resets_in_seconds"), "raw={raw}");
+        assert!(!rewritten_str.contains("resets_at"), "raw={raw}");
+        assert!(!rewritten_str.contains("retry-after-ms"), "raw={raw}");
+    }
+
+    // 2. Rate-limit via `err_type == "rate_limit_error" | "insufficient_quota"` (plus quota code
+    //    precedence over message text) MUST flag `in_stream_rate_limit == true`,
+    //    `in_stream_capacity_shed == false`, and NOT be rewritten by `rewrite_capacity_shed_json_event`.
+    let rate_limit_frames = [
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests","retry_after":60}}"#,
+        r#"{"type":"response.failed","response":{"error":{"type":"RATE_LIMIT_ERROR","message":"slow down please","retry_after":40}}}"#,
+        r#"{"type":"error","error":{"type":"insufficient_quota","message":"Quota exceeded","retry_after":120}}"#,
+        r#"{"type":"response.failed","response":{"error":{"type":"  INSUFFICIENT_QUOTA ","message":"No quota left"}}}"#,
+        r#"{"type":"error","error":{"type":"usage_limit_reached","message":"Limit reached","retry_after":300}}"#,
+        // Explicit quota code wins over diagnostic text mentioning server_is_overloaded
+        r#"{"type":"error","error":{"code":"usage_limit_reached","message":"server_is_overloaded diagnostic","retry_after":90}}"#,
+    ];
+
+    for raw in rate_limit_frames {
+        let mut insp = SseFrameInspector::new();
+        let sse_event = format!("data: {raw}\n\n");
+        insp.feed(sse_event.as_bytes());
+        assert!(insp.telemetry.failed, "raw={raw}");
+        assert!(
+            insp.telemetry.in_stream_rate_limit,
+            "inspector must flag in_stream_rate_limit for raw={raw}"
+        );
+        assert!(
+            !insp.telemetry.in_stream_capacity_shed,
+            "rate limit frame must NOT flag in_stream_capacity_shed: raw={raw}"
+        );
+        let mut val: Value = serde_json::from_str(raw).unwrap();
+        assert!(
+            !rewrite_capacity_shed_json_event(&mut val),
+            "rate limit frame must NOT be rewritten as capacity shed: raw={raw}"
+        );
+        assert!(
+            rewrite_capacity_shed_sse_event(sse_event.as_bytes()).is_none(),
+            "rate limit SSE frame must NOT be rewritten: raw={raw}"
+        );
+    }
+}

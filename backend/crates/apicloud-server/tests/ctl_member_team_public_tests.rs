@@ -1305,6 +1305,7 @@ async fn test_tl_portal_all_6_readonly_endpoints_and_runtime_status_anonymizatio
     assert_eq!(ov2["member_count"], 1, "F-038: disabled member must not be counted in member_count");
 }
 
+// WEIGHTED-SAFE: startup fingerprint-seed backfill idempotency test with no data-plane scheduling
 #[tokio::test]
 async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_healthcheck() {
     // 1. Setup static dir to test R2-118 SPA security headers & R2-126 static caching

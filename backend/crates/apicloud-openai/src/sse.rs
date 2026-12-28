@@ -35,6 +35,27 @@ const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB per-line cap (R2-036
 const MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024; // 8 MiB multi-line data buffer cap
 pub const MAX_FIRST_OUTPUT_STAGE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB staging cap (R2-040)
 
+/// Active non-delta progress event types indicating upstream substantive work has started
+/// (commit stream / `saw_semantic_output = true`), shared across SSE and WebSocket channels.
+pub const ACTIVE_PROGRESS_EVENT_TYPES: &[&str] = &[
+    "response.content_part.added",
+    "response.reasoning_summary_part.added",
+    "response.web_search_call.in_progress",
+    "response.file_search_call.in_progress",
+    "response.image_generation_call.partial_image",
+    "response.compaction.compacting",
+    "response.compaction.completed",
+    "response.compaction.done",
+    "response.code_interpreter_call.in_progress",
+    "response.code_interpreter_call.interpreting",
+    "response.mcp_call.in_progress",
+];
+
+/// Returns `true` when `ev_type` is a recognized active non-delta progress event.
+pub fn is_active_progress_event_type(ev_type: &str) -> bool {
+    ACTIVE_PROGRESS_EVENT_TYPES.contains(&ev_type)
+}
+
 /// WHATWG EventSource-compliant streaming SSE inspector (R2-036, R2-037, R2-123):
 /// - Strips leading UTF-8 BOM
 /// - Handles `\r\n`, `\n`, and standalone `\r` line endings
@@ -42,8 +63,8 @@ pub const MAX_FIRST_OUTPUT_STAGE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB stagin
 /// - Uses lightweight exact `"type"` extraction for delta frames without full DOM allocation per delta
 /// - Salvages `"usage"` tail snippets even if a single `response.completed` line exceeds 8 MiB
 pub struct SseFrameInspector {
-    line_buf: BytesMut,
-    event_data: BytesMut,
+    line_buf: Vec<u8>,
+    event_data: Vec<u8>,
     discarding_oversized_line: bool,
     oversized_tail: Vec<u8>,
     saw_first_line: bool,
@@ -61,8 +82,8 @@ impl Default for SseFrameInspector {
 impl SseFrameInspector {
     pub fn new() -> Self {
         Self {
-            line_buf: BytesMut::with_capacity(4096),
-            event_data: BytesMut::with_capacity(4096),
+            line_buf: Vec::with_capacity(4096),
+            event_data: Vec::with_capacity(4096),
             discarding_oversized_line: false,
             oversized_tail: Vec::new(),
             saw_first_line: false,
@@ -139,40 +160,43 @@ impl SseFrameInspector {
             self.discarding_oversized_line = false;
             return;
         }
-        let line_owned = self.line_buf.split();
-        let line: &[u8] = if !self.saw_first_line {
-            self.saw_first_line = true;
-            // R2-123: Strip leading UTF-8 BOM on the first line so empty leading chunks or
-            // 1-2 byte splits across the 3-byte BOM sequence never drop the first SSE event.
-            line_owned
-                .strip_prefix(&[0xEF, 0xBB, 0xBF])
-                .unwrap_or(&line_owned)
-        } else {
-            &line_owned
-        };
-        if line.is_empty() {
-            // Blank line dispatches accumulated multi-line `data:` event
-            self.dispatch_event();
-            return;
-        }
-        if let Some(rest) = line.strip_prefix(b"data:") {
-            // WHATWG EventSource: strip single optional leading ASCII space after `data:`
-            let data = rest.strip_prefix(b" ").unwrap_or(rest);
-            if !self.event_data.is_empty() && self.event_data.len() < MAX_SSE_EVENT_BYTES {
-                self.event_data.extend_from_slice(b"\n");
-            }
-            if self.event_data.len().saturating_add(data.len()) <= MAX_SSE_EVENT_BYTES {
-                self.event_data.extend_from_slice(data);
-            }
-            // Fast dispatch when a single complete JSON object line is received (common OpenAI SSE case)
-            // without waiting for a trailing blank line in case upstream omits `\n\n` before EOF.
-            let trimmed = trim_ascii_start(&self.event_data);
-            if trimmed.starts_with(b"{") && trimmed.ends_with(b"}") && trimmed.len() >= 2 {
-                // Only inspect immediately if it parses as a standalone JSON event; otherwise wait for blank line.
-                if looks_like_complete_json_object(trimmed) {
-                    self.dispatch_event();
+        let should_dispatch = {
+            let line: &[u8] = if !self.saw_first_line {
+                self.saw_first_line = true;
+                // R2-123: Strip leading UTF-8 BOM on the first line so empty leading chunks or
+                // 1-2 byte splits across the 3-byte BOM sequence never drop the first SSE event.
+                self.line_buf
+                    .strip_prefix(&[0xEF, 0xBB, 0xBF])
+                    .unwrap_or(&self.line_buf)
+            } else {
+                &self.line_buf
+            };
+            if line.is_empty() {
+                // Blank line dispatches accumulated multi-line `data:` event
+                true
+            } else if let Some(rest) = line.strip_prefix(b"data:") {
+                // WHATWG EventSource: strip single optional leading ASCII space after `data:`
+                let data = rest.strip_prefix(b" ").unwrap_or(rest);
+                if !self.event_data.is_empty() && self.event_data.len() < MAX_SSE_EVENT_BYTES {
+                    self.event_data.push(b'\n');
                 }
+                if self.event_data.len().saturating_add(data.len()) <= MAX_SSE_EVENT_BYTES {
+                    self.event_data.extend_from_slice(data);
+                }
+                // Fast dispatch when a single complete JSON object line is received (common OpenAI SSE case)
+                // without waiting for a trailing blank line in case upstream omits `\n\n` before EOF.
+                let trimmed = trim_ascii_start(&self.event_data);
+                trimmed.starts_with(b"{")
+                    && trimmed.ends_with(b"}")
+                    && trimmed.len() >= 2
+                    && looks_like_complete_json_object(trimmed)
+            } else {
+                false
             }
+        };
+        self.line_buf.clear();
+        if should_dispatch {
+            self.dispatch_event();
         }
     }
 
@@ -180,8 +204,12 @@ impl SseFrameInspector {
         if self.event_data.is_empty() {
             return;
         }
-        let payload = self.event_data.split();
-        self.inspect_payload(&payload);
+        Self::inspect_payload_into(
+            &mut self.telemetry,
+            &mut self.saw_semantic_output,
+            &self.event_data,
+        );
+        self.event_data.clear();
     }
 
     fn salvage_oversized_usage(&mut self) {
@@ -252,17 +280,25 @@ impl SseFrameInspector {
         }
     }
 
-    fn record_event_type(&mut self, ev_type: &str) {
-        if self.telemetry.seen_event_types.len() >= 10 || ev_type.is_empty() {
+    fn record_event_type_into(telemetry: &mut SseTelemetry, ev_type: &str) {
+        if telemetry.seen_event_types.len() >= 10 || ev_type.is_empty() {
             return;
         }
-        let truncated: String = ev_type.chars().take(64).collect();
-        if !self.telemetry.seen_event_types.iter().any(|t| t == &truncated) {
-            self.telemetry.seen_event_types.push(truncated);
+        // Char-safe zero-allocation prefix slice before checking deduplication.
+        let truncated = match ev_type.char_indices().nth(64) {
+            Some((byte_idx, _)) => &ev_type[..byte_idx],
+            None => ev_type,
+        };
+        if !telemetry.seen_event_types.iter().any(|t| t == truncated) {
+            telemetry.seen_event_types.push(truncated.to_string());
         }
     }
 
-    fn inspect_payload(&mut self, raw_payload: &[u8]) {
+    fn inspect_payload_into(
+        telemetry: &mut SseTelemetry,
+        saw_semantic_output: &mut bool,
+        raw_payload: &[u8],
+    ) {
         let payload = trim_ascii_start(raw_payload);
         if payload.is_empty() || payload == b"[DONE]" {
             return;
@@ -275,8 +311,8 @@ impl SseFrameInspector {
         // lifecycle events (`response.created`, `response.in_progress`, empty reasoning placeholders) remain
         // pre-commit so in-stream rate-limit / overload failover stays intact.
         if let Some(ev_type) = extract_json_string_field_fast(payload, b"\"type\"") {
-            self.record_event_type(ev_type);
-            self.telemetry.staged_event_count = self.telemetry.staged_event_count.saturating_add(1);
+            Self::record_event_type_into(telemetry, ev_type);
+            telemetry.staged_event_count = telemetry.staged_event_count.saturating_add(1);
             frame_counted = true;
             let is_delta_type = matches!(
                 ev_type,
@@ -292,12 +328,11 @@ impl SseFrameInspector {
                     | "response.code_interpreter_call_code.delta"
             );
             if is_delta_type {
-                self.saw_semantic_output = true;
+                *saw_semantic_output = true;
                 let delta_bytes = extract_json_string_field_len_fast(payload, b"\"delta\"")
                     .unwrap_or_else(|| payload.len().saturating_sub(80))
                     .min(16 * 1024);
-                self.telemetry.streamed_output_bytes = self
-                    .telemetry
+                telemetry.streamed_output_bytes = telemetry
                     .streamed_output_bytes
                     .saturating_add(delta_bytes);
                 if !contains_subslice(payload, b"\"usage\"")
@@ -305,21 +340,8 @@ impl SseFrameInspector {
                 {
                     return;
                 }
-            } else if matches!(
-                ev_type,
-                "response.content_part.added"
-                    | "response.reasoning_summary_part.added"
-                    | "response.web_search_call.in_progress"
-                    | "response.file_search_call.in_progress"
-                    | "response.image_generation_call.partial_image"
-                    | "response.compaction.compacting"
-                    | "response.compaction.completed"
-                    | "response.compaction.done"
-                    | "response.code_interpreter_call.in_progress"
-                    | "response.code_interpreter_call.interpreting"
-                    | "response.mcp_call.in_progress"
-            ) {
-                self.saw_semantic_output = true;
+            } else if is_active_progress_event_type(ev_type) {
+                *saw_semantic_output = true;
                 if !contains_subslice(payload, b"\"usage\"")
                     && !contains_subslice(payload, b"\"error\"")
                 {
@@ -343,17 +365,17 @@ impl SseFrameInspector {
         } else {
             // Non-Responses (e.g. standard Chat Completions chunk) fast-path
             if contains_subslice(payload, b"\"delta\"") {
-                self.saw_semantic_output = true;
+                *saw_semantic_output = true;
                 if let Some(n) = extract_json_string_field_len_fast(payload, b"\"content\"") {
-                    self.telemetry.streamed_output_bytes =
-                        self.telemetry.streamed_output_bytes.saturating_add(n);
+                    telemetry.streamed_output_bytes =
+                        telemetry.streamed_output_bytes.saturating_add(n);
                 }
             }
             if !contains_subslice(payload, b"\"usage\"") && !contains_subslice(payload, b"\"error\"")
             {
                 if payload.starts_with(b"{") && looks_like_complete_json_object(payload) {
-                    self.telemetry.staged_event_count =
-                        self.telemetry.staged_event_count.saturating_add(1);
+                    telemetry.staged_event_count =
+                        telemetry.staged_event_count.saturating_add(1);
                 }
                 return;
             }
@@ -363,23 +385,23 @@ impl SseFrameInspector {
             return;
         };
         if !frame_counted {
-            self.telemetry.staged_event_count = self.telemetry.staged_event_count.saturating_add(1);
+            telemetry.staged_event_count = telemetry.staged_event_count.saturating_add(1);
         }
 
         let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match ev_type {
             "response.created" => {
                 if let Some(id) = val.pointer("/response/id").and_then(|v| v.as_str()) {
-                    self.telemetry.response_id = Some(id.to_string());
+                    telemetry.response_id = Some(id.to_string());
                 }
                 if let Some(m) = val.pointer("/response/model").and_then(|v| v.as_str()) {
-                    self.telemetry.upstream_model = Some(m.to_string());
+                    telemetry.upstream_model = Some(m.to_string());
                 }
                 if let Some(t) = val
                     .pointer("/response/service_tier")
                     .and_then(|v| v.as_str())
                 {
-                    self.telemetry.upstream_service_tier = Some(t.to_string());
+                    telemetry.upstream_service_tier = Some(t.to_string());
                 }
             }
             "response.completed"
@@ -388,157 +410,230 @@ impl SseFrameInspector {
             | "response.cancelled"
             | "response.canceled" => {
                 if ev_type == "response.incomplete" {
-                    self.telemetry.incomplete = true;
-                    self.telemetry.incomplete_reason = val
+                    telemetry.incomplete = true;
+                    telemetry.incomplete_reason = val
                         .pointer("/response/incomplete_details/reason")
                         .and_then(|v| v.as_str())
                         .map(ToString::to_string);
                 }
-                self.telemetry.completed = true;
-                self.saw_semantic_output = true;
+                telemetry.completed = true;
+                *saw_semantic_output = true;
                 if let Some(resp) = val.get("response") {
                     if let Some(id) = resp.get("id").and_then(|v| v.as_str()) {
-                        self.telemetry.response_id = Some(id.to_string());
+                        telemetry.response_id = Some(id.to_string());
                     }
                     if let Some(m) = resp.get("model").and_then(|v| v.as_str()) {
-                        self.telemetry.upstream_model = Some(m.to_string());
+                        telemetry.upstream_model = Some(m.to_string());
                     }
                     if let Some(t) = resp.get("service_tier").and_then(|v| v.as_str()) {
-                        self.telemetry.upstream_service_tier = Some(t.to_string());
+                        telemetry.upstream_service_tier = Some(t.to_string());
                     }
-                    extract_usage_from_value(resp.get("usage"), &mut self.telemetry.usage);
-                    self.telemetry.completed_payload = Some(resp.clone());
+                    extract_usage_from_value(resp.get("usage"), &mut telemetry.usage);
+                    telemetry.completed_payload = Some(resp.clone());
                 }
             }
             "response.failed" | "error" => {
-                self.telemetry.failed = true;
+                telemetry.failed = true;
                 if let Some(u) = val.pointer("/response/usage").or_else(|| val.get("usage")) {
-                    extract_usage_from_value(Some(u), &mut self.telemetry.usage);
+                    extract_usage_from_value(Some(u), &mut telemetry.usage);
                 }
-                let nested_err = val.pointer("/response/error").or_else(|| val.get("error"));
-                let err_obj = nested_err.unwrap_or(&val);
+                let loc = locate_error_event_object(&val).unwrap_or(ErrorObjectLocation::Root);
+                let (err_obj, is_nested) = match loc {
+                    ErrorObjectLocation::ResponseError => {
+                        (val.pointer("/response/error").unwrap_or(&val), true)
+                    }
+                    ErrorObjectLocation::NestedError => (val.get("error").unwrap_or(&val), true),
+                    ErrorObjectLocation::Root => (&val, false),
+                };
                 let code = err_obj
                     .get("code")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
-                let err_type = nested_err
-                    .and_then(|o| o.get("type"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
+                let err_type = if is_nested {
+                    err_obj
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
                 if !code.is_empty() {
-                    self.telemetry.failed_error_code = Some(code.clone());
+                    telemetry.failed_error_code = Some(code.clone());
                 }
                 if !err_type.is_empty() {
-                    self.telemetry.failed_error_type = Some(err_type.clone());
+                    telemetry.failed_error_type = Some(err_type.clone());
                 }
                 let msg = err_obj
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Upstream stream error");
                 let lower_msg = msg.to_ascii_lowercase();
-                self.telemetry.error_message = Some(msg.to_string());
+                telemetry.error_message = Some(msg.to_string());
 
-                if code == "usage_limit_reached"
-                    || code == "insufficient_quota"
-                    || code == "rate_limit_exceeded"
-                    || lower_msg.contains("usage_limit_reached")
-                    || lower_msg.contains("insufficient_quota")
-                {
-                    self.telemetry.in_stream_rate_limit = true;
-                    self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
-                } else if matches!(
-                    code.as_str(),
-                    "server_is_overloaded"
-                        | "model_at_capacity"
-                        | "slow_down"
-                        | "policy_capacity_unavailable"
-                ) || err_type == "overloaded_error"
-                    || lower_msg.contains("server_is_overloaded")
-                    || lower_msg.contains("model_at_capacity")
-                {
-                    self.telemetry.in_stream_capacity_shed = true;
-                    self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
-                } else if lower_msg.contains("currently overloaded")
-                    || lower_msg.contains("overloaded")
-                    || lower_msg.contains("at capacity")
-                {
-                    self.telemetry.in_stream_overload = true;
-                    self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
+                match classify_in_stream_error_kind(&code, &err_type, &lower_msg) {
+                    InStreamErrorKind::RateLimit => {
+                        telemetry.in_stream_rate_limit = true;
+                        telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
+                    }
+                    InStreamErrorKind::CapacityShed => {
+                        telemetry.in_stream_capacity_shed = true;
+                        telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
+                    }
+                    InStreamErrorKind::Overload => {
+                        telemetry.in_stream_overload = true;
+                        telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
+                    }
+                    InStreamErrorKind::Other => {}
                 }
                 if code == "invalid_encrypted_content"
                     || lower_msg.contains("invalid_encrypted_content")
                 {
-                    self.telemetry.invalid_encrypted_content = true;
+                    telemetry.invalid_encrypted_content = true;
                 }
             }
             _ => {
                 if let Some(u) = val.get("usage") {
-                    extract_usage_from_value(Some(u), &mut self.telemetry.usage);
+                    extract_usage_from_value(Some(u), &mut telemetry.usage);
                 }
                 if let Some(m) = val.get("model").and_then(|v| v.as_str())
-                    && self.telemetry.upstream_model.is_none()
+                    && telemetry.upstream_model.is_none()
                 {
-                    self.telemetry.upstream_model = Some(m.to_string());
+                    telemetry.upstream_model = Some(m.to_string());
                 }
                 if let Some(t) = val.get("service_tier").and_then(|v| v.as_str())
-                    && self.telemetry.upstream_service_tier.is_none()
+                    && telemetry.upstream_service_tier.is_none()
                 {
-                    self.telemetry.upstream_service_tier = Some(t.to_string());
+                    telemetry.upstream_service_tier = Some(t.to_string());
                 }
             }
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorObjectLocation {
+    ResponseError,
+    NestedError,
+    Root,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InStreamErrorKind {
+    RateLimit,
+    CapacityShed,
+    Overload,
+    Other,
+}
+
+fn locate_error_event_object(val: &Value) -> Option<ErrorObjectLocation> {
+    if !matches!(
+        val.get("type").and_then(Value::as_str),
+        Some("response.failed" | "error")
+    ) {
+        return None;
+    }
+    if val
+        .pointer("/response/error")
+        .is_some_and(Value::is_object)
+    {
+        Some(ErrorObjectLocation::ResponseError)
+    } else if val.get("error").is_some_and(Value::is_object) {
+        Some(ErrorObjectLocation::NestedError)
+    } else if val.is_object() {
+        Some(ErrorObjectLocation::Root)
+    } else {
+        None
+    }
+}
+
+fn classify_in_stream_error_kind(
+    code: &str,
+    err_type: &str,
+    lower_msg: &str,
+) -> InStreamErrorKind {
+    if matches!(
+        code,
+        "server_is_overloaded"
+            | "model_at_capacity"
+            | "slow_down"
+            | "policy_capacity_unavailable"
+    ) || err_type == "overloaded_error"
+    {
+        InStreamErrorKind::CapacityShed
+    } else if matches!(
+        code,
+        "usage_limit_reached" | "insufficient_quota" | "rate_limit_exceeded"
+    ) || matches!(
+        err_type,
+        "rate_limit_error" | "insufficient_quota" | "usage_limit_reached"
+    ) || lower_msg.contains("usage_limit_reached")
+        || lower_msg.contains("insufficient_quota")
+    {
+        InStreamErrorKind::RateLimit
+    } else if lower_msg.contains("server_is_overloaded")
+        || lower_msg.contains("model_at_capacity")
+    {
+        InStreamErrorKind::CapacityShed
+    } else if lower_msg.contains("currently overloaded")
+        || lower_msg.contains("overloaded")
+        || lower_msg.contains("at capacity")
+    {
+        InStreamErrorKind::Overload
+    } else {
+        InStreamErrorKind::Other
+    }
+}
+
 /// Rewrite upstream capacity-shed JSON error frames (`response.failed` / `error`) to generic
 /// `server_error` and strip retry hint fields so clients do not inherit account-specific backoff.
+/// Uses the exact same `classify_in_stream_error_kind` predicate as `SseFrameInspector` so every
+/// frame with `in_stream_capacity_shed == true` is guaranteed to be rewritten.
 pub fn rewrite_capacity_shed_json_event(val: &mut Value) -> bool {
-    let is_error_event = matches!(
-        val.get("type").and_then(|v| v.as_str()),
-        Some("response.failed" | "error")
-    );
-    if !is_error_event {
+    let Some(loc) = locate_error_event_object(val) else {
         return false;
-    }
-    let has_response_error = val
-        .pointer("/response/error")
-        .is_some_and(Value::is_object);
-    let has_nested_error = val.get("error").is_some_and(Value::is_object);
-    let err_val = if has_response_error {
-        val.pointer_mut("/response/error")
-    } else if has_nested_error {
-        val.get_mut("error")
-    } else {
-        Some(val)
+    };
+    let is_nested = !matches!(loc, ErrorObjectLocation::Root);
+    let err_val = match loc {
+        ErrorObjectLocation::ResponseError => val.pointer_mut("/response/error"),
+        ErrorObjectLocation::NestedError => val.get_mut("error"),
+        ErrorObjectLocation::Root => Some(val),
     };
     let Some(err_map) = err_val.and_then(Value::as_object_mut) else {
         return false;
     };
-    let is_capacity_code = err_map
+    let code = err_map
         .get("code")
         .and_then(Value::as_str)
-        .is_some_and(|c| {
-            matches!(
-                c.to_ascii_lowercase().as_str(),
-                "server_is_overloaded"
-                    | "slow_down"
-                    | "model_at_capacity"
-                    | "policy_capacity_unavailable"
-            )
-        });
-    let is_overloaded_type = err_map
-        .get("type")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let err_type = if is_nested {
+        err_map
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let lower_msg = err_map
+        .get("message")
         .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("overloaded_error"));
-    if !is_capacity_code && !is_overloaded_type {
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if classify_in_stream_error_kind(&code, &err_type, &lower_msg)
+        != InStreamErrorKind::CapacityShed
+    {
         return false;
     }
     err_map.insert("code".to_string(), Value::String("server_error".to_string()));
-    if is_overloaded_type {
+    if is_nested && matches!(err_type.as_str(), "overloaded_error" | "rate_limit_error") {
         err_map.insert("type".to_string(), Value::String("server_error".to_string()));
     }
     for key in ["retry_after", "resets_in_seconds", "resets_at"] {
@@ -563,7 +658,7 @@ fn contains_subslice_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> b
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn may_contain_capacity_shed_marker(bytes: &[u8]) -> bool {
+pub(crate) fn may_contain_capacity_shed_marker(bytes: &[u8]) -> bool {
     contains_subslice_ascii_case_insensitive(bytes, b"server_is_overloaded")
         || contains_subslice_ascii_case_insensitive(bytes, b"model_at_capacity")
         || contains_subslice_ascii_case_insensitive(bytes, b"slow_down")
@@ -602,7 +697,7 @@ fn find_sse_event_boundary(data: &[u8]) -> Option<usize> {
 /// Rewrite a complete SSE event block (possibly containing multi-line `data:` fields) when it
 /// carries a capacity-shed error JSON payload. Preserves non-`data:` lines and original line endings.
 /// Returns `None` with zero heap allocation on the hot path when no capacity-shed marker is present.
-fn rewrite_capacity_shed_sse_event(event: &[u8]) -> Option<Bytes> {
+pub fn rewrite_capacity_shed_sse_event(event: &[u8]) -> Option<Bytes> {
     if !contains_subslice(event, b"data:") || !may_contain_capacity_shed_marker(event) {
         return None;
     }

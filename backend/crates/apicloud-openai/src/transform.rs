@@ -66,11 +66,24 @@ impl<'de> Deserialize<'de> for UniqueTopLevelObject {
 pub fn parse_unique_json_object(body: &[u8]) -> AppResult<Value> {
     let UniqueTopLevelObject(obj_map) =
         serde_json::from_slice::<UniqueTopLevelObject>(body).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("duplicate top-level key") {
-                AppError::bad_request("DUPLICATE_JSON_KEY", format!("Invalid JSON body: {msg}"))
+            let err_detail = e.to_string();
+            if err_detail.contains("duplicate top-level key") {
+                AppError::bad_request(
+                    "DUPLICATE_JSON_KEY",
+                    "Invalid JSON body: duplicate top-level key",
+                )
+            } else if err_detail.contains("too many top-level JSON keys") {
+                AppError::bad_request(
+                    "INVALID_JSON",
+                    format!(
+                        "Invalid JSON body: too many top-level JSON keys (max {MAX_TOP_LEVEL_JSON_KEYS})"
+                    ),
+                )
             } else {
-                AppError::bad_request("INVALID_JSON", format!("Malformed JSON body: {msg}"))
+                AppError::bad_request(
+                    "INVALID_JSON",
+                    "Malformed JSON body: expected a valid JSON object",
+                )
             }
         })?;
     Ok(Value::Object(obj_map))

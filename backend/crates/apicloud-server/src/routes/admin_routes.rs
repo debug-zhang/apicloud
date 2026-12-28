@@ -16,10 +16,12 @@ use apicloud_openai::fingerprint::{
     generate_fingerprint_seed, validate_canonical_uuid, validate_safe_device_id,
 };
 use apicloud_openai::oauth::{
-    clamp_oauth_expires_in, consume_wham_reset_credit, consume_wham_reset_credit_at,
-    exchange_oauth_code, exchange_oauth_code_at, fetch_subscription_expiry,
-    fetch_subscription_expiry_at, fetch_wham_reset_credits, fetch_wham_reset_credits_at,
-    fetch_wham_usage, fetch_wham_usage_at, generate_pkce_auth_url, parse_id_token_claims,
+    clamp_oauth_expires_in, consume_wham_reset_credit_at_with_policy,
+    consume_wham_reset_credit_with_policy, exchange_oauth_code, exchange_oauth_code_at,
+    fetch_subscription_expiry_at_with_policy, fetch_subscription_expiry_with_policy,
+    fetch_wham_reset_credits_at_with_policy, fetch_wham_reset_credits_with_policy,
+    fetch_wham_usage_at_with_policy, fetch_wham_usage_with_policy, generate_pkce_auth_url,
+    parse_id_token_claims,
 };
 use apicloud_openai::pool::read_response_bytes_bounded;
 use apicloud_redis::cache::{InvalidationEvent, QuotaEntityKey};
@@ -5035,12 +5037,11 @@ pub async fn update_account(
         || req.schedulable == Some(true)
         || proxy_changed
         || fingerprint_changed;
-    if should_reset_ewma || req.status.as_deref() == Some("disabled") {
+    let is_disabled_update = req.status.as_deref() == Some("disabled");
+    if should_reset_ewma || is_disabled_update {
+        state.ewma.reset_account(account_id);
         state.http_pool.evict_account(account_id);
         state.ws_pool.evict_account(account_id);
-    }
-    if should_reset_ewma {
-        state.ewma.reset_account(account_id);
         state
             .publish_invalidation_cluster(&InvalidationEvent::EwmaReset { account_id })
             .await;
@@ -5375,9 +5376,10 @@ pub async fn openai_oauth_exchange(
         .as_deref()
         .map(parse_id_token_claims)
         .unwrap_or_default();
+    let settings_now = state.settings.load_full();
     let (sub_plan, sub_exp) = match state.test_upstream_overrides.subscriptions_url.as_deref() {
         Some(url) => {
-            fetch_subscription_expiry_at(
+            fetch_subscription_expiry_at_with_policy(
                 &state.http_pool,
                 0,
                 proxy.as_ref(),
@@ -5385,16 +5387,18 @@ pub async fn openai_oauth_exchange(
                 claims.chatgpt_account_id.as_deref(),
                 url,
                 std::time::Duration::from_secs(20),
+                Some(&settings_now.codex_client),
             )
             .await
         }
         None => {
-            fetch_subscription_expiry(
+            fetch_subscription_expiry_with_policy(
                 &state.http_pool,
                 0,
                 proxy.as_ref(),
                 &tok.access_token,
                 claims.chatgpt_account_id.as_deref(),
+                Some(&settings_now.codex_client),
             )
             .await
         }
@@ -5555,10 +5559,11 @@ pub async fn refresh_account_quota(
         let http_pool = state.http_pool.clone();
         let proxy_ref = ctx.proxy.clone();
         let override_url = state.test_upstream_overrides.wham_usage_url.clone();
+        let settings_now = state.settings.load_full();
         async move {
             match override_url.as_deref() {
                 Some(url) => {
-                    fetch_wham_usage_at(
+                    fetch_wham_usage_at_with_policy(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
@@ -5566,16 +5571,18 @@ pub async fn refresh_account_quota(
                         cid.as_deref(),
                         url,
                         std::time::Duration::from_secs(20),
+                        Some(&settings_now.codex_client),
                     )
                     .await
                 }
                 None => {
-                    fetch_wham_usage(
+                    fetch_wham_usage_with_policy(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
                         &tok,
                         cid.as_deref(),
+                        Some(&settings_now.codex_client),
                     )
                     .await
                 }
@@ -5605,9 +5612,10 @@ pub async fn refresh_account_quota(
         Err(first_err) => return Err(first_err.into()),
     };
 
+    let settings_sub = state.settings.load_full();
     let (sub_plan, sub_exp) = match state.test_upstream_overrides.subscriptions_url.as_deref() {
         Some(url) => {
-            fetch_subscription_expiry_at(
+            fetch_subscription_expiry_at_with_policy(
                 &state.http_pool,
                 account_id,
                 ctx.proxy.as_ref(),
@@ -5615,16 +5623,18 @@ pub async fn refresh_account_quota(
                 ctx.chatgpt_aid.as_deref(),
                 url,
                 std::time::Duration::from_secs(20),
+                Some(&settings_sub.codex_client),
             )
             .await
         }
         None => {
-            fetch_subscription_expiry(
+            fetch_subscription_expiry_with_policy(
                 &state.http_pool,
                 account_id,
                 ctx.proxy.as_ref(),
                 &ctx.access_token,
                 ctx.chatgpt_aid.as_deref(),
+                Some(&settings_sub.codex_client),
             )
             .await
         }
@@ -5774,10 +5784,11 @@ async fn call_wham_reset_credits(
         let http_pool = state.http_pool.clone();
         let proxy_ref = ctx.proxy.clone();
         let override_url = state.test_upstream_overrides.wham_reset_credits_url.clone();
+        let settings_now = state.settings.load_full();
         async move {
             match override_url.as_deref() {
                 Some(url) => {
-                    fetch_wham_reset_credits_at(
+                    fetch_wham_reset_credits_at_with_policy(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
@@ -5785,16 +5796,18 @@ async fn call_wham_reset_credits(
                         cid.as_deref(),
                         url,
                         std::time::Duration::from_secs(20),
+                        Some(&settings_now.codex_client),
                     )
                     .await
                 }
                 None => {
-                    fetch_wham_reset_credits(
+                    fetch_wham_reset_credits_with_policy(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
                         &tok,
                         cid.as_deref(),
+                        Some(&settings_now.codex_client),
                     )
                     .await
                 }
@@ -5916,10 +5929,11 @@ async fn call_wham_reset_consume(
             .clone();
         let credit_id_opt = credit_id.map(ToString::to_string);
         let req_id = redeem_request_id.to_string();
+        let settings_now = state.settings.load_full();
         async move {
             match override_url.as_deref() {
                 Some(url) => {
-                    consume_wham_reset_credit_at(
+                    consume_wham_reset_credit_at_with_policy(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
@@ -5929,11 +5943,12 @@ async fn call_wham_reset_consume(
                         &req_id,
                         url,
                         std::time::Duration::from_secs(20),
+                        Some(&settings_now.codex_client),
                     )
                     .await
                 }
                 None => {
-                    consume_wham_reset_credit(
+                    consume_wham_reset_credit_with_policy(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
@@ -5941,6 +5956,7 @@ async fn call_wham_reset_consume(
                         cid.as_deref(),
                         credit_id_opt.as_deref(),
                         &req_id,
+                        Some(&settings_now.codex_client),
                     )
                     .await
                 }
@@ -6050,10 +6066,11 @@ pub async fn consume_account_reset_credit(
     .await?;
 
     let now = Utc::now();
+    let settings_refresh = state.settings.load_full();
     // Best-effort refresh of live quota + remaining reset credits immediately after consuming
     let refreshed_quota = match state.test_upstream_overrides.wham_usage_url.as_deref() {
         Some(url) => {
-            fetch_wham_usage_at(
+            fetch_wham_usage_at_with_policy(
                 &state.http_pool,
                 account_id,
                 ctx.proxy.as_ref(),
@@ -6061,16 +6078,18 @@ pub async fn consume_account_reset_credit(
                 ctx.chatgpt_aid.as_deref(),
                 url,
                 std::time::Duration::from_secs(20),
+                Some(&settings_refresh.codex_client),
             )
             .await
             .ok()
         }
-        None => fetch_wham_usage(
+        None => fetch_wham_usage_with_policy(
             &state.http_pool,
             account_id,
             ctx.proxy.as_ref(),
             &ctx.access_token,
             ctx.chatgpt_aid.as_deref(),
+            Some(&settings_refresh.codex_client),
         )
         .await
         .ok(),

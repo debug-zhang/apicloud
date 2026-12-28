@@ -890,4 +890,47 @@ fn test_rewrite_capacity_shed_ws_frame() {
     assert!(v["error"].get("retry_after").is_none());
     assert!(v["error"]["headers"].get("retry-after").is_none());
     assert_eq!(v["error"]["headers"]["x-trace"], "ok");
+
+    // Mixed-case & whitespace-padded markers pass the ASCII fast-screen and rewrite cleanly
+    for case in [
+        r#"{"type":"error","error":{"code":"SERVER_IS_OVERLOADED","retry_after":10,"resets_in_seconds":20,"resets_at":1999999999}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"Model_At_Capacity","retry_after":11}}}"#,
+        r#"{"type":"error","error":{"code":" SlOw_DoWn ","type":"RATE_LIMIT_ERROR","retry_after":12}}"#,
+        r#"{"type":"response.failed","response":{"error":{"code":"POLICY_CAPACITY_UNAVAILABLE","resets_in_seconds":30}}}"#,
+        r#"{"type":"error","error":{"type":"Overloaded_Error","retry_after":15}}"#,
+        r#"{"type":"error","error":{"message":"Upstream SERVER_IS_OVERLOADED now","retry_after":25}}"#,
+        r#"{"type":"response.failed","response":{"error":{"message":"Upstream Model_At_Capacity","resets_at":1999999999}}}"#,
+    ] {
+        let out = rewrite_capacity_shed_ws_frame(case)
+            .unwrap_or_else(|| panic!("expected WS capacity-shed rewrite for {case}"));
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let err_obj = parsed
+            .pointer("/response/error")
+            .or_else(|| parsed.get("error"))
+            .unwrap();
+        assert_eq!(err_obj["code"], "server_error", "case={case}");
+        assert!(err_obj.get("retry_after").is_none(), "case={case}");
+        assert!(err_obj.get("resets_in_seconds").is_none(), "case={case}");
+        assert!(err_obj.get("resets_at").is_none(), "case={case}");
+    }
+
+    // Fast-screen false-positive safety: non-error delta mentioning capacity markers MUST stay untouched
+    assert!(
+        rewrite_capacity_shed_ws_frame(
+            r#"{"type":"response.output_text.delta","delta":"Handle server_is_overloaded and SLOW_DOWN gracefully"}"#
+        )
+        .is_none()
+    );
+
+    // Rate-limit frames (even when diagnostic message mentions capacity marker) MUST NOT be rewritten
+    for untouched in [
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"limit hit","retry_after":60}}"#,
+        r#"{"type":"error","error":{"type":"insufficient_quota","message":"quota empty"}}"#,
+        r#"{"type":"error","error":{"code":"usage_limit_reached","message":"server_is_overloaded","retry_after":90}}"#,
+    ] {
+        assert!(
+            rewrite_capacity_shed_ws_frame(untouched).is_none(),
+            "rate-limit WS frame must not be rewritten: {untouched}"
+        );
+    }
 }

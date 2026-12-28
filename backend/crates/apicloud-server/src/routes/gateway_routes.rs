@@ -26,11 +26,11 @@ use apicloud_openai::fingerprint::{
     resolve_codex_fingerprint_ids,
 };
 use apicloud_openai::oauth::build_codex_oauth_client_headers;
-use apicloud_openai::pool::read_response_bytes_bounded;
+use apicloud_openai::pool::{is_h2_protocol_error_message, read_response_bytes_bounded};
 use apicloud_openai::sse::{
     FirstOutputStage, MAX_FIRST_OUTPUT_STAGE_BYTES, ResponsesToChatSseTranslator,
     SseCapacityShedRewriter, SseFrameInspector, extract_usage_from_value,
-    parse_codex_ratelimit_headers,
+    is_active_progress_event_type, parse_codex_ratelimit_headers,
 };
 use apicloud_openai::transform::{
     chat_completions_to_responses, compress_zstd_async, derive_session_hash,
@@ -1341,55 +1341,111 @@ fn is_high_reasoning_effort(effort: Option<&str>) -> bool {
     })
 }
 
-fn contains_delimited_h2_token(lower: &str, token: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = lower[start..].find(token) {
-        let idx = start + rel;
-        let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-        if boundary_ok {
-            return true;
-        }
-        start = idx + token.len();
+static TEST_STREAM_IDLE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Loopback integration-test guard to temporarily shorten the 300s post-output SSE/WS/non-stream
+/// idle timeout without sleeping 5 minutes. Production always keeps `0` (disabled).
+#[doc(hidden)]
+pub struct ScopedStreamIdleTimeoutGuard(u64);
+
+impl Drop for ScopedStreamIdleTimeoutGuard {
+    fn drop(&mut self) {
+        TEST_STREAM_IDLE_TIMEOUT_MS.store(self.0, std::sync::atomic::Ordering::SeqCst);
     }
-    false
+}
+
+#[doc(hidden)]
+pub fn override_stream_idle_timeout_ms_for_tests(ms: u64) -> ScopedStreamIdleTimeoutGuard {
+    let prev = TEST_STREAM_IDLE_TIMEOUT_MS.swap(ms, std::sync::atomic::Ordering::SeqCst);
+    ScopedStreamIdleTimeoutGuard(prev)
+}
+
+fn effective_post_output_idle_timeout(default_timeout: std::time::Duration) -> std::time::Duration {
+    let override_ms = TEST_STREAM_IDLE_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if override_ms > 0 {
+        std::time::Duration::from_millis(override_ms)
+    } else {
+        default_timeout
+    }
+}
+
+static TEST_SSE_LOOP_COUNTER_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static TEST_SSE_LOOP_ITERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Scoped test guard that counts iterations of the post-commit SSE `tokio::select!` loop
+/// to deterministically detect SIGTERM busy-spin regressions without `libc` dependencies.
+#[doc(hidden)]
+pub struct ScopedSseLoopCounterGuard {
+    prev_enabled: bool,
+}
+
+impl ScopedSseLoopCounterGuard {
+    pub fn count(&self) -> usize {
+        TEST_SSE_LOOP_ITERS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn reset(&self) {
+        TEST_SSE_LOOP_ITERS.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for ScopedSseLoopCounterGuard {
+    fn drop(&mut self) {
+        TEST_SSE_LOOP_COUNTER_ENABLED
+            .store(self.prev_enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[doc(hidden)]
+pub fn start_sse_loop_counter_for_tests() -> ScopedSseLoopCounterGuard {
+    TEST_SSE_LOOP_ITERS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let prev_enabled =
+        TEST_SSE_LOOP_COUNTER_ENABLED.swap(true, std::sync::atomic::Ordering::SeqCst);
+    ScopedSseLoopCounterGuard { prev_enabled }
+}
+
+/// Extract `(code_lower, err_type_lower, raw_message)` from a WebSocket `response.failed`/`error`
+/// JSON frame, matching `apicloud_openai::sse::locate_error_event_object` semantics:
+/// only object-typed `/response/error` or `/error` are treated as nested error objects;
+/// when falling back to root `&ev`, `err_type` is left empty so top-level `"type": "error"`
+/// never pollutes `turn_error_type`.
+fn extract_ws_error_fields(ev: &Value) -> (String, String, String) {
+    let (err_obj, is_nested) = if let Some(obj) = ev.pointer("/response/error").filter(|v| v.is_object()) {
+        (obj, true)
+    } else if let Some(obj) = ev.get("error").filter(|v| v.is_object()) {
+        (obj, true)
+    } else {
+        (ev, false)
+    };
+    let code = err_obj
+        .get("code")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let err_type = if is_nested {
+        err_obj
+            .get("type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let msg_raw = err_obj
+        .get("message")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Upstream WebSocket error")
+        .to_string();
+    (code, err_type, msg_raw)
 }
 
 fn is_h2_protocol_error(err_str: &str) -> bool {
-    let lower = err_str.to_ascii_lowercase();
-    let has_hard_h2_proto = [
-        "goaway",
-        "rst_stream",
-        "refused_stream",
-        "protocol_error",
-        "protocol error",
-        "frame_size_error",
-        "frame too large",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
-    if has_hard_h2_proto {
-        return true;
-    }
-    if [
-        "timed out",
-        "timeout",
-        "connection refused",
-        "dns",
-        "canceled",
-        "cancelled",
-    ]
-    .iter()
-    .any(|excl| lower.contains(excl))
-    {
-        return false;
-    }
-    lower.contains("http2")
-        || lower.contains("http/2")
-        || contains_delimited_h2_token(&lower, "stream error")
-        || lower.contains("alpn")
-        || contains_delimited_h2_token(&lower, "h2:")
-        || contains_delimited_h2_token(&lower, "h2 ")
+    is_h2_protocol_error_message(err_str)
 }
 
 fn resolve_ws_openai_beta(inbound_headers: &HeaderMap) -> String {
@@ -1836,10 +1892,10 @@ async fn handle_responses_inner(
                 settings
                     .codex_client
                     .high_reasoning_first_output_timeout_seconds
+                    .max(10)
             } else {
-                settings.codex_client.first_output_timeout_seconds
-            }
-            .max(10);
+                settings.codex_client.first_output_timeout_seconds.max(5)
+            };
             std::time::Duration::from_secs(secs)
         };
         let hop_first_output_timeout = if attempt > 0 {
@@ -2927,11 +2983,11 @@ async fn handle_responses_inner(
             let force_tier_bg = force_tier.map(ToString::to_string);
             let header_latency_ms_bg = header_latency_ms;
             let attempt_started_bg = attempt_started;
-            let post_output_idle_timeout = if is_high_reasoning {
+            let post_output_idle_timeout = effective_post_output_idle_timeout(if is_high_reasoning {
                 first_output_timeout.max(std::time::Duration::from_secs(300))
             } else {
                 std::time::Duration::from_secs(300)
-            };
+            });
 
             // R2-044: Track SSE streaming/drain task in `bg_tasks` for graceful shutdown.
             state.bg_tasks.spawn(async move {
@@ -3001,6 +3057,11 @@ async fn handle_responses_inner(
 
                 if !stage_eof {
                     loop {
+                        if TEST_SSE_LOOP_COUNTER_ENABLED
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            TEST_SSE_LOOP_ITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let (read_timeout, wait_kind) = if let Some(dl) = disconnect_drain_deadline {
                             let rem = dl.saturating_duration_since(Instant::now());
                             if rem.is_zero() {
@@ -3547,15 +3608,47 @@ async fn handle_responses_inner(
         }
 
         let ns_handle = state.bg_tasks.spawn(async move {
+            let non_stream_read_timeout =
+                effective_post_output_idle_timeout(std::time::Duration::from_secs(300));
             let resp_bytes = match read_response_bytes_bounded(
                 upstream_resp,
                 MAX_NON_STREAM_RESPONSE_BYTES,
-                std::time::Duration::from_secs(300),
+                non_stream_read_timeout,
             )
             .await
             {
                 Ok(b) => b,
                 Err(e) => {
+                    let is_read_timeout = matches!(
+                        &e,
+                        AppError::Api {
+                            category: ErrorCategory::Timeout,
+                            ..
+                        }
+                    );
+                    if is_read_timeout {
+                        let timeout_cnt = state_ns.ewma.record_stream_timeout(acc_ns.id);
+                        if timeout_cnt >= 3 {
+                            let _ = set_account_temp_unschedulable(
+                                &state_ns.db,
+                                acc_ns.id,
+                                Utc::now() + Duration::seconds(300),
+                                "stream_timeout_threshold",
+                            )
+                            .await;
+                            state_ns.trigger_scheduler_reload_and_broadcast();
+                        }
+                        guard.skip_sticky_update();
+                        if let Some(sh) = sticky_ns.as_deref() {
+                            let _ = clear_sticky_session(
+                                &state_ns.redis,
+                                snap_ns.group.id,
+                                sh,
+                                Some(acc_ns.id),
+                            )
+                            .await;
+                        }
+                    }
                     record_gateway_error(
                         &state_ns,
                         &req_id_ns,
@@ -3565,7 +3658,11 @@ async fn handle_responses_inner(
                         Some(&meta_ns.model),
                         &inbound_ep_ns,
                         &e,
-                        Some(502),
+                        if is_read_timeout {
+                            Some(200)
+                        } else {
+                            Some(502)
+                        },
                         started,
                         &client_ip_ns,
                         &hdrs_ns,
@@ -5469,6 +5566,10 @@ async fn run_ws_session(
                             let mut turn_healthy = true;
                             let mut turn_failed = false;
                             let mut turn_error_msg: Option<String> = None;
+                            let mut turn_error_code: Option<String> = None;
+                            let mut turn_error_type: Option<String> = None;
+                            let mut ws_post_commit_idle_timeout = false;
+                            let mut forwarded_terminal_frame = false;
                             let mut first_ms: Option<i32> = None;
                             let mut first_frame_ms: Option<f64> = None;
                             let mut staged_frames: Vec<String> = Vec::new();
@@ -5501,10 +5602,10 @@ async fn run_ws_session(
                                     settings
                                         .codex_client
                                         .high_reasoning_first_output_timeout_seconds
+                                        .max(10)
                                 } else {
-                                    settings.codex_client.first_output_timeout_seconds
-                                }
-                                .max(10),
+                                    settings.codex_client.first_output_timeout_seconds.max(5)
+                                },
                             );
                             let ws_first_timeout = if ws_attempt > 0 {
                                 let rem =
@@ -5515,7 +5616,13 @@ async fn run_ws_session(
                             };
                             let ws_first_deadline = Instant::now() + ws_first_timeout;
                             let mut ws_last_activity = Instant::now();
-                            let ws_idle_timeout = std::time::Duration::from_secs(300);
+                            let ws_idle_timeout = effective_post_output_idle_timeout(
+                                if high_reasoning {
+                                    base_ws_first_timeout.max(std::time::Duration::from_secs(300))
+                                } else {
+                                    std::time::Duration::from_secs(300)
+                                },
+                            );
                             let mut slot_refresh_ticker =
                                 tokio::time::interval(std::time::Duration::from_secs(300));
                             slot_refresh_ticker.tick().await;
@@ -5541,7 +5648,9 @@ async fn run_ws_session(
                                         ws_need_timeout_failover = true;
                                     } else {
                                         turn_failed = true;
-                                        turn_error_msg = Some("Upstream WS read timeout".into());
+                                        ws_post_commit_idle_timeout = true;
+                                        turn_error_msg =
+                                            Some("Upstream WS idle timeout after semantic output".into());
                                     }
                                     break;
                                 }
@@ -5598,7 +5707,11 @@ async fn run_ws_session(
                                                 ws_need_timeout_failover = true;
                                             } else {
                                                 turn_failed = true;
-                                                turn_error_msg = Some("Upstream WS read timeout".into());
+                                                ws_post_commit_idle_timeout = true;
+                                                turn_error_msg = Some(
+                                                    "Upstream WS idle timeout after semantic output"
+                                                        .into(),
+                                                );
                                             }
                                         }
                                         break;
@@ -5732,27 +5845,15 @@ async fn run_ws_session(
                                                             if let Some(u) = ev.pointer("/response/usage").or_else(|| ev.get("usage")) {
                                                                 extract_usage_from_value(Some(u), &mut turn_usage);
                                                             }
-                                                            let err_obj = ev
-                                                                .pointer("/response/error")
-                                                                .or_else(|| ev.get("error"))
-                                                                .unwrap_or(&ev);
-                                                            let code = err_obj
-                                                                .get("code")
-                                                                .and_then(|x| x.as_str())
-                                                                .unwrap_or("")
-                                                                .trim()
-                                                                .to_ascii_lowercase();
-                                                            let err_type = err_obj
-                                                                .get("type")
-                                                                .and_then(|x| x.as_str())
-                                                                .unwrap_or("")
-                                                                .trim()
-                                                                .to_ascii_lowercase();
-                                                            let msg_raw = err_obj
-                                                                .get("message")
-                                                                .and_then(|x| x.as_str())
-                                                                .unwrap_or("Upstream WebSocket error");
-                                                            turn_error_msg = Some(msg_raw.to_string());
+                                                            let (code, err_type, msg_raw) =
+                                                                extract_ws_error_fields(&ev);
+                                                            if !code.is_empty() {
+                                                                turn_error_code = Some(code.clone());
+                                                            }
+                                                            if !err_type.is_empty() {
+                                                                turn_error_type = Some(err_type.clone());
+                                                            }
+                                                            turn_error_msg = Some(msg_raw.clone());
                                                             let msg = msg_raw.to_ascii_lowercase();
                                                             ws_retry_after = extract_retry_after_from_json(&ev);
                                                             if code == "websocket_connection_limit_reached" {
@@ -5763,12 +5864,6 @@ async fn run_ws_session(
                                                                 || msg.contains("invalid_encrypted_content")
                                                             {
                                                                 is_invalid_enc = true;
-                                                            } else if code == "usage_limit_reached"
-                                                                || code == "insufficient_quota"
-                                                                || code == "rate_limit_exceeded"
-                                                                || msg.contains("usage_limit_reached")
-                                                            {
-                                                                is_ratelimit_err = true;
                                                             } else if matches!(
                                                                 code.as_str(),
                                                                 "server_is_overloaded"
@@ -5776,7 +5871,23 @@ async fn run_ws_session(
                                                                     | "slow_down"
                                                                     | "policy_capacity_unavailable"
                                                             ) || err_type == "overloaded_error"
-                                                                || msg.contains("server_is_overloaded")
+                                                            {
+                                                                is_capacity_shed_err = true;
+                                                            } else if matches!(
+                                                                code.as_str(),
+                                                                "usage_limit_reached"
+                                                                    | "insufficient_quota"
+                                                                    | "rate_limit_exceeded"
+                                                            ) || matches!(
+                                                                err_type.as_str(),
+                                                                "rate_limit_error"
+                                                                    | "insufficient_quota"
+                                                                    | "usage_limit_reached"
+                                                            ) || msg.contains("usage_limit_reached")
+                                                                || msg.contains("insufficient_quota")
+                                                            {
+                                                                is_ratelimit_err = true;
+                                                            } else if msg.contains("server_is_overloaded")
                                                                 || msg.contains("model_at_capacity")
                                                             {
                                                                 is_capacity_shed_err = true;
@@ -5798,19 +5909,7 @@ async fn run_ws_session(
                                                                 ws_streamed_bytes.saturating_add(delta_len);
                                                         }
                                                         t if t.contains("content_part.added")
-                                                            || matches!(
-                                                                t,
-                                                                "response.reasoning_summary_part.added"
-                                                                    | "response.web_search_call.in_progress"
-                                                                    | "response.file_search_call.in_progress"
-                                                                    | "response.image_generation_call.partial_image"
-                                                                    | "response.compaction.compacting"
-                                                                    | "response.compaction.completed"
-                                                                    | "response.compaction.done"
-                                                                    | "response.code_interpreter_call.in_progress"
-                                                                    | "response.code_interpreter_call.interpreting"
-                                                                    | "response.mcp_call.in_progress"
-                                                            ) =>
+                                                            || is_active_progress_event_type(t) =>
                                                         {
                                                             is_semantic_frame = true;
                                                         }
@@ -5848,9 +5947,13 @@ async fn run_ws_session(
                                                     break;
                                                 }
 
-                                                let outbound_t =
+                                                // Hot-path zero second-DOM-parse: only rewrite frames classified as CapacityShed.
+                                                let outbound_t = if is_capacity_shed_err {
                                                     rewrite_capacity_shed_ws_frame(&t_str)
-                                                        .unwrap_or(t_str);
+                                                        .unwrap_or(t_str)
+                                                } else {
+                                                    t_str
+                                                };
 
                                                 if !client_closed_during_turn {
                                                     if !emitted_semantic {
@@ -5865,13 +5968,18 @@ async fn run_ws_session(
                                                             if is_semantic_frame || turn_completed {
                                                                 first_ms = Some(turn_started.elapsed().as_millis() as i32);
                                                             }
+                                                            let mut sent_all_staged = true;
                                                             for sf in staged_frames.drain(..) {
                                                                 if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Text(sf.into())).await {
                                                                     client_closed_during_turn = true;
                                                                     client_disconnected = true;
                                                                     client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                                    sent_all_staged = false;
                                                                     break;
                                                                 }
+                                                            }
+                                                            if is_terminal && sent_all_staged {
+                                                                forwarded_terminal_frame = true;
                                                             }
                                                         }
                                                     } else {
@@ -5885,6 +5993,8 @@ async fn run_ws_session(
                                                             client_closed_during_turn = true;
                                                             client_disconnected = true;
                                                             client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                        } else if is_terminal {
+                                                            forwarded_terminal_frame = true;
                                                         }
                                                     }
                                                 } else if first_ms.is_none()
@@ -6213,16 +6323,31 @@ async fn run_ws_session(
                                         break;
                                     }
                                 }
-                                // R2-038: Notify client if upstream died post-commit before terminal frame.
-                                if turn_failed && !turn_completed && !client_disconnected {
+                                // R2-038: Notify client if upstream died or timed out post-commit before forwarding a terminal frame.
+                                if turn_failed
+                                    && !turn_completed
+                                    && !client_disconnected
+                                    && !forwarded_terminal_frame
+                                {
+                                    let (err_code, err_msg) = if ws_post_commit_idle_timeout {
+                                        (
+                                            "UPSTREAM_WS_IDLE_TIMEOUT",
+                                            "Upstream WebSocket stream timed out while waiting for next event",
+                                        )
+                                    } else {
+                                        (
+                                            "UPSTREAM_WS_INTERRUPTED",
+                                            "Upstream WebSocket stream terminated unexpectedly",
+                                        )
+                                    };
                                     let _ = send_client_ws_bounded(
                                         &mut client_ws,
                                         AxumWsMsg::Text(
                                             json!({
                                                 "type": "error",
                                                 "error": {
-                                                    "code": "UPSTREAM_WS_INTERRUPTED",
-                                                    "message": "Upstream WebSocket stream terminated unexpectedly"
+                                                    "code": err_code,
+                                                    "message": err_msg
                                                 }
                                             })
                                             .to_string()
@@ -6238,6 +6363,22 @@ async fn run_ws_session(
                             } else {
                                 ws_close_with_timeout(up_conn.ws);
                             }
+
+                            let ws_in_stream_client_4xx = if turn_failed
+                                && !ws_need_capacity_shed_failover
+                                && !ws_need_overload_failover
+                                && !ws_need_ratelimit_failover
+                                && !ws_post_commit_idle_timeout
+                                && !is_prev_resp_not_found_terminal
+                            {
+                                classify_in_stream_client_4xx(
+                                    turn_error_code.as_deref(),
+                                    turn_error_type.as_deref(),
+                                    turn_error_msg.as_deref(),
+                                )
+                            } else {
+                                None
+                            };
 
                             let any_failure = ws_need_capacity_shed_failover
                                 || ws_need_timeout_failover
@@ -6298,6 +6439,31 @@ async fn run_ws_session(
                                     .await;
                                 }
                                 state.trigger_scheduler_reload_and_broadcast();
+                            } else if ws_in_stream_client_4xx.is_some() {
+                                // LIVE P1-2: Client-caused in-stream 4xx (e.g., context_length_exceeded) must
+                                // NOT penalize healthy account EWMA or evict sticky session.
+                            } else if ws_post_commit_idle_timeout {
+                                let timeout_cnt = state.ewma.record_stream_timeout(acc.id);
+                                if timeout_cnt >= 3 {
+                                    let _ = set_account_temp_unschedulable(
+                                        &state.db,
+                                        acc.id,
+                                        Utc::now() + Duration::seconds(300),
+                                        "stream_timeout_threshold",
+                                    )
+                                    .await;
+                                    state.trigger_scheduler_reload_and_broadcast();
+                                }
+                                guard.skip_sticky_update();
+                                if let Some(sh) = turn_sticky_hash.as_deref() {
+                                    let _ = clear_sticky_session(
+                                        &state.redis,
+                                        snap.group.id,
+                                        sh,
+                                        Some(acc.id),
+                                    )
+                                    .await;
+                                }
                             } else if turn_failed {
                                 if !is_prev_resp_not_found_terminal {
                                     state.ewma.record_error(acc.id);
@@ -6333,25 +6499,67 @@ async fn run_ws_session(
                                 .as_deref()
                                 .unwrap_or(&upstream_ws_model);
 
-                            // R2-061 / R2-234 / BE-05 / CODE P1-1: On post-commit WS turn failures,
+                            // R2-061 / R2-234 / BE-05 / CODE P1-1 / LIVE P1-2: On post-commit WS turn failures,
                             // record `ops_error_logs` with real `upstream_status = Some(200)` and settle
                             // partial token cost WITHOUT writing `usage_logs` or success rollup counts.
                             if any_failure {
-                                let ws_err = if ws_need_capacity_shed_failover {
-                                    AppError::upstream_service_unavailable(
-                                        "UPSTREAM_CAPACITY_SHED",
-                                        "Upstream temporarily shed request capacity",
-                                        ErrorCategory::CapacityShed,
-                                        None,
+                                let (ws_err, count_in_sla) = if ws_need_capacity_shed_failover {
+                                    (
+                                        AppError::upstream_service_unavailable(
+                                            "UPSTREAM_CAPACITY_SHED",
+                                            "Upstream temporarily shed request capacity",
+                                            ErrorCategory::CapacityShed,
+                                            None,
+                                        ),
+                                        true,
+                                    )
+                                } else if let Some(client_cat) = ws_in_stream_client_4xx {
+                                    let err_code = match client_cat {
+                                        ErrorCategory::ContextLimit => "CONTEXT_LENGTH_EXCEEDED",
+                                        ErrorCategory::ContentPolicy => "CONTENT_POLICY_VIOLATION",
+                                        ErrorCategory::ModelUnsupported => "MODEL_UNSUPPORTED",
+                                        _ => "INVALID_REQUEST_ERROR",
+                                    };
+                                    let safe_msg: String = turn_error_msg
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.chars().take(300).collect())
+                                        .unwrap_or_else(|| {
+                                            "Upstream rejected the request parameters.".to_string()
+                                        });
+                                    (
+                                        AppError::Api {
+                                            status: 400,
+                                            code: err_code.into(),
+                                            error_type: "invalid_request_error".into(),
+                                            message: safe_msg,
+                                            phase: ErrorPhase::Client,
+                                            category: client_cat,
+                                            retry_after: None,
+                                        },
+                                        false,
+                                    )
+                                } else if ws_post_commit_idle_timeout {
+                                    (
+                                        AppError::gateway_timeout(
+                                            "UPSTREAM_WS_IDLE_TIMEOUT",
+                                            "Upstream WebSocket stream timed out while waiting for next event",
+                                        ),
+                                        true,
                                     )
                                 } else {
-                                    AppError::bad_gateway(
-                                        "UPSTREAM_WS_TURN_FAILED",
-                                        turn_error_msg
-                                            .unwrap_or_else(|| "Upstream WebSocket turn failed".into()),
+                                    (
+                                        AppError::bad_gateway(
+                                            "UPSTREAM_WS_TURN_FAILED",
+                                            turn_error_msg.unwrap_or_else(|| {
+                                                "Upstream WebSocket turn failed".into()
+                                            }),
+                                        ),
+                                        true,
                                     )
                                 };
-                                record_gateway_error(
+                                record_gateway_error_inner(
                                     &state,
                                     &turn_req_id,
                                     &snap,
@@ -6364,6 +6572,7 @@ async fn run_ws_session(
                                     turn_started,
                                     &client_ip,
                                     &inbound_headers,
+                                    count_in_sla,
                                 );
                                 settle_partial_failed_stream_cost(
                                     &state,
@@ -10598,5 +10807,76 @@ mod unit_tests {
         assert_eq!(got_prompt.as_deref(), Some("make it bright"));
         assert_eq!(got_filename.as_deref(), Some("sample.png"));
         assert_eq!(got_img.as_deref(), Some(png_bytes));
+    }
+
+    #[test]
+    fn test_extract_ws_error_fields_matches_sse_nested_object_semantics() {
+        // 1. Nested `/response/error` object extracts code, type, and message
+        let v1 = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": " context_length_exceeded ",
+                    "type": " INVALID_REQUEST_ERROR ",
+                    "message": "too many tokens"
+                }
+            }
+        });
+        assert_eq!(
+            extract_ws_error_fields(&v1),
+            (
+                "context_length_exceeded".to_string(),
+                "invalid_request_error".to_string(),
+                "too many tokens".to_string()
+            )
+        );
+
+        // 2. Nested `/error` object extracts its own `type`
+        let v2 = json!({
+            "type": "error",
+            "error": {
+                "code": "slow_down",
+                "type": "overloaded_error",
+                "message": "busy"
+            }
+        });
+        assert_eq!(
+            extract_ws_error_fields(&v2),
+            (
+                "slow_down".to_string(),
+                "overloaded_error".to_string(),
+                "busy".to_string()
+            )
+        );
+
+        // 3. Flat root error or non-object `error` field MUST NOT treat top-level `"type": "error"` as `err_type`
+        let v3 = json!({
+            "type": "error",
+            "code": "server_is_overloaded",
+            "message": "root error"
+        });
+        assert_eq!(
+            extract_ws_error_fields(&v3),
+            (
+                "server_is_overloaded".to_string(),
+                String::new(),
+                "root error".to_string()
+            )
+        );
+
+        let v4 = json!({
+            "type": "error",
+            "error": "string_placeholder",
+            "code": "context_length_exceeded",
+            "message": "root fallback"
+        });
+        assert_eq!(
+            extract_ws_error_fields(&v4),
+            (
+                "context_length_exceeded".to_string(),
+                String::new(),
+                "root fallback".to_string()
+            )
+        );
     }
 }
