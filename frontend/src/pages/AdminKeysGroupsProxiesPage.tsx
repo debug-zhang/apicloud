@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import {
   Activity,
@@ -323,6 +323,7 @@ function AdminKeysView() {
                           <RotateCcw className="w-3 h-3" /> 清零
                         </button>
                         <button
+                          key={k.status}
                           type="button"
                           onClick={() => toggleKeyStatus(k)}
                           className="g-btn-outline px-2.5 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer"
@@ -511,7 +512,7 @@ function AdminGroupsView() {
     setEgName(g.name);
     setEgDesc(g.description ?? '');
     setEgMult(String(Number(g.rate_multiplier)));
-    setEgStatus(g.status === 'disabled' ? 'disabled' : 'active');
+    setEgStatus(g.status ?? 'active');
     setEgRpm(g.rpm_limit != null ? String(g.rpm_limit) : '');
     setEgModelAllowlist(
       g.model_allowlist?.enabled && Array.isArray(g.model_allowlist.models)
@@ -608,7 +609,7 @@ function AdminGroupsView() {
         <form onSubmit={createGroup} className="g-card p-5 grid grid-cols-1 sm:grid-cols-[1fr_140px_auto] gap-3 items-end">
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
             分组名称
-            <input required maxLength={80} value={gName} onChange={(e) => setGName(e.target.value)} placeholder="如 Codex-Pro-Pool" className="g-input text-[13px]" />
+            <input required maxLength={100} value={gName} onChange={(e) => setGName(e.target.value)} placeholder="如 Codex-Pro-Pool" className="g-input text-[13px]" />
           </label>
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
             计费倍率
@@ -831,7 +832,7 @@ function AdminGroupsView() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                   分组名称
-                  <input required maxLength={80} value={egName} onChange={(e) => setEgName(e.target.value)} className="g-input text-[13px]" />
+                  <input required maxLength={100} value={egName} onChange={(e) => setEgName(e.target.value)} className="g-input text-[13px]" />
                 </label>
                 <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                   分组状态
@@ -1029,6 +1030,9 @@ function AdminProxiesView() {
   const [proxyPage, setProxyPage] = useState(1);
   const [proxyModalOpen, setProxyModalOpen] = useState(false);
   const [proxyTab, setProxyTab] = useState<'quick' | 'standard'>('quick');
+  const quickTabRef = useRef<HTMLButtonElement>(null);
+  const standardTabRef = useRef<HTMLButtonElement>(null);
+  const keyboardTabSwitchRef = useRef(false);
   const [quickText, setQuickText] = useState('');
   const [quickImporting, setQuickImporting] = useState(false);
   const quickImportingRef = useRef(false);
@@ -1078,9 +1082,13 @@ function AdminProxiesView() {
     };
   }, []);
 
-  // Only re-focus quick textarea when switching tabs AFTER modal was already open (preserves ModalDialog prevActive focus restoration, FE-04)
+  // Only re-focus quick textarea when switching tabs via pointer AFTER modal was already open
+  // (preserves ModalDialog prevActive focus restoration, FE-04, and WAI-ARIA keyboard tab focus).
   useEffect(() => {
+    const fromKeyboard = keyboardTabSwitchRef.current;
+    keyboardTabSwitchRef.current = false;
     if (
+      !fromKeyboard &&
       wasOpenRef.current &&
       proxyModalOpen &&
       prevProxyTabRef.current !== 'quick' &&
@@ -1095,6 +1103,28 @@ function AdminProxiesView() {
   const closeProxyCreateModal = () => {
     setProxyModalOpen(false);
     setPPass('');
+  };
+
+  const handleProxyTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    let next: 'quick' | 'standard' | null = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      next = proxyTab === 'quick' ? 'standard' : 'quick';
+    } else if (e.key === 'Home') {
+      next = 'quick';
+    } else if (e.key === 'End') {
+      next = 'standard';
+    }
+    if (!next) return;
+    e.preventDefault();
+    if (next !== proxyTab) {
+      keyboardTabSwitchRef.current = true;
+      setProxyTab(next);
+    }
+    if (next === 'quick') {
+      quickTabRef.current?.focus();
+    } else {
+      standardTabRef.current?.focus();
+    }
   };
 
   const closeEditProxyModal = () => {
@@ -1710,11 +1740,25 @@ function AdminProxiesView() {
         maxWidth="max-w-xl"
         busy={quickImporting || creatingProxy}
       >
-        <div className="flex items-center gap-6 border-b border-[var(--border-hairline)]">
+        <div
+          role="tablist"
+          aria-label="添加代理方式"
+          className="flex items-center gap-6 border-b border-[var(--border-hairline)] overflow-x-auto"
+        >
           <button
+            ref={quickTabRef}
             type="button"
-            onClick={() => setProxyTab('quick')}
-            className={`pb-2.5 text-[13px] font-medium inline-flex items-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
+            role="tab"
+            id="proxy-add-tab-quick"
+            tabIndex={proxyTab === 'quick' ? 0 : -1}
+            aria-selected={proxyTab === 'quick'}
+            aria-controls={proxyTab === 'quick' ? 'proxy-add-panel-quick' : undefined}
+            onClick={() => {
+              keyboardTabSwitchRef.current = false;
+              setProxyTab('quick');
+            }}
+            onKeyDown={handleProxyTabKeyDown}
+            className={`pb-2.5 text-[13px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
               proxyTab === 'quick'
                 ? 'border-[var(--brand-primary)] text-[var(--brand-primary)]'
                 : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -1723,9 +1767,19 @@ function AdminProxiesView() {
             <ListPlus className="w-4 h-4" /> 快捷添加
           </button>
           <button
+            ref={standardTabRef}
             type="button"
-            onClick={() => setProxyTab('standard')}
-            className={`pb-2.5 text-[13px] font-medium inline-flex items-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
+            role="tab"
+            id="proxy-add-tab-standard"
+            tabIndex={proxyTab === 'standard' ? 0 : -1}
+            aria-selected={proxyTab === 'standard'}
+            aria-controls={proxyTab === 'standard' ? 'proxy-add-panel-standard' : undefined}
+            onClick={() => {
+              keyboardTabSwitchRef.current = false;
+              setProxyTab('standard');
+            }}
+            onKeyDown={handleProxyTabKeyDown}
+            className={`pb-2.5 text-[13px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
               proxyTab === 'standard'
                 ? 'border-[var(--brand-primary)] text-[var(--brand-primary)]'
                 : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -1736,7 +1790,13 @@ function AdminProxiesView() {
         </div>
 
         {proxyTab === 'quick' ? (
-          <form onSubmit={handleQuickImportProxies} className="flex flex-col gap-3">
+          <form
+            id="proxy-add-panel-quick"
+            role="tabpanel"
+            aria-labelledby="proxy-add-tab-quick"
+            onSubmit={handleQuickImportProxies}
+            className="flex flex-col gap-3"
+          >
             <label className="flex flex-col gap-1.5 text-[13px] font-medium text-[var(--text-primary)]">
               代理列表
               <textarea
@@ -1787,7 +1847,13 @@ function AdminProxiesView() {
             </div>
           </form>
         ) : (
-          <form onSubmit={createProxy} className="flex flex-col gap-3">
+          <form
+            id="proxy-add-panel-standard"
+            role="tabpanel"
+            aria-labelledby="proxy-add-tab-standard"
+            onSubmit={createProxy}
+            className="flex flex-col gap-3"
+          >
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 代理别名

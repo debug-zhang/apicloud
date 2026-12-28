@@ -515,6 +515,43 @@ describe('Switch, KpiCard, EmptyState, PageSkeleton & RelativeTime', () => {
     view2.unmount();
   });
 
+  it('asserts terminal DOM text for RelativeTime(futureOnly) across +1s -> 0 -> -1s -> -60s timeline without past tense', () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse('2026-06-01T14:00:00.000Z');
+    vi.setSystemTime(baseMs);
+    const targetIso = new Date(baseMs + 1_000).toISOString();
+
+    const { container, rerender, unmount } = render(<RelativeTime iso={targetIso} futureOnly />);
+    const timeEl = () => container.querySelector('time')!;
+
+    // +1s before target
+    expect(timeEl().textContent).toBe('即将');
+    expect(timeEl().textContent).not.toMatch(/刚刚|秒前|分钟前/);
+
+    // 0s exact boundary
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(timeEl().textContent).toBe('即将恢复');
+    expect(timeEl().textContent).not.toMatch(/刚刚|秒前|分钟前/);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // -1s past target
+    vi.setSystemTime(baseMs + 2_000);
+    rerender(<RelativeTime iso={targetIso} futureOnly />);
+    expect(timeEl().textContent).toBe('即将恢复');
+    expect(timeEl().textContent).not.toMatch(/刚刚|秒前|分钟前/);
+
+    // -60s past target
+    vi.setSystemTime(baseMs + 61_000);
+    rerender(<RelativeTime iso={targetIso} futureOnly />);
+    expect(timeEl().textContent).toBe('即将恢复');
+    expect(timeEl().textContent).not.toMatch(/刚刚|秒前|分钟前/);
+    expect(vi.getTimerCount()).toBe(0);
+
+    unmount();
+  });
+
   it('resets selectedSlot when range changes and syncs/clears selectedSlot on observed_at refresh (FE-12)', () => {
     const baseData = createChannelMonitorResponse({
       range: '3h',

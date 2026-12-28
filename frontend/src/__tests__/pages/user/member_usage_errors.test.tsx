@@ -236,7 +236,9 @@ describe('MemberUsageErrorsPage', () => {
     });
 
     expect(await screen.findByText('clamped-model')).toBeInTheDocument();
-    await waitFor(() => expect(window.location.search).toBe(''));
+    // Auto-clamp updates UI state back to page 1 without reverse history.replaceState in useEffect
+    expect(router.lastCall('/api/v1/me/usage', 'GET')?.searchParams.get('page')).toBe('1');
+    expect(window.location.search).toBe('?page=2');
   });
 
   it('switches to errors tab (including via URL query), paginates, auto-clamps error page, and handles error/empty/retry states', async () => {
@@ -361,7 +363,7 @@ describe('MemberUsageErrorsPage', () => {
     expect(await screen.findByText('$0.0000')).toBeInTheDocument();
 
     await user.click(screen.getByRole('tab', { name: /错误诊断/ }));
-    expect(await screen.findByText('— · rate_limit')).toBeInTheDocument();
+    expect(await screen.findByText('— · rate_or_capacity')).toBeInTheDocument();
 
     // Omitted items on usage & errors
     router.get('/api/v1/me/usage', () => jsonResponse({ total: 0 }));

@@ -49,7 +49,8 @@ function installCompleteStrictBackend() {
       {
         method: 'GET',
         path: '/api/v1/public/channel-monitor',
-        handler: () => createChannelMonitorResponse({ range: '3h' }),
+        handler: (ctx) =>
+          createChannelMonitorResponse({ range: ctx.searchParams.get('range') ?? '3h' }),
       },
       {
         method: 'GET',
@@ -204,14 +205,41 @@ function installCompleteStrictBackend() {
             weight_load: 2,
             adaptive_concurrency_enabled: true,
           },
-          quota_auto_pause: { default_threshold_5h: 0, default_threshold_7d: 80 },
+          quota_auto_pause: {
+            default_threshold_5h: 0,
+            default_threshold_7d: 80,
+            stale_snapshot_seconds: 7200,
+          },
           codex_client: {
             enforce_allowed_clients: true,
             enforce_codex_cli_only: false,
             default_fingerprint_mode: 'off',
+            allow_app_server_clients: false,
+            canonical_client_version: '0.180.0',
+            canonical_originator: 'codex_cli_rs',
+            compact_fallback_model: 'gpt-5.4',
+            first_output_timeout_seconds: 45,
+            high_reasoning_first_output_timeout_seconds: 120,
+          },
+          cooldowns: {
+            reachability_cooldown_seconds: 30,
+            proxy_auth_cooldown_seconds: 600,
+            rate_limit_429_default_seconds: 60,
+            overload_529_default_seconds: 180,
+            retry_after_max_seconds: 300,
+            h2_fallback_error_threshold: 2,
+            h2_fallback_window_seconds: 60,
+            h2_fallback_ttl_seconds: 600,
+          },
+          models_cache: {
+            ttl_seconds: 3600,
+            stale_while_revalidate_seconds: 1800,
+            min_codex_models: 5,
+            min_visible_codex_models: 3,
           },
           curated_monitor_models: ['gpt-5.3-codex'],
           public_status_enabled: true,
+          site_name: 'APICloud',
           log_level: 'info',
         }),
       },
@@ -407,39 +435,292 @@ describe('Prefetch zero-extra-request contract & real page integrations', () => 
     },
   );
 
-  it.each(['errors', 'audit'] as const)(
-    'triggers 0 extra network requests on mount for /admin/logs?tab=%s after prefetchRouteData("admin-logs")',
-    async (tab) => {
+  it.each([
+    {
+      label: '/status?range=24h',
+      url: '/status?range=24h',
+      route: 'status',
+      user: null,
+      token: null,
+      minQueries: 1,
+      renderPage: () => <StatusPage />,
+      assertMounted: () => {
+        expect(screen.getByRole('button', { name: '24h' })).toHaveAttribute('aria-pressed', 'true');
+      },
+    },
+    {
+      label: '/usage?tab=errors&range=30d&err_page=2',
+      url: '/usage?tab=errors&range=30d&err_page=2',
+      route: 'me-usage',
+      user: member,
+      token: 'tok-member',
+      minQueries: 3,
+      setupExtra: (router: ReturnType<typeof installCompleteStrictBackend>['router']) => {
+        // Provide >=2 pages so err_page=2 is valid and does not trigger auto-clamp refetch
+        router.get('/api/v1/me/errors', () => ({ items: [createErrorLogItem()], total: 60 }));
+      },
+      renderPage: () => <MemberUsageErrorsPage />,
+      assertMounted: () => {
+        expect(screen.getByRole('tab', { name: /错误诊断/ })).toHaveAttribute('aria-selected', 'true');
+      },
+    },
+    {
+      label: '/team/logs?tab=errors',
+      url: '/team/logs?tab=errors',
+      route: 'team-logs',
+      user: tl,
+      token: 'tok-tl',
+      minQueries: 3,
+      renderPage: () => (
+        <TeamPortalPage key={tl.team!.team_id} teamId={tl.team!.team_id} tab="logs" />
+      ),
+      assertMounted: () => {
+        expect(screen.getByRole('tab', { name: /团队错误诊断/ })).toHaveAttribute('aria-selected', 'true');
+      },
+    },
+    {
+      label: '/admin/accounts?tab=errors',
+      url: '/admin/accounts?tab=errors',
+      route: 'admin-accounts',
+      user: admin,
+      token: 'tok-admin',
+      minQueries: 4,
+      renderPage: () => <AdminAccountsPage onGoSettings={vi.fn()} />,
+      assertMounted: () => {
+        expect(screen.getByRole('tab', { name: /号池错误诊断/ })).toHaveAttribute('aria-selected', 'true');
+      },
+    },
+    {
+      label: '/admin/logs?tab=errors',
+      url: '/admin/logs?tab=errors',
+      route: 'admin-logs',
+      user: admin,
+      token: 'tok-admin',
+      minQueries: 1,
+      renderPage: () => <AdminSettingsLogsPage key="logs-errors" mode="logs" />,
+      assertMounted: () => {
+        expect(screen.getByRole('tab', { name: '异常诊断' })).toHaveAttribute('aria-selected', 'true');
+      },
+    },
+    {
+      label: '/admin/logs?tab=audit',
+      url: '/admin/logs?tab=audit',
+      route: 'admin-logs',
+      user: admin,
+      token: 'tok-admin',
+      minQueries: 1,
+      renderPage: () => <AdminSettingsLogsPage key="logs-audit" mode="logs" />,
+      assertMounted: () => {
+        expect(screen.getByRole('tab', { name: '管理审计' })).toHaveAttribute('aria-selected', 'true');
+      },
+    },
+  ])(
+    'triggers 0 extra network requests on mount for deep-link $label after prefetchRouteData($route)',
+    async ({ url, route, user, token, minQueries, setupExtra, renderPage, assertMounted }) => {
       const { router } = installCompleteStrictBackend();
-      setStoredToken('tok-admin');
+      setupExtra?.(router);
+      setStoredToken(token);
       const qc = createProdLikeQueryClient();
-      window.history.replaceState(null, '', `/admin/logs?tab=${tab}`);
+      window.history.replaceState(null, '', url);
       try {
-        prefetchRouteData(qc, 'admin-logs', admin);
+        prefetchRouteData(qc, route, user);
         await waitFor(() => {
           const queries = qc.getQueryCache().getAll();
-          expect(queries).toHaveLength(1);
-          expect(queries[0].state.fetchStatus).toBe('idle');
-          expect(queries[0].state.status).toBe('success');
+          expect(queries.length).toBeGreaterThanOrEqual(minQueries);
+          expect(
+            queries.every((q) => q.state.fetchStatus === 'idle' && q.state.status === 'success'),
+          ).toBe(true);
         });
         expect(router.unhandledCalls).toEqual([]);
         router.clearCalls();
 
         const view = render(
           <QueryClientProvider client={qc}>
-            <ToastProvider>
-              <AdminSettingsLogsPage key={`logs-${tab}`} mode="logs" />
-            </ToastProvider>
+            <ToastProvider>{renderPage()}</ToastProvider>
           </QueryClientProvider>,
         );
         await act(async () => {
           await Promise.resolve();
         });
+        assertMounted();
         expect(
           router.calls.map((c) => `${c.method} ${c.pathname}${c.url.search}`),
+          `unexpected extra requests after deep-link prefetch for ${url}`,
         ).toEqual([]);
         view.unmount();
       } finally {
+        window.history.replaceState(null, '', '/');
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: 'StatusPage',
+      initialUrl: '/status?range=3h&ext=keep',
+      popUrl: '/status?range=24h&ext=keep',
+      token: null,
+      renderPage: () => <StatusPage />,
+      assertReady: async () => {
+        expect(await screen.findByRole('button', { name: '3h' })).toHaveAttribute(
+          'aria-pressed',
+          'true',
+        );
+      },
+      assertAfterPop: async () => {
+        await waitFor(() => {
+          expect(screen.getByRole('button', { name: '24h' })).toHaveAttribute(
+            'aria-pressed',
+            'true',
+          );
+        });
+      },
+    },
+    {
+      name: 'MemberUsageErrorsPage',
+      initialUrl: '/usage?ext=keep',
+      popUrl: '/usage?tab=errors&range=30d&err_page=2&ext=keep',
+      token: 'tok-member',
+      setupExtra: (router: ReturnType<typeof installCompleteStrictBackend>['router']) => {
+        router.get('/api/v1/me/errors', () => ({ items: [createErrorLogItem()], total: 60 }));
+      },
+      renderPage: () => <MemberUsageErrorsPage />,
+      assertReady: async () => {
+        expect(await screen.findByRole('tab', { name: /调用明细/ })).toHaveAttribute(
+          'aria-selected',
+          'true',
+        );
+      },
+      assertAfterPop: async (router: ReturnType<typeof installCompleteStrictBackend>['router']) => {
+        await waitFor(() => {
+          expect(screen.getByRole('tab', { name: /错误诊断/ })).toHaveAttribute(
+            'aria-selected',
+            'true',
+          );
+          expect((screen.getByLabelText('时间范围') as HTMLSelectElement).value).toBe('30d');
+          expect(screen.getByText('第 2 / 2 页（共 60 条）')).toBeInTheDocument();
+        });
+        const lastErrCall = router.lastCall('/api/v1/me/errors', 'GET');
+        expect(lastErrCall?.searchParams.get('range')).toBe('30d');
+        expect(lastErrCall?.searchParams.get('page')).toBe('2');
+      },
+    },
+    {
+      name: 'TeamPortalPage',
+      initialUrl: '/team/logs?ext=keep',
+      popUrl: '/team/logs?tab=errors&ext=keep',
+      token: 'tok-tl',
+      renderPage: () => (
+        <TeamPortalPage key={tl.team!.team_id} teamId={tl.team!.team_id} tab="logs" />
+      ),
+      assertReady: async () => {
+        expect(await screen.findByRole('tab', { name: /团队调用明细/ })).toHaveAttribute(
+          'aria-selected',
+          'true',
+        );
+      },
+      assertAfterPop: async () => {
+        await waitFor(() => {
+          expect(screen.getByRole('tab', { name: /团队错误诊断/ })).toHaveAttribute(
+            'aria-selected',
+            'true',
+          );
+        });
+      },
+    },
+    {
+      name: 'AdminAccountsPage',
+      initialUrl: '/admin/accounts?ext=keep',
+      popUrl: '/admin/accounts?tab=errors&ext=keep',
+      token: 'tok-admin',
+      renderPage: () => <AdminAccountsPage onGoSettings={vi.fn()} />,
+      assertReady: async () => {
+        expect(await screen.findByRole('tab', { name: /账号池明细/ })).toHaveAttribute(
+          'aria-selected',
+          'true',
+        );
+      },
+      assertAfterPop: async () => {
+        await waitFor(() => {
+          expect(screen.getByRole('tab', { name: /号池错误诊断/ })).toHaveAttribute(
+            'aria-selected',
+            'true',
+          );
+        });
+      },
+    },
+    {
+      name: 'AdminSettingsLogsPage',
+      initialUrl: '/admin/logs?ext=keep',
+      popUrl: '/admin/logs?tab=audit&ext=keep',
+      token: 'tok-admin',
+      renderPage: () => <AdminSettingsLogsPage key="logs-pop" mode="logs" />,
+      assertReady: async () => {
+        expect(await screen.findByRole('tab', { name: '全局调用' })).toHaveAttribute(
+          'aria-selected',
+          'true',
+        );
+      },
+      assertAfterPop: async () => {
+        await waitFor(() => {
+          expect(screen.getByRole('tab', { name: '管理审计' })).toHaveAttribute(
+            'aria-selected',
+            'true',
+          );
+        });
+      },
+    },
+  ])(
+    'popstate contract ($name): syncs UI one-way with 0 replaceState calls and preserves ext=keep',
+    async ({ initialUrl, popUrl, token, setupExtra, renderPage, assertReady, assertAfterPop }) => {
+      const { router } = installCompleteStrictBackend();
+      setupExtra?.(router);
+      setStoredToken(token);
+      const qc = createProdLikeQueryClient();
+      const expectedInitSearch = new URL(initialUrl, window.location.origin).search;
+      const expectedPopSearch = new URL(popUrl, window.location.origin).search;
+      window.history.replaceState(null, '', initialUrl);
+
+      let replaceSpy: ReturnType<typeof vi.spyOn> | null = vi.spyOn(
+        window.history,
+        'replaceState',
+      );
+      const view = render(
+        <QueryClientProvider client={qc}>
+          <ToastProvider>{renderPage()}</ToastProvider>
+        </QueryClientProvider>,
+      );
+
+      try {
+        // 1. Initial mount must settle with 0 replaceState calls and preserve full initial query string
+        await assertReady();
+        await waitFor(() => expect(qc.isFetching()).toBe(0));
+        expect(replaceSpy).not.toHaveBeenCalled();
+        expect(window.location.search).toBe(expectedInitSearch);
+        expect(router.unhandledCalls).toEqual([]);
+
+        // 2. Simulate browser history navigation without counting setup URL mutation
+        replaceSpy.mockRestore();
+        window.history.replaceState(null, '', popUrl);
+        replaceSpy = vi.spyOn(window.history, 'replaceState');
+
+        act(() => {
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        });
+
+        await assertAfterPop(router);
+        await waitFor(() => expect(qc.isFetching()).toBe(0));
+        await act(async () => {
+          await Promise.resolve();
+        });
+
+        expect(replaceSpy).not.toHaveBeenCalled();
+        expect(window.location.search).toBe(expectedPopSearch);
+        expect(new URLSearchParams(window.location.search).get('ext')).toBe('keep');
+        expect(router.unhandledCalls).toEqual([]);
+      } finally {
+        replaceSpy?.mockRestore();
+        view.unmount();
         window.history.replaceState(null, '', '/');
       }
     },

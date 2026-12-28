@@ -265,7 +265,7 @@ function AdminTeamsView() {
     setTQTotal(t.default_quota_total != null && t.default_quota_total !== '' ? String(Number(t.default_quota_total)) : '');
     setTConc(String(t.default_concurrency ?? 5));
     setTRpm(t.default_rpm_limit != null ? String(t.default_rpm_limit) : '');
-    setTStatus(t.status === 'disabled' ? 'disabled' : 'active');
+    setTStatus(t.status ?? 'active');
     setTJoinPolicy(t.join_policy);
     setTJoinCode('');
     setTSyncMembers(false);
@@ -385,7 +385,7 @@ function AdminTeamsView() {
         <form onSubmit={createTeam} className="g-card p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
             团队名称
-            <input required maxLength={80} value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="如 SRE 团队" className="g-input text-[13px]" />
+            <input required maxLength={100} value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="如 SRE 团队" className="g-input text-[13px]" />
           </label>
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
             入队策略
@@ -636,7 +636,7 @@ function AdminTeamsView() {
               团队名称
               <input
                 required
-                maxLength={80}
+                maxLength={100}
                 value={tName}
                 onChange={(e) => setTName(e.target.value)}
                 className="g-input text-[13px]"
@@ -897,7 +897,7 @@ function AdminUsersView() {
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
     return users.filter((u) => {
-      if (userStatusFilter === 'pending' && u.join_status !== 'pending') return false;
+      if (userStatusFilter === 'pending' && u.join_status !== 'pending' && u.status !== 'pending_team') return false;
       if (userStatusFilter === 'disabled' && u.status !== 'disabled') return false;
       if (userStatusFilter === 'active' && u.status !== 'active') return false;
       if (userStatusFilter === 'admin' && u.role !== 'admin') return false;
@@ -1230,6 +1230,7 @@ function AdminUsersView() {
                         )}
                         {tid && u.join_status === 'active' && (
                           <button
+                            key={u.team_role === 'tl' ? 'tl' : 'member'}
                             type="button"
                             disabled={rowBusy}
                             onClick={() => void toggleTl(tid, uid, u.team_role ?? 'member')}
@@ -1317,6 +1318,7 @@ function AdminUsersView() {
                       ) : (
                         <div className="inline-flex items-center gap-1.5">
                           <button
+                            key={u.role}
                             type="button"
                             disabled={rowBusy}
                             onClick={() => toggleSystemAdmin(uid, u.email, u.role)}
@@ -1351,6 +1353,7 @@ function AdminUsersView() {
                             <RotateCcw className="w-3 h-3" /> 清零
                           </button>
                           <button
+                            key={u.status}
                             type="button"
                             disabled={rowBusy}
                             onClick={() => toggleUserStatus(u)}

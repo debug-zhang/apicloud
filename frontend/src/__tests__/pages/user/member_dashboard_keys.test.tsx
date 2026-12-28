@@ -148,10 +148,32 @@ describe('MemberDashboardPage', () => {
       await tlView.findByText('当前团队：Platform SRE（团队 TL）'),
     ).toBeInTheDocument();
     expect(tlView.getByText('近 90 日累计 $0.00')).toBeInTheDocument();
+    expect(tlView.getByText('近 90 日累计 0 次')).toBeInTheDocument();
     expect(tlView.getByText('今日均值 —')).toBeInTheDocument();
     expect(tlView.getByText('暂无历史调用趋势')).toBeInTheDocument();
     expect(tlView.getByText('暂无模型调用记录')).toBeInTheDocument();
     tlView.unmount();
+
+    // 1b. Dynamic window_days returned by backend overrides hardcoded 90d copy
+    router.get('/api/v1/me/dashboard', () =>
+      jsonResponse(
+        createDashboardPayload({
+          total: {
+            requests: 42,
+            total_tokens: 100_000,
+            actual_cost: '3.20',
+            window_days: 30,
+          },
+        }),
+      ),
+    );
+    const customWindowView = renderWithProviders(
+      <MemberDashboardPage onOpenCodexGuide={vi.fn()} onGoKeys={vi.fn()} />,
+      { token: 'tok-window-30' },
+    );
+    expect(await customWindowView.findByText('近 30 日累计 $3.20')).toBeInTheDocument();
+    expect(customWindowView.getByText('近 30 日累计 42 次')).toBeInTheDocument();
+    customWindowView.unmount();
 
     // 2. Pending onboarding member with onGoOnboarding callback
     router.get('/api/v1/me/dashboard', () =>

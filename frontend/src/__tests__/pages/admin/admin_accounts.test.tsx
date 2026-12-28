@@ -1648,4 +1648,98 @@ describe('AdminAccountsPage', () => {
     await user.click(screen.getByRole('button', { name: '重置' }));
     expect((screen.getByLabelText('SLA 归类') as HTMLSelectElement).value).toBe('');
   });
+
+  it.each(['active', 'disabled', 'error'] as const)(
+    'preserves initial status "%s" in edit account modal without binary folding',
+    async (initialStatus) => {
+      const acc = createAccountItem({
+        id: 960,
+        name: `acct-matrix-${initialStatus}`,
+        status: initialStatus,
+        runtime_status: initialStatus,
+        schedulable: initialStatus === 'active',
+      });
+      const { router } = setupAdminAccountsMocks({ accounts: [acc] });
+      router.put('/api/v1/admin/accounts/960', { ok: true });
+
+      const { user } = renderWithProviders(<AdminAccountsPage />, { token: 'admin-token' });
+      expect(await screen.findByText(`acct-matrix-${initialStatus}`)).toBeInTheDocument();
+
+      await user.click(
+        screen.getByRole('button', { name: `编辑账号 acct-matrix-${initialStatus}` }),
+      );
+      const editDlg = await screen.findByRole('dialog', { name: '编辑 OpenAI 账号' });
+      const statusSel = within(editDlg).getByLabelText('账号状态') as HTMLSelectElement;
+      expect(statusSel.value).toBe(initialStatus);
+
+      if (initialStatus === 'error') {
+        expect(within(statusSel).getByRole('option', { name: '异常（保持原状）' })).toBeInTheDocument();
+      } else {
+        expect(
+          within(statusSel).queryByRole('option', { name: '异常（保持原状）' }),
+        ).not.toBeInTheDocument();
+      }
+
+      fireEvent.submit(editDlg.querySelector('form')!);
+      expect(
+        await screen.findByText(`已保存账号「acct-matrix-${initialStatus}」配置`),
+      ).toBeInTheDocument();
+
+      const payload = router.lastCall('/api/v1/admin/accounts/960', 'PUT')?.json() as Record<
+        string,
+        unknown
+      >;
+      if (initialStatus === 'error') {
+        expect('status' in payload).toBe(false);
+      } else {
+        expect(payload.status).toBe(initialStatus);
+      }
+    },
+  );
+
+  it('transitions active cooldown RelativeTime countdowns across 0 without past-tense regression under fake timers', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const baseMs = Date.parse('2026-06-01T15:00:00.000Z');
+    vi.setSystemTime(baseMs);
+    const soonIso = new Date(baseMs + 2_000).toISOString();
+
+    setupAdminAccountsMocks({
+      accounts: [
+        createAccountItem({
+          id: 970,
+          name: 'acct-cooldown-zero',
+          runtime_status: 'rate_limited',
+          rate_limit_reset_at: soonIso,
+          overload_until: soonIso,
+          temp_unschedulable_until: soonIso,
+        }),
+      ],
+    });
+
+    const { container } = renderWithProviders(<AdminAccountsPage />, { token: 'admin-token' });
+    expect(await screen.findByText('acct-cooldown-zero')).toBeInTheDocument();
+
+    const row = screen.getByText('acct-cooldown-zero').closest('tr')!;
+    expect(within(row).getByText(/限流恢复：/)).toBeInTheDocument();
+    expect(within(row).getByText(/过载冷却：/)).toBeInTheDocument();
+    expect(within(row).getByText(/临时冷却：/)).toBeInTheDocument();
+
+    // Advance past 0s boundary and beyond (-60s)
+    act(() => {
+      vi.advanceTimersByTime(2_500);
+    });
+    const timesAfterZero = Array.from(row.querySelectorAll('time'));
+    expect(timesAfterZero.length).toBe(3);
+    for (const t of timesAfterZero) {
+      expect(t.textContent).toBe('即将恢复');
+      expect(t.textContent).not.toMatch(/刚刚|秒前|分钟前/);
+    }
+
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(container.textContent).not.toMatch(/限流恢复：\s*(刚刚|\d+\s*(秒前|分钟前))/);
+    expect(container.textContent).not.toMatch(/过载冷却：\s*(刚刚|\d+\s*(秒前|分钟前))/);
+    expect(container.textContent).not.toMatch(/临时冷却：\s*(刚刚|\d+\s*(秒前|分钟前))/);
+  });
 });

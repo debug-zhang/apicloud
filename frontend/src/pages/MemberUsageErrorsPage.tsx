@@ -258,16 +258,14 @@ export function MemberUsageErrorsPage() {
   useEffect(() => {
     if (!usagePlaceholder && usageData && page > totalPages) {
       setPage(totalPages);
-      syncLocationQuery({ tab, range, page: totalPages, errPage });
     }
-  }, [errPage, page, range, tab, totalPages, usageData, usagePlaceholder]);
+  }, [page, totalPages, usageData, usagePlaceholder]);
 
   useEffect(() => {
     if (!errPlaceholder && errData && errPage > errTotalPages) {
       setErrPage(errTotalPages);
-      syncLocationQuery({ tab, range, page, errPage: errTotalPages });
     }
-  }, [errData, errPage, errPlaceholder, errTotalPages, page, range, tab]);
+  }, [errData, errPage, errPlaceholder, errTotalPages]);
 
   const handleRefreshAll = () => {
     void refetchUsage();

@@ -57,6 +57,15 @@ export function StatusPage() {
     }
   }, [snapKey, snapMeta?.ts]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      setRange(readInitialRange());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const handleSelectRange = (next: MonitorRange) => {
     setRange(next);
     if (typeof window !== 'undefined') {

@@ -599,7 +599,7 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
     });
     expect(await logsSparse.findByText('$0.0000')).toBeInTheDocument();
     await logsSparse.user.click(logsSparse.getByRole('tab', { name: /团队错误诊断/ }));
-    expect(await logsSparse.findByText('— · rate_limit')).toBeInTheDocument();
+    expect(await logsSparse.findByText('— · rate_or_capacity')).toBeInTheDocument();
     await logsSparse.user.click(logsSparse.getByRole('tab', { name: /团队调用明细/ }));
 
     router.get('/api/v1/team/33/usage', () => jsonResponse({ total: 0 }));

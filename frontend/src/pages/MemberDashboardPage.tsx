@@ -342,8 +342,9 @@ export function MemberDashboardPage({
   const needsOnboarding =
     profile.role !== 'admin' && (!profile.team || profile.team.join_status !== 'active');
 
+  const windowDays = total.window_days ?? 90;
   const lifetimeCostDisplay = total.lifetime_cost ?? total.actual_cost;
-  const totalWindowLabel = total.lifetime_cost ? '全周期累计' : '近 90 日累计';
+  const totalWindowLabel = total.lifetime_cost ? '全周期累计' : `近 ${windowDays} 日累计`;
 
   return (
     <div className="flex flex-col gap-6">
@@ -441,7 +442,7 @@ export function MemberDashboardPage({
         <KpiCard
           label="今日请求次数"
           value={formatCompactNumber(today.requests)}
-          subtext={`近 90 日累计 ${formatCompactNumber(total.requests)} 次`}
+          subtext={`近 ${windowDays} 日累计 ${formatCompactNumber(total.requests)} 次`}
           icon={<Activity className="w-4 h-4" />}
           accent="green"
         />

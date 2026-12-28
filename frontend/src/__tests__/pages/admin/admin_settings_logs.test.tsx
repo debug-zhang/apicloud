@@ -604,6 +604,156 @@ describe('AdminSettingsLogsPage (settings mode)', () => {
     await user.click(toggleBtn);
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
   });
+
+  it('blocks saving and auto-expands advanced panel across min-1 / max+1 boundaries for all 10 timeout & cooldown params, and supports clearing/restoring all 8 curated monitor models', async () => {
+    const { router } = installFetchMock([
+      { method: 'GET', path: '/api/v1/admin/settings', handler: createSettingsPayload() },
+      { method: 'GET', path: '/api/v1/admin/groups', handler: { groups: [createGroupItem()] } },
+      { method: 'PUT', path: '/api/v1/admin/settings', handler: { ok: true } },
+    ]);
+
+    const { user } = renderWithProviders(<AdminSettingsLogsPage mode="settings" />, {
+      token: 'admin-token',
+    });
+
+    const modelsInput = (await screen.findByLabelText(/留空将清空公共监控页展示列表/)) as HTMLInputElement;
+    await waitFor(() => expect(modelsInput.value).toBe('gpt-5.4, gpt-5.3-codex'));
+
+    // 1. Clearing curated monitor models saves explicit empty array []
+    fireEvent.change(modelsInput, { target: { value: '   ' } });
+    await user.click(screen.getByRole('button', { name: '保存并热生效' }));
+    expect(await screen.findByText(/运行时设置已保存并热生效/)).toBeInTheDocument();
+    expect(router.lastCall('/api/v1/admin/settings', 'PUT')?.json()).toMatchObject({
+      curated_monitor_models: [],
+    });
+
+    // 2. Clicking "恢复内置默认模型" restores all 8 built-in models and persists them verbatim
+    await user.click(screen.getByRole('button', { name: '恢复内置默认模型' }));
+    await user.click(screen.getByRole('button', { name: '保存并热生效' }));
+    await waitFor(() => {
+      expect(router.callsFor('/api/v1/admin/settings', 'PUT')).toHaveLength(2);
+    });
+    expect(router.lastCall('/api/v1/admin/settings', 'PUT')?.json()).toMatchObject({
+      curated_monitor_models: [
+        'gpt-6.3-astra',
+        'gpt-6.2-astra',
+        'gpt-6.2-sol',
+        'gpt-6.1-sol',
+        'gpt-6.1-terra',
+        'gpt-6-astra',
+        'gpt-6-sol',
+        'gpt-6-luna',
+      ],
+    });
+
+    // 3. Exhaustive min-1 / max+1 auto-expand blocking matrix for all 10 advanced params
+    const advancedCases: Array<{
+      label: string | RegExp;
+      min: number;
+      max: number;
+      valid: string;
+      expectedErr: string;
+    }> = [
+      {
+        label: /常规首字超时/,
+        min: 5,
+        max: 900,
+        valid: '45',
+        expectedErr: '「常规首字超时」需为 5–900 之间的整数',
+      },
+      {
+        label: /高思考首字超时/,
+        min: 10,
+        max: 1800,
+        valid: '120',
+        expectedErr: '「高思考首字超时」需为 10–1800 之间的整数',
+      },
+      {
+        label: '429 默认冷却（秒，1–86400）',
+        min: 1,
+        max: 86_400,
+        valid: '60',
+        expectedErr: '「429 默认冷却」需为 1–86400 之间的整数',
+      },
+      {
+        label: '529 / 过载冷却（秒，1–86400）',
+        min: 1,
+        max: 86_400,
+        valid: '180',
+        expectedErr: '「529 / 过载冷却」需为 1–86400 之间的整数',
+      },
+      {
+        label: 'Retry-After 上限（秒，1–86400）',
+        min: 1,
+        max: 86_400,
+        valid: '300',
+        expectedErr: '「Retry-After 上限」需为 1–86400 之间的整数',
+      },
+      {
+        label: '代理鉴权冷却（秒，5–86400）',
+        min: 5,
+        max: 86_400,
+        valid: '600',
+        expectedErr: '「代理鉴权冷却」需为 5–86400 之间的整数',
+      },
+      {
+        label: '连通性冷却（秒，1–3600）',
+        min: 1,
+        max: 3600,
+        valid: '30',
+        expectedErr: '「连通性冷却」需为 1–3600 之间的整数',
+      },
+      {
+        label: 'H2 降级错误阈值（次，1–100）',
+        min: 1,
+        max: 100,
+        valid: '2',
+        expectedErr: '「H2 降级错误阈值」需为 1–100 之间的整数',
+      },
+      {
+        label: 'H2 降级统计窗口（秒，10–3600）',
+        min: 10,
+        max: 3600,
+        valid: '60',
+        expectedErr: '「H2 降级统计窗口」需为 10–3600 之间的整数',
+      },
+      {
+        label: 'H2→H1 降级保持（秒，10–86400）',
+        min: 10,
+        max: 86_400,
+        valid: '600',
+        expectedErr: '「H2→H1 降级保持」需为 10–86400 之间的整数',
+      },
+    ];
+
+    const toggleBtn = screen.getByRole('button', { name: /高级传输与防风控参数/ });
+    const saveBtn = screen.getByRole('button', { name: '保存并热生效' });
+    const putCountBeforeMatrix = router.callsFor('/api/v1/admin/settings', 'PUT').length;
+
+    await user.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+
+    for (const c of advancedCases) {
+      for (const badVal of [String(c.min - 1), String(c.max + 1)]) {
+        if (toggleBtn.getAttribute('aria-expanded') === 'false') {
+          await user.click(toggleBtn);
+        }
+        const input = screen.getByLabelText(c.label) as HTMLInputElement;
+        fireEvent.change(input, { target: { value: badVal } });
+
+        // Collapse before saving to verify auto-expand on validation failure
+        await user.click(toggleBtn);
+        expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+
+        await user.click(saveBtn);
+        expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+        expect((await screen.findAllByText(c.expectedErr)).length).toBeGreaterThanOrEqual(1);
+        expect(router.callsFor('/api/v1/admin/settings', 'PUT')).toHaveLength(putCountBeforeMatrix);
+      }
+      // Restore valid value before checking next parameter
+      fireEvent.change(screen.getByLabelText(c.label), { target: { value: c.valid } });
+    }
+  });
 });
 
 describe('AdminSettingsLogsPage (logs mode)', () => {

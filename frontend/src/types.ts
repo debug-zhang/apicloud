@@ -205,7 +205,7 @@ export interface TeamItem {
   name: string;
   slug: string;
   description: string;
-  status?: string;
+  status?: 'active' | 'disabled';
   join_policy: string;
   has_join_code?: boolean;
   inherit_default_quota_on_open_join?: boolean;
@@ -322,7 +322,7 @@ export interface GroupItem {
   id: number;
   name: string;
   description: string;
-  status?: string;
+  status?: 'active' | 'disabled';
   sort_order?: number;
   rate_multiplier: string;
   peak_rate_enabled?: boolean;
@@ -334,7 +334,6 @@ export interface GroupItem {
   model_allowlist?: ModelAllowlistConfig;
   allow_image_generation?: boolean;
   allow_alpha_search?: boolean;
-  allow_messages_dispatch?: boolean;
   force_openai_fast?: boolean;
   force_openai_ultrafast?: boolean;
   free_openai_fast?: boolean;

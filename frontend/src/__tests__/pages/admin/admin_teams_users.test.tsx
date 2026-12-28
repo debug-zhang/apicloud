@@ -978,4 +978,53 @@ describe('AdminTeamsUsersPage (users mode)', () => {
       within(sel2).getByRole('option', { name: '#91（已停用/加载中）' }),
     ).toBeInTheDocument();
   });
+
+  it('includes orphan pending_team users (join_status=null) under pending status filter', async () => {
+    setupUsersMocks({
+      users: [
+        createAdminUserItem({
+          id: 601,
+          username: 'Orphan Pending',
+          email: 'orphan@example.com',
+          status: 'pending_team',
+          team_id: null,
+          team_name: null,
+          team_role: null,
+          join_status: null,
+        }),
+        createAdminUserItem({
+          id: 602,
+          username: 'Team Pending',
+          email: 'teampending@example.com',
+          status: 'pending_team',
+          team_id: 10,
+          team_name: 'Platform SRE',
+          team_role: 'member',
+          join_status: 'pending',
+        }),
+        createAdminUserItem({
+          id: 603,
+          username: 'Normal Active',
+          email: 'normal@example.com',
+          status: 'active',
+          team_id: 10,
+          team_name: 'Platform SRE',
+          team_role: 'member',
+          join_status: 'active',
+        }),
+      ],
+    });
+
+    const { user } = renderWithProviders(<AdminTeamsUsersPage mode="users" />, {
+      token: 'admin-token',
+    });
+
+    expect(await screen.findByText('3 / 3 名用户')).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('按用户状态或角色筛选'), 'pending');
+
+    expect(screen.getByText('2 / 3 名用户')).toBeInTheDocument();
+    expect(screen.getByText('Orphan Pending')).toBeInTheDocument();
+    expect(screen.getByText('Team Pending')).toBeInTheDocument();
+    expect(screen.queryByText('Normal Active')).not.toBeInTheDocument();
+  });
 });

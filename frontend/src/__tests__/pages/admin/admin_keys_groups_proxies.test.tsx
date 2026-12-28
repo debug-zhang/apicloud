@@ -801,12 +801,34 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
     expect(await screen.findByText('已成功导入 2 个出口代理')).toBeInTheDocument();
     expect(screen.queryByRole('dialog', { name: '添加代理' })).not.toBeInTheDocument();
 
-    // 2. Standard add tab: switch tab back and forth to cover quick tab click, validation (port & max_accounts), error, and success
+    // 2. Standard add tab: switch tab via click & WAI-ARIA keyboard nav (ArrowRight/ArrowLeft/Home/End), validation (port & max_accounts), error, and success
     await user.click(screen.getByRole('button', { name: /添加代理/ }));
     const addDialog = await screen.findByRole('dialog', { name: '添加代理' });
-    await user.click(within(addDialog).getByRole('button', { name: /标准添加/ }));
-    await user.click(within(addDialog).getByRole('button', { name: /快捷添加/ }));
-    await user.click(within(addDialog).getByRole('button', { name: /标准添加/ }));
+    const quickTab = within(addDialog).getByRole('tab', { name: /快捷添加/ });
+    const stdTab = within(addDialog).getByRole('tab', { name: /标准添加/ });
+    expect(quickTab).toHaveAttribute('aria-selected', 'true');
+    expect(quickTab).toHaveAttribute('aria-controls', 'proxy-add-panel-quick');
+    expect(stdTab).toHaveAttribute('aria-selected', 'false');
+
+    fireEvent.keyDown(quickTab, { key: 'ArrowRight' });
+    expect(stdTab).toHaveAttribute('aria-selected', 'true');
+    expect(stdTab).toHaveAttribute('aria-controls', 'proxy-add-panel-standard');
+    expect(document.activeElement).toBe(stdTab);
+    fireEvent.keyDown(stdTab, { key: 'Home' });
+    expect(quickTab).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(quickTab);
+    fireEvent.keyDown(quickTab, { key: 'End' });
+    expect(stdTab).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(stdTab);
+    fireEvent.keyDown(stdTab, { key: 'ArrowLeft' });
+    expect(quickTab).toHaveAttribute('aria-selected', 'true');
+    expect(document.activeElement).toBe(quickTab);
+    fireEvent.keyDown(quickTab, { key: 'Tab' }); // non-nav key ignored
+    expect(quickTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.click(stdTab);
+    await user.click(quickTab);
+    await user.click(stdTab);
 
     const stdForm = addDialog.querySelector('form')!;
     fireEvent.change(within(addDialog).getByLabelText('代理别名'), { target: { value: 'hk-edge-01' } });
@@ -995,7 +1017,7 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
     // Standard add with blank username/password -> null
     await user.click(screen.getByRole('button', { name: /添加代理/ }));
     const dlg = await screen.findByRole('dialog', { name: '添加代理' });
-    await user.click(within(dlg).getByRole('button', { name: /标准添加/ }));
+    await user.click(within(dlg).getByRole('tab', { name: /标准添加/ }));
     fireEvent.change(within(dlg).getByLabelText('代理别名'), { target: { value: 'noauth-p' } });
     fireEvent.change(within(dlg).getByLabelText('公网 Host / IP'), { target: { value: 'noauth.example.com' } });
     fireEvent.submit(dlg.querySelector('form')!);
@@ -1047,10 +1069,22 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
     expect(document.activeElement).toBe(textarea);
 
     // Switching to standard tab then back to quick tab refocuses textarea via ref effect
-    await user.click(within(dlg).getByRole('button', { name: /标准添加/ }));
-    await user.click(within(dlg).getByRole('button', { name: /快捷添加/ }));
+    await user.click(within(dlg).getByRole('tab', { name: /标准添加/ }));
+    await user.click(within(dlg).getByRole('tab', { name: /快捷添加/ }));
     const textareaAfterTab = within(dlg).getByLabelText('代理列表') as HTMLTextAreaElement;
     expect(document.activeElement).toBe(textareaAfterTab);
+
+    // Pressing Home on quick tab or End on standard tab (no-op key nav) must NOT leave
+    // keyboardTabSwitchRef stale so a subsequent pointer click to quick tab still focuses textarea
+    const quickTabEl = within(dlg).getByRole('tab', { name: /快捷添加/ });
+    const stdTabEl = within(dlg).getByRole('tab', { name: /标准添加/ });
+    fireEvent.keyDown(quickTabEl, { key: 'Home' });
+    expect(document.activeElement).toBe(quickTabEl);
+    await user.click(stdTabEl);
+    fireEvent.keyDown(stdTabEl, { key: 'End' });
+    expect(document.activeElement).toBe(stdTabEl);
+    await user.click(quickTabEl);
+    expect(document.activeElement).toBe(within(dlg).getByLabelText('代理列表'));
 
     // Press Escape -> modal closes and focus is precisely restored to the trigger button
     fireEvent.keyDown(window, { key: 'Escape' });

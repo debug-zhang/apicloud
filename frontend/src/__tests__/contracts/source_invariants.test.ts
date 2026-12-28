@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import indexHtml from '../../../index.html?raw';
 import clientSrc from '../../api/client.ts?raw';
+import codexConfigModalSrc from '../../components/CodexConfigModal.tsx?raw';
+import i18nSrc from '../../i18n/index.ts?raw';
+import appShellSrc from '../../layouts/AppShell.tsx?raw';
+import adminAccountsSrc from '../../pages/AdminAccountsPage.tsx?raw';
+import teamPortalSrc from '../../pages/TeamPortalPage.tsx?raw';
 
 const uiFiles = import.meta.glob<string>(
   [
@@ -8,6 +13,11 @@ const uiFiles = import.meta.glob<string>(
     '../../components/**/*.tsx',
     '../../layouts/**/*.tsx',
   ],
+  { query: '?raw', import: 'default', eager: true },
+);
+
+const pageFiles = import.meta.glob<string>(
+  '../../pages/**/*.tsx',
   { query: '?raw', import: 'default', eager: true },
 );
 
@@ -32,11 +42,802 @@ const ALLOWED_DIALOG_FILES = [
   '/AppShell.tsx',
 ];
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'in',
+  'instanceof',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'new',
+  'else',
+  'do',
+  'yield',
+  'await',
+]);
+
+const REGEX_PREFIX_PUNCT = new Set([
+  '(',
+  '[',
+  '{',
+  ',',
+  ';',
+  ':',
+  '=',
+  '?',
+  '!',
+  '&',
+  '|',
+  '^',
+  '~',
+  '+',
+  '-',
+  '*',
+  '%',
+]);
+
+function isIdentStart(ch: string): boolean {
+  return /[A-Za-z_$]/.test(ch);
+}
+
+function isIdentPart(ch: string): boolean {
+  return /[A-Za-z0-9_$]/.test(ch);
+}
+
+function tryReadRegexLiteral(src: string, start: number): number {
+  const next = src[start + 1];
+  if (!next || next === '/' || next === '*' || next === '>' || next === '\n' || next === '\r') {
+    return -1;
+  }
+  let i = start + 1;
+  let inCharClass = false;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '\\') {
+      if (i + 1 >= src.length || src[i + 1] === '\n' || src[i + 1] === '\r') return -1;
+      i += 2;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') return -1;
+    if (ch === '[') {
+      inCharClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
+      inCharClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && !inCharClass) {
+      i += 1;
+      while (i < src.length && /[dgimsuvy]/.test(src[i])) i += 1;
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+interface ScanDiagnostics {
+  clean: string;
+  unterminatedQuote: boolean;
+  unterminatedBlockComment: boolean;
+  unterminatedTemplate: boolean;
+}
+
+/**
+ * Lexer-aware comment stripper for JS/TS/TSX source files.
+ * Properly handles single/double strings, nested template literals (`...${expr}...`),
+ * and regex literals (e.g. `.replace(/'/g, ...)`), reporting any unterminated constructs.
+ */
+function stripCommentsWithDiagnostics(src: string): ScanDiagnostics {
+  let out = '';
+  let i = 0;
+  let regexAllowed = true;
+  let prevCharWasLt = false;
+  let unterminatedQuote = false;
+  let unterminatedBlockComment = false;
+  let unterminatedTemplate = false;
+  const templateBraceStack: number[] = [];
+
+  const scanTemplateChunk = (): void => {
+    while (i < src.length) {
+      const ch = src[i];
+      if (ch === '\\') {
+        out += src.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (ch === '$' && src[i + 1] === '{') {
+        out += '${';
+        i += 2;
+        templateBraceStack.push(0);
+        regexAllowed = true;
+        prevCharWasLt = false;
+        return;
+      }
+      out += ch;
+      i += 1;
+      if (ch === '`') {
+        regexAllowed = false;
+        prevCharWasLt = false;
+        return;
+      }
+    }
+    unterminatedTemplate = true;
+  };
+
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Single-line comment
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < src.length && src[i] !== '\n') i += 1;
+      continue;
+    }
+
+    // Block comment (preserve newlines for line stability)
+    if (ch === '/' && next === '*') {
+      i += 2;
+      let closed = false;
+      while (i < src.length) {
+        if (src[i] === '*' && src[i + 1] === '/') {
+          i += 2;
+          closed = true;
+          break;
+        }
+        if (src[i] === '\n') out += '\n';
+        i += 1;
+      }
+      if (!closed) unterminatedBlockComment = true;
+      continue;
+    }
+
+    // Single or double quoted string
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      let closed = false;
+      while (i < src.length) {
+        const c = src[i];
+        if (c === '\\') {
+          out += src.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        if (c === '\n' || c === '\r') {
+          break;
+        }
+        out += c;
+        i += 1;
+        if (c === quote) {
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) unterminatedQuote = true;
+      regexAllowed = false;
+      prevCharWasLt = false;
+      continue;
+    }
+
+    // Template literal
+    if (ch === '`') {
+      out += '`';
+      i += 1;
+      scanTemplateChunk();
+      continue;
+    }
+
+    // Regex literal
+    if (ch === '/' && regexAllowed && !prevCharWasLt) {
+      const endIdx = tryReadRegexLiteral(src, i);
+      if (endIdx > 0) {
+        out += src.slice(i, endIdx);
+        i = endIdx;
+        regexAllowed = false;
+        prevCharWasLt = false;
+        continue;
+      }
+    }
+
+    // Template expression braces tracking
+    if (ch === '{') {
+      if (templateBraceStack.length > 0) {
+        templateBraceStack[templateBraceStack.length - 1] += 1;
+      }
+      out += ch;
+      i += 1;
+      regexAllowed = true;
+      prevCharWasLt = false;
+      continue;
+    }
+
+    if (ch === '}') {
+      out += ch;
+      i += 1;
+      if (templateBraceStack.length > 0) {
+        const top = templateBraceStack[templateBraceStack.length - 1];
+        if (top === 0) {
+          templateBraceStack.pop();
+          scanTemplateChunk();
+          continue;
+        }
+        templateBraceStack[templateBraceStack.length - 1] = top - 1;
+      }
+      regexAllowed = false;
+      prevCharWasLt = false;
+      continue;
+    }
+
+    // Identifier / keyword
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < src.length && isIdentPart(src[i])) i += 1;
+      const word = src.slice(start, i);
+      out += word;
+      regexAllowed = REGEX_PREFIX_KEYWORDS.has(word);
+      prevCharWasLt = false;
+      continue;
+    }
+
+    // Numeric literal
+    if (/[0-9]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < src.length && /[0-9a-zA-Z._]/.test(src[i])) i += 1;
+      out += src.slice(start, i);
+      regexAllowed = false;
+      prevCharWasLt = false;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+    prevCharWasLt = ch === '<';
+    regexAllowed = REGEX_PREFIX_PUNCT.has(ch);
+  }
+
+  if (templateBraceStack.length > 0) {
+    unterminatedTemplate = true;
+  }
+
+  return {
+    clean: out,
+    unterminatedQuote,
+    unterminatedBlockComment,
+    unterminatedTemplate,
+  };
+}
+
+function stripComments(src: string): string {
+  return stripCommentsWithDiagnostics(src).clean;
+}
+
+/**
+ * Walks JS/TS/TSX code (already stripped of comments) starting from `startIdx`,
+ * invoking `onCodeChar(index, ch)` ONLY on code characters outside strings, template
+ * text chunks, and regex literals. Return `true` from `onCodeChar` to stop walking.
+ */
+function walkCodeChars(
+  clean: string,
+  startIdx: number,
+  onCodeChar: (index: number, ch: string) => boolean | void,
+): void {
+  let i = startIdx;
+  let regexAllowed = true;
+  let prevCharWasLt = false;
+  const templateBraceStack: number[] = [];
+
+  const skipTemplateChunk = (): void => {
+    while (i < clean.length) {
+      const ch = clean[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '$' && clean[i + 1] === '{') {
+        i += 2;
+        templateBraceStack.push(0);
+        regexAllowed = true;
+        prevCharWasLt = false;
+        return;
+      }
+      i += 1;
+      if (ch === '`') {
+        regexAllowed = false;
+        prevCharWasLt = false;
+        return;
+      }
+    }
+  };
+
+  while (i < clean.length) {
+    const ch = clean[i];
+
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1;
+      while (i < clean.length) {
+        if (clean[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (clean[i] === '\n' || clean[i] === '\r') break;
+        const c = clean[i];
+        i += 1;
+        if (c === quote) break;
+      }
+      regexAllowed = false;
+      prevCharWasLt = false;
+      continue;
+    }
+
+    if (ch === '`') {
+      i += 1;
+      skipTemplateChunk();
+      continue;
+    }
+
+    if (ch === '/' && regexAllowed && !prevCharWasLt) {
+      const endIdx = tryReadRegexLiteral(clean, i);
+      if (endIdx > 0) {
+        i = endIdx;
+        regexAllowed = false;
+        prevCharWasLt = false;
+        continue;
+      }
+    }
+
+    if (ch === '{' && templateBraceStack.length > 0) {
+      templateBraceStack[templateBraceStack.length - 1] += 1;
+      if (onCodeChar(i, ch) === true) return;
+      i += 1;
+      regexAllowed = true;
+      prevCharWasLt = false;
+      continue;
+    }
+
+    if (ch === '}' && templateBraceStack.length > 0) {
+      const top = templateBraceStack[templateBraceStack.length - 1];
+      if (top === 0) {
+        templateBraceStack.pop();
+        i += 1;
+        skipTemplateChunk();
+        continue;
+      }
+      templateBraceStack[templateBraceStack.length - 1] = top - 1;
+      if (onCodeChar(i, ch) === true) return;
+      i += 1;
+      regexAllowed = false;
+      prevCharWasLt = false;
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      const start = i;
+      if (onCodeChar(i, ch) === true) return;
+      i += 1;
+      while (i < clean.length && isIdentPart(clean[i])) {
+        if (onCodeChar(i, clean[i]) === true) return;
+        i += 1;
+      }
+      regexAllowed = REGEX_PREFIX_KEYWORDS.has(clean.slice(start, i));
+      prevCharWasLt = false;
+      continue;
+    }
+
+    if (onCodeChar(i, ch) === true) return;
+    i += 1;
+    prevCharWasLt = ch === '<';
+    regexAllowed = REGEX_PREFIX_PUNCT.has(ch);
+  }
+}
+
+function extractBalancedDelims(
+  clean: string,
+  openIdx: number,
+  openChar: '(' | '{',
+  closeChar: ')' | '}',
+): { text: string; end: number; closed: boolean } {
+  let depth = 0;
+  let end = -1;
+  walkCodeChars(clean, openIdx, (idx, ch) => {
+    if (ch === openChar) depth += 1;
+    else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        end = idx + 1;
+        return true;
+      }
+    }
+  });
+  if (end === -1) {
+    return { text: clean.slice(openIdx), end: clean.length, closed: false };
+  }
+  return { text: clean.slice(openIdx, end), end, closed: true };
+}
+
+interface JsxOpeningTag {
+  tagName: string;
+  start: number;
+  end: number;
+  tag: string;
+  selfClosing: boolean;
+}
+
+function extractAllJsxOpeningTags(clean: string, filterTagName?: string): JsxOpeningTag[] {
+  const results: JsxOpeningTag[] = [];
+  const tagStartRe = filterTagName
+    ? new RegExp(`^<(${filterTagName})(?=[\\s/>])`)
+    : /^<([A-Za-z][A-Za-z0-9._-]*)(?=[\s/>])/;
+
+  let skipUntil = -1;
+  walkCodeChars(clean, 0, (idx, ch) => {
+    if (idx < skipUntil || ch !== '<') return;
+    const match = tagStartRe.exec(clean.slice(idx, idx + 80));
+    if (!match) return;
+    const tagName = match[1];
+    let braceDepth = 0;
+    let endIdx = -1;
+    walkCodeChars(clean, idx + match[0].length, (j, c) => {
+      if (c === '{') {
+        braceDepth += 1;
+      } else if (c === '}') {
+        if (braceDepth > 0) braceDepth -= 1;
+      } else if (c === '>' && braceDepth === 0) {
+        // Ignore arrow `=>` inside TS type contexts or expressions
+        if (clean[j - 1] === '=') return;
+        endIdx = j + 1;
+        return true;
+      }
+    });
+    if (endIdx > idx) {
+      const tag = clean.slice(idx, endIdx);
+      const selfClosing = /\/\s*>$/.test(tag);
+      results.push({ tagName, start: idx, end: endIdx, tag, selfClosing });
+      skipUntil = endIdx;
+    }
+  });
+
+  return results;
+}
+
+function extractJsxElementBlock(
+  clean: string,
+  openTag: JsxOpeningTag,
+): { block: string; closed: boolean } {
+  if (openTag.selfClosing) {
+    return { block: openTag.tag, closed: true };
+  }
+  const escaped = openTag.tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const openTagRe = new RegExp(`^<${escaped}(?=[\\s/>])`);
+  const closeTagRe = new RegExp(`^</${escaped}\\s*>`);
+
+  let depth = 1;
+  let endIdx = -1;
+  let skipUntil = openTag.end;
+
+  walkCodeChars(clean, openTag.end, (idx, ch) => {
+    if (idx < skipUntil || ch !== '<') return;
+    const head = clean.slice(idx, idx + openTag.tagName.length + 12);
+    const closeMatch = closeTagRe.exec(head);
+    if (closeMatch) {
+      depth -= 1;
+      skipUntil = idx + closeMatch[0].length;
+      if (depth === 0) {
+        endIdx = skipUntil;
+        return true;
+      }
+      return;
+    }
+    const openMatch = openTagRe.exec(head);
+    if (openMatch) {
+      let braceDepth = 0;
+      let innerEnd = -1;
+      walkCodeChars(clean, idx + openMatch[0].length, (j, c) => {
+        if (c === '{') braceDepth += 1;
+        else if (c === '}' && braceDepth > 0) braceDepth -= 1;
+        else if (c === '>' && braceDepth === 0 && clean[j - 1] !== '=') {
+          innerEnd = j + 1;
+          return true;
+        }
+      });
+      if (innerEnd > idx) {
+        const innerTag = clean.slice(idx, innerEnd);
+        if (!/\/\s*>$/.test(innerTag)) {
+          depth += 1;
+        }
+        skipUntil = innerEnd;
+      }
+    }
+  });
+
+  if (endIdx === -1) {
+    return { block: clean.slice(openTag.start), closed: false };
+  }
+  return { block: clean.slice(openTag.start, endIdx), closed: true };
+}
+
+function extractJsxPropExpr(tag: string, propName: string): string | null {
+  const re = new RegExp(`\\b${propName}\\s*=\\s*`);
+  const match = re.exec(tag);
+  if (!match) return null;
+  const valStart = match.index + match[0].length;
+  const ch = tag[valStart];
+  if (ch === '{') {
+    const { text } = extractBalancedDelims(tag, valStart, '{', '}');
+    return text.slice(1, -1).trim();
+  }
+  if (ch === '"' || ch === "'") {
+    const close = tag.indexOf(ch, valStart + 1);
+    return close > valStart ? tag.slice(valStart + 1, close).trim() : null;
+  }
+  return null;
+}
+
+function findReplaceStateHelpers(clean: string): Set<string> {
+  const fnBodies = new Map<string, string>();
+
+  // 1. function foo(...) { ... }
+  const fnDeclRe = /\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g;
+  let m: RegExpExecArray | null;
+  while ((m = fnDeclRe.exec(clean)) !== null) {
+    const name = m[1];
+    const parenIdx = clean.indexOf('(', m.index);
+    const params = extractBalancedDelims(clean, parenIdx, '(', ')');
+    let braceIdx = -1;
+    walkCodeChars(clean, params.end, (idx, ch) => {
+      if (ch === '{') {
+        braceIdx = idx;
+        return true;
+      }
+      if (ch === ';') return true;
+    });
+    if (braceIdx !== -1) {
+      const body = extractBalancedDelims(clean, braceIdx, '{', '}');
+      fnBodies.set(name, body.text);
+    }
+  }
+
+  // 2. const/let/var foo = (...) => { ... } | (...) => expr; | function(...) { ... }
+  const varFnRe = /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>|function\b)/g;
+  while ((m = varFnRe.exec(clean)) !== null) {
+    const name = m[1];
+    let arrowOrFnEnd = m.index + m[0].length;
+    if (m[0].endsWith('(')) {
+      const params = extractBalancedDelims(clean, arrowOrFnEnd - 1, '(', ')');
+      arrowOrFnEnd = params.end;
+    } else if (m[0].endsWith('function')) {
+      const pIdx = clean.indexOf('(', arrowOrFnEnd);
+      if (pIdx === -1) continue;
+      const params = extractBalancedDelims(clean, pIdx, '(', ')');
+      arrowOrFnEnd = params.end;
+    }
+    let braceIdx = -1;
+    let stmtEnd = -1;
+    let sawArrow = m[0].includes('=>');
+    walkCodeChars(clean, arrowOrFnEnd, (idx, ch) => {
+      if (!sawArrow && ch === '=' && clean[idx + 1] === '>') {
+        sawArrow = true;
+        return;
+      }
+      if (ch === '{') {
+        braceIdx = idx;
+        return true;
+      }
+      if (ch === ';') {
+        stmtEnd = idx + 1;
+        return true;
+      }
+    });
+    if (braceIdx !== -1) {
+      const body = extractBalancedDelims(clean, braceIdx, '{', '}');
+      fnBodies.set(name, body.text);
+    } else if (sawArrow && stmtEnd !== -1) {
+      fnBodies.set(name, clean.slice(arrowOrFnEnd, stmtEnd));
+    }
+  }
+
+  const helpers = new Set<string>();
+  const directRe = /(?:window\.)?history\.replaceState\s*\(/;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, body] of fnBodies) {
+      if (helpers.has(name)) continue;
+      if (directRe.test(body)) {
+        helpers.add(name);
+        changed = true;
+        continue;
+      }
+      for (const h of helpers) {
+        if (new RegExp(`\\b${h}\\s*\\(`).test(body)) {
+          helpers.add(name);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  return helpers;
+}
+
+function checkS7InSource(src: string): {
+  effectViolations: string[];
+  hasReplaceState: boolean;
+  hasPopstate: boolean;
+} {
+  const clean = stripComments(src);
+  const helpers = findReplaceStateHelpers(clean);
+  const effectViolations: string[] = [];
+  const effectRe = /\buse(?:Layout)?Effect\s*\(/g;
+  let m: RegExpExecArray | null;
+  while ((m = effectRe.exec(clean)) !== null) {
+    const parenIdx = clean.indexOf('(', m.index);
+    const { text: body } = extractBalancedDelims(clean, parenIdx, '(', ')');
+    if (/(?:window\.)?history\.replaceState\s*\(/.test(body)) {
+      effectViolations.push(`${m[0]} direct history.replaceState`);
+    }
+    for (const helper of helpers) {
+      if (new RegExp(`\\b${helper}\\s*\\(`).test(body)) {
+        effectViolations.push(`${m[0]} indirect helper ${helper}()`);
+      }
+    }
+  }
+  return {
+    effectViolations,
+    hasReplaceState: /(?:window\.)?history\.replaceState\s*\(/.test(clean),
+    hasPopstate: /addEventListener\s*\(\s*['"]popstate['"]/.test(clean),
+  };
+}
+
+function checkS8InSource(src: string, path: string): {
+  checkedFutureUsages: number;
+  violations: string[];
+} {
+  const futureFieldRe = /(?:reset_at|until|expires_at)/i;
+  const pastOnlyFieldRe =
+    /\b(?:created_at|last_used_at|last_active_at|last_checked_at|joined_at|updated_at)\b/i;
+  const clean = stripComments(src);
+  const tags = extractAllJsxOpeningTags(clean, 'RelativeTime');
+  const violations: string[] = [];
+  let checkedFutureUsages = 0;
+
+  for (const { start, tag } of tags) {
+    const isoExpr = extractJsxPropExpr(tag, 'iso');
+    if (!isoExpr) continue;
+    if (!futureFieldRe.test(isoExpr) || pastOnlyFieldRe.test(isoExpr)) continue;
+
+    checkedFutureUsages += 1;
+    const hasFutureOnly = /\bfutureOnly\b(?!\s*=\s*\{\s*false\s*\})/.test(tag);
+    if (!hasFutureOnly) {
+      violations.push(`${path}: missing futureOnly on ${tag}`);
+    }
+
+    const normalizedIso = isoExpr.replace(/\s+/g, '');
+    const surrounding = clean.slice(Math.max(0, start - 260), start);
+    const guardRe = /\bisFutureIso\s*\(/g;
+    let matchedGuard = false;
+    let gm: RegExpExecArray | null;
+    while ((gm = guardRe.exec(surrounding)) !== null) {
+      const parenIdx = surrounding.indexOf('(', gm.index);
+      const { text } = extractBalancedDelims(surrounding, parenIdx, '(', ')');
+      const arg = text.slice(1, -1).replace(/\s+/g, '');
+      if (arg === normalizedIso) {
+        matchedGuard = true;
+        break;
+      }
+    }
+    if (!matchedGuard) {
+      violations.push(`${path}: missing matching isFutureIso(${isoExpr}) guard before ${tag}`);
+    }
+  }
+
+  return { checkedFutureUsages, violations };
+}
+
+function checkS9TablistsInSource(src: string, path: string): {
+  checkedTablists: number;
+  checkedTabs: number;
+  violations: string[];
+} {
+  const clean = stripComments(src);
+  const allTags = extractAllJsxOpeningTags(clean);
+  const violations: string[] = [];
+  let checkedTablists = 0;
+  let checkedTabs = 0;
+
+  for (const tag of allTags) {
+    if (!/\brole\s*=\s*["']tablist["']/.test(tag.tag)) continue;
+    checkedTablists += 1;
+    if (!/\boverflow-x-auto\b/.test(tag.tag)) {
+      violations.push(`${path}: <${tag.tagName} role="tablist"> missing overflow-x-auto`);
+    }
+    const { block, closed } = extractJsxElementBlock(clean, tag);
+    if (!closed) {
+      violations.push(`${path}: <${tag.tagName} role="tablist"> block failed to close cleanly`);
+      continue;
+    }
+    const innerTags = extractAllJsxOpeningTags(block);
+    const tabTags = innerTags.filter((t) => /\brole\s*=\s*["']tab["']/.test(t.tag));
+    if (tabTags.length === 0) {
+      violations.push(`${path}: <${tag.tagName} role="tablist"> contains no role="tab" elements`);
+      continue;
+    }
+    for (const tabTag of tabTags) {
+      checkedTabs += 1;
+      const requiredTokens: Array<[string, RegExp]> = [
+        ['whitespace-nowrap', /\bwhitespace-nowrap\b/],
+        ['aria-selected', /\baria-selected\s*=/],
+        ['tabIndex', /\btabIndex\s*=/],
+        ['onKeyDown', /\bonKeyDown\s*=/],
+      ];
+      if (path.includes('/pages/')) {
+        requiredTokens.push(['aria-controls', /\baria-controls\s*=/]);
+      }
+      for (const [label, re] of requiredTokens) {
+        if (!re.test(tabTag.tag)) {
+          violations.push(
+            `${path}: <${tabTag.tagName} role="tab"> missing ${label} -> ${tabTag.tag.slice(0, 120)}`,
+          );
+        }
+      }
+    }
+  }
+
+  return { checkedTablists, checkedTabs, violations };
+}
+
+const S12_BINARY_FOLD_RE =
+  /(?:===\s*['"]active['"]\s*\?\s*['"]active['"]\s*:\s*['"]disabled['"]|!==\s*['"]active['"]\s*\?\s*['"]disabled['"]\s*:\s*['"]active['"]|===\s*['"]disabled['"]\s*\?\s*['"]disabled['"]\s*:\s*['"]active['"]|!==\s*['"]disabled['"]\s*\?\s*['"]active['"]\s*:\s*['"]disabled['"])/;
+
 describe('Frontend source static invariants', () => {
+  it('lexer self-check: scans all app source files without quote/template/comment desync (including regex literals with quotes)', () => {
+    const desyncs: string[] = [];
+    for (const [path, src] of Object.entries(appSrcFiles)) {
+      const diag = stripCommentsWithDiagnostics(src);
+      if (diag.unterminatedQuote || diag.unterminatedBlockComment || diag.unterminatedTemplate) {
+        desyncs.push(
+          `${path}: quote=${diag.unterminatedQuote}, comment=${diag.unterminatedBlockComment}, template=${diag.unterminatedTemplate}`,
+        );
+      }
+    }
+    expect(desyncs, `lexer desync detected: ${desyncs.join('\n')}`).toEqual([]);
+
+    // Explicit regression check on CodexConfigModal.tsx:91 `.replace(/'/g, ...)`
+    const modalDiag = stripCommentsWithDiagnostics(codexConfigModalSrc);
+    expect(modalDiag.unterminatedQuote).toBe(false);
+    expect(modalDiag.unterminatedTemplate).toBe(false);
+    expect(modalDiag.unterminatedBlockComment).toBe(false);
+    expect(modalDiag.clean).toContain(".replace(/'/g,");
+    expect(modalDiag.clean).not.toContain('Never inline plaintext API key');
+    expect(modalDiag.clean).toContain('<ModalDialog');
+  });
+
   it('forbids autoFocus across pages, components, and layouts', () => {
     const violations: string[] = [];
     for (const [path, src] of Object.entries(uiFiles)) {
-      if (/\bautoFocus\b/.test(src)) {
+      if (/\bautoFocus\b/.test(stripComments(src))) {
         violations.push(path);
       }
     }
@@ -48,7 +849,7 @@ describe('Frontend source static invariants', () => {
     for (const [path, src] of Object.entries(appSrcFiles)) {
       if (!path.endsWith('.tsx')) continue;
       if (ALLOWED_DIALOG_FILES.some((allowed) => path.endsWith(allowed))) continue;
-      if (/role\s*=\s*["']dialog["']/.test(src)) {
+      if (/role\s*=\s*["']dialog["']/.test(stripComments(src))) {
         violations.push(path);
       }
     }
@@ -60,7 +861,7 @@ describe('Frontend source static invariants', () => {
       /saveMatchingAuthSnapshot\((?:[^)(]|\([^)(]*\))*getStoredToken\s*\(\s*\)(?:[^)(]|\([^)(]*\))*\)/;
     const violations: string[] = [];
     for (const [path, src] of Object.entries(appSrcFiles)) {
-      if (pattern.test(src)) {
+      if (pattern.test(stripComments(src))) {
         violations.push(path);
       }
     }
@@ -94,5 +895,182 @@ describe('Frontend source static invariants', () => {
       }
     }
     expect(violations, `fixed sleep found in tests: ${violations.join(', ')}`).toEqual([]);
+  });
+
+  it('[S7] forbids history.replaceState (direct or via local helper) inside page useEffect/useLayoutEffect and requires popstate listeners', () => {
+    const effectViolations: string[] = [];
+    const missingPopstate: string[] = [];
+    let urlSyncPagesCount = 0;
+
+    for (const [path, src] of Object.entries(pageFiles)) {
+      const res = checkS7InSource(src);
+      for (const v of res.effectViolations) {
+        effectViolations.push(`${path}: ${v}`);
+      }
+      if (res.hasReplaceState) {
+        urlSyncPagesCount += 1;
+        if (!res.hasPopstate) {
+          missingPopstate.push(path);
+        }
+      }
+    }
+
+    expect(urlSyncPagesCount).toBeGreaterThanOrEqual(5);
+    expect(
+      effectViolations,
+      `history.replaceState inside effect found:\n${effectViolations.join('\n')}`,
+    ).toEqual([]);
+    expect(
+      missingPopstate,
+      `replaceState without popstate listener in: ${missingPopstate.join(', ')}`,
+    ).toEqual([]);
+
+    // Negative self-check: catches both useLayoutEffect and local helper indirection
+    const badHelperSample = `
+      function syncLocationQuery(u: string) { window.history.replaceState(null, '', u); }
+      useLayoutEffect(() => { syncLocationQuery('/usage?tab=errors'); }, []);
+    `;
+    expect(checkS7InSource(badHelperSample).effectViolations.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('[S8] requires futureOnly and matching isFutureIso(expr) guards on RelativeTime with future-oriented timestamp fields', () => {
+    const violations: string[] = [];
+    let checkedFutureUsages = 0;
+
+    for (const [path, src] of Object.entries(appSrcFiles)) {
+      if (!path.endsWith('.tsx')) continue;
+      const res = checkS8InSource(src, path);
+      checkedFutureUsages += res.checkedFutureUsages;
+      violations.push(...res.violations);
+    }
+
+    expect(checkedFutureUsages).toBeGreaterThanOrEqual(3);
+    expect(violations, violations.join('\n')).toEqual([]);
+
+    // Negative self-check: catches cross-field guard mismatch and commented-out guards
+    const crossFieldBad = `
+      {a.rate_limit_reset_at && isFutureIso(a.rate_limit_reset_at) && <RelativeTime iso={a.rate_limit_reset_at} futureOnly />}
+      {/* isFutureIso(a.overload_until) */}
+      <RelativeTime iso={a.overload_until} futureOnly />
+    `;
+    expect(checkS8InSource(crossFieldBad, 'sample.tsx').violations).toHaveLength(1);
+  });
+
+  it('[S9] enforces WAI-ARIA tablist accessibility per tab element (any container tag) and forbids non-standard Tailwind v4 fractional spacing classes', () => {
+    const tablistViolations: string[] = [];
+    let checkedTablists = 0;
+    let checkedTabs = 0;
+
+    for (const [path, src] of Object.entries(appSrcFiles)) {
+      if (!path.endsWith('.tsx')) continue;
+      const res = checkS9TablistsInSource(src, path);
+      checkedTablists += res.checkedTablists;
+      checkedTabs += res.checkedTabs;
+      tablistViolations.push(...res.violations);
+    }
+
+    expect(checkedTablists).toBeGreaterThanOrEqual(5);
+    expect(checkedTabs).toBeGreaterThanOrEqual(9);
+    expect(tablistViolations, tablistViolations.join('\n')).toEqual([]);
+
+    // Negative self-check: catches non-div tablist, self-closing sibling, and second tab missing onKeyDown
+    const badTablistSample = `
+      <nav role="tablist" className="overflow-x-auto">
+        <div className="divider" />
+        <button role="tab" aria-selected={true} tabIndex={0} aria-controls="p1" onKeyDown={fn} className="whitespace-nowrap">A</button>
+        <button role="tab" aria-selected={false} tabIndex={-1} aria-controls="p2" className="whitespace-nowrap">B</button>
+      </nav>
+    `;
+    expect(checkS9TablistsInSource(badTablistSample, '../../pages/Sample.tsx').violations).toEqual([
+      expect.stringContaining('missing onKeyDown'),
+    ]);
+
+    const badDecimalRe =
+      /(?:^|[\s"'`:])(-?(?:p|px|py|pt|pr|pb|pl|m|mx|my|mt|mr|mb|ml|gap|gap-x|gap-y|space-x|space-y|inset|inset-x|inset-y|top|right|bottom|left|w|h|size)-\d+\.(?!5\b)\d+)(?=[\s"'`]|$)/g;
+    const decimalViolations: string[] = [];
+    for (const [path, src] of Object.entries(appSrcFiles)) {
+      const clean = stripComments(src);
+      let m: RegExpExecArray | null;
+      while ((m = badDecimalRe.exec(clean)) !== null) {
+        decimalViolations.push(`${path}: ${m[1]}`);
+      }
+    }
+    expect(
+      decimalViolations,
+      `non-standard Tailwind v4 fractional spacing classes: ${decimalViolations.join(', ')}`,
+    ).toEqual([]);
+  });
+
+  it('[S10] forbids "只读" wording in TeamPortalPage, AppShell team navigation, and navTeam* i18n entries', () => {
+    expect(teamPortalSrc).not.toContain('只读');
+    expect(teamPortalSrc).not.toMatch(/\bread-?only\b/i);
+
+    const teamNavStart = appShellSrc.indexOf('if (isTeamLead)');
+    const adminNavStart = appShellSrc.indexOf('if (isAdmin)', teamNavStart);
+    expect(teamNavStart).toBeGreaterThan(-1);
+    expect(adminNavStart).toBeGreaterThan(teamNavStart);
+    const teamNavSegment = appShellSrc.slice(teamNavStart, adminNavStart);
+    expect(teamNavSegment).not.toContain('只读');
+    expect(teamNavSegment).not.toMatch(/\bread-?only\b/i);
+
+    const navTeamEntryRe = /\b(navTeam\w*)\s*:\s*['"]([^'"]*)['"]/g;
+    const matchedEntries: Array<[string, string]> = [];
+    let m: RegExpExecArray | null;
+    while ((m = navTeamEntryRe.exec(i18nSrc)) !== null) {
+      matchedEntries.push([m[1], m[2]]);
+    }
+    expect(matchedEntries.length).toBeGreaterThanOrEqual(8);
+    for (const [key, val] of matchedEntries) {
+      expect(val, `i18n ${key} must not mention 只读`).not.toContain('只读');
+      expect(val, `i18n ${key} must not mention read-only`).not.toMatch(/\bread-?only\b/i);
+    }
+  });
+
+  it('[S11] requires explicit React key prop on state-toggling action buttons', () => {
+    const toggleActionRe =
+      /\b(?:toggleKeyStatus|toggleUserStatus|toggleSystemAdmin|toggleTl|batchRefreshing|refreshAllBusy|refreshAllQuotas|probeAllBusy|probeAllProxies)\b|(?:refreshAbortRef|probeAbortRef)\.current\?\.abort\s*\(/;
+    const violations: string[] = [];
+    let checkedButtons = 0;
+
+    for (const [path, src] of Object.entries(appSrcFiles)) {
+      if (!path.endsWith('.tsx')) continue;
+      const clean = stripComments(src);
+      const buttons = extractAllJsxOpeningTags(clean, 'button');
+      for (const { tag } of buttons) {
+        if (!toggleActionRe.test(tag)) continue;
+        checkedButtons += 1;
+        if (!/\bkey\s*=/.test(tag)) {
+          violations.push(`${path}: state-toggling button missing key= -> ${tag.slice(0, 140)}`);
+        }
+      }
+    }
+
+    expect(checkedButtons).toBeGreaterThanOrEqual(8);
+    expect(violations, violations.join('\n')).toEqual([]);
+  });
+
+  it('[S12] forbids binary active/disabled status folding in all 4 directions across entity editors', () => {
+    const violations: string[] = [];
+
+    for (const [path, src] of Object.entries(pageFiles)) {
+      const clean = stripComments(src);
+      if (S12_BINARY_FOLD_RE.test(clean)) {
+        violations.push(path);
+      }
+    }
+
+    expect(
+      violations,
+      `binary active/disabled status fold found in: ${violations.join(', ')}`,
+    ).toEqual([]);
+    expect(adminAccountsSrc).toMatch(/a\.status\s*===\s*['"]error['"]/);
+
+    // Negative self-check: catches all 4 folding directions
+    expect(S12_BINARY_FOLD_RE.test(`s === 'active' ? 'active' : 'disabled'`)).toBe(true);
+    expect(S12_BINARY_FOLD_RE.test(`s !== 'active' ? 'disabled' : 'active'`)).toBe(true);
+    expect(S12_BINARY_FOLD_RE.test(`s === 'disabled' ? 'disabled' : 'active'`)).toBe(true);
+    expect(S12_BINARY_FOLD_RE.test(`s !== 'disabled' ? 'active' : 'disabled'`)).toBe(true);
+    // Must not falsely flag status inversion toggle (active -> disabled, non-active -> active)
+    expect(S12_BINARY_FOLD_RE.test(`k.status === 'active' ? 'disabled' : 'active'`)).toBe(false);
   });
 });
