@@ -664,6 +664,16 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
             headers: vec![("Retry-After".into(), "45".into())],
             body: b"rate limited".to_vec(),
         },
+        "/reject-oversized" => MockWsHandshakeAction::RejectHttp {
+            status: 503,
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body: vec![b'x'; WS_REJECTION_BODY_MAX_BYTES + 1],
+        },
+        "/reject-empty" => MockWsHandshakeAction::RejectHttp {
+            status: 502,
+            headers: vec![],
+            body: Vec::new(),
+        },
         "/bad-accept" => MockWsHandshakeAction::BadAcceptKey,
         "/hang" => MockWsHandshakeAction::HangHandshake,
         "/drop" => MockWsHandshakeAction::DropImmediately,
@@ -714,12 +724,13 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
         .err()
         .unwrap();
     assert_eq!(f_401.status, Some(401));
+    assert!(f_401.body.contains("invalid_token"));
     assert!(matches!(
         classify_upstream_error(401, &f_401.headers, &f_401.body),
         UpstreamErrorAction::OAuthTokenInvalid { .. }
     ));
 
-    // 3. HTTP 403 HTML rejection preserves text/html hint -> CloudflareHtml403 (R2-061 + R2-250)
+    // 3. HTTP 403 HTML rejection preserves real body (and falls back cleanly when oversized/empty) (R2-061 + R2-250)
     let f_403 = ws_pool
         .checkout_or_dial(
             &http_pool,
@@ -735,13 +746,13 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
         .err()
         .unwrap();
     assert_eq!(f_403.status, Some(403));
-    assert!(f_403.body.contains("<html>"));
+    assert!(f_403.body.contains("Just a moment"));
     assert_eq!(
         classify_upstream_error(403, &f_403.headers, &f_403.body),
         UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 }
     );
 
-    // 4. HTTP 429 preserves Retry-After header
+    // 4. HTTP 429 preserves Retry-After header and rejection body
     let f_429 = ws_pool
         .checkout_or_dial(
             &http_pool,
@@ -757,6 +768,7 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
         .err()
         .unwrap();
     assert_eq!(f_429.status, Some(429));
+    assert_eq!(f_429.body, "rate limited");
     assert_eq!(
         classify_upstream_error(429, &f_429.headers, &f_429.body),
         UpstreamErrorAction::UsageLimitOrQuota {
@@ -764,7 +776,42 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
         }
     );
 
-    // 5. Bad Sec-WebSocket-Accept -> UPSTREAM_WS_UPGRADE_FAILED
+    // 4b. Oversized (>256 KiB) and empty rejection bodies fall back to controlled placeholder
+    let f_over = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &server.ws_url("/reject-oversized"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(f_over.status, Some(503));
+    assert_eq!(f_over.body, "HTTP 503 websocket handshake rejected");
+
+    let f_empty = ws_pool
+        .checkout_or_dial(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &server.ws_url("/reject-empty"),
+            "tok",
+            &[],
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(f_empty.status, Some(502));
+    assert_eq!(f_empty.body, "HTTP 502 websocket handshake rejected");
+
+    // 5. Bad Sec-WebSocket-Accept -> UPSTREAM_WS_UPGRADE_FAILED (sanitized message, no raw error)
     let f_bad = ws_pool
         .checkout_or_dial(
             &http_pool,
@@ -781,11 +828,12 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
         .unwrap();
     assert!(matches!(
         f_bad.error,
-        AppError::Api { ref code, .. }
-            if code == "UPSTREAM_WS_UPGRADE_FAILED" || code == "UPSTREAM_WS_DIAL_FAILED"
+        AppError::Api { ref code, ref message, .. }
+            if (code == "UPSTREAM_WS_UPGRADE_FAILED" && message == "Upstream WebSocket upgrade failed (HTTP 101)")
+                || code == "UPSTREAM_WS_DIAL_FAILED"
     ));
 
-    // 6. Drop immediately -> UPSTREAM_WS_DIAL_FAILED
+    // 6. Drop immediately -> UPSTREAM_WS_DIAL_FAILED (sanitized message, no raw transport error)
     let f_drop = ws_pool
         .checkout_or_dial(
             &http_pool,
@@ -800,7 +848,11 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
         .await
         .err()
         .unwrap();
-    assert!(matches!(f_drop.error, AppError::Api { ref code, .. } if code == "UPSTREAM_WS_DIAL_FAILED"));
+    assert!(matches!(
+        f_drop.error,
+        AppError::Api { ref code, ref message, .. }
+            if code == "UPSTREAM_WS_DIAL_FAILED" && message == "Upstream WebSocket dial failed"
+    ));
 
     // 7. Handshake hang -> UPSTREAM_WS_DIAL_TIMEOUT
     let f_to = ws_pool
@@ -821,4 +873,21 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
         .err()
         .unwrap();
     assert!(matches!(f_to.error, AppError::Api { ref code, status: 504, .. } if code == "UPSTREAM_WS_DIAL_TIMEOUT"));
+}
+
+#[test]
+fn test_rewrite_capacity_shed_ws_frame() {
+    assert!(rewrite_capacity_shed_ws_frame("not json").is_none());
+    assert!(
+        rewrite_capacity_shed_ws_frame(r#"{"type":"response.output_text.delta","delta":"hi"}"#)
+            .is_none()
+    );
+    let raw = r#"{"type":"error","error":{"code":"server_is_overloaded","type":"overloaded_error","retry_after":42,"headers":{"retry-after":"42","x-trace":"ok"}}}"#;
+    let rewritten = rewrite_capacity_shed_ws_frame(raw).expect("must rewrite");
+    let v: serde_json::Value = serde_json::from_str(&rewritten).unwrap();
+    assert_eq!(v["error"]["code"], "server_error");
+    assert_eq!(v["error"]["type"], "server_error");
+    assert!(v["error"].get("retry_after").is_none());
+    assert!(v["error"]["headers"].get("retry-after").is_none());
+    assert_eq!(v["error"]["headers"]["x-trace"], "ok");
 }

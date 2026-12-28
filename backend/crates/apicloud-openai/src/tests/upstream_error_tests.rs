@@ -155,6 +155,9 @@ fn test_classify_upstream_error_full_status_code_matrix() {
         (None, "<html><body>Attention Required</body></html>"),
         (None, "Just a moment... checking browser"),
         (None, "Access denied cf-ray: 1234567890-SJC"),
+        (None, "error code: 1010"),
+        (None, r#"{"error":{"code":"browser_signature_banned"}}"#),
+        (None, "Request blocked by Cloudflare security policy"),
     ] {
         let mut h = HeaderMap::new();
         if let Some(v) = ct {
@@ -206,6 +209,12 @@ fn test_classify_upstream_error_full_status_code_matrix() {
         (403, r#"{"error":{"message":"Your account has been suspended"}}"#),
         (403, r#"{"error":{"message":"Organization has been deactivated"}}"#),
         (401, "account_deactivated"),
+        (403, r#"{"error":{"code":"deactivated_workspace","message":"ws gone"}}"#),
+        (403, r#"{"error":{"code":"workspace_deactivated","message":"ws gone"}}"#),
+        (401, r#"{"error":{"code":"account_suspended","message":"suspended"}}"#),
+        (403, r#"{"error":{"code":"organization_suspended","message":"org suspended"}}"#),
+        (403, r#"{"error":{"code":"org_deactivated","message":"org off"}}"#),
+        (403, r#"{"error":{"message":"Error: deactivated_workspace detected"}}"#),
     ] {
         assert!(
             matches!(
@@ -290,7 +299,33 @@ fn test_classify_upstream_error_full_status_code_matrix() {
         UpstreamErrorAction::ForbiddenAccount { cooldown_secs: 300, .. }
     ));
 
-    // --- Rule 7: ServerOverloaded (500/502/503/504 + Cloudflare 520..=530 + structured codes, R2-039) ---
+    // --- Rule 7a: CapacityShed (non-400 structured capacity codes -> no account cooldown / no EWMA) ---
+    for body in [
+        r#"{"error":{"code":"server_is_overloaded","retry_after":12}}"#,
+        r#"{"error":{"code":"model_at_capacity","retry_after":12}}"#,
+        r#"{"error":{"code":"slow_down","retry_after":12}}"#,
+        r#"{"error":{"code":"policy_capacity_unavailable","retry_after":12}}"#,
+        r#"{"error":{"type":"overloaded_error","retry_after":12}}"#,
+    ] {
+        assert_eq!(
+            classify_upstream_error(503, &empty, body),
+            UpstreamErrorAction::CapacityShed { retry_after_secs: Some(12) },
+            "body={body}"
+        );
+        assert_eq!(
+            classify_upstream_error(408, &empty, body),
+            UpstreamErrorAction::CapacityShed { retry_after_secs: Some(12) },
+            "body={body}"
+        );
+        // HTTP 400 echoing even structured capacity code must NOT trigger CapacityShed
+        assert_eq!(
+            classify_upstream_error(400, &empty, body),
+            UpstreamErrorAction::ClientOrPolicyError,
+            "400 must stay ClientOrPolicyError for body={body}"
+        );
+    }
+
+    // --- Rule 7b: ServerOverloaded (500/502/503/504 + Cloudflare 520..=530 + engine/server_error codes, R2-039) ---
     for status in [500u16, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 528, 529, 530] {
         assert_eq!(
             classify_upstream_error(status, &empty, "upstream transient error"),
@@ -299,12 +334,8 @@ fn test_classify_upstream_error_full_status_code_matrix() {
         );
     }
     for body in [
-        r#"{"error":{"code":"server_is_overloaded","retry_after":12}}"#,
-        r#"{"error":{"code":"model_at_capacity","retry_after":12}}"#,
-        r#"{"error":{"code":"slow_down","retry_after":12}}"#,
         r#"{"error":{"code":"engine_overloaded_error","retry_after":12}}"#,
         r#"{"error":{"type":"server_error","retry_after":12}}"#,
-        r#"{"error":{"type":"overloaded_error","retry_after":12}}"#,
     ] {
         assert_eq!(
             classify_upstream_error(408, &empty, body),
@@ -312,7 +343,12 @@ fn test_classify_upstream_error_full_status_code_matrix() {
         );
     }
     // R2-039 regression: 400 echoing overload words in message must NOT penalize account
-    for word in ["server_is_overloaded", "model_at_capacity", "slow_down"] {
+    for word in [
+        "server_is_overloaded",
+        "model_at_capacity",
+        "slow_down",
+        "policy_capacity_unavailable",
+    ] {
         let body = format!(
             r#"{{"error":{{"type":"invalid_request_error","message":"Unknown param: '{word}'"}}}}"#
         );

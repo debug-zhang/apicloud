@@ -20,7 +20,9 @@ pub enum UpstreamErrorAction {
     OAuthTokenInvalid { missing_scope: bool, snippet: String },
     /// Rate limit or quota exhausted (429 or `usage_limit_reached`) -> extend cooldown (never shorten) + failover.
     UsageLimitOrQuota { retry_after_secs: Option<u64> },
-    /// Transient overload or 5xx (`500/502/503/504/520..=530`, `server_is_overloaded`, `at capacity`) -> exponential overload backoff + Sticky Escape + failover.
+    /// Request-level capacity shed (`server_is_overloaded`, `model_at_capacity`, `slow_down`, `policy_capacity_unavailable`, `overloaded_error`) -> no account cooldown, no EWMA penalty; rewrite outbound error to `server_error` and strip retry hints.
+    CapacityShed { retry_after_secs: Option<u64> },
+    /// Transient overload or 5xx (`500/502/503/504/520..=530`, `engine_overloaded_error`, `server_error`) -> exponential overload backoff + Sticky Escape + failover.
     ServerOverloaded { retry_after_secs: Option<u64> },
     /// Cross-account encrypted reasoning payload mismatch -> strip `encrypted_content` and retry once.
     InvalidEncryptedContent,
@@ -180,7 +182,10 @@ pub fn classify_upstream_error(
             || lower.contains("<!doctype html")
             || lower.contains("<html")
             || lower.contains("just a moment")
-            || lower.contains("cf-ray");
+            || lower.contains("cf-ray")
+            || lower.contains("error code: 1010")
+            || lower.contains("browser_signature_banned")
+            || (lower.contains("cloudflare") && lower.contains("blocked"));
         if is_html {
             return UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 };
         }
@@ -220,8 +225,20 @@ pub fn classify_upstream_error(
 
     // 2. Explicit account deactivation / ban
     if matches!(status, 401 | 403)
-        && (err_code == "account_deactivated"
-            || err_msg.contains("account_deactivated")
+        && (matches!(
+            err_code.as_str(),
+            "account_deactivated"
+                | "deactivated_workspace"
+                | "workspace_deactivated"
+                | "account_suspended"
+                | "organization_suspended"
+                | "org_deactivated"
+        ) || err_msg.contains("account_deactivated")
+            || err_msg.contains("deactivated_workspace")
+            || err_msg.contains("workspace_deactivated")
+            || err_msg.contains("account_suspended")
+            || err_msg.contains("organization_suspended")
+            || err_msg.contains("org_deactivated")
             || err_msg.contains("account has been deactivated")
             || err_msg.contains("account is deactivated")
             || err_msg.contains("account has been suspended")
@@ -282,11 +299,24 @@ pub fn classify_upstream_error(
         };
     }
 
-    // 7. Server overload / transient 5xx (R2-039: include Cloudflare 520..=530; never match 400 err_msg substrings).
-    let structured_overload_code = matches!(
-        err_code.as_str(),
-        "server_is_overloaded" | "model_at_capacity" | "slow_down" | "engine_overloaded_error"
-    ) || matches!(err_type.as_str(), "server_error" | "overloaded_error");
+    // 7a. Request-level capacity shed (never match HTTP 400 echoed text; never cool down account or feed EWMA).
+    if status != 400
+        && (matches!(
+            err_code.as_str(),
+            "server_is_overloaded"
+                | "model_at_capacity"
+                | "slow_down"
+                | "policy_capacity_unavailable"
+        ) || err_type == "overloaded_error")
+    {
+        return UpstreamErrorAction::CapacityShed {
+            retry_after_secs: retry_after,
+        };
+    }
+
+    // 7b. Server overload / transient 5xx (R2-039: include Cloudflare 520..=530; never match 400 err_msg substrings).
+    let structured_overload_code =
+        err_code == "engine_overloaded_error" || err_type == "server_error";
     if matches!(status, 500 | 502 | 503 | 504 | 520..=530) || structured_overload_code {
         return UpstreamErrorAction::ServerOverloaded {
             retry_after_secs: retry_after,
@@ -363,7 +393,7 @@ mod tests {
         let act = classify_upstream_error(503, &empty, body);
         assert_eq!(
             act,
-            UpstreamErrorAction::ServerOverloaded {
+            UpstreamErrorAction::CapacityShed {
                 retry_after_secs: Some(326)
             }
         );

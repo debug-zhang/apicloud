@@ -259,8 +259,8 @@ impl AccountScheduler {
     }
 
     /// Evaluate Sticky Escape for a pinned account (BE-02).
-    /// - Hard degradation (`overload_streak >= 1` or `error_rate > sticky_escape_error_rate`) escapes unconditionally.
-    /// - Pure TTFT escape (`overload_streak == 0 && error_rate <= threshold`) requires a meaningfully healthier
+    /// - Hard degradation (`overload_streak >= 2` or `error_rate > sticky_escape_error_rate`) escapes unconditionally.
+    /// - Pure TTFT escape (`overload_streak < 2 && error_rate <= threshold`) requires a meaningfully healthier
     ///   schedulable alternative in the same eligible pool (`alt.samples >= 3`, `alt.ttft_ms < target.ttft_ms * 0.7`,
     ///   `alt.ttft_ms <= sticky_escape_ttft_ms`, not overloaded/error-degraded) to prevent full-pool ping-pong escapes.
     fn should_sticky_escape(
@@ -273,7 +273,7 @@ impl AccountScheduler {
         if !sched_cfg.sticky_escape_enabled {
             return false;
         }
-        if ewma.overload_streak >= 1
+        if ewma.overload_streak >= 2
             || (ewma.samples >= 3 && ewma.error_rate > sched_cfg.sticky_escape_error_rate)
         {
             return true;
@@ -604,7 +604,7 @@ impl AccountScheduler {
             if wait_guard.is_some() {
                 let ewma = self.ewma.get(live_acc.id);
                 let hard_escape = sched_cfg.sticky_escape_enabled
-                    && (ewma.overload_streak >= 1
+                    && (ewma.overload_streak >= 2
                         || (ewma.samples >= 3
                             && ewma.error_rate > sched_cfg.sticky_escape_error_rate));
                 let ttft_escape = !hard_escape
@@ -1788,7 +1788,17 @@ mod tests {
         drop(got_fb);
         wait_until_redis_slots_zero(&redis, &[aid3]).await;
 
-        // 3. R2-190: Sticky Escape (overload_streak, high TTFT, high error_rate) excludes degraded account in Phase-2
+        // 3. R2-190: Sticky Escape requires overload_streak >= 2 (single transient overload stays sticky)
+        ewma.record_overload(aid1);
+        let mut req_single_ov = base_req(1, unique_req("no-esc-single-ov"));
+        req_single_ov.sticky_account_id = Some(aid1);
+        let got_single_ov = sched.select_and_acquire(&req_single_ov, &cfg, &quota_cfg).await.unwrap();
+        assert!(got_single_ov.via_sticky, "single overload_streak=1 must stay sticky");
+        assert_eq!(got_single_ov.account.id, aid1);
+        drop(got_single_ov);
+        wait_until_redis_slots_zero(&redis, &[aid1]).await;
+
+        // Second consecutive overload (overload_streak >= 2) triggers Sticky Escape & excludes degraded account in Phase-2
         ewma.record_overload(aid1);
         for i in 0..10 {
             let mut req_esc = base_req(1, unique_req(&format!("esc-ov-{i}")));
@@ -1864,7 +1874,7 @@ mod tests {
 
         // High error_rate (>=3 samples) also triggers Sticky Escape
         ewma.reset_account(aid1);
-        for _ in 0..3 {
+        for _ in 0..4 {
             ewma.record_error(aid1);
         }
         let mut req_err = base_req(1, unique_req("esc-err"));
@@ -1979,6 +1989,7 @@ mod tests {
         let redis_bg2 = redis.clone();
         let degrader = tokio::spawn(async move {
             wait_until_waiter_enqueued(&redis_bg2, aid1).await;
+            ewma_bg.record_overload(aid1);
             ewma_bg.record_overload(aid1);
             caches_bg2.notify_slot_released(aid1);
         });
@@ -2212,6 +2223,7 @@ mod tests {
         assert!(matches!(err_403_mid, AppError::Api { ref code, .. } if code == "CODEX_CLI_ONLY"));
 
         // Exercise Sticky Escape debug! path + Phase-2 pool saturation debug! path under DebugTracingSubscriber
+        ewma.record_overload(aid1);
         ewma.record_overload(aid1);
         store.swap(SchedulerPoolSnapshot::build(vec![a1.clone()], HashMap::new()));
         let mut req_esc_sat = base_req(1, unique_req("esc-sat"));

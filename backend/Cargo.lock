@@ -156,6 +156,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "http",
+ "http-body",
  "memchr",
  "rand 0.10.5",
  "rust_decimal",

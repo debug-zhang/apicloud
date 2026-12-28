@@ -27,7 +27,8 @@ use apicloud_openai::fingerprint::{
 use apicloud_openai::pool::read_response_bytes_bounded;
 use apicloud_openai::sse::{
     FirstOutputStage, MAX_FIRST_OUTPUT_STAGE_BYTES, ResponsesToChatSseTranslator,
-    SseFrameInspector, extract_usage_from_value, parse_codex_ratelimit_headers,
+    SseCapacityShedRewriter, SseFrameInspector, extract_usage_from_value,
+    parse_codex_ratelimit_headers,
 };
 use apicloud_openai::transform::{
     chat_completions_to_responses, compress_zstd_async, derive_session_hash,
@@ -40,7 +41,8 @@ use apicloud_openai::upstream_error::{
 };
 use apicloud_openai::ws::{
     UPSTREAM_WS_MAX_FRAME_SIZE, UPSTREAM_WS_MAX_MESSAGE_SIZE, UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE,
-    UpstreamWsPool, compute_handshake_compat_key, ws_close_with_timeout,
+    UpstreamWsPool, compute_handshake_compat_key, rewrite_capacity_shed_ws_frame,
+    ws_close_with_timeout,
 };
 use apicloud_redis::cache::QuotaEntityKey;
 use apicloud_redis::lua::{
@@ -72,7 +74,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 use wreq::ws::message::Message as WreqWsMsg;
 
@@ -1103,7 +1105,151 @@ fn is_high_reasoning_effort(effort: Option<&str>) -> bool {
         e.eq_ignore_ascii_case("high")
             || e.eq_ignore_ascii_case("xhigh")
             || e.eq_ignore_ascii_case("max")
+            || e.eq_ignore_ascii_case("ultra")
+            || e.eq_ignore_ascii_case("persistent")
     })
+}
+
+fn contains_delimited_h2_token(lower: &str, token: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(token) {
+        let idx = start + rel;
+        let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if boundary_ok {
+            return true;
+        }
+        start = idx + token.len();
+    }
+    false
+}
+
+fn is_h2_protocol_error(err_str: &str) -> bool {
+    let lower = err_str.to_ascii_lowercase();
+    let has_hard_h2_proto = [
+        "goaway",
+        "rst_stream",
+        "refused_stream",
+        "protocol_error",
+        "protocol error",
+        "frame_size_error",
+        "frame too large",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if has_hard_h2_proto {
+        return true;
+    }
+    if [
+        "timed out",
+        "timeout",
+        "connection refused",
+        "dns",
+        "canceled",
+        "cancelled",
+    ]
+    .iter()
+    .any(|excl| lower.contains(excl))
+    {
+        return false;
+    }
+    lower.contains("http2")
+        || lower.contains("http/2")
+        || contains_delimited_h2_token(&lower, "stream error")
+        || lower.contains("alpn")
+        || contains_delimited_h2_token(&lower, "h2:")
+        || contains_delimited_h2_token(&lower, "h2 ")
+}
+
+fn resolve_ws_openai_beta(inbound_headers: &HeaderMap) -> String {
+    if let Some(val) = inbound_headers
+        .get("openai-beta")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        && let Some(suffix) = val.strip_prefix("responses_websockets=")
+        && !suffix.is_empty()
+        && suffix.len() <= 32
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return val.to_string();
+    }
+    "responses_websockets=2026-02-06".to_string()
+}
+
+const CODEX_HTTP_PASSTHROUGH_HEADERS: &[&str] = &[
+    "conversation_id",
+    "session_id",
+    "session-id",
+    "thread-id",
+    "x-client-request-id",
+    "x-codex-beta-features",
+    "x-codex-installation-id",
+    "x-codex-turn-metadata",
+    "x-codex-window-id",
+    "x-codex-routing-hint",
+    "x-codex-exclude",
+    "x-codex-exclude-stream-fields",
+    "x-codex-parent-thread-id",
+    "x-openai-subagent",
+    "x-openai-memgen-request",
+    "x-oai-attestation",
+    "x-responses-lite",
+    "x-openai-internal-codex-responses-lite",
+];
+
+const CODEX_WS_PASSTHROUGH_HEADERS: &[&str] = &[
+    "conversation_id",
+    "session-id",
+    "session_id",
+    "thread-id",
+    "x-client-request-id",
+    "x-responsesapi-include-timing-metrics",
+    "traceparent",
+    "tracestate",
+    "x-codex-beta-features",
+    "x-codex-installation-id",
+    "x-codex-turn-metadata",
+    "x-codex-window-id",
+    "x-codex-routing-hint",
+    "x-codex-exclude",
+    "x-codex-exclude-stream-fields",
+    "x-codex-parent-thread-id",
+    "x-openai-subagent",
+    "x-openai-memgen-request",
+    "x-oai-attestation",
+    "x-responses-lite",
+    "x-openai-internal-codex-responses-lite",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseStageExit {
+    Ready,
+    SlowReasoningCommit,
+    InvalidEncryptedContent,
+    InStreamRateLimit(Option<u64>),
+    InStreamCapacityShed(Option<u64>),
+    InStreamOverload(Option<u64>),
+    ReadError,
+    EmptyEof,
+    FirstOutputTimeout,
+}
+
+impl SseStageExit {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::SlowReasoningCommit => "slow_reasoning_commit",
+            Self::InvalidEncryptedContent => "invalid_encrypted_content",
+            Self::InStreamRateLimit(_) => "in_stream_rate_limit",
+            Self::InStreamCapacityShed(_) => "in_stream_capacity_shed",
+            Self::InStreamOverload(_) => "in_stream_overload",
+            Self::ReadError => "read_error",
+            Self::EmptyEof => "empty_eof",
+            Self::FirstOutputTimeout => "first_output_timeout",
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1200,10 +1346,59 @@ async fn handle_responses_inner(
     let mut last_fail_proxy_id: Option<i64> = None;
     let mut last_fail_status: Option<i32> = None;
     let mut max_retry_after: Option<u64> = None;
+    let mut first_output_timeout_switches: u32 = 0;
+    let mut last_attempt_was_timeout = false;
+    let mut skip_retry_backoff_once = false;
+    let failover_wall_budget = if raw_body.len() > 512 * 1024 {
+        std::time::Duration::from_secs(60)
+    } else {
+        std::time::Duration::from_secs(90)
+    };
 
     let is_codex_client = matches!(client_kind, InboundClientKind::CodexOfficial);
 
     for attempt in 0..4 {
+        if attempt > 0 {
+            if started.elapsed() >= failover_wall_budget {
+                let budget_err = if last_attempt_was_timeout {
+                    AppError::gateway_timeout(
+                        "UPSTREAM_FIRST_OUTPUT_TIMEOUT",
+                        "Upstream request timed out before response headers",
+                    )
+                } else {
+                    AppError::service_unavailable(
+                        ErrorPhase::Upstream,
+                        "UPSTREAM_FAILOVER_BUDGET_EXCEEDED",
+                        "Upstream failover wall-clock budget exceeded",
+                        Some(max_retry_after.unwrap_or(5).clamp(1, 300)),
+                    )
+                };
+                record_gateway_error(
+                    &state,
+                    &req_id,
+                    &snap,
+                    last_fail_account_id,
+                    last_fail_proxy_id,
+                    Some(&meta.model),
+                    inbound_endpoint,
+                    &budget_err,
+                    last_fail_status,
+                    started,
+                    &client_ip,
+                    &headers,
+                );
+                guard.settle_now(0).await;
+                return Err(budget_err.into());
+            }
+            if skip_retry_backoff_once {
+                skip_retry_backoff_once = false;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    150 * (attempt as u64).min(3),
+                ))
+                .await;
+            }
+        }
         guard.release_current_account().await;
 
         let sched_req = ScheduleRequest {
@@ -1335,12 +1530,12 @@ async fn handle_responses_inner(
             outbound_body
         };
 
+        let is_high_reasoning = is_high_reasoning_effort(meta.reasoning_effort.as_deref())
+            || upstream_model.contains("o3")
+            || upstream_model.contains("o4")
+            || upstream_model.contains("pro");
         let first_output_timeout = {
-            let high_reasoning = is_high_reasoning_effort(meta.reasoning_effort.as_deref())
-                || upstream_model.contains("o3")
-                || upstream_model.contains("o4")
-                || upstream_model.contains("pro");
-            let secs = if high_reasoning {
+            let secs = if is_high_reasoning {
                 settings
                     .codex_client
                     .high_reasoning_first_output_timeout_seconds
@@ -1387,22 +1582,43 @@ async fn handle_responses_inner(
                 last_fail_account_id = Some(acc.id);
                 last_fail_proxy_id = failed_px_id;
                 if is_timeout {
-                    let _ = state.ewma.record_overload(acc.id);
-                    let cd = state.ewma.get(acc.id).overload_backoff_seconds(
-                        settings.cooldowns.overload_529_default_seconds,
-                        settings.cooldowns.retry_after_max_seconds,
-                    );
-                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd));
-                    let _ = set_account_overload(
-                        &state.db,
-                        acc.id,
-                        Utc::now() + Duration::seconds(cd as i64),
-                    )
-                    .await;
+                    let timeout_cnt = state.ewma.record_stream_timeout(acc.id);
+                    if timeout_cnt >= 3 {
+                        let _ = set_account_temp_unschedulable(
+                            &state.db,
+                            acc.id,
+                            Utc::now() + Duration::seconds(300),
+                            "stream_timeout_threshold",
+                        )
+                        .await;
+                    }
+                    first_output_timeout_switches = first_output_timeout_switches.saturating_add(1);
+                    last_attempt_was_timeout = true;
                     let hop_err = AppError::gateway_timeout(
                         "UPSTREAM_FIRST_OUTPUT_TIMEOUT",
                         "Upstream request timed out before response headers",
                     );
+                    if first_output_timeout_switches > 1 {
+                        record_gateway_error(
+                            &state,
+                            &req_id,
+                            &snap,
+                            Some(acc.id),
+                            failed_px_id,
+                            Some(&meta.model),
+                            inbound_endpoint,
+                            &hop_err,
+                            None,
+                            started,
+                            &client_ip,
+                            &headers,
+                        );
+                        if timeout_cnt >= 3 {
+                            state.trigger_scheduler_reload_and_broadcast();
+                        }
+                        guard.settle_now(0).await;
+                        return Err(hop_err.into());
+                    }
                     record_gateway_retry_error(
                         &state,
                         &req_id,
@@ -1417,7 +1633,13 @@ async fn handle_responses_inner(
                         &client_ip,
                         &headers,
                     );
+                    if timeout_cnt >= 3 {
+                        state.trigger_scheduler_reload_and_broadcast();
+                    }
+                    excluded.insert(acc.id);
+                    continue;
                 } else {
+                    last_attempt_was_timeout = false;
                     let is_proxy_auth =
                         err_str.contains("authentication") || err_str.contains("407");
                     let cd_secs = if is_proxy_auth {
@@ -1427,14 +1649,19 @@ async fn handle_responses_inner(
                     };
                     max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd_secs));
                     if let Some(pid) = failed_px_id
-                        && (err_str.contains("h2")
-                            || err_str.contains("HTTP/2")
-                            || err_str.contains("reset"))
+                        && is_h2_protocol_error(&err_str)
                     {
                         state
                             .http_pool
                             .record_proxy_h2_error(pid, &settings.cooldowns);
                     }
+                    warn!(
+                        req_id = %req_id,
+                        account_id = acc.id,
+                        proxy_id = ?failed_px_id,
+                        error = %err_str,
+                        "Upstream transport error"
+                    );
                     let _ = set_account_temp_unschedulable(
                         &state.db,
                         acc.id,
@@ -1443,10 +1670,15 @@ async fn handle_responses_inner(
                     )
                     .await;
                     state.ewma.record_error(acc.id);
+                    let hop_msg = if is_proxy_auth {
+                        "Upstream proxy authentication failed"
+                    } else {
+                        "Upstream transport connection failed"
+                    };
                     let hop_err = AppError::service_unavailable(
                         ErrorPhase::Upstream,
                         "UPSTREAM_TRANSPORT_ERROR",
-                        format!("Upstream transport error: {err_str}"),
+                        hop_msg,
                         Some(cd_secs),
                     );
                     record_gateway_retry_error(
@@ -1535,10 +1767,13 @@ async fn handle_responses_inner(
                     meta.model = fb;
                     compact_fallback_used = true;
                     body_modified = true;
+                    skip_retry_backoff_once = true;
+                    last_attempt_was_timeout = false;
                     continue;
                 }
             }
 
+            last_attempt_was_timeout = false;
             let action = classify_upstream_error(code_u16, &up_headers, &err_text);
             debug!(
                 req_id = %req_id,
@@ -1555,6 +1790,7 @@ async fn handle_responses_inner(
                         if removed > 0 {
                             stripped_encrypted_once = true;
                             body_modified = true;
+                            skip_retry_backoff_once = true;
                             // R2-206: Clear response_account_id so retry doesn't pin back to conflicting account.
                             resp_aid = None;
                             continue;
@@ -1652,14 +1888,24 @@ async fn handle_responses_inner(
                     cooldown_secs,
                     ref snippet,
                 } => {
-                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cooldown_secs));
-                    let _ = set_account_temp_unschedulable(
-                        &state.db,
-                        acc.id,
-                        Utc::now() + Duration::seconds(cooldown_secs as i64),
-                        &format!("forbidden_403: {snippet}"),
-                    )
-                    .await;
+                    let f403_cnt = state.ewma.record_forbidden_403(acc.id);
+                    if f403_cnt >= 3 {
+                        let _ = set_account_error(
+                            &state.db,
+                            acc.id,
+                            &format!("Repeated 403 forbidden ({f403_cnt}x): {snippet}"),
+                        )
+                        .await;
+                    } else {
+                        max_retry_after = Some(max_retry_after.unwrap_or(0).max(cooldown_secs));
+                        let _ = set_account_temp_unschedulable(
+                            &state.db,
+                            acc.id,
+                            Utc::now() + Duration::seconds(cooldown_secs as i64),
+                            &format!("forbidden_403: {snippet}"),
+                        )
+                        .await;
+                    }
                     let hop_err = retry_app_err_for_upstream_action(code_u16, &action, &err_text);
                     record_gateway_retry_error(
                         &state,
@@ -1688,6 +1934,7 @@ async fn handle_responses_inner(
                         // R2-013 / R2-124 / R2-228: Detached refresh distinguishes permanent vs transient!
                         match state.refresh_and_persist_oauth_token(acc.id).await {
                             OAuthRefreshOutcome::Refreshed(_) => {
+                                skip_retry_backoff_once = true;
                                 continue;
                             }
                             OAuthRefreshOutcome::InProgressOrTransient(reason) => {
@@ -1803,6 +2050,25 @@ async fn handle_responses_inner(
                     state.trigger_scheduler_reload_and_broadcast();
                     continue;
                 }
+                UpstreamErrorAction::CapacityShed { .. } => {
+                    let hop_err = retry_app_err_for_upstream_action(code_u16, &action, &err_text);
+                    record_gateway_retry_error(
+                        &state,
+                        &req_id,
+                        &snap,
+                        Some(acc.id),
+                        used_proxy_id,
+                        Some(&meta.model),
+                        inbound_endpoint,
+                        &hop_err,
+                        Some(code_u16 as i32),
+                        started,
+                        &client_ip,
+                        &headers,
+                    );
+                    excluded.insert(acc.id);
+                    continue;
+                }
                 UpstreamErrorAction::ServerOverloaded { retry_after_secs } => {
                     let _ = state.ewma.record_overload(acc.id);
                     let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
@@ -1884,19 +2150,27 @@ async fn handle_responses_inner(
             let mut stream = upstream_resp.bytes_stream();
             let mut inspector = SseFrameInspector::new();
             let mut stage = FirstOutputStage::default();
+            let mut staged_chunks_count: usize = 0;
             let mut first_token_ms: Option<i32> = None;
-            let mut need_overload_failover = false;
-            let mut need_ratelimit_failover = false;
-            let mut need_strip_retry = false;
-            let mut retry_after_hint = None;
+            let mut stage_exit = SseStageExit::Ready;
             let mut stage_eof = false;
 
-            let stage_deadline = Instant::now() + first_output_timeout;
+            let use_slow_reasoning_commit =
+                is_high_reasoning && first_output_timeout >= std::time::Duration::from_secs(20);
+            let stage_deadline = if use_slow_reasoning_commit {
+                Instant::now() + std::time::Duration::from_secs(15)
+            } else {
+                Instant::now() + first_output_timeout
+            };
             loop {
                 let remaining = stage_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
-                    need_overload_failover = true;
+                    if use_slow_reasoning_commit {
+                        stage_exit = SseStageExit::SlowReasoningCommit;
+                    } else {
+                        warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
+                        stage_exit = SseStageExit::FirstOutputTimeout;
+                    }
                     break;
                 }
                 match tokio::time::timeout(remaining, stream.next()).await {
@@ -1905,24 +2179,33 @@ async fn handle_responses_inner(
                         if inspector.telemetry.invalid_encrypted_content
                             && !inspector.saw_semantic_output
                         {
-                            need_strip_retry = true;
+                            stage_exit = SseStageExit::InvalidEncryptedContent;
                             break;
                         }
                         if inspector.telemetry.in_stream_rate_limit
                             && !inspector.saw_semantic_output
                         {
-                            need_ratelimit_failover = true;
-                            retry_after_hint = inspector.telemetry.retry_after_seconds;
+                            stage_exit =
+                                SseStageExit::InStreamRateLimit(inspector.telemetry.retry_after_seconds);
+                            break;
+                        }
+                        if inspector.telemetry.in_stream_capacity_shed
+                            && !inspector.saw_semantic_output
+                        {
+                            stage_exit = SseStageExit::InStreamCapacityShed(
+                                inspector.telemetry.retry_after_seconds,
+                            );
                             break;
                         }
                         if inspector.telemetry.in_stream_overload
                             && !inspector.saw_semantic_output
                         {
-                            need_overload_failover = true;
-                            retry_after_hint = inspector.telemetry.retry_after_seconds;
+                            stage_exit =
+                                SseStageExit::InStreamOverload(inspector.telemetry.retry_after_seconds);
                             break;
                         }
                         let within_stage_cap = stage.push(chunk);
+                        staged_chunks_count = staged_chunks_count.saturating_add(1);
                         // R2-040: Break staging immediately on `telemetry.failed` or when 4 MiB stage cap is reached!
                         if inspector.saw_semantic_output
                             || inspector.telemetry.completed
@@ -1932,12 +2215,13 @@ async fn handle_responses_inner(
                             if inspector.saw_semantic_output || inspector.telemetry.completed {
                                 first_token_ms = Some(started.elapsed().as_millis() as i32);
                             }
+                            stage_exit = SseStageExit::Ready;
                             break;
                         }
                     }
                     Ok(Some(Err(e))) => {
                         warn!(account_id = acc.id, "Upstream SSE read error during staging: {e}");
-                        need_overload_failover = true;
+                        stage_exit = SseStageExit::ReadError;
                         break;
                     }
                     Ok(None) => {
@@ -1945,8 +2229,12 @@ async fn handle_responses_inner(
                         break;
                     }
                     Err(_) => {
-                        warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
-                        need_overload_failover = true;
+                        if use_slow_reasoning_commit {
+                            stage_exit = SseStageExit::SlowReasoningCommit;
+                        } else {
+                            warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
+                            stage_exit = SseStageExit::FirstOutputTimeout;
+                        }
                         break;
                     }
                 }
@@ -1956,114 +2244,306 @@ async fn handle_responses_inner(
             if stage_eof {
                 inspector.finish();
                 if inspector.telemetry.invalid_encrypted_content && !inspector.saw_semantic_output {
-                    need_strip_retry = true;
+                    stage_exit = SseStageExit::InvalidEncryptedContent;
                 } else if inspector.telemetry.in_stream_rate_limit && !inspector.saw_semantic_output
                 {
-                    need_ratelimit_failover = true;
-                    retry_after_hint = inspector.telemetry.retry_after_seconds;
+                    stage_exit =
+                        SseStageExit::InStreamRateLimit(inspector.telemetry.retry_after_seconds);
+                } else if inspector.telemetry.in_stream_capacity_shed
+                    && !inspector.saw_semantic_output
+                {
+                    stage_exit =
+                        SseStageExit::InStreamCapacityShed(inspector.telemetry.retry_after_seconds);
                 } else if inspector.telemetry.in_stream_overload && !inspector.saw_semantic_output {
-                    need_overload_failover = true;
-                    retry_after_hint = inspector.telemetry.retry_after_seconds;
+                    stage_exit =
+                        SseStageExit::InStreamOverload(inspector.telemetry.retry_after_seconds);
                 } else if !inspector.saw_semantic_output
                     && !inspector.telemetry.completed
                     && !inspector.telemetry.failed
                 {
                     // Empty SSE stream without output or completion -> treat as transient failure and failover!
                     warn!(account_id = acc.id, "Upstream SSE ended prematurely with empty output");
-                    need_overload_failover = true;
+                    stage_exit = SseStageExit::EmptyEof;
+                } else {
+                    stage_exit = SseStageExit::Ready;
                 }
             }
 
-            if need_strip_retry && !stripped_encrypted_once {
-                let removed = strip_invalid_encrypted_content_in_value(&mut working_val);
-                if removed > 0 {
-                    stripped_encrypted_once = true;
-                    body_modified = true;
-                    resp_aid = None;
+            info!(
+                req_id = %req_id,
+                account_id = acc.id,
+                staged_chunks = staged_chunks_count,
+                staged_bytes = stage.buffered_bytes(),
+                staged_events = inspector.telemetry.staged_event_count,
+                seen_event_types = ?inspector.telemetry.seen_event_types,
+                elapsed_ms = attempt_started.elapsed().as_millis() as i64,
+                exit_reason = stage_exit.as_str(),
+                upstream_status = 200u16,
+                "SSE staging exited"
+            );
+
+            match stage_exit {
+                SseStageExit::InvalidEncryptedContent => {
+                    last_attempt_was_timeout = false;
+                    if !stripped_encrypted_once {
+                        let removed = strip_invalid_encrypted_content_in_value(&mut working_val);
+                        if removed > 0 {
+                            stripped_encrypted_once = true;
+                            body_modified = true;
+                            skip_retry_backoff_once = true;
+                            resp_aid = None;
+                            continue;
+                        }
+                    }
+                }
+                SseStageExit::InStreamRateLimit(retry_after_hint) => {
+                    last_attempt_was_timeout = false;
+                    let ra = retry_after_hint
+                        .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
+                        .min(settings.cooldowns.retry_after_max_seconds);
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(ra));
+                    last_fail_account_id = Some(acc.id);
+                    last_fail_proxy_id = used_proxy_id;
+                    last_fail_status = Some(200);
+                    let hop_err = AppError::rate_limited(
+                        "UPSTREAM_SSE_RATE_LIMITED",
+                        "Upstream SSE stream reported rate limit during staging",
+                        Some(ra),
+                    );
+                    record_gateway_retry_error(
+                        &state,
+                        &req_id,
+                        &snap,
+                        Some(acc.id),
+                        used_proxy_id,
+                        Some(&meta.model),
+                        inbound_endpoint,
+                        &hop_err,
+                        Some(200),
+                        started,
+                        &client_ip,
+                        &headers,
+                    );
+                    let _ = set_account_rate_limited(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(ra as i64),
+                    )
+                    .await;
+                    state.ewma.record_error(acc.id);
+                    excluded.insert(acc.id);
+                    state.trigger_scheduler_reload_and_broadcast();
                     continue;
                 }
-            }
-
-            if need_ratelimit_failover {
-                let ra = retry_after_hint
-                    .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
-                    .min(settings.cooldowns.retry_after_max_seconds);
-                max_retry_after = Some(max_retry_after.unwrap_or(0).max(ra));
-                last_fail_account_id = Some(acc.id);
-                last_fail_proxy_id = used_proxy_id;
-                let hop_err = AppError::rate_limited(
-                    "UPSTREAM_SSE_RATE_LIMITED",
-                    "Upstream SSE stream reported rate limit during staging",
-                    Some(ra),
-                );
-                record_gateway_retry_error(
-                    &state,
-                    &req_id,
-                    &snap,
-                    Some(acc.id),
-                    used_proxy_id,
-                    Some(&meta.model),
-                    inbound_endpoint,
-                    &hop_err,
-                    Some(429),
-                    started,
-                    &client_ip,
-                    &headers,
-                );
-                let _ = set_account_rate_limited(
-                    &state.db,
-                    acc.id,
-                    Utc::now() + Duration::seconds(ra as i64),
-                )
-                .await;
-                state.ewma.record_error(acc.id);
-                excluded.insert(acc.id);
-                state.trigger_scheduler_reload_and_broadcast();
-                continue;
-            }
-
-            if need_overload_failover {
-                let _ = state.ewma.record_overload(acc.id);
-                let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
-                    settings.cooldowns.overload_529_default_seconds,
-                    settings.cooldowns.retry_after_max_seconds,
-                );
-                let cd = retry_after_hint
-                    .unwrap_or(backoff)
-                    .max(backoff)
-                    .min(settings.cooldowns.retry_after_max_seconds);
-                max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd));
-                last_fail_account_id = Some(acc.id);
-                last_fail_proxy_id = used_proxy_id;
-                let hop_err = AppError::service_unavailable(
-                    ErrorPhase::Upstream,
-                    "UPSTREAM_SSE_STAGING_FAILED",
-                    "Upstream SSE stream overloaded or failed during staging",
-                    Some(cd),
-                );
-                record_gateway_retry_error(
-                    &state,
-                    &req_id,
-                    &snap,
-                    Some(acc.id),
-                    used_proxy_id,
-                    Some(&meta.model),
-                    inbound_endpoint,
-                    &hop_err,
-                    Some(503),
-                    started,
-                    &client_ip,
-                    &headers,
-                );
-                let _ = set_account_overload(
-                    &state.db,
-                    acc.id,
-                    Utc::now() + Duration::seconds(cd as i64),
-                )
-                .await;
-                excluded.insert(acc.id);
-                state.trigger_scheduler_reload_and_broadcast();
-                continue;
+                SseStageExit::InStreamCapacityShed(_) => {
+                    last_attempt_was_timeout = false;
+                    last_fail_account_id = Some(acc.id);
+                    last_fail_proxy_id = used_proxy_id;
+                    last_fail_status = Some(200);
+                    let hop_err = AppError::service_unavailable(
+                        ErrorPhase::Upstream,
+                        "UPSTREAM_SSE_CAPACITY_SHED",
+                        "Upstream SSE stream shed capacity during staging",
+                        None,
+                    );
+                    record_gateway_retry_error(
+                        &state,
+                        &req_id,
+                        &snap,
+                        Some(acc.id),
+                        used_proxy_id,
+                        Some(&meta.model),
+                        inbound_endpoint,
+                        &hop_err,
+                        Some(200),
+                        started,
+                        &client_ip,
+                        &headers,
+                    );
+                    excluded.insert(acc.id);
+                    continue;
+                }
+                SseStageExit::FirstOutputTimeout => {
+                    last_fail_account_id = Some(acc.id);
+                    last_fail_proxy_id = used_proxy_id;
+                    last_fail_status = Some(200);
+                    let timeout_cnt = state.ewma.record_stream_timeout(acc.id);
+                    if timeout_cnt >= 3 {
+                        let _ = set_account_temp_unschedulable(
+                            &state.db,
+                            acc.id,
+                            Utc::now() + Duration::seconds(300),
+                            "stream_timeout_threshold",
+                        )
+                        .await;
+                    }
+                    first_output_timeout_switches = first_output_timeout_switches.saturating_add(1);
+                    last_attempt_was_timeout = true;
+                    let hop_err = AppError::gateway_timeout(
+                        "UPSTREAM_SSE_FIRST_OUTPUT_TIMEOUT",
+                        "Upstream SSE stream timed out before first output",
+                    );
+                    if first_output_timeout_switches > 1 {
+                        record_gateway_error(
+                            &state,
+                            &req_id,
+                            &snap,
+                            Some(acc.id),
+                            used_proxy_id,
+                            Some(&meta.model),
+                            inbound_endpoint,
+                            &hop_err,
+                            Some(200),
+                            started,
+                            &client_ip,
+                            &headers,
+                        );
+                        if timeout_cnt >= 3 {
+                            state.trigger_scheduler_reload_and_broadcast();
+                        }
+                        guard.settle_now(0).await;
+                        return Err(hop_err.into());
+                    }
+                    record_gateway_retry_error(
+                        &state,
+                        &req_id,
+                        &snap,
+                        Some(acc.id),
+                        used_proxy_id,
+                        Some(&meta.model),
+                        inbound_endpoint,
+                        &hop_err,
+                        Some(200),
+                        started,
+                        &client_ip,
+                        &headers,
+                    );
+                    if timeout_cnt >= 3 {
+                        state.trigger_scheduler_reload_and_broadcast();
+                    }
+                    excluded.insert(acc.id);
+                    continue;
+                }
+                SseStageExit::ReadError => {
+                    last_attempt_was_timeout = false;
+                    last_fail_account_id = Some(acc.id);
+                    last_fail_proxy_id = used_proxy_id;
+                    last_fail_status = Some(200);
+                    let hop_err = AppError::service_unavailable(
+                        ErrorPhase::Upstream,
+                        "UPSTREAM_SSE_STAGE_READ_ERROR",
+                        "Upstream SSE stream read error during staging",
+                        Some(30),
+                    );
+                    record_gateway_retry_error(
+                        &state,
+                        &req_id,
+                        &snap,
+                        Some(acc.id),
+                        used_proxy_id,
+                        Some(&meta.model),
+                        inbound_endpoint,
+                        &hop_err,
+                        Some(200),
+                        started,
+                        &client_ip,
+                        &headers,
+                    );
+                    state.ewma.record_error(acc.id);
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(30),
+                        "sse_stage_read_error",
+                    )
+                    .await;
+                    excluded.insert(acc.id);
+                    state.trigger_scheduler_reload_and_broadcast();
+                    continue;
+                }
+                SseStageExit::EmptyEof => {
+                    last_attempt_was_timeout = false;
+                    last_fail_account_id = Some(acc.id);
+                    last_fail_proxy_id = used_proxy_id;
+                    last_fail_status = Some(200);
+                    let hop_err = AppError::service_unavailable(
+                        ErrorPhase::Upstream,
+                        "UPSTREAM_SSE_EMPTY_EOF",
+                        "Upstream SSE stream ended prematurely with empty output",
+                        Some(30),
+                    );
+                    record_gateway_retry_error(
+                        &state,
+                        &req_id,
+                        &snap,
+                        Some(acc.id),
+                        used_proxy_id,
+                        Some(&meta.model),
+                        inbound_endpoint,
+                        &hop_err,
+                        Some(200),
+                        started,
+                        &client_ip,
+                        &headers,
+                    );
+                    state.ewma.record_error(acc.id);
+                    let _ = set_account_temp_unschedulable(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(30),
+                        "sse_stage_empty_eof",
+                    )
+                    .await;
+                    excluded.insert(acc.id);
+                    state.trigger_scheduler_reload_and_broadcast();
+                    continue;
+                }
+                SseStageExit::InStreamOverload(retry_after_hint) => {
+                    last_attempt_was_timeout = false;
+                    let _ = state.ewma.record_overload(acc.id);
+                    let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
+                        settings.cooldowns.overload_529_default_seconds,
+                        settings.cooldowns.retry_after_max_seconds,
+                    );
+                    let cd = retry_after_hint
+                        .unwrap_or(backoff)
+                        .max(backoff)
+                        .min(settings.cooldowns.retry_after_max_seconds);
+                    max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd));
+                    last_fail_account_id = Some(acc.id);
+                    last_fail_proxy_id = used_proxy_id;
+                    last_fail_status = Some(200);
+                    let hop_err = AppError::service_unavailable(
+                        ErrorPhase::Upstream,
+                        "UPSTREAM_SSE_STAGING_FAILED",
+                        "Upstream SSE stream overloaded or failed during staging",
+                        Some(cd),
+                    );
+                    record_gateway_retry_error(
+                        &state,
+                        &req_id,
+                        &snap,
+                        Some(acc.id),
+                        used_proxy_id,
+                        Some(&meta.model),
+                        inbound_endpoint,
+                        &hop_err,
+                        Some(200),
+                        started,
+                        &client_ip,
+                        &headers,
+                    );
+                    let _ = set_account_overload(
+                        &state.db,
+                        acc.id,
+                        Utc::now() + Duration::seconds(cd as i64),
+                    )
+                    .await;
+                    excluded.insert(acc.id);
+                    state.trigger_scheduler_reload_and_broadcast();
+                    continue;
+                }
+                SseStageExit::Ready | SseStageExit::SlowReasoningCommit => {}
             }
 
             if let Some(sid) = sticky_hash.as_deref()
@@ -2075,6 +2555,8 @@ async fn handle_responses_inner(
                     .insert((snap.api_key_id, sid.to_string()), acc.id);
             }
 
+            let is_slow_reasoning_commit =
+                matches!(stage_exit, SseStageExit::SlowReasoningCommit);
             let staged_chunks = stage.take_all();
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
@@ -2095,55 +2577,116 @@ async fn handle_responses_inner(
             let sticky_bg = sticky_hash.clone();
             let force_tier_bg = force_tier.map(ToString::to_string);
             let header_latency_ms_bg = header_latency_ms;
+            let attempt_started_bg = attempt_started;
+            let post_output_idle_timeout = if is_high_reasoning {
+                first_output_timeout.max(std::time::Duration::from_secs(300))
+            } else {
+                std::time::Duration::from_secs(300)
+            };
 
             // R2-044: Track SSE streaming/drain task in `bg_tasks` for graceful shutdown.
             state.bg_tasks.spawn(async move {
                 let mut client_alive = true;
                 let mut stream_aborted = false;
+                let mut last_downstream_write = Instant::now();
+                let mut cs_rewriter = SseCapacityShedRewriter::new();
                 let mut chat_translator = if convert_response_to_chat {
                     Some(ResponsesToChatSseTranslator::new(meta_bg.model.clone()))
                 } else {
                     None
                 };
 
-                for c in staged_chunks {
-                    if let Some(tr) = chat_translator.as_mut() {
-                        for out_frame in tr.feed(&c) {
-                            if client_alive && tx.send(Ok(out_frame)).await.is_err() {
-                                client_alive = false;
-                            }
-                        }
-                    } else if client_alive && tx.send(Ok(c)).await.is_err() {
+                if is_slow_reasoning_commit && staged_chunks.is_empty() {
+                    if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
                         client_alive = false;
+                    } else {
+                        last_downstream_write = Instant::now();
                     }
                 }
 
-                const MAX_DRAIN_BYTES_AFTER_DISCONNECT: usize = 64 * 1024 * 1024;
+                for c in staged_chunks {
+                    for outbound_chunk in cs_rewriter.push(&c) {
+                        if let Some(tr) = chat_translator.as_mut() {
+                            for out_frame in tr.feed(&outbound_chunk) {
+                                if client_alive {
+                                    if tx.send(Ok(out_frame)).await.is_err() {
+                                        client_alive = false;
+                                    } else {
+                                        last_downstream_write = Instant::now();
+                                    }
+                                }
+                            }
+                        } else if client_alive {
+                            if tx.send(Ok(outbound_chunk)).await.is_err() {
+                                client_alive = false;
+                            } else {
+                                last_downstream_write = Instant::now();
+                            }
+                        }
+                    }
+                }
+
+                const MAX_DRAIN_BYTES_AFTER_DISCONNECT: usize = 8 * 1024 * 1024;
                 let mut disconnect_drain_deadline: Option<Instant> = (!client_alive)
-                    .then(|| Instant::now() + std::time::Duration::from_secs(180));
+                    .then(|| Instant::now() + std::time::Duration::from_secs(15));
                 let mut disconnect_drained_bytes: usize = 0;
                 // R2-028: Refresh Redis concurrency slots every 300s during long SSE streams (>900s).
                 let mut slot_refresh_ticker =
                     tokio::time::interval(std::time::Duration::from_secs(300));
                 slot_refresh_ticker.tick().await;
+                let mut keepalive_ticker =
+                    tokio::time::interval(std::time::Duration::from_secs(15));
+                keepalive_ticker.tick().await;
+                let mut last_upstream_activity = Instant::now();
 
                 if !stage_eof {
                     loop {
                         let read_timeout = if let Some(dl) = disconnect_drain_deadline {
                             let rem = dl.saturating_duration_since(Instant::now());
                             if rem.is_zero() {
-                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 180s timeout");
+                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 15s timeout");
+                                stream_aborted = true;
+                                break;
+                            }
+                            rem
+                        } else if !inspector.saw_semantic_output && !inspector.telemetry.completed {
+                            let rem = (attempt_started_bg + first_output_timeout)
+                                .saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                warn!(req_id = %req_id_bg, "Upstream SSE first-output timeout after commit");
                                 stream_aborted = true;
                                 break;
                             }
                             rem
                         } else {
-                            std::time::Duration::from_secs(300)
+                            let rem = (last_upstream_activity + post_output_idle_timeout)
+                                .saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                warn!(req_id = %req_id_bg, "Upstream SSE idle timeout after semantic output");
+                                stream_aborted = true;
+                                break;
+                            }
+                            rem
                         };
 
                         tokio::select! {
                             _ = slot_refresh_ticker.tick() => {
                                 guard.refresh_slots().await;
+                            }
+                            _ = keepalive_ticker.tick() => {
+                                if client_alive
+                                    && cs_rewriter.is_at_boundary()
+                                    && last_downstream_write.elapsed() >= std::time::Duration::from_secs(14)
+                                {
+                                    if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                                        client_alive = false;
+                                        disconnect_drain_deadline = Some(
+                                            Instant::now() + std::time::Duration::from_secs(15),
+                                        );
+                                    } else {
+                                        last_downstream_write = Instant::now();
+                                    }
+                                }
                             }
                             _ = state_bg.shutdown_token.cancelled() => {
                                 if !client_alive {
@@ -2154,11 +2697,12 @@ async fn handle_responses_inner(
                             res = tokio::time::timeout(read_timeout, stream.next()) => {
                                 match res {
                                     Ok(Some(Ok(c))) => {
+                                        last_upstream_activity = Instant::now();
                                         if !client_alive {
                                             disconnect_drained_bytes =
                                                 disconnect_drained_bytes.saturating_add(c.len());
                                             if disconnect_drained_bytes > MAX_DRAIN_BYTES_AFTER_DISCONNECT {
-                                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 64 MiB cap");
+                                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 8 MiB cap");
                                                 stream_aborted = true;
                                                 break;
                                             }
@@ -2172,20 +2716,30 @@ async fn handle_responses_inner(
                                             first_token_ms =
                                                 Some(started.elapsed().as_millis() as i32);
                                         }
-                                        if let Some(tr) = chat_translator.as_mut() {
-                                            for out_frame in tr.feed(&c) {
-                                                if client_alive && tx.send(Ok(out_frame)).await.is_err() {
+                                        for outbound_chunk in cs_rewriter.push(&c) {
+                                            if let Some(tr) = chat_translator.as_mut() {
+                                                for out_frame in tr.feed(&outbound_chunk) {
+                                                    if client_alive {
+                                                        if tx.send(Ok(out_frame)).await.is_err() {
+                                                            client_alive = false;
+                                                            disconnect_drain_deadline = Some(
+                                                                Instant::now() + std::time::Duration::from_secs(15),
+                                                            );
+                                                        } else {
+                                                            last_downstream_write = Instant::now();
+                                                        }
+                                                    }
+                                                }
+                                            } else if client_alive {
+                                                if tx.send(Ok(outbound_chunk)).await.is_err() {
                                                     client_alive = false;
                                                     disconnect_drain_deadline = Some(
-                                                        Instant::now() + std::time::Duration::from_secs(180),
+                                                        Instant::now() + std::time::Duration::from_secs(15),
                                                     );
+                                                } else {
+                                                    last_downstream_write = Instant::now();
                                                 }
                                             }
-                                        } else if client_alive && tx.send(Ok(c)).await.is_err() {
-                                            client_alive = false;
-                                            disconnect_drain_deadline = Some(
-                                                Instant::now() + std::time::Duration::from_secs(180),
-                                            );
                                         }
                                     }
                                     Ok(Some(Err(e))) => {
@@ -2206,6 +2760,17 @@ async fn handle_responses_inner(
                 }
 
                 inspector.finish();
+                if let Some(tail) = cs_rewriter.finish() {
+                    if let Some(tr) = chat_translator.as_mut() {
+                        for out_frame in tr.feed(&tail) {
+                            if client_alive && tx.send(Ok(out_frame)).await.is_err() {
+                                client_alive = false;
+                            }
+                        }
+                    } else if client_alive && tx.send(Ok(tail)).await.is_err() {
+                        client_alive = false;
+                    }
+                }
                 if first_token_ms.is_none()
                     && (inspector.saw_semantic_output || inspector.telemetry.completed)
                 {
@@ -2228,6 +2793,7 @@ async fn handle_responses_inner(
                 }
 
                 let stream_failed = inspector.telemetry.in_stream_rate_limit
+                    || inspector.telemetry.in_stream_capacity_shed
                     || inspector.telemetry.in_stream_overload
                     || inspector.telemetry.failed
                     || stream_aborted;
@@ -2257,6 +2823,18 @@ async fn handle_responses_inner(
                         .await;
                     }
                     state_bg.trigger_scheduler_reload_and_broadcast();
+                } else if inspector.telemetry.in_stream_capacity_shed {
+                    // Request-level capacity shed: NO account cooldown, NO EWMA overload penalty!
+                    guard.skip_sticky_update();
+                    if let Some(sh) = sticky_bg.as_deref() {
+                        let _ = clear_sticky_session(
+                            &state_bg.redis,
+                            snap_bg.group.id,
+                            sh,
+                            Some(acc_bg.id),
+                        )
+                        .await;
+                    }
                 } else if inspector.telemetry.in_stream_overload {
                     let settings_now = state_bg.settings.load();
                     let _ = state_bg.ewma.record_overload(acc_bg.id);
@@ -2326,12 +2904,21 @@ async fn handle_responses_inner(
                 // and settle any partial token cost in Redis + PG cumulative totals WITHOUT writing
                 // `usage_logs` or success rollup counts (eliminates 50% SLA double-counting).
                 if stream_failed {
-                    let err_msg = inspector
-                        .telemetry
-                        .error_message
-                        .clone()
-                        .unwrap_or_else(|| "Upstream SSE stream failed post-commit".to_string());
-                    let stream_err = AppError::bad_gateway("UPSTREAM_SSE_FAILED", err_msg);
+                    let stream_err = if inspector.telemetry.in_stream_capacity_shed {
+                        AppError::service_unavailable(
+                            ErrorPhase::Upstream,
+                            "UPSTREAM_CAPACITY_SHED",
+                            "Upstream temporarily shed request capacity",
+                            None,
+                        )
+                    } else {
+                        let err_msg = inspector
+                            .telemetry
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| "Upstream SSE stream failed post-commit".to_string());
+                        AppError::bad_gateway("UPSTREAM_SSE_FAILED", err_msg)
+                    };
                     record_gateway_error(
                         &state_bg,
                         &req_id_bg,
@@ -2438,6 +3025,7 @@ async fn handle_responses_inner(
             Success(Response),
             RetryStripEncrypted(Box<AdmissionGuard>),
             RetryRateLimit(Box<AdmissionGuard>, Option<u64>),
+            RetryCapacityShed(Box<AdmissionGuard>),
             RetryOverload(Box<AdmissionGuard>, Option<u64>),
             Fatal(AppError),
         }
@@ -2484,6 +3072,9 @@ async fn handle_responses_inner(
                             Box::new(guard),
                             insp.telemetry.retry_after_seconds,
                         );
+                    }
+                    if insp.telemetry.in_stream_capacity_shed {
+                        return NonStreamResult::RetryCapacityShed(Box::new(guard));
                     }
                     if insp.telemetry.in_stream_overload {
                         return NonStreamResult::RetryOverload(
@@ -2685,11 +3276,13 @@ async fn handle_responses_inner(
             Ok(NonStreamResult::Fatal(err)) => return Err(err.into()),
             Ok(NonStreamResult::RetryStripEncrypted(returned_guard)) => {
                 // Reuse the already-admitted guard without double-counting RPM or racing async slot release
+                last_attempt_was_timeout = false;
                 guard = *returned_guard;
                 let removed = strip_invalid_encrypted_content_in_value(&mut working_val);
                 if removed > 0 {
                     stripped_encrypted_once = true;
                     body_modified = true;
+                    skip_retry_backoff_once = true;
                     resp_aid = None;
                     continue;
                 }
@@ -2701,7 +3294,11 @@ async fn handle_responses_inner(
                 .into());
             }
             Ok(NonStreamResult::RetryRateLimit(returned_guard, ra_hint)) => {
+                last_attempt_was_timeout = false;
                 guard = *returned_guard;
+                last_fail_account_id = Some(acc.id);
+                last_fail_proxy_id = used_proxy_id;
+                last_fail_status = Some(200);
                 let ra = ra_hint
                     .unwrap_or(settings.cooldowns.rate_limit_429_default_seconds)
                     .min(settings.cooldowns.retry_after_max_seconds);
@@ -2720,7 +3317,7 @@ async fn handle_responses_inner(
                     Some(&meta.model),
                     inbound_endpoint,
                     &hop_err,
-                    Some(429),
+                    Some(200),
                     started,
                     &client_ip,
                     &headers,
@@ -2736,8 +3333,41 @@ async fn handle_responses_inner(
                 state.trigger_scheduler_reload_and_broadcast();
                 continue;
             }
-            Ok(NonStreamResult::RetryOverload(returned_guard, ra_hint)) => {
+            Ok(NonStreamResult::RetryCapacityShed(returned_guard)) => {
+                last_attempt_was_timeout = false;
                 guard = *returned_guard;
+                last_fail_account_id = Some(acc.id);
+                last_fail_proxy_id = used_proxy_id;
+                last_fail_status = Some(200);
+                let hop_err = AppError::service_unavailable(
+                    ErrorPhase::Upstream,
+                    "UPSTREAM_CAPACITY_SHED",
+                    "Upstream non-stream SSE temporarily shed request capacity",
+                    None,
+                );
+                record_gateway_retry_error(
+                    &state,
+                    &req_id,
+                    &snap,
+                    Some(acc.id),
+                    used_proxy_id,
+                    Some(&meta.model),
+                    inbound_endpoint,
+                    &hop_err,
+                    Some(200),
+                    started,
+                    &client_ip,
+                    &headers,
+                );
+                excluded.insert(acc.id);
+                continue;
+            }
+            Ok(NonStreamResult::RetryOverload(returned_guard, ra_hint)) => {
+                last_attempt_was_timeout = false;
+                guard = *returned_guard;
+                last_fail_account_id = Some(acc.id);
+                last_fail_proxy_id = used_proxy_id;
+                last_fail_status = Some(200);
                 let _ = state.ewma.record_overload(acc.id);
                 let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
                     settings.cooldowns.overload_529_default_seconds,
@@ -2763,7 +3393,7 @@ async fn handle_responses_inner(
                     Some(&meta.model),
                     inbound_endpoint,
                     &hop_err,
-                    Some(503),
+                    Some(200),
                     started,
                     &client_ip,
                     &headers,
@@ -2905,7 +3535,7 @@ fn prepare_upstream_responses_request(
             fp_ids.as_ref(),
         )?;
         let mut hdrs = vec![
-            ("OpenAI-Beta".into(), "responses=experimental".into()),
+            ("version".into(), codex_cfg.canonical_client_version.clone()),
             ("originator".into(), codex_cfg.canonical_originator.clone()),
             (
                 "User-Agent".into(),
@@ -2923,21 +3553,9 @@ fn prepare_upstream_responses_request(
         {
             hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
         }
-        for name in [
-            "conversation_id",
-            "session_id",
-            "session-id",
-            "thread-id",
-            "x-client-request-id",
-            "x-codex-beta-features",
-            "x-codex-installation-id",
-            "x-codex-turn-metadata",
-            "x-codex-window-id",
-            "x-responses-lite",
-            "x-openai-internal-codex-responses-lite",
-        ] {
-            if let Some(v) = inbound_headers.get(name).and_then(|h| h.to_str().ok()) {
-                hdrs.push((name.to_string(), v.to_string()));
+        for name in CODEX_HTTP_PASSTHROUGH_HEADERS {
+            if let Some(v) = inbound_headers.get(*name).and_then(|h| h.to_str().ok()) {
+                hdrs.push(((*name).to_string(), v.to_string()));
             }
         }
         if let Some(fp) = fp_ids.as_ref() {
@@ -3420,6 +4038,8 @@ async fn run_ws_session(
                         let mut ws_excluded: HashSet<i64> = HashSet::new();
                         let mut ws_refreshed: HashSet<i64> = HashSet::new();
                         let mut ws_stripped_encrypted = false;
+                        let mut ws_conn_limit_retried = false;
+                        let mut ws_first_output_timeout_switches: u32 = 0;
                         let mut turn_completed_or_sent = false;
                         let mut last_ws_err: Option<AppError> = None;
                         let mut last_ws_acc_id: Option<i64> = None;
@@ -3428,9 +4048,30 @@ async fn run_ws_session(
                         let mut client_disconnected = false;
 
                         let is_codex_client = matches!(client_kind, InboundClientKind::CodexOfficial);
+                        let ws_failover_wall_budget = if text.len() > 512 * 1024 {
+                            std::time::Duration::from_secs(60)
+                        } else {
+                            std::time::Duration::from_secs(90)
+                        };
 
-                        for ws_attempt in 0..3 {
+                        for ws_attempt in 0..4 {
                             guard.release_current_account().await;
+                            if ws_attempt > 0 && turn_started.elapsed() >= ws_failover_wall_budget {
+                                warn!(
+                                    req_id = %turn_req_id,
+                                    elapsed_ms = turn_started.elapsed().as_millis() as i64,
+                                    budget_secs = ws_failover_wall_budget.as_secs(),
+                                    "Stopping WS failover fanout after wall-clock budget exhausted"
+                                );
+                                if last_ws_err.is_none() {
+                                    last_ws_err = Some(AppError::gateway_timeout(
+                                        "UPSTREAM_WS_FIRST_OUTPUT_TIMEOUT",
+                                        "Upstream WebSocket failover exceeded wall-clock budget",
+                                    ));
+                                }
+                                guard.settle_now(0).await;
+                                break;
+                            }
                             let sched_req = ScheduleRequest {
                                 req_id: turn_req_id.clone(),
                                 group_id: snap.group.id,
@@ -3527,11 +4168,13 @@ async fn run_ws_session(
                             };
 
                             // R2-062 / R2-200: Attach Codex/ChatGPT private headers ONLY for OAuth accounts!
+                            let ws_beta = resolve_ws_openai_beta(&inbound_headers);
                             let mut extra_hdrs: Vec<(String, String)> = Vec::new();
                             if is_oauth {
+                                extra_hdrs.push(("OpenAI-Beta".into(), ws_beta));
                                 extra_hdrs.push((
-                                    "OpenAI-Beta".into(),
-                                    "responses=experimental".into(),
+                                    "version".into(),
+                                    settings.codex_client.canonical_client_version.clone(),
                                 ));
                                 extra_hdrs.push((
                                     "originator".into(),
@@ -3553,22 +4196,11 @@ async fn run_ws_session(
                                 {
                                     extra_hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
                                 }
-                                for hname in [
-                                    "conversation_id",
-                                    "session-id",
-                                    "session_id",
-                                    "thread-id",
-                                    "x-codex-beta-features",
-                                    "x-codex-installation-id",
-                                    "x-codex-turn-metadata",
-                                    "x-codex-window-id",
-                                    "x-responses-lite",
-                                    "x-openai-internal-codex-responses-lite",
-                                ] {
+                                for hname in CODEX_WS_PASSTHROUGH_HEADERS {
                                     if let Some(hv) =
-                                        inbound_headers.get(hname).and_then(|v| v.to_str().ok())
+                                        inbound_headers.get(*hname).and_then(|v| v.to_str().ok())
                                     {
-                                        extra_hdrs.push((hname.to_string(), hv.to_string()));
+                                        extra_hdrs.push(((*hname).to_string(), hv.to_string()));
                                     }
                                 }
                                 if let Some(fp) = fp_ids.as_ref() {
@@ -3593,10 +4225,7 @@ async fn run_ws_session(
                                     }
                                 }
                             } else {
-                                extra_hdrs.push((
-                                    "OpenAI-Beta".into(),
-                                    "responses=experimental".into(),
-                                ));
+                                extra_hdrs.push(("OpenAI-Beta".into(), ws_beta));
                             }
 
                             let compat_key = compute_handshake_compat_key(
@@ -3627,6 +4256,8 @@ async fn run_ws_session(
                                     last_ws_px_id = failed_ws_px_id;
                                     last_ws_status = fail.status.map(|s| s as i32);
                                     // R2-061: Classify WS handshake HTTP failure via `classify_upstream_error`!
+                                    let mut hs_retry_err_override: Option<AppError> = None;
+                                    let mut hs_is_capacity_shed = false;
                                     if let Some(st_code) = fail.status {
                                         let act = classify_upstream_error(
                                             st_code,
@@ -3690,12 +4321,37 @@ async fn run_ws_session(
                                                 )
                                                 .await;
                                             }
+                                            UpstreamErrorAction::ForbiddenAccount {
+                                                cooldown_secs,
+                                                snippet,
+                                            } => {
+                                                let f403_cnt =
+                                                    state.ewma.record_forbidden_403(acc.id);
+                                                if f403_cnt >= 3 {
+                                                    let _ = set_account_error(
+                                                        &state.db,
+                                                        acc.id,
+                                                        &format!(
+                                                            "Repeated WS 403 forbidden ({f403_cnt}x): {snippet}"
+                                                        ),
+                                                    )
+                                                    .await;
+                                                } else {
+                                                    let _ = set_account_temp_unschedulable(
+                                                        &state.db,
+                                                        acc.id,
+                                                        Utc::now()
+                                                            + Duration::seconds(
+                                                                cooldown_secs as i64,
+                                                            ),
+                                                        "ws_handshake_403",
+                                                    )
+                                                    .await;
+                                                }
+                                                state.ewma.record_error(acc.id);
+                                            }
                                             UpstreamErrorAction::CloudflareHtml403 {
                                                 cooldown_secs,
-                                            }
-                                            | UpstreamErrorAction::ForbiddenAccount {
-                                                cooldown_secs,
-                                                ..
                                             }
                                             | UpstreamErrorAction::IpNotAuthorized {
                                                 cooldown_secs,
@@ -3726,6 +4382,14 @@ async fn run_ws_session(
                                                     Utc::now() + Duration::seconds(ra as i64),
                                                 )
                                                 .await;
+                                            }
+                                            UpstreamErrorAction::CapacityShed { .. } => {
+                                                hs_is_capacity_shed = true;
+                                                hs_retry_err_override = Some(
+                                                    retry_app_err_for_upstream_action(
+                                                        st_code, &act, &fail.body,
+                                                    ),
+                                                );
                                             }
                                             UpstreamErrorAction::ClientOrPolicyError => {
                                                 // Do NOT penalize healthy account on 400 handshake error;
@@ -3765,6 +4429,8 @@ async fn run_ws_session(
                                         )
                                         .await;
                                     }
+                                    let log_err =
+                                        hs_retry_err_override.as_ref().unwrap_or(&fail.error);
                                     record_gateway_retry_error(
                                         &state,
                                         &turn_req_id,
@@ -3773,15 +4439,17 @@ async fn run_ws_session(
                                         failed_ws_px_id,
                                         Some(&model),
                                         "/v1/responses",
-                                        &fail.error,
+                                        log_err,
                                         fail.status.map(|s| s as i32),
                                         turn_started,
                                         &client_ip,
                                         &inbound_headers,
                                     );
                                     ws_excluded.insert(acc.id);
-                                    state.trigger_scheduler_reload_and_broadcast();
-                                    last_ws_err = Some(fail.error);
+                                    if !hs_is_capacity_shed {
+                                        state.trigger_scheduler_reload_and_broadcast();
+                                    }
+                                    last_ws_err = Some(hs_retry_err_override.unwrap_or(fail.error));
                                     continue;
                                 }
                             };
@@ -3900,6 +4568,8 @@ async fn run_ws_session(
                                         last_ws_status = fail.status.map(|s| s as i32);
                                         let mut should_refresh = false;
                                         let mut is_client_policy = false;
+                                        let mut redial_retry_err_override: Option<AppError> = None;
+                                        let mut redial_is_capacity_shed = false;
                                         if let Some(st_code) = fail.status {
                                             let act = classify_upstream_error(
                                                 st_code,
@@ -3961,12 +4631,37 @@ async fn run_ws_session(
                                                     )
                                                     .await;
                                                 }
+                                                UpstreamErrorAction::ForbiddenAccount {
+                                                    cooldown_secs,
+                                                    snippet,
+                                                } => {
+                                                    let f403_cnt =
+                                                        state.ewma.record_forbidden_403(acc.id);
+                                                    if f403_cnt >= 3 {
+                                                        let _ = set_account_error(
+                                                            &state.db,
+                                                            acc.id,
+                                                            &format!(
+                                                                "Repeated WS 403 forbidden ({f403_cnt}x): {snippet}"
+                                                            ),
+                                                        )
+                                                        .await;
+                                                    } else {
+                                                        let _ = set_account_temp_unschedulable(
+                                                            &state.db,
+                                                            acc.id,
+                                                            Utc::now()
+                                                                + Duration::seconds(
+                                                                    cooldown_secs as i64,
+                                                                ),
+                                                            "ws_redial_403",
+                                                        )
+                                                        .await;
+                                                    }
+                                                    state.ewma.record_error(acc.id);
+                                                }
                                                 UpstreamErrorAction::CloudflareHtml403 {
                                                     cooldown_secs,
-                                                }
-                                                | UpstreamErrorAction::ForbiddenAccount {
-                                                    cooldown_secs,
-                                                    ..
                                                 }
                                                 | UpstreamErrorAction::IpNotAuthorized {
                                                     cooldown_secs,
@@ -4003,6 +4698,14 @@ async fn run_ws_session(
                                                         Utc::now() + Duration::seconds(ra as i64),
                                                     )
                                                     .await;
+                                                }
+                                                UpstreamErrorAction::CapacityShed { .. } => {
+                                                    redial_is_capacity_shed = true;
+                                                    redial_retry_err_override = Some(
+                                                        retry_app_err_for_upstream_action(
+                                                            st_code, &act, &fail.body,
+                                                        ),
+                                                    );
                                                 }
                                                 UpstreamErrorAction::ClientOrPolicyError => {
                                                     is_client_policy = true;
@@ -4053,6 +4756,9 @@ async fn run_ws_session(
                                             last_ws_err = Some(fail.error);
                                             break;
                                         }
+                                        let log_err = redial_retry_err_override
+                                            .as_ref()
+                                            .unwrap_or(&fail.error);
                                         record_gateway_retry_error(
                                             &state,
                                             &turn_req_id,
@@ -4061,15 +4767,18 @@ async fn run_ws_session(
                                             failed_ws_px_id,
                                             Some(&model),
                                             "/v1/responses",
-                                            &fail.error,
+                                            log_err,
                                             fail.status.map(|s| s as i32),
                                             turn_started,
                                             &client_ip,
                                             &inbound_headers,
                                         );
-                                        last_ws_err = Some(fail.error);
+                                        last_ws_err =
+                                            Some(redial_retry_err_override.unwrap_or(fail.error));
                                         ws_excluded.insert(acc.id);
-                                        state.trigger_scheduler_reload_and_broadcast();
+                                        if !redial_is_capacity_shed {
+                                            state.trigger_scheduler_reload_and_broadcast();
+                                        }
                                         continue;
                                     }
                                 }
@@ -4134,6 +4843,11 @@ async fn run_ws_session(
                             let mut staged_frames: Vec<String> = Vec::new();
                             let mut staged_bytes: usize = 0;
                             let mut emitted_semantic = false;
+                            let mut ws_need_capacity_shed_failover = false;
+                            let mut ws_need_timeout_failover = false;
+                            let mut ws_need_conn_limit_retry = false;
+                            let mut ws_need_conn_limit_failover = false;
+                            let mut is_prev_resp_not_found_terminal = false;
                             let mut ws_need_overload_failover = false;
                             let mut ws_need_ratelimit_failover = false;
                             let mut ws_need_strip_retry = false;
@@ -4149,7 +4863,7 @@ async fn run_ws_session(
                                     || upstream_ws_model.contains("o3")
                                     || upstream_ws_model.contains("o4")
                                     || upstream_ws_model.contains("pro");
-                            let ws_first_timeout = std::time::Duration::from_secs(
+                            let base_ws_first_timeout = std::time::Duration::from_secs(
                                 if high_reasoning {
                                     settings
                                         .codex_client
@@ -4159,11 +4873,20 @@ async fn run_ws_session(
                                 }
                                 .max(10),
                             );
+                            let ws_first_timeout = if high_reasoning {
+                                base_ws_first_timeout.max(std::time::Duration::from_secs(300))
+                            } else {
+                                base_ws_first_timeout
+                            };
                             let ws_first_deadline = Instant::now() + ws_first_timeout;
-                            let ws_idle_timeout = std::time::Duration::from_secs(120);
+                            let mut ws_last_activity = Instant::now();
+                            let ws_idle_timeout = std::time::Duration::from_secs(300);
                             let mut slot_refresh_ticker =
                                 tokio::time::interval(std::time::Duration::from_secs(300));
                             slot_refresh_ticker.tick().await;
+                            let mut ws_keepalive_ticker =
+                                tokio::time::interval(std::time::Duration::from_secs(15));
+                            ws_keepalive_ticker.tick().await;
 
                             loop {
                                 let read_budget = if let Some(dl) = client_drain_deadline {
@@ -4171,7 +4894,8 @@ async fn run_ws_session(
                                 } else if !emitted_semantic {
                                     ws_first_deadline.saturating_duration_since(Instant::now())
                                 } else {
-                                    ws_idle_timeout
+                                    (ws_last_activity + ws_idle_timeout)
+                                        .saturating_duration_since(Instant::now())
                                 };
                                 if read_budget.is_zero() {
                                     turn_healthy = false;
@@ -4179,7 +4903,7 @@ async fn run_ws_session(
                                         break;
                                     }
                                     if !emitted_semantic {
-                                        ws_need_overload_failover = true;
+                                        ws_need_timeout_failover = true;
                                     } else {
                                         turn_failed = true;
                                         turn_error_msg = Some("Upstream WS read timeout".into());
@@ -4217,11 +4941,22 @@ async fn run_ws_session(
                                     _ = slot_refresh_ticker.tick() => {
                                         guard.refresh_slots().await;
                                     }
+                                    _ = ws_keepalive_ticker.tick(), if !client_closed_during_turn => {
+                                        if !send_client_ws_bounded(
+                                            &mut client_ws,
+                                            AxumWsMsg::Ping(Bytes::from_static(b"keepalive")),
+                                        ).await {
+                                            turn_healthy = false;
+                                            client_closed_during_turn = true;
+                                            client_disconnected = true;
+                                            client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                        }
+                                    }
                                     _ = tokio::time::sleep(read_budget) => {
                                         turn_healthy = false;
                                         if !client_closed_during_turn {
                                             if !emitted_semantic {
-                                                ws_need_overload_failover = true;
+                                                ws_need_timeout_failover = true;
                                             } else {
                                                 turn_failed = true;
                                                 turn_error_msg = Some("Upstream WS read timeout".into());
@@ -4290,6 +5025,7 @@ async fn run_ws_session(
                                         };
                                         match up_frame {
                                             Ok(WreqWsMsg::Text(t)) => {
+                                                ws_last_activity = Instant::now();
                                                 if first_frame_ms.is_none() {
                                                     first_frame_ms = Some(
                                                         ws_attempt_started.elapsed().as_millis()
@@ -4297,6 +5033,9 @@ async fn run_ws_session(
                                                     );
                                                 }
                                                 let t_str = t.to_string();
+                                                let mut is_capacity_shed_err = false;
+                                                let mut is_conn_limit_err = false;
+                                                let mut is_prev_resp_not_found = false;
                                                 let mut is_overload_err = false;
                                                 let mut is_ratelimit_err = false;
                                                 let mut is_invalid_enc = false;
@@ -4358,6 +5097,11 @@ async fn run_ws_session(
                                                                 .or_else(|| ev.get("error"))
                                                                 .unwrap_or(&ev);
                                                             let code = err_obj.get("code").and_then(|x| x.as_str()).unwrap_or("");
+                                                            let err_type = err_obj
+                                                                .get("type")
+                                                                .and_then(|x| x.as_str())
+                                                                .unwrap_or("")
+                                                                .to_ascii_lowercase();
                                                             let msg_raw = err_obj
                                                                 .get("message")
                                                                 .and_then(|x| x.as_str())
@@ -4365,7 +5109,11 @@ async fn run_ws_session(
                                                             turn_error_msg = Some(msg_raw.to_string());
                                                             let msg = msg_raw.to_ascii_lowercase();
                                                             ws_retry_after = extract_retry_after_from_json(&ev);
-                                                            if code == "invalid_encrypted_content"
+                                                            if code == "websocket_connection_limit_reached" {
+                                                                is_conn_limit_err = true;
+                                                            } else if code == "previous_response_not_found" {
+                                                                is_prev_resp_not_found = true;
+                                                            } else if code == "invalid_encrypted_content"
                                                                 || msg.contains("invalid_encrypted_content")
                                                             {
                                                                 is_invalid_enc = true;
@@ -4375,10 +5123,18 @@ async fn run_ws_session(
                                                                 || msg.contains("usage_limit_reached")
                                                             {
                                                                 is_ratelimit_err = true;
-                                                            } else if code == "server_is_overloaded"
-                                                                || code == "model_at_capacity"
-                                                                || code == "slow_down"
-                                                                || msg.contains("overloaded")
+                                                            } else if matches!(
+                                                                code,
+                                                                "server_is_overloaded"
+                                                                    | "model_at_capacity"
+                                                                    | "slow_down"
+                                                                    | "policy_capacity_unavailable"
+                                                            ) || err_type == "overloaded_error"
+                                                                || msg.contains("server_is_overloaded")
+                                                                || msg.contains("model_at_capacity")
+                                                            {
+                                                                is_capacity_shed_err = true;
+                                                            } else if msg.contains("overloaded")
                                                                 || msg.contains("at capacity")
                                                             {
                                                                 is_overload_err = true;
@@ -4410,22 +5166,44 @@ async fn run_ws_session(
                                                     }
                                                 }
 
+                                                if !emitted_semantic && (is_conn_limit_err || is_prev_resp_not_found) && !ws_conn_limit_retried {
+                                                    turn_healthy = false;
+                                                    ws_need_conn_limit_retry = true;
+                                                    break;
+                                                }
+                                                if !emitted_semantic && is_conn_limit_err && ws_conn_limit_retried {
+                                                    turn_healthy = false;
+                                                    ws_need_conn_limit_failover = true;
+                                                    break;
+                                                }
+                                                if is_prev_resp_not_found {
+                                                    is_prev_resp_not_found_terminal = true;
+                                                }
                                                 if !emitted_semantic && is_invalid_enc && !ws_stripped_encrypted {
                                                     turn_healthy = false;
                                                     ws_need_strip_retry = true;
                                                     break;
                                                 }
-                                                if !emitted_semantic && (is_overload_err || is_ratelimit_err) {
+                                                if !emitted_semantic
+                                                    && (is_capacity_shed_err
+                                                        || is_overload_err
+                                                        || is_ratelimit_err)
+                                                {
                                                     turn_healthy = false;
+                                                    ws_need_capacity_shed_failover = is_capacity_shed_err;
                                                     ws_need_overload_failover = is_overload_err;
                                                     ws_need_ratelimit_failover = is_ratelimit_err;
                                                     break;
                                                 }
 
+                                                let outbound_t =
+                                                    rewrite_capacity_shed_ws_frame(&t_str)
+                                                        .unwrap_or(t_str);
+
                                                 if !client_closed_during_turn {
                                                     if !emitted_semantic {
-                                                        staged_bytes = staged_bytes.saturating_add(t_str.len());
-                                                        staged_frames.push(t_str);
+                                                        staged_bytes = staged_bytes.saturating_add(outbound_t.len());
+                                                        staged_frames.push(outbound_t);
                                                         // R2-040 / R2-132: Flush staged frames if semantic/terminal OR > 4 MiB cap
                                                         if is_semantic_frame
                                                             || is_terminal
@@ -4451,7 +5229,7 @@ async fn run_ws_session(
                                                         {
                                                             first_ms = Some(turn_started.elapsed().as_millis() as i32);
                                                         }
-                                                        if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Text(t_str.into())).await {
+                                                        if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Text(outbound_t.into())).await {
                                                             client_closed_during_turn = true;
                                                             client_disconnected = true;
                                                             client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
@@ -4464,8 +5242,13 @@ async fn run_ws_session(
                                                 }
 
                                                 if is_terminal {
-                                                    if is_overload_err || is_ratelimit_err {
+                                                    if is_capacity_shed_err
+                                                        || is_overload_err
+                                                        || is_ratelimit_err
+                                                    {
                                                         turn_healthy = false;
+                                                        ws_need_capacity_shed_failover =
+                                                            is_capacity_shed_err;
                                                         ws_need_overload_failover = is_overload_err;
                                                         ws_need_ratelimit_failover = is_ratelimit_err;
                                                     }
@@ -4473,6 +5256,7 @@ async fn run_ws_session(
                                                 }
                                             }
                                             Ok(WreqWsMsg::Ping(p)) => {
+                                                ws_last_activity = Instant::now();
                                                 if tokio::time::timeout(
                                                     WS_WRITE_TIMEOUT,
                                                     up_conn.ws.send(WreqWsMsg::Pong(p)),
@@ -4485,7 +5269,9 @@ async fn run_ws_session(
                                                     break;
                                                 }
                                             }
-                                            Ok(WreqWsMsg::Pong(_)) => {}
+                                            Ok(WreqWsMsg::Pong(_)) => {
+                                                ws_last_activity = Instant::now();
+                                            }
                                             Ok(WreqWsMsg::Binary(_)) => {
                                                 // Ignore unexpected binary frames without corrupting text stream (R2-132)
                                             }
@@ -4521,6 +5307,49 @@ async fn run_ws_session(
                                 }
                             }
 
+                            // Transparent single retry on websocket_connection_limit_reached / previous_response_not_found
+                            // with ZERO account penalty (no cooldown, no EWMA, not excluded).
+                            if !emitted_semantic
+                                && ws_need_conn_limit_retry
+                                && !ws_conn_limit_retried
+                            {
+                                ws_close_with_timeout(up_conn.ws);
+                                ws_conn_limit_retried = true;
+                                resp_aid = None;
+                                continue;
+                            }
+
+                            // Second websocket_connection_limit_reached pre-output: zero EWMA / cooldown, exclude and failover.
+                            if !emitted_semantic && ws_need_conn_limit_failover {
+                                ws_close_with_timeout(up_conn.ws);
+                                last_ws_acc_id = Some(acc.id);
+                                last_ws_px_id = used_ws_proxy_id;
+                                last_ws_status = None;
+                                let hop_err = AppError::service_unavailable(
+                                    ErrorPhase::Upstream,
+                                    "UPSTREAM_WS_ERROR",
+                                    "Upstream WebSocket connection limit reached",
+                                    Some(5),
+                                );
+                                record_gateway_retry_error(
+                                    &state,
+                                    &turn_req_id,
+                                    &snap,
+                                    Some(acc.id),
+                                    used_ws_proxy_id,
+                                    Some(&model),
+                                    "/v1/responses",
+                                    &hop_err,
+                                    None,
+                                    turn_started,
+                                    &client_ip,
+                                    &inbound_headers,
+                                );
+                                last_ws_err = Some(hop_err);
+                                ws_excluded.insert(acc.id);
+                                continue;
+                            }
+
                             // R2-206: Self-heal invalid_encrypted_content on WS pre-output
                             if !emitted_semantic
                                 && ws_need_strip_retry
@@ -4534,7 +5363,10 @@ async fn run_ws_session(
                             }
 
                             if !emitted_semantic
-                                && (ws_need_overload_failover || ws_need_ratelimit_failover)
+                                && (ws_need_capacity_shed_failover
+                                    || ws_need_timeout_failover
+                                    || ws_need_overload_failover
+                                    || ws_need_ratelimit_failover)
                             {
                                 ws_close_with_timeout(up_conn.ws);
                                 last_ws_acc_id = Some(acc.id);
@@ -4569,6 +5401,72 @@ async fn run_ws_session(
                                     )
                                     .await;
                                     state.ewma.record_error(acc.id);
+                                } else if ws_need_capacity_shed_failover {
+                                    // Request-level capacity shed: NO account cooldown, NO EWMA penalty!
+                                    let hop_err = AppError::service_unavailable(
+                                        ErrorPhase::Upstream,
+                                        "UPSTREAM_CAPACITY_SHED",
+                                        "Upstream WebSocket shed capacity during staging",
+                                        None,
+                                    );
+                                    record_gateway_retry_error(
+                                        &state,
+                                        &turn_req_id,
+                                        &snap,
+                                        Some(acc.id),
+                                        used_ws_proxy_id,
+                                        Some(&model),
+                                        "/v1/responses",
+                                        &hop_err,
+                                        None,
+                                        turn_started,
+                                        &client_ip,
+                                        &inbound_headers,
+                                    );
+                                    last_ws_status = None;
+                                    last_ws_err = Some(hop_err);
+                                    ws_excluded.insert(acc.id);
+                                    continue;
+                                } else if ws_need_timeout_failover {
+                                    let timeout_cnt = state.ewma.record_stream_timeout(acc.id);
+                                    if timeout_cnt >= 3 {
+                                        let _ = set_account_temp_unschedulable(
+                                            &state.db,
+                                            acc.id,
+                                            Utc::now() + Duration::seconds(300),
+                                            "stream_timeout_threshold",
+                                        )
+                                        .await;
+                                        state.trigger_scheduler_reload_and_broadcast();
+                                    }
+                                    ws_first_output_timeout_switches =
+                                        ws_first_output_timeout_switches.saturating_add(1);
+                                    let hop_err = AppError::gateway_timeout(
+                                        "UPSTREAM_WS_FIRST_OUTPUT_TIMEOUT",
+                                        "Upstream WebSocket timed out before first output",
+                                    );
+                                    last_ws_status = None;
+                                    if ws_first_output_timeout_switches > 1 {
+                                        last_ws_err = Some(hop_err);
+                                        break;
+                                    }
+                                    record_gateway_retry_error(
+                                        &state,
+                                        &turn_req_id,
+                                        &snap,
+                                        Some(acc.id),
+                                        used_ws_proxy_id,
+                                        Some(&model),
+                                        "/v1/responses",
+                                        &hop_err,
+                                        None,
+                                        turn_started,
+                                        &client_ip,
+                                        &inbound_headers,
+                                    );
+                                    last_ws_err = Some(hop_err);
+                                    ws_excluded.insert(acc.id);
+                                    continue;
                                 } else {
                                     let _ = state.ewma.record_overload(acc.id);
                                     let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
@@ -4644,11 +5542,25 @@ async fn run_ws_session(
                                 ws_close_with_timeout(up_conn.ws);
                             }
 
-                            let any_failure = ws_need_overload_failover
+                            let any_failure = ws_need_capacity_shed_failover
+                                || ws_need_timeout_failover
+                                || ws_need_overload_failover
                                 || ws_need_ratelimit_failover
                                 || turn_failed;
 
-                            if ws_need_overload_failover {
+                            if ws_need_capacity_shed_failover {
+                                // Post-commit capacity shed: NO account cooldown, NO EWMA overload penalty!
+                                guard.skip_sticky_update();
+                                if let Some(sh) = turn_sticky_hash.as_deref() {
+                                    let _ = clear_sticky_session(
+                                        &state.redis,
+                                        snap.group.id,
+                                        sh,
+                                        Some(acc.id),
+                                    )
+                                    .await;
+                                }
+                            } else if ws_need_overload_failover {
                                 let _ = state.ewma.record_overload(acc.id);
                                 let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
                                     settings.cooldowns.overload_529_default_seconds,
@@ -4698,16 +5610,18 @@ async fn run_ws_session(
                                 }
                                 state.trigger_scheduler_reload_and_broadcast();
                             } else if turn_failed {
-                                state.ewma.record_error(acc.id);
-                                guard.skip_sticky_update();
-                                if let Some(sh) = turn_sticky_hash.as_deref() {
-                                    let _ = clear_sticky_session(
-                                        &state.redis,
-                                        snap.group.id,
-                                        sh,
-                                        Some(acc.id),
-                                    )
-                                    .await;
+                                if !is_prev_resp_not_found_terminal {
+                                    state.ewma.record_error(acc.id);
+                                    guard.skip_sticky_update();
+                                    if let Some(sh) = turn_sticky_hash.as_deref() {
+                                        let _ = clear_sticky_session(
+                                            &state.redis,
+                                            snap.group.id,
+                                            sh,
+                                            Some(acc.id),
+                                        )
+                                        .await;
+                                    }
                                 }
                             } else if is_high_reasoning_effort(turn_reasoning_effort.as_deref()) {
                                 // BE-02: Decouple EWMA latency from high-reasoning thinking duration on WS turns too.
@@ -4734,11 +5648,20 @@ async fn run_ws_session(
                             // (count_in_sla=true) and settle any partial token cost in Redis + PG cumulative totals
                             // WITHOUT writing `usage_logs` or success rollup counts.
                             if any_failure {
-                                let ws_err = AppError::bad_gateway(
-                                    "UPSTREAM_WS_TURN_FAILED",
-                                    turn_error_msg
-                                        .unwrap_or_else(|| "Upstream WebSocket turn failed".into()),
-                                );
+                                let ws_err = if ws_need_capacity_shed_failover {
+                                    AppError::service_unavailable(
+                                        ErrorPhase::Upstream,
+                                        "UPSTREAM_CAPACITY_SHED",
+                                        "Upstream temporarily shed request capacity",
+                                        None,
+                                    )
+                                } else {
+                                    AppError::bad_gateway(
+                                        "UPSTREAM_WS_TURN_FAILED",
+                                        turn_error_msg
+                                            .unwrap_or_else(|| "Upstream WebSocket turn failed".into()),
+                                    )
+                                };
                                 record_gateway_error(
                                     &state,
                                     &turn_req_id,
@@ -5900,11 +6823,32 @@ pub async fn alpha_search(
                     state.ewma.record_error(acc.id);
                     true
                 }
-                UpstreamErrorAction::IpNotAuthorized {
+                UpstreamErrorAction::ForbiddenAccount {
                     cooldown_secs,
                     snippet,
+                } => {
+                    let f403_cnt = state.ewma.record_forbidden_403(acc.id);
+                    if f403_cnt >= 3 {
+                        let _ = set_account_error(
+                            &state.db,
+                            acc.id,
+                            &format!("Repeated 403 forbidden ({f403_cnt}x): {snippet}"),
+                        )
+                        .await;
+                    } else {
+                        max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
+                        let _ = set_account_temp_unschedulable(
+                            &state.db,
+                            acc.id,
+                            Utc::now() + Duration::seconds(*cooldown_secs as i64),
+                            &format!("alpha_search 403: {snippet}"),
+                        )
+                        .await;
+                    }
+                    state.ewma.record_error(acc.id);
+                    true
                 }
-                | UpstreamErrorAction::ForbiddenAccount {
+                UpstreamErrorAction::IpNotAuthorized {
                     cooldown_secs,
                     snippet,
                 } => {
@@ -5944,6 +6888,7 @@ pub async fn alpha_search(
                     state.ewma.record_error(acc.id);
                     true
                 }
+                UpstreamErrorAction::CapacityShed { .. } => true,
                 UpstreamErrorAction::ServerOverloaded { retry_after_secs } => {
                     let _ = state.ewma.record_overload(acc.id);
                     let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
@@ -6010,7 +6955,9 @@ pub async fn alpha_search(
                     &client_ip,
                     &headers,
                 );
-                state.trigger_scheduler_reload_and_broadcast();
+                if !matches!(action, UpstreamErrorAction::CapacityShed { .. }) {
+                    state.trigger_scheduler_reload_and_broadcast();
+                }
                 excluded.insert(acc.id);
                 continue;
             }
@@ -6666,6 +7613,20 @@ async fn proxy_apikey_json_endpoint(
                         ),
                     )
                 } else {
+                    let is_proxy_auth =
+                        err_str.contains("authentication") || err_str.contains("407");
+                    warn!(
+                        req_id = %req_id,
+                        account_id = acc.id,
+                        proxy_id = ?failed_px_id,
+                        error = %err_str,
+                        "Upstream transport error"
+                    );
+                    let hop_msg = if is_proxy_auth {
+                        "Upstream proxy authentication failed"
+                    } else {
+                        "Upstream transport connection failed"
+                    };
                     (
                         format!(
                             "transport: {}",
@@ -6674,7 +7635,7 @@ async fn proxy_apikey_json_endpoint(
                         AppError::service_unavailable(
                             ErrorPhase::Upstream,
                             "UPSTREAM_TRANSPORT_ERROR",
-                            format!("Upstream transport error: {err_str}"),
+                            hop_msg,
                             Some(cd_secs),
                         ),
                     )
@@ -6736,11 +7697,32 @@ async fn proxy_apikey_json_endpoint(
                     state.ewma.record_error(acc.id);
                     true
                 }
-                UpstreamErrorAction::IpNotAuthorized {
+                UpstreamErrorAction::ForbiddenAccount {
                     cooldown_secs,
                     snippet,
+                } => {
+                    let f403_cnt = state.ewma.record_forbidden_403(acc.id);
+                    if f403_cnt >= 3 {
+                        let _ = set_account_error(
+                            &state.db,
+                            acc.id,
+                            &format!("Repeated 403 forbidden ({f403_cnt}x): {snippet}"),
+                        )
+                        .await;
+                    } else {
+                        max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
+                        let _ = set_account_temp_unschedulable(
+                            &state.db,
+                            acc.id,
+                            Utc::now() + Duration::seconds(*cooldown_secs as i64),
+                            &format!("upstream 403: {snippet}"),
+                        )
+                        .await;
+                    }
+                    state.ewma.record_error(acc.id);
+                    true
                 }
-                | UpstreamErrorAction::ForbiddenAccount {
+                UpstreamErrorAction::IpNotAuthorized {
                     cooldown_secs,
                     snippet,
                 } => {
@@ -6780,6 +7762,7 @@ async fn proxy_apikey_json_endpoint(
                     state.ewma.record_error(acc.id);
                     true
                 }
+                UpstreamErrorAction::CapacityShed { .. } => true,
                 UpstreamErrorAction::ServerOverloaded { retry_after_secs } => {
                     let _ = state.ewma.record_overload(acc.id);
                     let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
@@ -6829,7 +7812,9 @@ async fn proxy_apikey_json_endpoint(
                     &client_ip,
                     &headers,
                 );
-                state.trigger_scheduler_reload_and_broadcast();
+                if !matches!(action, UpstreamErrorAction::CapacityShed { .. }) {
+                    state.trigger_scheduler_reload_and_broadcast();
+                }
                 excluded.insert(acc.id);
                 continue;
             }
@@ -7423,6 +8408,12 @@ fn retry_app_err_for_upstream_action(
         UpstreamErrorAction::UsageLimitOrQuota { retry_after_secs } => {
             AppError::rate_limited("UPSTREAM_RATE_LIMITED", safe_msg, *retry_after_secs)
         }
+        UpstreamErrorAction::CapacityShed { .. } => AppError::service_unavailable(
+            ErrorPhase::Upstream,
+            "UPSTREAM_CAPACITY_SHED",
+            "Upstream temporarily shed request capacity",
+            None,
+        ),
         UpstreamErrorAction::ServerOverloaded { retry_after_secs } => {
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
@@ -8363,9 +9354,99 @@ mod unit_tests {
         assert!(is_high_reasoning_effort(Some("high")));
         assert!(is_high_reasoning_effort(Some("XHIGH")));
         assert!(is_high_reasoning_effort(Some(" max ")));
+        assert!(is_high_reasoning_effort(Some("ultra")));
+        assert!(is_high_reasoning_effort(Some("PERSISTENT")));
         assert!(!is_high_reasoning_effort(Some("medium")));
         assert!(!is_high_reasoning_effort(Some("low")));
         assert!(!is_high_reasoning_effort(None));
+    }
+
+    #[test]
+    fn test_is_h2_protocol_error_strict_classification() {
+        // Exclusions, bare "reset", and non-H2 substrings like "oauth2" must NOT trigger H2 downgrade
+        assert!(!is_h2_protocol_error("tcp connection reset by peer"));
+        assert!(!is_h2_protocol_error("read error: reset"));
+        assert!(!is_h2_protocol_error("operation timed out"));
+        assert!(!is_h2_protocol_error("http2 request timeout"));
+        assert!(!is_h2_protocol_error("stream error: timed out"));
+        assert!(!is_h2_protocol_error("upstream error: connection dropped"));
+        assert!(!is_h2_protocol_error("downstream error"));
+        assert!(!is_h2_protocol_error("alpn negotiation timeout"));
+        assert!(!is_h2_protocol_error("alpn: connection refused"));
+        assert!(!is_h2_protocol_error("proxyconnect tcp: h2"));
+        assert!(!is_h2_protocol_error("oauth2 handshake failed"));
+        assert!(!is_h2_protocol_error("oauth2: invalid_grant"));
+        assert!(!is_h2_protocol_error("connection refused"));
+        assert!(!is_h2_protocol_error("dns lookup failed"));
+        assert!(!is_h2_protocol_error("request canceled"));
+        assert!(!is_h2_protocol_error("context cancelled"));
+
+        // Explicit HTTP/2 protocol errors MUST match (even when wrapped in Connect errors)
+        assert!(is_h2_protocol_error("client error (Connect): http2 protocol error"));
+        assert!(is_h2_protocol_error("error trying to connect: received GOAWAY"));
+        assert!(is_h2_protocol_error("connect error: http2"));
+        assert!(is_h2_protocol_error("http2 protocol error"));
+        assert!(is_h2_protocol_error("HTTP/2 stream error: REFUSED_STREAM"));
+        assert!(is_h2_protocol_error("received GOAWAY frame"));
+        assert!(is_h2_protocol_error("RST_STREAM error code 0x2"));
+        assert!(is_h2_protocol_error("FRAME_SIZE_ERROR"));
+        assert!(is_h2_protocol_error("frame too large"));
+        assert!(is_h2_protocol_error("ALPN negotiation failed"));
+        assert!(is_h2_protocol_error("h2 handshake failed"));
+        assert!(is_h2_protocol_error("h2: protocol error"));
+    }
+
+    #[test]
+    fn test_resolve_ws_openai_beta_and_capacity_shed_retry_err() {
+        let empty = HeaderMap::new();
+        assert_eq!(resolve_ws_openai_beta(&empty), "responses_websockets=2026-02-06");
+
+        let mut custom_old = HeaderMap::new();
+        custom_old.insert("openai-beta", HeaderValue::from_static("responses=experimental"));
+        assert_eq!(
+            resolve_ws_openai_beta(&custom_old),
+            "responses_websockets=2026-02-06"
+        );
+
+        let mut custom_ws = HeaderMap::new();
+        custom_ws.insert(
+            "openai-beta",
+            HeaderValue::from_static("responses_websockets=2026-05-01"),
+        );
+        assert_eq!(
+            resolve_ws_openai_beta(&custom_ws),
+            "responses_websockets=2026-05-01"
+        );
+
+        // Invalid suffixes / empty / overly long values must fall back to canonical default
+        for bad in [
+            "responses_websockets=",
+            "responses_websockets=2026-05-01 bad",
+            "responses_websockets=2026/05/01",
+            "responses_websockets=2026-05-01;foo=bar",
+            "responses_websockets=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert("openai-beta", HeaderValue::from_str(bad).unwrap());
+            assert_eq!(
+                resolve_ws_openai_beta(&h),
+                "responses_websockets=2026-02-06",
+                "bad value must fall back: {bad:?}"
+            );
+        }
+
+        let shed_err = retry_app_err_for_upstream_action(
+            503,
+            &UpstreamErrorAction::CapacityShed {
+                retry_after_secs: Some(120),
+            },
+            r#"{"error":{"code":"server_is_overloaded","message":"busy"}}"#,
+        );
+        assert_eq!(shed_err.status_code(), 503);
+        match shed_err {
+            AppError::Api { code, .. } => assert_eq!(code, "UPSTREAM_CAPACITY_SHED"),
+            other => panic!("expected AppError::Api, got {other:?}"),
+        }
     }
 
     #[tokio::test]

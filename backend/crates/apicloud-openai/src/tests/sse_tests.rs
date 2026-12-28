@@ -194,11 +194,12 @@ fn test_sse_inspector_all_event_types_chat_chunks_and_error_classifications() {
         assert!(insp.telemetry.completed_payload.is_some());
     }
 
-    // 4. Error event classifications: rate limit, overload, invalid_encrypted_content, fallback message
-    for (body, exp_rl, exp_ol, exp_enc, exp_ra) in [
+    // 4. Error event classifications: rate limit, capacity shed, overload, invalid_encrypted_content, fallback message
+    for (body, exp_rl, exp_cs, exp_ol, exp_enc, exp_ra) in [
         (
             r#"{"type":"error","error":{"code":"usage_limit_reached","message":"quota full","retry_after":65}}"#,
             true,
+            false,
             false,
             false,
             Some(65),
@@ -208,11 +209,13 @@ fn test_sse_inspector_all_event_types_chat_chunks_and_error_classifications() {
             true,
             false,
             false,
+            false,
             None,
         ),
         (
             r#"{"type":"error","error":{"code":"rate_limit_exceeded","message":"too fast","retry_after":12}}"#,
             true,
+            false,
             false,
             false,
             Some(12),
@@ -222,6 +225,7 @@ fn test_sse_inspector_all_event_types_chat_chunks_and_error_classifications() {
             true,
             false,
             false,
+            false,
             None,
         ),
         (
@@ -229,10 +233,28 @@ fn test_sse_inspector_all_event_types_chat_chunks_and_error_classifications() {
             false,
             true,
             false,
+            false,
             Some(20),
         ),
         (
+            r#"{"type":"error","error":{"code":"policy_capacity_unavailable","message":"busy","retry_after":15}}"#,
+            false,
+            true,
+            false,
+            false,
+            Some(15),
+        ),
+        (
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"busy","retry_after":12}}"#,
+            false,
+            true,
+            false,
+            false,
+            Some(12),
+        ),
+        (
             r#"{"type":"error","error":{"message":"Model is currently at capacity"}}"#,
+            false,
             false,
             true,
             false,
@@ -242,11 +264,13 @@ fn test_sse_inspector_all_event_types_chat_chunks_and_error_classifications() {
             r#"{"type":"response.failed","response":{"error":{"code":"invalid_encrypted_content","message":"cannot decrypt"}}}"#,
             false,
             false,
+            false,
             true,
             None,
         ),
         (
             r#"{"type":"error","message":"invalid_encrypted_content in payload"}"#,
+            false,
             false,
             false,
             true,
@@ -257,6 +281,7 @@ fn test_sse_inspector_all_event_types_chat_chunks_and_error_classifications() {
             false,
             false,
             false,
+            false,
             None,
         ),
     ] {
@@ -264,6 +289,7 @@ fn test_sse_inspector_all_event_types_chat_chunks_and_error_classifications() {
         insp.feed(format!("data: {body}\n\n").as_bytes());
         assert!(insp.telemetry.failed, "body={body}");
         assert_eq!(insp.telemetry.in_stream_rate_limit, exp_rl, "body={body}");
+        assert_eq!(insp.telemetry.in_stream_capacity_shed, exp_cs, "body={body}");
         assert_eq!(insp.telemetry.in_stream_overload, exp_ol, "body={body}");
         assert_eq!(insp.telemetry.invalid_encrypted_content, exp_enc, "body={body}");
         assert_eq!(insp.telemetry.retry_after_seconds, exp_ra, "body={body}");
@@ -777,4 +803,179 @@ fn test_responses_event_semantic_output_and_pre_commit_failover_matrix() {
             assert!(!insp.saw_semantic_output, "event={label} must stay pre-commit on rate-limit error");
         }
     }
+}
+
+#[test]
+fn test_sse_seen_event_types_dedup_cap_and_multibyte_truncation() {
+    let mut insp = SseFrameInspector::new();
+    for i in 0..15 {
+        let line = format!("data: {{\"type\":\"custom.event.{i}\"}}\n\n");
+        insp.feed(line.as_bytes());
+    }
+    // Duplicate type does not grow list
+    insp.feed(b"data: {\"type\":\"custom.event.0\"}\n\n");
+    assert_eq!(insp.telemetry.staged_event_count, 16);
+    assert_eq!(insp.telemetry.seen_event_types.len(), 10);
+    assert_eq!(insp.telemetry.seen_event_types[0], "custom.event.0");
+
+    // Multi-byte UTF-8 event type > 64 chars truncates on char boundary
+    let mut insp_mb = SseFrameInspector::new();
+    let long_type = "中🚀".repeat(50);
+    insp_mb.feed(format!("data: {{\"type\":\"{long_type}\"}}\n\n").as_bytes());
+    assert_eq!(insp_mb.telemetry.seen_event_types.len(), 1);
+    assert_eq!(insp_mb.telemetry.seen_event_types[0].chars().count(), 64);
+    assert_eq!(insp_mb.telemetry.staged_event_count, 1);
+}
+
+#[test]
+fn test_rewrite_capacity_shed_json_and_sse_chunk() {
+    // 1. Unmatched chunk returns None (zero-copy passthrough)
+    let normal = b"event: response.created\r\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\r\n\r\n";
+    assert!(rewrite_capacity_shed_sse_chunk(normal).is_none());
+    assert!(rewrite_capacity_shed_sse_chunk(b"data: [DONE]\n\n").is_none());
+    assert!(rewrite_capacity_shed_sse_chunk(b": keep-alive\n").is_none());
+
+    // 2. Non-capacity error stays untouched
+    let auth_err = b"data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"retry_after\":30}}\n\n";
+    assert!(rewrite_capacity_shed_sse_chunk(auth_err).is_none());
+
+    // 3. Rewrites error.code, error.type (if overloaded_error), strips retry hints and headers, preserves line endings
+    let mixed = concat!(
+        "event: error\r\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"policy_capacity_unavailable\",\"type\":\"overloaded_error\",\"message\":\"busy\",\"retry_after\":60,\"resets_in_seconds\":120,\"resets_at\":9999999999,\"headers\":{\"Retry-After\":\"60\",\"retry-after-ms\":\"60000\",\"x-keep\":\"1\"}}}}\r\n",
+        "\r\n",
+        "data:{\"type\":\"error\",\"error\":{\"code\":\"slow_down\",\"retry_after\":10}}\n",
+        "data: [DONE]\n"
+    );
+    let rewritten = rewrite_capacity_shed_sse_chunk(mixed.as_bytes()).expect("must rewrite");
+    let text = std::str::from_utf8(&rewritten).unwrap();
+    assert!(text.starts_with("event: error\r\n"));
+    assert!(text.contains("\r\n\r\n"));
+    assert!(text.ends_with("data: [DONE]\n"));
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    let v1: Value = serde_json::from_str(lines[1].trim_end_matches('\r').strip_prefix("data: ").unwrap()).unwrap();
+    let e1 = v1.pointer("/response/error").unwrap();
+    assert_eq!(e1["code"], "server_error");
+    assert_eq!(e1["type"], "server_error");
+    assert!(e1.get("retry_after").is_none());
+    assert!(e1.get("resets_in_seconds").is_none());
+    assert!(e1.get("resets_at").is_none());
+    assert!(e1["headers"].get("Retry-After").is_none());
+    assert!(e1["headers"].get("retry-after-ms").is_none());
+    assert_eq!(e1["headers"]["x-keep"], "1");
+
+    let v2: Value = serde_json::from_str(lines[3].strip_prefix("data:").unwrap()).unwrap();
+    let e2 = v2.get("error").unwrap();
+    assert_eq!(e2["code"], "server_error");
+    assert!(e2.get("retry_after").is_none());
+
+    // 4. Direct JSON rewrite for type == overloaded_error without code
+    let mut val = json!({"type":"error","error":{"type":"overloaded_error","retry_after":5}});
+    assert!(rewrite_capacity_shed_json_event(&mut val));
+    assert_eq!(val["error"]["code"], "server_error");
+    assert_eq!(val["error"]["type"], "server_error");
+    assert!(val["error"].get("retry_after").is_none());
+
+    // 5. Flat top-level error event without nested `error` object
+    let mut flat = json!({"type":"error","code":"server_is_overloaded","retry_after":12});
+    assert!(rewrite_capacity_shed_json_event(&mut flat));
+    assert_eq!(flat["code"], "server_error");
+    assert!(flat.get("retry_after").is_none());
+}
+
+#[test]
+fn test_sse_capacity_shed_rewriter_split_chunks_multiline_and_boundary() {
+    let mut rw = SseCapacityShedRewriter::new();
+    assert!(rw.is_at_boundary());
+
+    // 1. Cross-chunk split JSON event: boundary stays false until \n\n arrives
+    let out1 = rw.push(b"event: error\ndata: {\"type\":\"error\",");
+    assert!(out1.is_empty());
+    assert!(!rw.is_at_boundary());
+
+    let out2 = rw.push(
+        b"\"error\":{\"code\":\"server_is_overloaded\",\"type\":\"overloaded_error\",\"retry_after\":45}}\n\n",
+    );
+    assert!(rw.is_at_boundary());
+    assert_eq!(out2.len(), 1);
+    let s2 = std::str::from_utf8(&out2[0]).unwrap();
+    assert!(s2.starts_with("event: error\n"));
+    assert!(s2.contains("\"server_error\""));
+    assert!(!s2.contains("server_is_overloaded"));
+    assert!(!s2.contains("overloaded_error"));
+    assert!(!s2.contains("retry_after"));
+
+    // 2. Multi-line `data:` JSON event + CRLF line endings
+    let multiline = concat!(
+        "event: response.failed\r\n",
+        "data: {\"type\":\"response.failed\",\r\n",
+        "data: \"response\":{\"error\":{\"code\":\"slow_down\",\"resets_in_seconds\":30}}}\r\n",
+        "\r\n"
+    );
+    let out3 = rw.push(multiline.as_bytes());
+    assert!(rw.is_at_boundary());
+    assert_eq!(out3.len(), 1);
+    let s3 = std::str::from_utf8(&out3[0]).unwrap();
+    assert!(s3.starts_with("event: response.failed\r\n"));
+    assert!(s3.ends_with("\r\n\r\n"));
+    assert!(s3.contains("\"server_error\""));
+    assert!(!s3.contains("slow_down"));
+    assert!(!s3.contains("resets_in_seconds"));
+    assert_eq!(s3.matches("data:").count(), 1);
+
+    // 3. Same chunk containing semantic delta + server_is_overloaded error event
+    let combo = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"retry_after\":99}}\n\n"
+    );
+    let out4 = rw.push(combo.as_bytes());
+    assert!(rw.is_at_boundary());
+    assert_eq!(out4.len(), 2);
+    assert!(std::str::from_utf8(&out4[0]).unwrap().contains("\"delta\":\"hi\""));
+    let s4_err = std::str::from_utf8(&out4[1]).unwrap();
+    assert!(s4_err.contains("\"server_error\""));
+    assert!(!s4_err.contains("server_is_overloaded"));
+    assert!(!s4_err.contains("retry_after"));
+
+    // 4. EOF unterminated trailing frame flushed & rewritten via finish()
+    let out5 = rw.push(b"data: {\"type\":\"error\",\"error\":{\"code\":\"model_at_capacity\",\"retry_after\":10}}");
+    assert!(out5.is_empty());
+    assert!(!rw.is_at_boundary());
+    let tail = rw.finish().expect("finish must flush trailing event");
+    assert!(rw.is_at_boundary());
+    let s_tail = std::str::from_utf8(&tail).unwrap();
+    assert!(s_tail.contains("\"server_error\""));
+    assert!(!s_tail.contains("model_at_capacity"));
+    assert!(!s_tail.contains("retry_after"));
+
+    // 5. Oversized incomplete event (>256 KiB) flushes raw without OOM and clears boundary until \n\n
+    let big = format!("data: {}", "x".repeat(MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES + 32));
+    let out6 = rw.push(big.as_bytes());
+    assert_eq!(out6.len(), 1);
+    assert!(!rw.is_at_boundary());
+    let out7 = rw.push(b"tail\n\n");
+    assert_eq!(out7.len(), 1);
+    assert!(rw.is_at_boundary());
+
+    // 6. Passthrough cross-chunk CRLFCRLF boundary split (`\r\n` + `\r\n`) followed by server_is_overloaded
+    let big_crlf = format!(
+        "data: {}\r\n",
+        "y".repeat(MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES + 32)
+    );
+    let out8 = rw.push(big_crlf.as_bytes());
+    assert_eq!(out8.len(), 1);
+    assert!(!rw.is_at_boundary());
+    let out9 = rw.push(
+        b"\r\nevent: error\r\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"retry_after\":33}}\r\n\r\n",
+    );
+    assert!(rw.is_at_boundary());
+    assert_eq!(out9.len(), 2);
+    assert_eq!(&out9[0][..], b"\r\n");
+    let s9 = std::str::from_utf8(&out9[1]).unwrap();
+    assert!(s9.contains("\"server_error\""));
+    assert!(!s9.contains("server_is_overloaded"));
+    assert!(!s9.contains("retry_after"));
 }

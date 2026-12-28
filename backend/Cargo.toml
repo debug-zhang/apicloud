@@ -25,6 +25,7 @@ futures-util = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 bytes = "1"
 http = "1"
+http-body = "1"
 memchr = "2"
 multer = "3"
 

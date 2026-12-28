@@ -1423,7 +1423,7 @@ async fn test_models_cache_allowlist_and_single_model() {
         .await
         .unwrap();
     let cache_key_codex =
-        apicloud_openai::catalog::codex_manifest_cache_key(&snap.group, "0.177.3", "codex");
+        apicloud_openai::catalog::codex_manifest_cache_key(&snap.group, "0.180.0", "codex");
     let cached_manifest = json!({
         "models": [
             { "slug": "gpt-5.4", "display_name": "GPT-5.4" },
@@ -1439,7 +1439,7 @@ async fn test_models_cache_allowlist_and_single_model() {
     let (st, h_l2, b_l2) = send_json(
         &env.app,
         Method::GET,
-        "/v1/models?client_version=0.177.3",
+        "/v1/models?client_version=0.180.0",
         &[("user-agent", CODEX_UA), ("authorization", &auth)],
         None,
     )
@@ -1455,7 +1455,7 @@ async fn test_models_cache_allowlist_and_single_model() {
     let (st, h_l1, _) = send_json(
         &env.app,
         Method::GET,
-        "/backend-api/codex/models?client_version=0.177.3",
+        "/backend-api/codex/models?client_version=0.180.0",
         &[("user-agent", CODEX_UA), ("authorization", &auth)],
         None,
     )
@@ -1466,11 +1466,11 @@ async fn test_models_cache_allowlist_and_single_model() {
         Some("HIT-L1")
     );
 
-    // R2-035: `?client_version=0.177.3&format=standard` MUST return standard OpenAI list (`data[]`), not `models[]`!
+    // R2-035: `?client_version=0.180.0&format=standard` MUST return standard OpenAI list (`data[]`), not `models[]`!
     let (st, h_std, b_std) = send_json(
         &env.app,
         Method::GET,
-        "/v1/models?client_version=0.177.3&format=standard",
+        "/v1/models?client_version=0.180.0&format=standard",
         &[("user-agent", CODEX_UA), ("authorization", &auth)],
         None,
     )
@@ -1483,7 +1483,7 @@ async fn test_models_cache_allowlist_and_single_model() {
         Some("FALLBACK")
     );
 
-    // R2-035: High-cardinality invalid client_version is normalized to canonical default (0.177.3 -> hits L1 without cache explosion!)
+    // R2-035: High-cardinality invalid client_version is normalized to canonical default (0.180.0 -> hits L1 without cache explosion!)
     let (st, h_norm, b_norm) = send_json(
         &env.app,
         Method::GET,
@@ -1501,14 +1501,14 @@ async fn test_models_cache_allowlist_and_single_model() {
 
     // R2-130: Corrupted L2 JSON is ignored and safely falls back
     let cache_key_bad =
-        apicloud_openai::catalog::codex_manifest_cache_key(&snap.group, "0.180.0", "codex");
+        apicloud_openai::catalog::codex_manifest_cache_key(&snap.group, "0.181.0", "codex");
     set_models_manifest_cache(&env.state.redis, &cache_key_bad, r#"{"models":[{"slug":""}]}"#, 600)
         .await
         .unwrap();
     let (st, h_fb, b_fb) = send_json(
         &env.app,
         Method::GET,
-        "/v1/models?client_version=0.180.0",
+        "/v1/models?client_version=0.181.0",
         &[("user-agent", CODEX_UA), ("authorization", &auth)],
         None,
     )
@@ -3231,14 +3231,37 @@ async fn test_non_stream_retry_invariants_no_double_rpm_no_slot_leak() {
     assert_eq!(st_rpm, StatusCode::TOO_MANY_REQUESTS, "{v_rpm}");
     env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
 
+    // Case C used `server_is_overloaded` (CapacityShed), so aid1 must remain uncooled for Case D.
+    let ov_after_cs: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(ov_after_cs.is_none(), "CapacityShed must not set overload_until on aid1");
+
     // Case D: Non-stream upstream returns malformed non-JSON body or SSE `response.failed` -> 502 + zero slots (R2-036/R2-234)
+    // Pin both requests deterministically to aid1 so weighted Top-K cannot randomly hit mock2's default 200 OK.
     let _: i64 = redis::cmd("DEL")
         .arg(format!("rpm:user:{uid}:{min_bucket_now}"))
         .arg(format!("rpm:group:{gid}:{min_bucket_now}"))
         .query_async(&mut conn)
         .await
         .unwrap();
-    mock2
+    for sid in ["rpm-case-d-1", "rpm-case-d-2"] {
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static(sid));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+            .arg(aid1.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    mock1
         .push(MockAction::Raw {
             status: 200,
             headers: vec![("content-type".into(), "application/json".into())],
@@ -3250,7 +3273,11 @@ async fn test_non_stream_retry_invariants_no_double_rpm_no_slot_leak() {
         &env.app,
         Method::POST,
         "/v1/responses",
-        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "rpm-case-d-1"),
+        ],
         Some(json!({"model": "gpt-5.4", "stream": false, "input": "malformed json"})),
     )
     .await;
@@ -3258,7 +3285,7 @@ async fn test_non_stream_retry_invariants_no_double_rpm_no_slot_leak() {
     env.assert_zero_slots(uid, kid, &[aid1, aid2]).await;
 
     // Non-stream SSE `response.failed` must NOT return 200 completed (F-013/R2-036)
-    mock2
+    mock1
         .push(MockAction::Sse {
             headers: vec![],
             chunks: vec![(
@@ -3274,7 +3301,11 @@ async fn test_non_stream_retry_invariants_no_double_rpm_no_slot_leak() {
         &env.app,
         Method::POST,
         "/v1/responses",
-        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("session-id", "rpm-case-d-2"),
+        ],
         Some(json!({"model": "gpt-5.4", "stream": false, "input": "failed sse agg"})),
     )
     .await;
@@ -5204,16 +5235,28 @@ async fn test_upstream_first_output_timeout_and_sse_staging_timeout() {
     assert!(hang_http.hit_count() >= 1);
     assert!(fast_mock.hit_count() >= 1);
 
-    // Both timed-out primaries must be marked overloaded in DB
+    // Single timeout must NOT set overload_until or temp_unschedulable_until (3x/10m threshold)
     for (idx, aid) in [aid_h1, aid_s1].into_iter().enumerate() {
-        let ov: Option<chrono::DateTime<Utc>> =
-            sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
-                .bind(aid)
-                .fetch_one(&env.state.db)
-                .await
-                .unwrap();
-        assert!(ov.is_some(), "Timed-out primary #{idx} must set overload_until");
+        let (ov, tu): (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>) =
+            sqlx::query_as(
+                "SELECT overload_until, temp_unschedulable_until FROM accounts WHERE id = $1",
+            )
+            .bind(aid)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        assert!(
+            ov.is_none(),
+            "Single timed-out primary #{idx} must NOT set overload_until"
+        );
+        assert!(
+            tu.is_none(),
+            "Single timed-out primary #{idx} must NOT set temp_unschedulable_until"
+        );
     }
+    // Simulate 2 more stream timeouts on aid_h1 within 10m to verify 3x threshold semantics
+    assert_eq!(env.state.ewma.record_stream_timeout(aid_h1), 2);
+    assert_eq!(env.state.ewma.record_stream_timeout(aid_h1), 3);
 
     env.assert_zero_slots(uid, kid_h, &[aid_h1, aid_h2]).await;
     env.assert_zero_slots(uid, kid_s, &[aid_s1, aid_s2]).await;
@@ -6948,7 +6991,7 @@ async fn test_sse_staging_read_error_disconnect_shutdown_embeddings_transport_an
     //      hits L1526-1527 (`need_ratelimit_failover = true`) -> failover to aid_s2
     {
         sqlx::query(
-            "UPDATE accounts SET status = 'active', schedulable = TRUE, overload_until = NULL, rate_limit_reset_at = NULL WHERE id = $1",
+            "UPDATE accounts SET status = 'active', schedulable = TRUE, overload_until = NULL, rate_limit_reset_at = NULL, temp_unschedulable_until = NULL WHERE id = $1",
         )
         .bind(aid_s1)
         .execute(&env.state.db)
@@ -8377,4 +8420,496 @@ async fn test_wave2b_be02_be03_be05_be11_be15_be16_regressions() {
     ws_srv_handle.abort();
     env_c.assert_zero_slots(uid_c, kid_img, &[aid_ws_fb, aid_img_slow, aid_img_ok]).await;
     env_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_phase2_gateway_hardening_slow_reasoning_capacity_shed_headers_and_redaction() {
+    let _lock = TEST_MUTEX.lock().await;
+
+    let (oauth_url, oauth_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_oauth_hdrs", "gpt-5.4", 20, 10, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("{oauth_url}/backend-api/codex/responses")),
+        ..Default::default()
+    })
+    .await;
+
+    // Scenario A: High-reasoning SSE (17s delayed first delta) commits at 15s with `: keepalive\n\n`
+    let (slow_url, slow_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                17_000,
+                Bytes::from_static(
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"deep thought done\"}\n\n",
+                ),
+            ),
+            (
+                17_020,
+                Bytes::from_static(
+                    b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_slow_hr\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+    let (shed_url, _shed_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![(
+            0,
+            Bytes::from_static(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"slow_down\",\"message\":\"shedding\",\"retry_after\":99}}\n\n",
+            ),
+        )],
+        abort_after_chunks: false,
+    })
+    .await;
+    let (backup_url, _backup_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: ok_sse_chunks("resp_backup_cs", "Backup OK", 10, 10, 0),
+        abort_after_chunks: false,
+    })
+    .await;
+
+    // Grab an unused local port for transport error redaction test
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let dead_url = format!("http://127.0.0.1:{dead_port}");
+
+    let g_slow = env.create_group("p2-slow-pool", GroupOpts::default()).await;
+    let g_shed = env.create_group("p2-shed-pool", GroupOpts::default()).await;
+    let g_oauth = env
+        .create_group(
+            "p2-oauth-pool",
+            GroupOpts {
+                require_oauth_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let g_dead = env.create_group("p2-dead-pool", GroupOpts::default()).await;
+    let tid = env
+        .create_team("P2Team", "p2-team", &[g_slow, g_shed, g_oauth, g_dead])
+        .await;
+    let uid = env
+        .create_user(
+            "p2@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let k_slow = "sk-p2-slow-111111111111111111111";
+    let k_shed = "sk-p2-shed-222222222222222222222";
+    let k_oauth = "sk-p2-oauth-33333333333333333333";
+    let k_dead = "sk-p2-dead-444444444444444444444";
+    let kid_slow = env.create_api_key(uid, g_slow, k_slow, "active", None, None, json!([]), json!([])).await;
+    let kid_shed = env.create_api_key(uid, g_shed, k_shed, "active", None, None, json!([]), json!([])).await;
+    let kid_oauth = env.create_api_key(uid, g_oauth, k_oauth, "active", None, None, json!([]), json!([])).await;
+    let kid_dead = env.create_api_key(uid, g_dead, k_dead, "active", None, None, json!([]), json!([])).await;
+
+    let aid_slow = env
+        .create_account(
+            "p2-slow-acc",
+            "apikey",
+            json!({"api_key": "sk-s", "base_url": slow_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_slow],
+        )
+        .await;
+    let aid_shed1 = env
+        .create_account(
+            "p2-shed-1",
+            "apikey",
+            json!({"api_key": "sk-cs1", "base_url": shed_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_shed],
+        )
+        .await;
+    let aid_shed2 = env
+        .create_account(
+            "p2-shed-2",
+            "apikey",
+            json!({"api_key": "sk-cs2", "base_url": backup_url}),
+            json!({}),
+            10,
+            5,
+            None,
+            &[g_shed],
+        )
+        .await;
+    let aid_oauth = env
+        .create_account(
+            "p2-oauth-1",
+            "oauth",
+            json!({
+                "access_token": "tok-p2-hdr",
+                "refresh_token": "rt-p2-hdr",
+                "chatgpt_account_id": "org-p2-hdr"
+            }),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_oauth],
+        )
+        .await;
+    let aid_dead = env
+        .create_account(
+            "p2-dead-1",
+            "apikey",
+            json!({"api_key": "sk-d", "base_url": dead_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_dead],
+        )
+        .await;
+
+    // Pin sticky for shed test
+    {
+        let mut conn = env.state.redis.manager();
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static("p2-shed-sess"));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(g_shed, &sh))
+            .arg(aid_shed1.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    // Run Scenario A (17s) concurrently with Scenarios B/C/D so total wall time is ~17s
+    let app_a = env.app.clone();
+    let app_b = env.app.clone();
+    let app_c = env.app.clone();
+    let app_d = env.app.clone();
+    let auth_slow = format!("Bearer {k_slow}");
+    let auth_shed = format!("Bearer {k_shed}");
+    let auth_oauth = format!("Bearer {k_oauth}");
+    let auth_dead = format!("Bearer {k_dead}");
+
+    // Post-commit capacity shed mock: same chunk mixes semantic delta + server_is_overloaded
+    // (exercises staged_chunks rewriting through SseCapacityShedRewriter!)
+    let (post_shed_url, _post_shed_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![(
+            0,
+            Bytes::from_static(
+                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"type\":\"overloaded_error\",\"message\":\"busy\",\"retry_after\":77}}\n\n",
+            ),
+        )],
+        abort_after_chunks: false,
+    })
+    .await;
+    // Half-frame slow high-reasoning mock: sends incomplete event at 0ms, completes it at 17s
+    // (verifies `: keepalive\n\n` is NOT injected mid-frame!)
+    let (half_slow_url, _half_slow_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",",
+                ),
+            ),
+            (
+                17_000,
+                Bytes::from_static(b"\"delta\":\"half ok\"}\n\n"),
+            ),
+            (
+                17_020,
+                Bytes::from_static(
+                    b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_half_hr\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":20,\"output_tokens\":10}}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+    let g_pshed = env.create_group("p2-pshed-pool", GroupOpts::default()).await;
+    let g_hslow = env.create_group("p2-hslow-pool", GroupOpts::default()).await;
+    sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2), ($1, $3)")
+        .bind(tid)
+        .bind(g_pshed)
+        .bind(g_hslow)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let k_pshed = "sk-p2-pshed-55555555555555555555";
+    let k_hslow = "sk-p2-hslow-66666666666666666666";
+    let kid_pshed = env.create_api_key(uid, g_pshed, k_pshed, "active", None, None, json!([]), json!([])).await;
+    let kid_hslow = env.create_api_key(uid, g_hslow, k_hslow, "active", None, None, json!([]), json!([])).await;
+    let aid_pshed = env
+        .create_account(
+            "p2-pshed-1",
+            "apikey",
+            json!({"api_key": "sk-ps", "base_url": post_shed_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_pshed],
+        )
+        .await;
+    let aid_hslow = env
+        .create_account(
+            "p2-hslow-1",
+            "apikey",
+            json!({"api_key": "sk-hs", "base_url": half_slow_url}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_hslow],
+        )
+        .await;
+    let auth_pshed = format!("Bearer {k_pshed}");
+    let auth_hslow = format!("Bearer {k_hslow}");
+    let app_b2 = env.app.clone();
+    let app_a2 = env.app.clone();
+
+    let hdrs_a = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_slow.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let hdrs_a2 = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_hslow.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let hdrs_b = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_shed.as_str()),
+        ("session-id", "p2-shed-sess"),
+        ("content-type", "application/json"),
+    ];
+    let hdrs_b2 = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_pshed.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let hdrs_c = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_oauth.as_str()),
+        ("x-codex-routing-hint", "hint-1"),
+        ("x-codex-exclude", "exc-1"),
+        ("x-codex-exclude-stream-fields", "field-1"),
+        ("x-codex-parent-thread-id", "parent-1"),
+        ("x-openai-subagent", "sub-1"),
+        ("x-openai-memgen-request", "1"),
+        ("x-oai-attestation", "att-1"),
+    ];
+    let hdrs_d = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_dead.as_str()),
+    ];
+
+    let (res_a, res_a2, res_b, res_b2, res_c, res_d) = tokio::join!(
+        send_req(
+            &app_a,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_a,
+            Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "reasoning": {"effort": "ultra"},
+                    "input": "think slowly"
+                })
+                .to_string(),
+            ),
+        ),
+        send_req(
+            &app_a2,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_a2,
+            Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "reasoning": {"effort": "ultra"},
+                    "input": "half frame slowly"
+                })
+                .to_string(),
+            ),
+        ),
+        send_req(
+            &app_b,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_b,
+            Bytes::from(
+                json!({"model": "gpt-5.4", "stream": true, "input": "pre shed"}).to_string(),
+            ),
+        ),
+        send_req(
+            &app_b2,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_b2,
+            Bytes::from(
+                json!({"model": "gpt-5.4", "stream": true, "input": "post shed"}).to_string(),
+            ),
+        ),
+        send_json(
+            &app_c,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_c,
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "hdr check"})),
+        ),
+        send_json(
+            &app_d,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_d,
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "dead port"})),
+        ),
+    );
+
+    // Assert Scenario A: progressive commit + keepalive + 200 OK + zero failover + zero cooldown
+    assert_eq!(res_a.0, StatusCode::OK);
+    let body_a = String::from_utf8_lossy(&res_a.2);
+    assert!(
+        body_a.contains(": keepalive\n\n"),
+        "Slow high-reasoning SSE must emit keepalive frame: {body_a:?}"
+    );
+    assert!(
+        body_a.contains("deep thought done"),
+        "Slow high-reasoning SSE must deliver delayed output: {body_a:?}"
+    );
+    assert_eq!(slow_mock.hit_count(), 1);
+    let ov_slow: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+            .bind(aid_slow)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(ov_slow.is_none());
+
+    // Assert Scenario A2: half-frame SlowReasoningCommit must NOT inject keepalive mid-frame
+    assert_eq!(res_a2.0, StatusCode::OK);
+    let body_a2 = String::from_utf8_lossy(&res_a2.2);
+    assert!(
+        !body_a2.contains(": keepalive"),
+        "Half-frame SlowReasoningCommit must NOT inject keepalive mid-frame: {body_a2:?}"
+    );
+    assert!(
+        body_a2.contains("{\"type\":\"response.output_text.delta\",\"delta\":\"half ok\"}"),
+        "Split frame must be emitted intact without corruption: {body_a2:?}"
+    );
+
+    // Assert Scenario B1: pre-output CapacityShed fails over with zero cooldown
+    assert_eq!(res_b.0, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&res_b.2).contains("Backup OK"));
+    let (ov_s1, tu_s1): (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>) =
+        sqlx::query_as("SELECT overload_until, temp_unschedulable_until FROM accounts WHERE id = $1")
+            .bind(aid_shed1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(ov_s1.is_none() && tu_s1.is_none(), "CapacityShed must not cool down account");
+
+    // Assert Scenario B2: post-commit CapacityShed rewrites frame to server_error & strips retry_after
+    assert_eq!(res_b2.0, StatusCode::OK);
+    let body_b2 = String::from_utf8_lossy(&res_b2.2);
+    assert!(
+        body_b2.contains("\"server_error\"")
+            && !body_b2.contains("server_is_overloaded")
+            && !body_b2.contains("retry_after"),
+        "Post-commit CapacityShed SSE must rewrite error and strip retry_after: {body_b2}"
+    );
+    let ov_ps: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+            .bind(aid_pshed)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(ov_ps.is_none(), "Post-commit CapacityShed must not set overload_until");
+
+    // Assert Scenario C: HTTP OAuth drops OpenAI-Beta: responses=experimental, sends version + new headers
+    assert_eq!(res_c.0, StatusCode::OK, "{:?}", res_c.2);
+    let oauth_reqs = oauth_mock.recorded_requests().await;
+    assert_eq!(oauth_reqs.len(), 1);
+    let hdrs = &oauth_reqs[0].headers;
+    let find_hdr = |name: &str| {
+        hdrs.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    assert!(
+        find_hdr("openai-beta").is_none(),
+        "HTTP OAuth must NOT send OpenAI-Beta: responses=experimental"
+    );
+    assert_eq!(find_hdr("version"), Some("0.180.0"));
+    for (k, expected) in [
+        ("x-codex-routing-hint", "hint-1"),
+        ("x-codex-exclude", "exc-1"),
+        ("x-codex-exclude-stream-fields", "field-1"),
+        ("x-codex-parent-thread-id", "parent-1"),
+        ("x-openai-subagent", "sub-1"),
+        ("x-openai-memgen-request", "1"),
+        ("x-oai-attestation", "att-1"),
+    ] {
+        assert_eq!(
+            find_hdr(k),
+            Some(expected),
+            "HTTP OAuth must forward header {k}"
+        );
+    }
+
+    // Assert Scenario D: UPSTREAM_TRANSPORT_ERROR redacts raw transport error string
+    assert_eq!(res_d.0, StatusCode::SERVICE_UNAVAILABLE);
+    env.state.batcher.flush_now().await.unwrap();
+    let err_msgs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT user_safe_message, internal_message FROM ops_error_logs WHERE account_id = $1 AND status_code = 503 AND count_in_sla = FALSE",
+    )
+    .bind(aid_dead)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert!(!err_msgs.is_empty(), "Expected UPSTREAM_TRANSPORT_ERROR hop log");
+    for (safe_msg, internal_msg) in err_msgs {
+        assert!(
+            !safe_msg.contains(&dead_port.to_string())
+                && !internal_msg.contains(&dead_port.to_string()),
+            "UPSTREAM_TRANSPORT_ERROR must not leak port/raw error: safe={safe_msg:?}, internal={internal_msg:?}"
+        );
+        assert_eq!(
+            internal_msg, "Upstream transport connection failed",
+            "UPSTREAM_TRANSPORT_ERROR internal_message must be redacted constant"
+        );
+    }
+
+    env.assert_zero_slots(uid, kid_slow, &[aid_slow]).await;
+    env.assert_zero_slots(uid, kid_hslow, &[aid_hslow]).await;
+    env.assert_zero_slots(uid, kid_shed, &[aid_shed1, aid_shed2]).await;
+    env.assert_zero_slots(uid, kid_pshed, &[aid_pshed]).await;
+    env.assert_zero_slots(uid, kid_oauth, &[aid_oauth]).await;
+    env.assert_zero_slots(uid, kid_dead, &[aid_dead]).await;
+    env.shutdown().await;
 }

@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 const ALPHA: f64 = 0.2;
 const RPM_WINDOW: Duration = Duration::from_secs(60);
 const OVERLOAD_RELAX_WINDOW: Duration = Duration::from_secs(600);
+const STREAM_TIMEOUT_WINDOW: Duration = Duration::from_secs(600);
+const FORBIDDEN_403_WINDOW: Duration = Duration::from_secs(10_800);
 
 #[derive(Debug, Clone)]
 pub struct AccountEwma {
@@ -17,6 +19,8 @@ pub struct AccountEwma {
     pub overload_count: u64,
     pub last_overload_at: Option<Instant>,
     recent_request_timestamps: VecDeque<Instant>,
+    recent_stream_timeouts: VecDeque<Instant>,
+    recent_forbidden_403s: VecDeque<Instant>,
 }
 
 impl Default for AccountEwma {
@@ -29,6 +33,8 @@ impl Default for AccountEwma {
             overload_count: 0,
             last_overload_at: None,
             recent_request_timestamps: VecDeque::new(),
+            recent_stream_timeouts: VecDeque::new(),
+            recent_forbidden_403s: VecDeque::new(),
         }
     }
 }
@@ -78,14 +84,18 @@ impl AccountHealthTelemetry {
     }
 }
 
-fn prune_rpm_window(q: &mut VecDeque<Instant>, now: Instant) {
+fn prune_window(q: &mut VecDeque<Instant>, now: Instant, window: Duration) {
     while let Some(&front) = q.front() {
-        if now.duration_since(front) > RPM_WINDOW {
+        if now.duration_since(front) > window {
             q.pop_front();
         } else {
             break;
         }
     }
+}
+
+fn prune_rpm_window(q: &mut VecDeque<Instant>, now: Instant) {
+    prune_window(q, now, RPM_WINDOW);
 }
 
 /// Lock-free per-account EWMA, overload streak, and 1-minute RPM telemetry powering
@@ -121,6 +131,8 @@ impl EwmaTracker {
         }
         entry.samples += 1;
         entry.overload_streak = 0;
+        entry.recent_stream_timeouts.clear();
+        entry.recent_forbidden_403s.clear();
         prune_rpm_window(&mut entry.recent_request_timestamps, now);
         entry.recent_request_timestamps.push_back(now);
     }
@@ -139,6 +151,8 @@ impl EwmaTracker {
         }
         entry.samples += 1;
         entry.overload_streak = 0;
+        entry.recent_stream_timeouts.clear();
+        entry.recent_forbidden_403s.clear();
         prune_rpm_window(&mut entry.recent_request_timestamps, now);
         entry.recent_request_timestamps.push_back(now);
     }
@@ -149,11 +163,7 @@ impl EwmaTracker {
 
     pub(crate) fn record_error_at(&self, account_id: i64, now: Instant) {
         let mut entry = self.map.entry(account_id).or_default();
-        if entry.samples == 0 {
-            entry.error_rate = 1.0;
-        } else {
-            entry.error_rate = ALPHA * 1.0 + (1.0 - ALPHA) * entry.error_rate;
-        }
+        entry.error_rate = ALPHA * 1.0 + (1.0 - ALPHA) * entry.error_rate;
         entry.samples += 1;
         prune_rpm_window(&mut entry.recent_request_timestamps, now);
         entry.recent_request_timestamps.push_back(now);
@@ -166,11 +176,7 @@ impl EwmaTracker {
 
     pub(crate) fn record_overload_at(&self, account_id: i64, now: Instant) -> u32 {
         let mut entry = self.map.entry(account_id).or_default();
-        if entry.samples == 0 {
-            entry.error_rate = 1.0;
-        } else {
-            entry.error_rate = ALPHA * 1.0 + (1.0 - ALPHA) * entry.error_rate;
-        }
+        entry.error_rate = ALPHA * 1.0 + (1.0 - ALPHA) * entry.error_rate;
         entry.samples += 1;
         if let Some(last) = entry.last_overload_at
             && now.duration_since(last) > OVERLOAD_RELAX_WINDOW
@@ -183,6 +189,30 @@ impl EwmaTracker {
         prune_rpm_window(&mut entry.recent_request_timestamps, now);
         entry.recent_request_timestamps.push_back(now);
         entry.overload_streak
+    }
+
+    /// Record a stream timeout within a 600s sliding window without touching `overload_streak`.
+    pub fn record_stream_timeout(&self, account_id: i64) -> usize {
+        self.record_stream_timeout_at(account_id, Instant::now())
+    }
+
+    pub(crate) fn record_stream_timeout_at(&self, account_id: i64, now: Instant) -> usize {
+        let mut entry = self.map.entry(account_id).or_default();
+        prune_window(&mut entry.recent_stream_timeouts, now, STREAM_TIMEOUT_WINDOW);
+        entry.recent_stream_timeouts.push_back(now);
+        entry.recent_stream_timeouts.len()
+    }
+
+    /// Record a non-HTML 403 error within a 10,800s (3h) sliding window.
+    pub fn record_forbidden_403(&self, account_id: i64) -> usize {
+        self.record_forbidden_403_at(account_id, Instant::now())
+    }
+
+    pub(crate) fn record_forbidden_403_at(&self, account_id: i64, now: Instant) -> usize {
+        let mut entry = self.map.entry(account_id).or_default();
+        prune_window(&mut entry.recent_forbidden_403s, now, FORBIDDEN_403_WINDOW);
+        entry.recent_forbidden_403s.push_back(now);
+        entry.recent_forbidden_403s.len()
     }
 
     pub fn reset_account(&self, account_id: i64) {
@@ -311,15 +341,75 @@ mod tests {
         assert_eq!(h31.overload_streak, 0);
         assert!(h31.error_rate < 0.36);
 
-        // Cold record_error sets error_rate = 1.0
+        // Cold record_error smooths from 0.0 -> ALPHA * 1.0 (0.2)
         tracker.record_error(32);
-        assert_eq!(tracker.get(32).error_rate, 1.0);
+        assert!((tracker.get(32).error_rate - 0.2).abs() < 1e-9);
         assert_eq!(tracker.get(32).samples, 1);
+
+        // Cold record_overload also smooths from 0.0 -> 0.2
+        assert_eq!(tracker.record_overload(33), 1);
+        assert!((tracker.get(33).error_rate - 0.2).abs() < 1e-9);
+        assert_eq!(tracker.get(33).samples, 1);
 
         // Reset clears all state back to cold defaults
         tracker.reset_account(31);
         assert_eq!(tracker.get(31).samples, 0);
         assert_eq!(tracker.get(31).ttft_ms_opt(), None);
+    }
+
+    #[test]
+    fn test_stream_timeout_and_forbidden_403_sliding_windows_and_clear_on_success() {
+        let tracker = EwmaTracker::new();
+        let t0 = Instant::now();
+
+        // Stream timeouts: 600s window, does NOT increment overload_streak
+        assert_eq!(tracker.record_stream_timeout_at(7, t0), 1);
+        assert_eq!(
+            tracker.record_stream_timeout_at(7, t0 + Duration::from_secs(600)),
+            2
+        );
+        assert_eq!(
+            tracker.record_stream_timeout_at(7, t0 + Duration::from_secs(601)),
+            2
+        );
+        assert_eq!(tracker.get(7).overload_streak, 0);
+
+        // Forbidden 403s: 10,800s window
+        assert_eq!(tracker.record_forbidden_403_at(7, t0), 1);
+        assert_eq!(
+            tracker.record_forbidden_403_at(7, t0 + Duration::from_secs(10_800)),
+            2
+        );
+        assert_eq!(
+            tracker.record_forbidden_403_at(7, t0 + Duration::from_secs(10_801)),
+            2
+        );
+
+        // record_success clears both sliding windows
+        tracker.record_success_at(7, 500.0, t0 + Duration::from_secs(10_802));
+        assert_eq!(
+            tracker.record_stream_timeout_at(7, t0 + Duration::from_secs(10_803)),
+            1
+        );
+        assert_eq!(
+            tracker.record_forbidden_403_at(7, t0 + Duration::from_secs(10_803)),
+            1
+        );
+
+        // record_success_no_ttft also clears both sliding windows
+        tracker.record_success_no_ttft_at(7, t0 + Duration::from_secs(10_804));
+        assert_eq!(
+            tracker.record_stream_timeout_at(7, t0 + Duration::from_secs(10_805)),
+            1
+        );
+        assert_eq!(
+            tracker.record_forbidden_403_at(7, t0 + Duration::from_secs(10_805)),
+            1
+        );
+
+        // Public wrappers execute cleanly
+        assert_eq!(tracker.record_stream_timeout(8), 1);
+        assert_eq!(tracker.record_forbidden_403(8), 1);
     }
 
     #[test]

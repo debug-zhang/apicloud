@@ -391,7 +391,7 @@ impl Default for CodexClientPolicy {
             enforce_codex_cli_only: false,
             default_fingerprint_mode: default_fingerprint_mode(),
             allow_app_server_clients: false,
-            canonical_client_version: "0.177.3".to_string(),
+            canonical_client_version: "0.180.0".to_string(),
             canonical_originator: "codex_cli_rs".to_string(),
             compact_fallback_model: "gpt-5.4".to_string(),
             first_output_timeout_seconds: 45,
@@ -959,7 +959,7 @@ mod tests {
         assert_eq!(s.quota_auto_pause.stale_snapshot_seconds, 60);
         assert_eq!(s.cooldowns.h2_fallback_window_seconds, 10);
         assert_eq!(s.codex_client.default_fingerprint_mode, "off");
-        assert_eq!(s.codex_client.canonical_client_version, "0.177.3");
+        assert_eq!(s.codex_client.canonical_client_version, "0.180.0");
         assert_eq!(s.codex_client.canonical_originator.chars().count(), 64);
         assert_eq!(s.codex_client.compact_fallback_model.chars().count(), 128);
         assert_eq!(s.site_name, "APICloud");

@@ -1100,15 +1100,24 @@ async fn test_gateway_multi_endpoint_security_and_sla_conservation_matrix() {
     }
     assert!(cooled, "aid1 must be placed in cooldown after WS handshake 503 failure");
 
-    env.state.batcher.flush_now().await.unwrap();
-    let usage_cnt: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND api_key_id = $2",
-    )
-    .bind(uid)
-    .bind(kid)
-    .fetch_one(&env.state.db)
-    .await
-    .unwrap();
+    // Poll until post-completion WS usage settlement has flushed to PG.
+    let mut usage_cnt: i64 = 0;
+    for _ in 0..40 {
+        env.state.batcher.flush_now().await.unwrap();
+        usage_cnt = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND api_key_id = $2",
+        )
+        .bind(uid)
+        .bind(kid)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+        if usage_cnt >= 1 {
+            break;
+        }
+        // POLL-LOOP: wait for WS turn post-completion usage settlement to reach batcher
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let sla_err: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM ops_error_logs WHERE user_id = $1 AND count_in_sla = TRUE",
     )

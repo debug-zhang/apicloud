@@ -15,11 +15,16 @@ pub struct SseTelemetry {
     pub incomplete: bool,
     pub failed: bool,
     pub completed_payload: Option<Value>,
+    pub in_stream_capacity_shed: bool,
     pub in_stream_overload: bool,
     pub in_stream_rate_limit: bool,
     pub retry_after_seconds: Option<u64>,
     pub invalid_encrypted_content: bool,
     pub error_message: Option<String>,
+    /// Deduplicated SSE event `type` names seen in this stream (capped at 10).
+    pub seen_event_types: Vec<String>,
+    /// Count of parsed event frames inspected in this stream.
+    pub staged_event_count: u32,
     /// Accumulated streamed output bytes for fallback output token estimation if upstream drops before terminal usage.
     pub streamed_output_bytes: usize,
 }
@@ -245,17 +250,32 @@ impl SseFrameInspector {
         }
     }
 
+    fn record_event_type(&mut self, ev_type: &str) {
+        if self.telemetry.seen_event_types.len() >= 10 || ev_type.is_empty() {
+            return;
+        }
+        let truncated: String = ev_type.chars().take(64).collect();
+        if !self.telemetry.seen_event_types.iter().any(|t| t == &truncated) {
+            self.telemetry.seen_event_types.push(truncated);
+        }
+    }
+
     fn inspect_payload(&mut self, raw_payload: &[u8]) {
         let payload = trim_ascii_start(raw_payload);
         if payload.is_empty() || payload == b"[DONE]" {
             return;
         }
 
+        let mut frame_counted = false;
+
         // R2-037 / BE-02: Inspect exact top-level `"type"` string without building a full Value DOM on every delta frame.
         // Only true content/tool-call delta & active output progress events mark `saw_semantic_output = true`;
         // lifecycle events (`response.created`, `response.in_progress`, empty reasoning placeholders) remain
         // pre-commit so in-stream rate-limit / overload failover stays intact.
         if let Some(ev_type) = extract_json_string_field_fast(payload, b"\"type\"") {
+            self.record_event_type(ev_type);
+            self.telemetry.staged_event_count = self.telemetry.staged_event_count.saturating_add(1);
+            frame_counted = true;
             let is_delta_type = matches!(
                 ev_type,
                 "response.output_text.delta"
@@ -323,6 +343,10 @@ impl SseFrameInspector {
             }
             if !contains_subslice(payload, b"\"usage\"") && !contains_subslice(payload, b"\"error\"")
             {
+                if payload.starts_with(b"{") && looks_like_complete_json_object(payload) {
+                    self.telemetry.staged_event_count =
+                        self.telemetry.staged_event_count.saturating_add(1);
+                }
                 return;
             }
         }
@@ -330,6 +354,9 @@ impl SseFrameInspector {
         let Ok(val) = serde_json::from_slice::<Value>(payload) else {
             return;
         };
+        if !frame_counted {
+            self.telemetry.staged_event_count = self.telemetry.staged_event_count.saturating_add(1);
+        }
 
         let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match ev_type {
@@ -385,6 +412,11 @@ impl SseFrameInspector {
                     .or_else(|| val.get("error"))
                     .unwrap_or(&val);
                 let code = err_obj.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                let err_type = err_obj
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 let msg = err_obj
                     .get("message")
                     .and_then(|v| v.as_str())
@@ -400,12 +432,19 @@ impl SseFrameInspector {
                 {
                     self.telemetry.in_stream_rate_limit = true;
                     self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
-                } else if code == "server_is_overloaded"
-                    || code == "model_at_capacity"
-                    || code == "slow_down"
+                } else if matches!(
+                    code,
+                    "server_is_overloaded"
+                        | "model_at_capacity"
+                        | "slow_down"
+                        | "policy_capacity_unavailable"
+                ) || err_type == "overloaded_error"
                     || lower_msg.contains("server_is_overloaded")
                     || lower_msg.contains("model_at_capacity")
-                    || lower_msg.contains("currently overloaded")
+                {
+                    self.telemetry.in_stream_capacity_shed = true;
+                    self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
+                } else if lower_msg.contains("currently overloaded")
                     || lower_msg.contains("overloaded")
                     || lower_msg.contains("at capacity")
                 {
@@ -435,6 +474,378 @@ impl SseFrameInspector {
             }
         }
     }
+}
+
+/// Rewrite upstream capacity-shed JSON error frames (`response.failed` / `error`) to generic
+/// `server_error` and strip retry hint fields so clients do not inherit account-specific backoff.
+pub fn rewrite_capacity_shed_json_event(val: &mut Value) -> bool {
+    let is_error_event = matches!(
+        val.get("type").and_then(|v| v.as_str()),
+        Some("response.failed" | "error")
+    );
+    if !is_error_event {
+        return false;
+    }
+    let has_response_error = val
+        .pointer("/response/error")
+        .is_some_and(Value::is_object);
+    let has_nested_error = val.get("error").is_some_and(Value::is_object);
+    let err_val = if has_response_error {
+        val.pointer_mut("/response/error")
+    } else if has_nested_error {
+        val.get_mut("error")
+    } else {
+        Some(val)
+    };
+    let Some(err_map) = err_val.and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let is_capacity_code = err_map
+        .get("code")
+        .and_then(Value::as_str)
+        .is_some_and(|c| {
+            matches!(
+                c.to_ascii_lowercase().as_str(),
+                "server_is_overloaded"
+                    | "slow_down"
+                    | "model_at_capacity"
+                    | "policy_capacity_unavailable"
+            )
+        });
+    let is_overloaded_type = err_map
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("overloaded_error"));
+    if !is_capacity_code && !is_overloaded_type {
+        return false;
+    }
+    err_map.insert("code".to_string(), Value::String("server_error".to_string()));
+    if is_overloaded_type {
+        err_map.insert("type".to_string(), Value::String("server_error".to_string()));
+    }
+    for key in ["retry_after", "resets_in_seconds", "resets_at"] {
+        err_map.remove(key);
+    }
+    if let Some(headers_map) = err_map.get_mut("headers").and_then(Value::as_object_mut) {
+        headers_map.retain(|k, _| {
+            !k.eq_ignore_ascii_case("retry-after") && !k.eq_ignore_ascii_case("retry-after-ms")
+        });
+    }
+    true
+}
+
+pub const MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES: usize = 256 * 1024; // 256 KiB
+
+/// Returns the exclusive end offset of the first SSE event boundary (`\n\n`, `\r\n\r\n`,
+/// `\r\n\n`, or `\n\r\n`).
+fn find_sse_event_boundary(data: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'\n' {
+            if i + 1 < data.len() && data[i + 1] == b'\n' {
+                return Some(i + 2);
+            }
+            if i + 2 < data.len() && data[i + 1] == b'\r' && data[i + 2] == b'\n' {
+                return Some(i + 3);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Rewrite a complete SSE event block (possibly containing multi-line `data:` fields) when it
+/// carries a capacity-shed error JSON payload. Preserves non-`data:` lines and original line endings.
+/// Returns `None` when the event does not require rewriting.
+fn rewrite_capacity_shed_sse_event(event: &[u8]) -> Option<Bytes> {
+    if !contains_subslice(event, b"data:") {
+        return None;
+    }
+    let mut lines: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut pos = 0usize;
+    while pos < event.len() {
+        let line_start = pos;
+        let (line_end, ending): (usize, &[u8]) = match event[pos..].iter().position(|&b| b == b'\n') {
+            Some(off) => {
+                let nl_pos = pos + off;
+                pos = nl_pos + 1;
+                if nl_pos > line_start && event[nl_pos - 1] == b'\r' {
+                    (nl_pos - 1, b"\r\n")
+                } else {
+                    (nl_pos, b"\n")
+                }
+            }
+            None => {
+                pos = event.len();
+                (event.len(), b"")
+            }
+        };
+        lines.push((&event[line_start..line_end], ending));
+    }
+
+    let mut first_data_idx: Option<usize> = None;
+    let mut first_data_prefix: &[u8] = b"data: ";
+    let mut first_data_ending: &[u8] = b"\n";
+    let mut joined = Vec::new();
+
+    for (idx, (line, ending)) in lines.iter().enumerate() {
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            let (prefix, data): (&[u8], &[u8]) = if let Some(after_sp) = rest.strip_prefix(b" ") {
+                (b"data: ", after_sp)
+            } else {
+                (b"data:", rest)
+            };
+            if first_data_idx.is_none() {
+                first_data_idx = Some(idx);
+                first_data_prefix = prefix;
+                first_data_ending = ending;
+            } else {
+                joined.push(b'\n');
+            }
+            joined.extend_from_slice(data);
+        }
+    }
+
+    let first_idx = first_data_idx?;
+    let trimmed = trim_ascii_start(&joined);
+    if !trimmed.starts_with(b"{") {
+        return None;
+    }
+    let mut val = serde_json::from_slice::<Value>(trimmed).ok()?;
+    if !rewrite_capacity_shed_json_event(&mut val) {
+        return None;
+    }
+    let encoded = serde_json::to_vec(&val).ok()?;
+
+    let mut out = BytesMut::with_capacity(event.len().min(encoded.len() + 128) + 64);
+    for (idx, (line, ending)) in lines.iter().enumerate() {
+        if idx == first_idx {
+            out.extend_from_slice(first_data_prefix);
+            out.extend_from_slice(&encoded);
+            out.extend_from_slice(first_data_ending);
+        } else if line.starts_with(b"data:") {
+            continue;
+        } else {
+            out.extend_from_slice(line);
+            out.extend_from_slice(ending);
+        }
+    }
+    Some(out.freeze())
+}
+
+/// Stateful SSE event-boundary rewriter that buffers incomplete events across chunks (up to
+/// `MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES`), supports multi-line `data:` JSON payloads, and
+/// tracks whether the downstream stream currently sits at a clean SSE event boundary so keepalive
+/// comments are never injected mid-frame.
+#[derive(Debug)]
+pub struct SseCapacityShedRewriter {
+    buf: BytesMut,
+    passthrough_until_boundary: bool,
+    last_flushed_at_boundary: bool,
+    tail: [u8; 3],
+    tail_len: u8,
+}
+
+impl Default for SseCapacityShedRewriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SseCapacityShedRewriter {
+    pub fn new() -> Self {
+        Self {
+            buf: BytesMut::new(),
+            passthrough_until_boundary: false,
+            last_flushed_at_boundary: true,
+            tail: [0u8; 3],
+            tail_len: 0,
+        }
+    }
+
+    fn update_tail(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 3 {
+            self.tail.copy_from_slice(&bytes[bytes.len() - 3..]);
+            self.tail_len = 3;
+        } else {
+            let cur = self.tail_len as usize;
+            let combined_len = cur + bytes.len();
+            if combined_len <= 3 {
+                self.tail[cur..combined_len].copy_from_slice(bytes);
+                self.tail_len = combined_len as u8;
+            } else {
+                let keep = 3 - bytes.len();
+                self.tail.copy_within(cur - keep..cur, 0);
+                self.tail[keep..3].copy_from_slice(bytes);
+                self.tail_len = 3;
+            }
+        }
+    }
+
+    /// Returns `true` only when no partial event is buffered and the last emitted chunk ended on
+    /// a complete SSE event boundary (`\n\n` or `\r\n\r\n`).
+    pub fn is_at_boundary(&self) -> bool {
+        self.buf.is_empty() && !self.passthrough_until_boundary && self.last_flushed_at_boundary
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut rest = chunk;
+
+        while !rest.is_empty() {
+            if self.passthrough_until_boundary {
+                let tl = self.tail_len as usize;
+                let mut probe = [0u8; 7];
+                let take = rest.len().min(4);
+                probe[..tl].copy_from_slice(&self.tail[..tl]);
+                probe[tl..tl + take].copy_from_slice(&rest[..take]);
+                let boundary_end = find_sse_event_boundary(&probe[..tl + take])
+                    .filter(|&end| end > tl)
+                    .map(|end| end - tl)
+                    .or_else(|| find_sse_event_boundary(rest));
+                if let Some(end) = boundary_end {
+                    out.push(Bytes::copy_from_slice(&rest[..end]));
+                    rest = &rest[end..];
+                    self.passthrough_until_boundary = false;
+                    self.last_flushed_at_boundary = true;
+                    self.tail_len = 0;
+                } else {
+                    self.update_tail(rest);
+                    out.push(Bytes::copy_from_slice(rest));
+                    self.last_flushed_at_boundary = false;
+                    break;
+                }
+                continue;
+            }
+
+            if self.buf.is_empty() {
+                if let Some(end) = find_sse_event_boundary(rest) {
+                    let event = &rest[..end];
+                    let emitted = rewrite_capacity_shed_sse_event(event)
+                        .unwrap_or_else(|| Bytes::copy_from_slice(event));
+                    out.push(emitted);
+                    rest = &rest[end..];
+                    self.last_flushed_at_boundary = true;
+                } else if rest.len() > MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES {
+                    self.tail_len = 0;
+                    self.update_tail(rest);
+                    out.push(Bytes::copy_from_slice(rest));
+                    self.passthrough_until_boundary = true;
+                    self.last_flushed_at_boundary = false;
+                    break;
+                } else {
+                    self.buf.extend_from_slice(rest);
+                    break;
+                }
+            } else {
+                let prev_len = self.buf.len();
+                let search_from = prev_len.saturating_sub(3);
+                self.buf.extend_from_slice(rest);
+                if let Some(rel_end) = find_sse_event_boundary(&self.buf[search_from..]) {
+                    let end = search_from + rel_end;
+                    let event = self.buf.split_to(end).freeze();
+                    let emitted = rewrite_capacity_shed_sse_event(&event).unwrap_or(event);
+                    out.push(emitted);
+                    self.last_flushed_at_boundary = true;
+                    // Drain any remaining bytes in `self.buf` through the loop to split subsequent events.
+                    let trailing = self.buf.split();
+                    if !trailing.is_empty() {
+                        out.extend(self.push(&trailing));
+                    }
+                    break;
+                } else if self.buf.len() > MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES {
+                    let raw = self.buf.split().freeze();
+                    self.tail_len = 0;
+                    self.update_tail(&raw);
+                    out.push(raw);
+                    self.passthrough_until_boundary = true;
+                    self.last_flushed_at_boundary = false;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush any remaining buffered trailing event bytes at EOF (attempting rewrite if complete JSON).
+    pub fn finish(&mut self) -> Option<Bytes> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let raw = self.buf.split().freeze();
+        self.passthrough_until_boundary = false;
+        self.last_flushed_at_boundary = true;
+        self.tail_len = 0;
+        Some(rewrite_capacity_shed_sse_event(&raw).unwrap_or(raw))
+    }
+}
+
+/// Rewrite any capacity-shed `data:` lines inside an SSE chunk while preserving untouched lines
+/// and original line endings (`\n` / `\r\n`). Returns `None` for zero-copy passthrough when no line matches.
+#[cfg(test)]
+pub fn rewrite_capacity_shed_sse_chunk(chunk: &[u8]) -> Option<Bytes> {
+    if !contains_subslice(chunk, b"data:") {
+        return None;
+    }
+    let mut out: Option<BytesMut> = None;
+    let mut pos = 0usize;
+    while pos < chunk.len() {
+        let line_start = pos;
+        let rel_nl = chunk[pos..].iter().position(|&b| b == b'\n');
+        let (line_end, ending): (usize, &[u8]) = match rel_nl {
+            Some(off) => {
+                let nl_pos = pos + off;
+                pos = nl_pos + 1;
+                if nl_pos > line_start && chunk[nl_pos - 1] == b'\r' {
+                    (nl_pos - 1, b"\r\n")
+                } else {
+                    (nl_pos, b"\n")
+                }
+            }
+            None => {
+                pos = chunk.len();
+                (chunk.len(), b"")
+            }
+        };
+        let line = &chunk[line_start..line_end];
+        let mut rewritten: Option<Vec<u8>> = None;
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            let (prefix, data): (&[u8], &[u8]) = if let Some(after_sp) = rest.strip_prefix(b" ") {
+                (b"data: ", after_sp)
+            } else {
+                (b"data:", rest)
+            };
+            let trimmed = trim_ascii_start(data);
+            if trimmed.starts_with(b"{")
+                && let Ok(mut val) = serde_json::from_slice::<Value>(trimmed)
+                && rewrite_capacity_shed_json_event(&mut val)
+                && let Ok(encoded) = serde_json::to_vec(&val)
+            {
+                let mut line_out = Vec::with_capacity(prefix.len() + encoded.len() + ending.len());
+                line_out.extend_from_slice(prefix);
+                line_out.extend_from_slice(&encoded);
+                line_out.extend_from_slice(ending);
+                rewritten = Some(line_out);
+            }
+        }
+        if let Some(new_line) = rewritten {
+            let buf = out.get_or_insert_with(|| {
+                let mut b = BytesMut::with_capacity(chunk.len());
+                b.extend_from_slice(&chunk[..line_start]);
+                b
+            });
+            buf.extend_from_slice(&new_line);
+        } else if let Some(buf) = out.as_mut() {
+            buf.extend_from_slice(line);
+            buf.extend_from_slice(ending);
+        }
+    }
+    out.map(BytesMut::freeze)
 }
 
 pub fn extract_usage_from_value(usage_val: Option<&Value>, out: &mut TokenUsage) {
@@ -1138,7 +1549,8 @@ mod tests {
         assert!(!insp.saw_semantic_output);
         insp.feed(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded\",\"retry_after\":305}}\n\n");
         assert!(!insp.saw_semantic_output);
-        assert!(insp.telemetry.in_stream_overload);
+        assert!(insp.telemetry.in_stream_capacity_shed);
+        assert!(!insp.telemetry.in_stream_overload);
         assert_eq!(insp.telemetry.retry_after_seconds, Some(305));
     }
 
@@ -1158,7 +1570,8 @@ mod tests {
         insp.feed(b"\xEF\xBB\xBFdata: {\"type\":\"response.created\",\ndata: \"response\":{\"id\":\"resp_bom\"}}\n\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}}");
         insp.finish();
         assert_eq!(insp.telemetry.response_id.as_deref(), Some("resp_bom"));
-        assert!(insp.telemetry.in_stream_overload);
+        assert!(insp.telemetry.in_stream_capacity_shed);
+        assert!(!insp.telemetry.in_stream_overload);
     }
 
     #[test]
@@ -1232,7 +1645,8 @@ mod tests {
         cap.feed(b"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_cap\",\"usage\":{\"input_tokens\":300,\"output_tokens\":20},\"error\":{\"code\":\"model_at_capacity\",\"message\":\"Model at capacity\"}}}\n\n");
         cap.finish();
         assert!(cap.telemetry.failed);
-        assert!(cap.telemetry.in_stream_overload);
+        assert!(cap.telemetry.in_stream_capacity_shed);
+        assert!(!cap.telemetry.in_stream_overload);
         assert_eq!(cap.telemetry.usage.input_tokens, 300);
         assert_eq!(cap.telemetry.usage.output_tokens, 20);
     }
@@ -1292,7 +1706,8 @@ mod tests {
         );
         insp.feed(b"data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}}\n\n");
         assert!(!insp.saw_semantic_output);
-        assert!(insp.telemetry.in_stream_overload);
+        assert!(insp.telemetry.in_stream_capacity_shed);
+        assert!(!insp.telemetry.in_stream_overload);
     }
 }
 

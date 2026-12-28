@@ -23,6 +23,8 @@ const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CHECKOUT_HANDOFF_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_REJECTION_BODY_MAX_BYTES: usize = 256 * 1024;
+const WS_REJECTION_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const UPSTREAM_WS_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 pub const UPSTREAM_WS_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32 MiB
 pub const UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
@@ -239,7 +241,7 @@ impl UpstreamWsPool {
             req = req.header(k.as_str(), v.as_str());
         }
 
-        let resp = tokio::time::timeout(dial_timeout, req.send())
+        let mut resp = tokio::time::timeout(dial_timeout, req.send())
             .await
             .map_err(|_| {
                 Box::new(WsDialFailure {
@@ -255,6 +257,12 @@ impl UpstreamWsPool {
             .map_err(|e| {
                 let st = e.status().map(|s| s.as_u16());
                 let status_hint = st.map(|c| format!(" (HTTP {c})")).unwrap_or_default();
+                tracing::warn!(
+                    account_id = key.account_id,
+                    status = ?st,
+                    error = %e,
+                    "Upstream WebSocket dial failed"
+                );
                 Box::new(WsDialFailure {
                     status: st,
                     headers: http::HeaderMap::new(),
@@ -262,7 +270,7 @@ impl UpstreamWsPool {
                     error: AppError::service_unavailable(
                         ErrorPhase::Upstream,
                         "UPSTREAM_WS_DIAL_FAILED",
-                        format!("Upstream WebSocket dial failed{status_hint}: {e}"),
+                        format!("Upstream WebSocket dial failed{status_hint}"),
                         Some(10),
                     ),
                 })
@@ -275,16 +283,24 @@ impl UpstreamWsPool {
             || (resp.version() != http::Version::HTTP_2
                 && up_status == http::StatusCode::SWITCHING_PROTOCOLS);
         if !is_expected_upgrade {
-            // Preserve HTTP status and headers for classify_upstream_error (R2-061).
+            // Preserve HTTP status, headers, and bounded body (<=256 KiB) for classify_upstream_error (R2-061).
             let ct_hint = up_headers
                 .get(http::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            let body_hint = if ct_hint.to_ascii_lowercase().contains("text/html") {
-                "<html>websocket handshake rejected</html>".to_string()
-            } else {
-                format!("HTTP {} websocket handshake rejected", up_status.as_u16())
-            };
+            let body_hint = read_ws_rejection_body_bounded(
+                &mut resp,
+                WS_REJECTION_BODY_MAX_BYTES,
+                WS_REJECTION_BODY_TIMEOUT,
+            )
+            .await
+            .unwrap_or_else(|| {
+                if ct_hint.to_ascii_lowercase().contains("text/html") {
+                    "<html>websocket handshake rejected</html>".to_string()
+                } else {
+                    format!("HTTP {} websocket handshake rejected", up_status.as_u16())
+                }
+            });
             return Err(Box::new(WsDialFailure {
                 status: Some(up_status.as_u16()),
                 headers: up_headers,
@@ -315,6 +331,12 @@ impl UpstreamWsPool {
                 })
             })?
             .map_err(|e| {
+                tracing::warn!(
+                    account_id = key.account_id,
+                    status = up_status.as_u16(),
+                    error = %e,
+                    "Upstream WebSocket upgrade failed"
+                );
                 Box::new(WsDialFailure {
                     status: Some(up_status.as_u16()),
                     headers: up_headers,
@@ -323,7 +345,7 @@ impl UpstreamWsPool {
                         ErrorPhase::Upstream,
                         "UPSTREAM_WS_UPGRADE_FAILED",
                         format!(
-                            "Upstream WebSocket upgrade failed (HTTP {}): {e}",
+                            "Upstream WebSocket upgrade failed (HTTP {})",
                             up_status.as_u16()
                         ),
                         Some(10),
@@ -509,6 +531,48 @@ pub fn make_ws_pool_key_helper(
     handshake_compat_key: String,
 ) -> WsPoolKey {
     UpstreamWsPool::make_key(account_id, proxy, handshake_compat_key)
+}
+
+async fn read_ws_rejection_body_bounded(
+    resp: &mut wreq::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<String> {
+    let bytes = tokio::time::timeout(timeout, async {
+        let mut out = bytes::BytesMut::new();
+        while let Some(frame_res) = std::future::poll_fn(|cx| {
+            http_body::Body::poll_frame(std::pin::Pin::new(&mut *resp), cx)
+        })
+        .await
+        {
+            let frame = frame_res.ok()?;
+            if let Ok(data) = frame.into_data() {
+                if out.len().saturating_add(data.len()) > max_bytes {
+                    return None;
+                }
+                out.extend_from_slice(&data);
+            }
+        }
+        Some(out.freeze())
+    })
+    .await
+    .ok()??;
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Rewrite an upstream WebSocket JSON text frame carrying a capacity-shed error so clients
+/// receive `server_error` without account-specific retry hints. Returns `None` if unchanged.
+pub fn rewrite_capacity_shed_ws_frame(raw_text: &str) -> Option<String> {
+    let mut val = serde_json::from_str::<serde_json::Value>(raw_text).ok()?;
+    if crate::sse::rewrite_capacity_shed_json_event(&mut val) {
+        serde_json::to_string(&val).ok()
+    } else {
+        None
+    }
 }
 
 #[allow(dead_code)]

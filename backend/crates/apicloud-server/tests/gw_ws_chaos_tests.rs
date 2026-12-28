@@ -1702,7 +1702,7 @@ async fn test_ws_bidirectional_close_upstream_faults_and_failover() {
     }
     env.assert_ws_leases_zero(uid, &[kid], &[aid1, aid2]).await;
 
-    // --- 4c. F-045: Pre-output overload with retry_after=300 cools down >=300s & fails over to UP2 ---
+    // --- 4c. CapacityShed (`server_is_overloaded`) fails over to UP2 WITHOUT cooling down primary ---
     pin_aid1(env.state.clone(), "ws-pre-ov").await;
     up1.push_turn(MockWsTurn::PreOutputError {
         frame: json!({
@@ -1745,8 +1745,8 @@ async fn test_ws_bidirectional_close_upstream_faults_and_failover() {
             .await
             .unwrap();
     assert!(
-        ov_until.is_some_and(|t| t > Utc::now() + chrono::Duration::seconds(280)),
-        "F-045: overload cooldown must honor retry_after=300, got {ov_until:?}"
+        ov_until.is_none(),
+        "CapacityShed (server_is_overloaded) must NOT set overload_until, got {ov_until:?}"
     );
     env.assert_ws_leases_zero(uid, &[kid], &[aid1, aid2]).await;
 
@@ -3009,7 +3009,7 @@ async fn test_ws_oauth_fingerprint_lite_and_401_refresh_matrix() {
         let hs = hs_all.last().unwrap();
         assert_eq!(find_header(hs, "authorization"), Some("Bearer ws-tok-1"));
         assert_eq!(find_header(hs, "chatgpt-account-id"), Some("org-ws-oauth-1"));
-        assert_eq!(find_header(hs, "openai-beta"), Some("responses=experimental"));
+        assert_eq!(find_header(hs, "openai-beta"), Some("responses_websockets=2026-02-06"));
 
         let turns = mock_oauth_ws.received().await;
         assert_eq!(turns[0]["response"]["service_tier"], "ultrafast");
@@ -3731,7 +3731,20 @@ async fn test_ws_midturn_ping_explicit_close_capacity_content_part_reused_redial
                 .fetch_one(&env.state.db)
                 .await
                 .unwrap();
-        assert!(ov.is_some(), "WS first-output timeout must mark primary overloaded");
+        assert!(
+            ov.is_none(),
+            "Single WS first-output timeout must NOT set overload_until"
+        );
+        let tu: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT temp_unschedulable_until FROM accounts WHERE id = $1")
+                .bind(aid1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert!(
+            tu.is_none(),
+            "Single WS first-output timeout must NOT set temp_unschedulable_until (requires 3x/10m)"
+        );
     }
 
     env.assert_ws_leases_zero(uid, &[kid], &[aid1, aid2]).await;
@@ -3827,4 +3840,335 @@ async fn test_ws_midturn_ping_explicit_close_capacity_content_part_reused_redial
         .assert_ws_leases_zero(uid_sd, &[kid_sd], &[aid_sd])
         .await;
     env_sd.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ws_conn_limit_zero_penalty_retry_and_codex_headers() {
+    let _lock = WS_TEST_MUTEX.lock().await;
+    let (up_http, mock) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_ws_conn_retry_ok".into(),
+        delta: "conn retry ok".into(),
+        input_tokens: 20,
+        output_tokens: 10,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+    let ws_url = format!("{}/v1/responses", up_http.replacen("http://", "ws://", 1));
+
+    let env = WsTestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_ws_url: Some(ws_url),
+        ..Default::default()
+    })
+    .await;
+    let g = env
+        .create_group("ws-conn-limit-pool", ModelAllowlist::default(), false, true)
+        .await;
+    let tid = env.create_team("WsClTeam", "ws-cl-team", &[g]).await;
+    let uid = env.create_user("wscl@corp.test", tid, 10).await;
+    let key = "sk-ws-conn-limit-1111111111111111";
+    let kid = env.create_api_key(uid, g, key).await;
+    let aid = env
+        .create_account(
+            "ws-cl-oauth-1",
+            "oauth",
+            json!({
+                "access_token": "tok-ws-cl",
+                "refresh_token": "rt-ws-cl",
+                "chatgpt_account_id": "org-ws-cl"
+            }),
+            json!({}),
+            1,
+            5,
+            &[g],
+        )
+        .await;
+
+    // First turn returns websocket_connection_limit_reached; single transparent retry hits the SAME account
+    mock.push_turn(MockWsTurn::PreOutputError {
+        frame: json!({
+            "type": "error",
+            "error": {
+                "code": "websocket_connection_limit_reached",
+                "message": "Too many concurrent WebSocket connections"
+            }
+        }),
+    })
+    .await;
+
+    let mut ws = ws_client()
+        .websocket(&env.ws_url)
+        .header("User-Agent", CODEX_UA)
+        .header("Authorization", format!("Bearer {key}"))
+        .header("x-client-request-id", "creq-1")
+        .header("x-responsesapi-include-timing-metrics", "true")
+        .header("traceparent", "00-11111111111111111111111111111111-2222222222222222-01")
+        .header("tracestate", "vendor=val")
+        .header("x-codex-routing-hint", "ws-hint")
+        .header("x-codex-exclude", "ws-exc")
+        .header("x-codex-exclude-stream-fields", "ws-field")
+        .header("x-codex-parent-thread-id", "ws-parent")
+        .header("x-openai-subagent", "ws-sub")
+        .header("x-openai-memgen-request", "1")
+        .header("x-oai-attestation", "ws-att")
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    ws.send(WreqWsMsg::text(
+        json!({"type": "response.create", "model": "gpt-5.4", "input": "conn limit retry"})
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    let frames = recv_ws_json_until_terminal(&mut ws).await;
+    assert_eq!(
+        frames.last().unwrap()["response"]["id"],
+        "resp_ws_conn_retry_ok",
+        "WS connection limit must retry transparently on the same account: {frames:?}"
+    );
+    let _ = ws.close(CloseCode::NORMAL, "").await;
+
+    // Verify zero account penalty
+    let (st, ov, tu): (
+        String,
+        Option<chrono::DateTime<Utc>>,
+        Option<chrono::DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "SELECT status, overload_until, temp_unschedulable_until FROM accounts WHERE id = $1",
+    )
+    .bind(aid)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(st, "active");
+    assert!(ov.is_none());
+    assert!(tu.is_none());
+
+    // Verify OAuth WS handshake headers
+    let hs_all = mock.recorded_handshakes().await;
+    let hs = hs_all.last().unwrap();
+    assert_eq!(find_header(hs, "openai-beta"), Some("responses_websockets=2026-02-06"));
+    assert_eq!(find_header(hs, "version"), Some("0.180.0"));
+    for (k, expected) in [
+        ("x-client-request-id", "creq-1"),
+        ("x-responsesapi-include-timing-metrics", "true"),
+        ("traceparent", "00-11111111111111111111111111111111-2222222222222222-01"),
+        ("tracestate", "vendor=val"),
+        ("x-codex-routing-hint", "ws-hint"),
+        ("x-codex-exclude", "ws-exc"),
+        ("x-codex-exclude-stream-fields", "ws-field"),
+        ("x-codex-parent-thread-id", "ws-parent"),
+        ("x-openai-subagent", "ws-sub"),
+        ("x-openai-memgen-request", "1"),
+        ("x-oai-attestation", "ws-att"),
+    ] {
+        assert_eq!(find_header(hs, k), Some(expected), "WS OAuth must forward header {k}");
+    }
+
+    env.assert_ws_leases_zero(uid, &[kid], &[aid]).await;
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ws_cr_regressions_overloaded_type_second_conn_limit_and_prev_resp_ewma() {
+    let _lock = WS_TEST_MUTEX.lock().await;
+    let (up1_http, up1) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_ws_cr_up1".into(),
+        delta: "up1 ok".into(),
+        input_tokens: 10,
+        output_tokens: 5,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+    let (up2_http, _up2) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_ws_cr_up2".into(),
+        delta: "up2 failover ok".into(),
+        input_tokens: 10,
+        output_tokens: 5,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+
+    let env = WsTestEnv::setup().await;
+    let g1 = env
+        .create_group("ws-cr-pool-1", ModelAllowlist::default(), false, false)
+        .await;
+    let g2 = env
+        .create_group("ws-cr-pool-2", ModelAllowlist::default(), false, false)
+        .await;
+    let tid = env.create_team("WsCrTeam", "ws-cr-team", &[g1, g2]).await;
+    let uid = env.create_user("wscr@corp.test", tid, 10).await;
+    let key1 = "sk-ws-cr-key-1111111111111111111";
+    let key2 = "sk-ws-cr-key-2222222222222222222";
+    let kid1 = env.create_api_key(uid, g1, key1).await;
+    let kid2 = env.create_api_key(uid, g2, key2).await;
+
+    let aid1 = env
+        .create_account(
+            "ws-cr-acc-1",
+            "apikey",
+            json!({"api_key": "sk-up-cr1", "base_url": up1_http}),
+            json!({}),
+            1,
+            5,
+            &[g1],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "ws-cr-acc-2",
+            "apikey",
+            json!({"api_key": "sk-up-cr2", "base_url": up2_http}),
+            json!({}),
+            10,
+            5,
+            &[g1],
+        )
+        .await;
+    let aid_solo = env
+        .create_account(
+            "ws-cr-solo",
+            "apikey",
+            json!({"api_key": "sk-up-solo", "base_url": up1_http}),
+            json!({}),
+            1,
+            5,
+            &[g2],
+        )
+        .await;
+
+    let mut ws1 = ws_client()
+        .websocket(&env.ws_url)
+        .header("User-Agent", CODEX_UA)
+        .header("Authorization", format!("Bearer {key1}"))
+        .header("session-id", "ws-cr-sess-1")
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+
+    let pin_aid1 = |state: AppState, sid: &'static str| async move {
+        let mut conn = state.redis.manager();
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static(sid));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(g1, &sh))
+            .arg(aid1.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    };
+
+    // 1) `type: "overloaded_error"` (without `code`) classifies as CapacityShed: fails over to up2, ZERO cooldown/EWMA
+    pin_aid1(env.state.clone(), "ws-cr-sess-1").await;
+    up1.push_turn(MockWsTurn::PreOutputError {
+        frame: json!({
+            "type": "error",
+            "error": {
+                "type": "overloaded_error",
+                "message": "temporarily shed",
+                "retry_after": 120
+            }
+        }),
+    })
+    .await;
+    ws1.send(WreqWsMsg::text(
+        json!({"type": "response.create", "model": "gpt-5.4", "input": "overloaded type"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let f1 = recv_ws_json_until_terminal(&mut ws1).await;
+    assert_eq!(f1.last().unwrap()["response"]["id"], "resp_ws_cr_up2");
+    let ov1: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(ov1.is_none(), "WS overloaded_error type must NOT cool down account");
+    assert_eq!(env.state.ewma.get(aid1).samples, 0);
+
+    // 2) Second consecutive `websocket_connection_limit_reached` fails over to up2 with ZERO EWMA/cooldown
+    pin_aid1(env.state.clone(), "ws-cr-sess-1").await;
+    for _ in 0..2 {
+        up1.push_turn(MockWsTurn::PreOutputError {
+            frame: json!({
+                "type": "error",
+                "error": {
+                    "code": "websocket_connection_limit_reached",
+                    "message": "conn limit"
+                }
+            }),
+        })
+        .await;
+    }
+    ws1.send(WreqWsMsg::text(
+        json!({"type": "response.create", "model": "gpt-5.4", "input": "double conn limit"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let f2 = recv_ws_json_until_terminal(&mut ws1).await;
+    assert_eq!(f2.last().unwrap()["response"]["id"], "resp_ws_cr_up2");
+    assert_eq!(env.state.ewma.get(aid1).samples, 0, "2nd conn limit must NOT record EWMA");
+    let (ov2, tu2): (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>) =
+        sqlx::query_as("SELECT overload_until, temp_unschedulable_until FROM accounts WHERE id = $1")
+            .bind(aid1)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(ov2.is_none() && tu2.is_none(), "2nd conn limit must NOT cool down account");
+    let _ = ws1.close(CloseCode::NORMAL, "").await;
+
+    // 3) Second `previous_response_not_found` on solo group returns controlled error with ZERO EWMA penalty
+    for _ in 0..2 {
+        up1.push_turn(MockWsTurn::PreOutputError {
+            frame: json!({
+                "type": "error",
+                "error": {
+                    "code": "previous_response_not_found",
+                    "message": "response missing"
+                }
+            }),
+        })
+        .await;
+    }
+    let mut ws2 = ws_client()
+        .websocket(&env.ws_url)
+        .header("User-Agent", CODEX_UA)
+        .header("Authorization", format!("Bearer {key2}"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    ws2.send(WreqWsMsg::text(
+        json!({"type": "response.create", "model": "gpt-5.4", "input": "prev missing"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let f3 = recv_ws_json_until_terminal(&mut ws2).await;
+    assert_eq!(f3.last().unwrap()["type"], "error");
+    assert_eq!(
+        env.state.ewma.get(aid_solo).samples,
+        0,
+        "2nd previous_response_not_found must NOT record EWMA error"
+    );
+    let _ = ws2.close(CloseCode::NORMAL, "").await;
+
+    env.assert_ws_leases_zero(uid, &[kid1, kid2], &[aid1, aid2, aid_solo]).await;
+    env.shutdown().await;
 }
