@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Check, Copy, KeyRound, Plus, Terminal, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Eye, EyeOff, KeyRound, Plus, Terminal, Trash2, X } from 'lucide-react';
 import { apiFetch, getStoredToken } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
@@ -41,6 +41,8 @@ export function MemberKeysPage({
   const [newPlainKey, setNewPlainKey] = useState<string | null>(null);
   const [newPlainKeyId, setNewPlainKeyId] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
+  const [revealedIds, setRevealedIds] = useState<Record<number, boolean>>({});
+  const [copiedKeyId, setCopiedKeyId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ApiKeyItem | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -50,6 +52,30 @@ export function MemberKeysPage({
   const createAbortRef = useRef<AbortController | null>(null);
   const deleteAbortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const rowCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copySeqRef = useRef(0);
+  const rowCopySeqRef = useRef(0);
+
+  const clearBannerCopyState = () => {
+    copySeqRef.current += 1;
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopied(false);
+  };
+
+  const clearRowCopyState = (targetId: number) => {
+    setCopiedKeyId((prev) => {
+      if (prev !== targetId) return prev;
+      rowCopySeqRef.current += 1;
+      if (rowCopyTimerRef.current) {
+        clearTimeout(rowCopyTimerRef.current);
+        rowCopyTimerRef.current = null;
+      }
+      return null;
+    });
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -58,6 +84,7 @@ export function MemberKeysPage({
       createAbortRef.current?.abort();
       deleteAbortRef.current?.abort();
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (rowCopyTimerRef.current) clearTimeout(rowCopyTimerRef.current);
     };
   }, []);
 
@@ -158,6 +185,7 @@ export function MemberKeysPage({
       if (!mountedRef.current || ctrl.signal.aborted || !reqToken || getStoredToken() !== reqToken) {
         return;
       }
+      clearBannerCopyState();
       setNewPlainKey(res.key);
       setNewPlainKeyId(res.id ?? null);
       setName('');
@@ -194,9 +222,17 @@ export function MemberKeysPage({
         return;
       }
       if (newPlainKeyId != null && target.id === newPlainKeyId) {
+        clearBannerCopyState();
         setNewPlainKey(null);
         setNewPlainKeyId(null);
       }
+      setRevealedIds((prev) => {
+        if (!(target.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[target.id];
+        return next;
+      });
+      clearRowCopyState(target.id);
       invalidateKeyDependents();
       toast.success(`已吊销并删除 API Key「${target.name}」`);
       setDeleteTarget(null);
@@ -214,7 +250,9 @@ export function MemberKeysPage({
 
   const copyNewKey = async () => {
     if (!newPlainKey) return;
+    const seq = ++copySeqRef.current;
     const ok = await copyToClipboard(newPlainKey);
+    if (!mountedRef.current || seq !== copySeqRef.current) return;
     if (!ok) {
       toast.error(new Error('无法访问剪贴板，请手动选中密钥复制'));
       return;
@@ -222,8 +260,53 @@ export function MemberKeysPage({
     setCopied(true);
     toast.success('已复制 API Key 到剪贴板');
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current && seq === copySeqRef.current) {
+        setCopied(false);
+      }
+    }, 1800);
   };
+
+  const copyRowKey = async (keyId: number, plainKey: string) => {
+    const seq = ++rowCopySeqRef.current;
+    const ok = await copyToClipboard(plainKey);
+    if (!mountedRef.current || seq !== rowCopySeqRef.current) return;
+    if (!ok) {
+      toast.error(new Error('无法访问剪贴板，请手动展开明文复制'));
+      return;
+    }
+    setCopiedKeyId(keyId);
+    toast.success('已复制 API Key 到剪贴板');
+    if (rowCopyTimerRef.current) clearTimeout(rowCopyTimerRef.current);
+    rowCopyTimerRef.current = setTimeout(() => {
+      rowCopyTimerRef.current = null;
+      if (mountedRef.current && seq === rowCopySeqRef.current) {
+        setCopiedKeyId((prev) => (prev === keyId ? null : prev));
+      }
+    }, 1800);
+  };
+
+  const toggleRevealKey = (keyId: number) => {
+    setRevealedIds((prev) => ({ ...prev, [keyId]: !prev[keyId] }));
+  };
+
+  const firstUsablePlainKey = useMemo(() => {
+    for (const k of keys) {
+      if (k.status === 'active' && !isKeyExpired(k) && k.key) {
+        return k.key;
+      }
+    }
+    return undefined;
+  }, [keys]);
+
+  const usableNewPlainKey = useMemo(() => {
+    if (!newPlainKey) return undefined;
+    if (newPlainKeyId == null) return newPlainKey;
+    const matched = keys.find((k) => k.id === newPlainKeyId);
+    if (!matched) return newPlainKey;
+    return matched.status === 'active' && !isKeyExpired(matched) ? newPlainKey : undefined;
+  }, [keys, newPlainKey, newPlainKeyId]);
 
   const limit1dNum = parseLimit(user.quota.limit_1d);
   const limit7dNum = parseLimit(user.quota.limit_7d);
@@ -244,7 +327,7 @@ export function MemberKeysPage({
         </div>
         <button
           type="button"
-          onClick={() => onOpenCodexGuide(newPlainKey || undefined)}
+          onClick={() => onOpenCodexGuide(usableNewPlainKey || firstUsablePlainKey)}
           className="g-btn-tonal px-4 py-2 text-[13px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
         >
           <Terminal className="w-4 h-4" />
@@ -285,11 +368,12 @@ export function MemberKeysPage({
         <div className="rounded-2xl border border-[var(--sem-green)] bg-[var(--sem-green-bg)] p-4 flex flex-col gap-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="text-[13px] font-semibold text-[var(--sem-green)]">
-              新 API Key 已生成（明文仅展示这一次，请立即妥善保存）
+              新 API Key 已生成（可随时在下方列表中查看或复制明文）
             </div>
             <button
               type="button"
               onClick={() => {
+                clearBannerCopyState();
                 setNewPlainKey(null);
                 setNewPlainKeyId(null);
               }}
@@ -414,7 +498,7 @@ export function MemberKeysPage({
           <table aria-label="我的 API Key 列表" className="w-full text-left border-collapse text-[13px]">
             <thead>
               <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th scope="col" className="py-2.5 px-5 font-medium">名称与掩码</th>
+                <th scope="col" className="py-2.5 px-5 font-medium">名称与密钥</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">路由池</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">状态</th>
                 <th scope="col" className="py-2.5 px-4 font-medium min-w-[240px]">1d / 7d 消耗</th>
@@ -452,12 +536,56 @@ export function MemberKeysPage({
                 keys.map((k) => {
                   const expired = isKeyExpired(k);
                   const usable = k.status === 'active' && !expired;
+                  const plainKey = k.key || (newPlainKey && newPlainKeyId === k.id ? newPlainKey : null);
+                  const isRevealed = Boolean(plainKey && revealedIds[k.id]);
                   return (
                     <tr key={k.id} className="hover:bg-[var(--bg-surface-hover)]">
                       <td className="py-3 px-5">
                         <div className="font-medium text-[var(--text-primary)]">{k.name}</div>
-                        <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                          {k.masked_key}
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          {isRevealed && plainKey ? (
+                            <code className="font-mono-num text-[11px] text-[var(--text-primary)] bg-[var(--bg-surface-alt)] px-1.5 py-0.5 rounded border border-[var(--border-hairline)] break-all select-all">
+                              {plainKey}
+                            </code>
+                          ) : (
+                            <span className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                              {k.masked_key}
+                            </span>
+                          )}
+                          {plainKey ? (
+                            <span className="inline-flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                aria-pressed={isRevealed}
+                                aria-label={isRevealed ? `隐藏 API Key ${k.name} 明文` : `显示 API Key ${k.name} 明文`}
+                                title={isRevealed ? '隐藏明文' : '显示明文'}
+                                onClick={() => toggleRevealKey(k.id)}
+                                className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-alt)] cursor-pointer"
+                              >
+                                {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`复制 API Key ${k.name}`}
+                                title={copiedKeyId === k.id ? '已复制' : '复制完整 API Key'}
+                                onClick={() => void copyRowKey(k.id, plainKey)}
+                                className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-[var(--brand-primary)] hover:bg-[var(--bg-surface-alt)] cursor-pointer"
+                              >
+                                {copiedKeyId === k.id ? (
+                                  <Check className="w-3.5 h-3.5 text-[var(--sem-green)]" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </span>
+                          ) : (
+                            <span
+                              className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-tertiary)]"
+                              title="该历史 Key 创建于升级前，系统仅保存单向哈希，无法找回明文；如需随时查看请新建 Key"
+                            >
+                              历史密钥
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 px-4 text-[var(--text-secondary)]">{k.group_name || '—'}</td>
@@ -495,11 +623,7 @@ export function MemberKeysPage({
                           <button
                             type="button"
                             disabled={!usable}
-                            onClick={() =>
-                              onOpenCodexGuide(
-                                newPlainKey && newPlainKeyId === k.id ? newPlainKey : undefined,
-                              )
-                            }
+                            onClick={() => onOpenCodexGuide(plainKey || undefined)}
                             className="g-btn-tonal px-2.5 py-1 text-[12px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                             title={usable ? '查看 Codex CLI 配置模板与一键脚本' : '该 Key 已失效，不可用于接入配置'}
                           >

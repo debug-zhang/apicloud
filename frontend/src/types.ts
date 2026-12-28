@@ -176,6 +176,7 @@ export interface ChannelMonitorResponse {
 export interface ApiKeyItem {
   id: number;
   name: string;
+  key?: string | null;
   masked_key: string;
   status: string;
   user_id?: number;

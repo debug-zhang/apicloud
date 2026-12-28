@@ -73,6 +73,14 @@ mod tests {
         .unwrap();
         assert!(has_nonneg_chk);
 
+        let has_key_encrypted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_name='api_keys' AND column_name='key_encrypted')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(has_key_encrypted);
+
         // Error branch on closed pool
         let closed = closed_db_pool().await;
         let err = run_migrations(&closed).await.unwrap_err();

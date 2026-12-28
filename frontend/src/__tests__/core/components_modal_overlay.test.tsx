@@ -533,7 +533,8 @@ describe('CodexConfigModal: TOML escaping, model selector, shell safety & clipbo
         apiBaseUrl="https://gw.example.com/v1///"
       />,
     );
-    expect(screen.getByText(/API Key 明文仅在创建时展示一次/)).toBeInTheDocument();
+    expect(screen.getByText(/当前未指定具体 API Key/)).toBeInTheDocument();
+    expect(screen.queryByText(/API Key 明文仅在创建时展示一次/)).not.toBeInTheDocument();
     expect(screen.getByText(/experimental_bearer_token = "sk-your-apicloud-key"/)).toBeInTheDocument();
     expect(
       screen.getByText("bash <(curl -fsSL 'https://gw.example.com/codex-apicloud-setup.sh')"),
@@ -580,7 +581,7 @@ describe('CodexConfigModal: TOML escaping, model selector, shell safety & clipbo
         keyHint='sk-live-"secret"'
       />,
     );
-    expect(screen.getByText(/已自动将新生成的 API Key 填充至下方配置文件/)).toBeInTheDocument();
+    expect(screen.getByText(/已自动将您的 API Key 填充至下方配置文件/)).toBeInTheDocument();
     expect(
       screen.getByText(/experimental_bearer_token = "sk-live-\\"secret\\""/),
     ).toBeInTheDocument();

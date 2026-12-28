@@ -760,29 +760,105 @@ async fn test_member_dashboard_keys_crud_and_concurrent_team_switch_toctou_409()
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(v["error"]["code"], "GROUP_NOT_ALLOWED");
 
-    // Create valid key, list keys (masked only), cannot delete other user's key, can delete own key
-    let (st, created) = h
-        .req(
-            Method::POST,
-            "/api/v1/me/keys",
-            Some(&m_tok),
-            Some(json!({
+    // Create valid key (encrypted plaintext stored), list own keys (returns plaintext + no-store),
+    // verify non-owner & admin lists never leak plaintext, and verify legacy NULL / corrupt cipher graceful fallback
+    let create_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/me/keys")
+        .header(header::AUTHORIZATION, format!("Bearer {m_tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
                 "name": "MyDevKey",
                 "quota_limit": "50.00",
                 "rate_limit_1d": "10.00",
                 "expires_at": (Utc::now() + Duration::days(30)).to_rfc3339()
-            })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "create key failed: {created}");
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let create_resp = h.app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    assert_eq!(
+        create_resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("private, no-store"),
+    );
+    let created_bytes = axum::body::to_bytes(create_resp.into_body(), 1024 * 1024).await.unwrap();
+    let created: Value = serde_json::from_slice(&created_bytes).unwrap();
     let kid = created["id"].as_i64().unwrap();
     let plaintext = created["key"].as_str().unwrap().to_string();
     assert!(plaintext.starts_with("sk-"));
 
-    let (st, list) = h.req(Method::GET, "/api/v1/me/keys", Some(&m_tok), None).await;
-    assert_eq!(st, StatusCode::OK);
+    // Verify stored ciphertext in DB is AES-256-GCM encrypted (never raw plaintext)
+    let stored_enc: Option<String> =
+        sqlx::query_scalar("SELECT key_encrypted FROM api_keys WHERE id = $1")
+            .bind(kid)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    let stored_enc = stored_enc.expect("newly created key must persist key_encrypted");
+    assert!(stored_enc.starts_with("v1:"));
+    assert!(!stored_enc.contains(&plaintext));
+
+    // Owner GET /api/v1/me/keys returns decrypted plaintext with Cache-Control: private, no-store
+    let list_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/me/keys")
+        .header(header::AUTHORIZATION, format!("Bearer {m_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let list_resp = h.app.clone().oneshot(list_req).await.unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    assert_eq!(
+        list_resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("private, no-store"),
+    );
+    let list_bytes = axum::body::to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap();
+    let list: Value = serde_json::from_slice(&list_bytes).unwrap();
     assert_eq!(list["keys"].as_array().unwrap().len(), 1);
-    assert!(!list.to_string().contains(&plaintext));
+    assert_eq!(list["keys"][0]["key"].as_str(), Some(plaintext.as_str()));
+
+    // Other user & admin key list MUST NOT expose plaintext
+    let (st, other_list) = h.req(Method::GET, "/api/v1/me/keys", Some(&other_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!other_list.to_string().contains(&plaintext));
+    let (st, admin_keys) = h.req(Method::GET, "/api/v1/admin/keys", Some(&admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!admin_keys.to_string().contains(&plaintext));
+    for item in admin_keys["keys"].as_array().unwrap() {
+        assert!(item.get("key").is_none(), "admin key list must never include `key` field");
+        assert!(
+            item.get("key_encrypted").is_none(),
+            "admin key list must never include `key_encrypted` field"
+        );
+    }
+
+    // Corrupt ciphertext and legacy NULL key_encrypted degrade gracefully to key: null without error
+    sqlx::query("UPDATE api_keys SET key_encrypted = 'v1:corrupted!' WHERE id = $1")
+        .bind(kid)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let (st, corrupt_list) = h.req(Method::GET, "/api/v1/me/keys", Some(&m_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(corrupt_list["keys"][0]["key"].is_null());
+
+    sqlx::query("UPDATE api_keys SET key_encrypted = NULL WHERE id = $1")
+        .bind(kid)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let (st, legacy_list) = h.req(Method::GET, "/api/v1/me/keys", Some(&m_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(legacy_list["keys"][0]["key"].is_null());
+
+    // Restore encrypted plaintext for subsequent assertions
+    sqlx::query("UPDATE api_keys SET key_encrypted = $2 WHERE id = $1")
+        .bind(kid)
+        .bind(&stored_enc)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
 
     let (st, _) = h
         .req(Method::DELETE, &format!("/api/v1/me/keys/{kid}"), Some(&other_tok), None)
@@ -867,11 +943,21 @@ async fn test_member_dashboard_keys_crud_and_concurrent_team_switch_toctou_409()
     .unwrap();
     assert_eq!(leaked_keys, 0);
 
-    // 4. Delete own key & test member usage / error logs with F-037 pagination + filters
+    // 4. Delete own key (must wipe key_encrypted at rest) & test member usage / error logs with F-037 pagination + filters
     let (st, _) = h
         .req(Method::DELETE, &format!("/api/v1/me/keys/{kid}"), Some(&m_tok), None)
         .await;
     assert_eq!(st, StatusCode::OK);
+    let wiped_enc: Option<String> =
+        sqlx::query_scalar("SELECT key_encrypted FROM api_keys WHERE id = $1")
+            .bind(kid)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert!(
+        wiped_enc.is_none(),
+        "deleting an API key must wipe stored key_encrypted ciphertext"
+    );
 
     // Insert member usage & error log to verify list_member_usage & list_member_errors
     sqlx::query(
@@ -1133,11 +1219,18 @@ async fn test_tl_portal_all_6_readonly_endpoints_and_runtime_status_anonymizatio
     assert_eq!(st, StatusCode::OK);
     assert_eq!(mems["members"].as_array().unwrap().len(), 2);
 
-    // 3. Keys (no plaintext key!)
+    // 3. Keys (no plaintext key or sensitive key fields!)
     let (st, tkeys) = h.req(Method::GET, &format!("/api/v1/team/{tid}/keys"), Some(&tl_tok), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tkeys["keys"].as_array().unwrap().len(), 1);
     assert!(!tkeys.to_string().contains(&mk_plain));
+    for item in tkeys["keys"].as_array().unwrap() {
+        assert!(item.get("key").is_none(), "team key list must never include `key` field");
+        assert!(
+            item.get("key_encrypted").is_none(),
+            "team key list must never include `key_encrypted` field"
+        );
+    }
 
     // 4. Usage logs (all 4 count_fut branches: 30d/all x join/no-join, page=2, page=i64::MAX F-037, invalid range)
     let (st, tu) = h

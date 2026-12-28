@@ -836,6 +836,203 @@ describe('MemberKeysPage', () => {
     unmount();
   });
 
+  it('always supports revealing/copying stored plaintext keys in list, passes real key to Codex guide, and degrades legacy keys gracefully', async () => {
+    const storedKey = createApiKeyItem({
+      id: 701,
+      name: 'persisted-key',
+      key: 'sk-persisted-plaintext-701',
+      masked_key: 'sk-per…0701',
+      status: 'active',
+      expires_at: null,
+    });
+    const legacyKey = createApiKeyItem({
+      id: 702,
+      name: 'legacy-key',
+      key: null,
+      masked_key: 'sk-old…0702',
+      status: 'active',
+      expires_at: null,
+    });
+
+    const { router } = installFetchMock();
+    router.get('/api/v1/me/keys', () => jsonResponse({ keys: [storedKey, legacyKey] }));
+    router.get('/api/v1/me/groups', () => jsonResponse({ groups: [createGroupItem()] }));
+    router.delete('/api/v1/me/keys/701', () => jsonResponse({ deleted: true }));
+
+    const onOpenCodexGuide = vi.fn();
+    const { user, unmount } = renderWithProviders(
+      <MemberKeysPage user={createMemberUser()} onOpenCodexGuide={onOpenCodexGuide} />,
+      { token: 'tok-keys-reveal' },
+    );
+
+    expect(await screen.findByText('persisted-key')).toBeInTheDocument();
+    expect(screen.getByText('sk-per…0701')).toBeInTheDocument();
+    expect(screen.queryByText('sk-persisted-plaintext-701')).not.toBeInTheDocument();
+    expect(screen.getByText('历史密钥')).toBeInTheDocument();
+
+    // Reveal and hide plaintext inline in key list
+    const revealBtn = screen.getByRole('button', { name: '显示 API Key persisted-key 明文' });
+    expect(revealBtn).toHaveAttribute('aria-pressed', 'false');
+    await user.click(revealBtn);
+    expect(screen.getByText('sk-persisted-plaintext-701')).toBeInTheDocument();
+    const hideBtn = screen.getByRole('button', { name: '隐藏 API Key persisted-key 明文' });
+    expect(hideBtn).toHaveAttribute('aria-pressed', 'true');
+    await user.click(hideBtn);
+    expect(screen.queryByText('sk-persisted-plaintext-701')).not.toBeInTheDocument();
+
+    // Header "Codex CLI 配置模板" and row "使用" automatically pass stored plaintext key; legacy row passes undefined
+    await user.click(screen.getByRole('button', { name: 'Codex CLI 配置模板' }));
+    expect(onOpenCodexGuide).toHaveBeenLastCalledWith('sk-persisted-plaintext-701');
+    const useBtns = screen.getAllByRole('button', { name: '使用' });
+    await user.click(useBtns[0]);
+    expect(onOpenCodexGuide).toHaveBeenLastCalledWith('sk-persisted-plaintext-701');
+    await user.click(useBtns[1]);
+    expect(onOpenCodexGuide).toHaveBeenLastCalledWith(undefined);
+
+    // Inline row copy failure & success + timer reset + repeat click clearing previous timer
+    const copyRowBtn = screen.getByRole('button', { name: '复制 API Key persisted-key' });
+    vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValueOnce(new Error('denied'));
+    const origExec = document.execCommand;
+    document.execCommand = vi.fn(() => false);
+    try {
+      await user.click(copyRowBtn);
+      expect(await screen.findByText('无法访问剪贴板，请手动展开明文复制')).toBeInTheDocument();
+    } finally {
+      document.execCommand = origExec;
+    }
+
+    vi.useFakeTimers();
+    const writeSpy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+    fireEvent.click(copyRowBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(writeSpy).toHaveBeenCalledWith('sk-persisted-plaintext-701');
+    expect(copyRowBtn).toHaveAttribute('title', '已复制');
+
+    // Second copy while timer pending clears previous timer, then 1800ms resets title
+    fireEvent.click(copyRowBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    act(() => {
+      vi.advanceTimersByTime(1800);
+    });
+    expect(copyRowBtn).toHaveAttribute('title', '复制完整 API Key');
+    vi.useRealTimers();
+
+    // Reveal + copy then delete key 701 -> cleans up revealedIds & copiedKeyId cleanly
+    await user.click(screen.getByRole('button', { name: '显示 API Key persisted-key 明文' }));
+    vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValueOnce(undefined);
+    await user.click(copyRowBtn);
+    router.get('/api/v1/me/keys', () => jsonResponse({ keys: [legacyKey] }));
+    await user.click(screen.getByRole('button', { name: '吊销并删除 API Key persisted-key' }));
+    await user.click(screen.getByRole('button', { name: '确认吊销' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.queryByText('sk-persisted-plaintext-701')).not.toBeInTheDocument();
+
+    // Unmount cleans up pending rowCopyTimerRef
+    unmount();
+  });
+
+  it('guards async clipboard copy against out-of-order races, unmount, and stale disabled newPlainKey in Codex guide', async () => {
+    const key1 = createApiKeyItem({
+      id: 801,
+      name: 'first-key',
+      key: 'sk-first-801',
+      masked_key: 'sk-fir…0801',
+      status: 'active',
+    });
+    const key2 = createApiKeyItem({
+      id: 802,
+      name: 'second-key',
+      key: 'sk-second-802',
+      masked_key: 'sk-sec…0802',
+      status: 'active',
+    });
+
+    const { router } = installFetchMock();
+    router.get('/api/v1/me/keys', () => jsonResponse({ keys: [key1, key2] }));
+    router.get('/api/v1/me/groups', () => jsonResponse({ groups: [createGroupItem()] }));
+    router.post('/api/v1/me/keys', () => jsonResponse({ id: 801, key: 'sk-first-801' }));
+
+    const onOpenCodexGuide = vi.fn();
+    const { user, queryClient, unmount } = renderWithProviders(
+      <MemberKeysPage user={createMemberUser()} onOpenCodexGuide={onOpenCodexGuide} />,
+      { token: 'tok-keys-race' },
+    );
+
+    expect(await screen.findByText('first-key')).toBeInTheDocument();
+
+    // Out-of-order clipboard copy: click key1 (slow), then click key2 (fast) -> slow key1 resolve must NOT overwrite key2 copied state
+    let resolveCopy1!: () => void;
+    let resolveCopy2!: () => void;
+    const writeSpy = vi
+      .spyOn(navigator.clipboard, 'writeText')
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((r) => {
+            resolveCopy1 = r;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((r) => {
+            resolveCopy2 = r;
+          }),
+      );
+
+    const copyBtn1 = screen.getByRole('button', { name: '复制 API Key first-key' });
+    const copyBtn2 = screen.getByRole('button', { name: '复制 API Key second-key' });
+    await user.click(copyBtn1);
+    await user.click(copyBtn2);
+    expect(writeSpy).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveCopy2();
+      await Promise.resolve();
+    });
+    expect(copyBtn2).toHaveAttribute('title', '已复制');
+
+    await act(async () => {
+      resolveCopy1();
+      await Promise.resolve();
+    });
+    expect(copyBtn2).toHaveAttribute('title', '已复制');
+    expect(copyBtn1).toHaveAttribute('title', '复制完整 API Key');
+
+    // Create key returning id=801, then refresh keys where id=801 becomes disabled -> header Codex guide falls back to key2 (sk-second-802)
+    await user.type(screen.getByPlaceholderText('如 codex-macbook'), 'temp-banner');
+    await user.click(screen.getByRole('button', { name: '创建 Key' }));
+    expect(await screen.findByText('sk-first-801')).toBeInTheDocument();
+
+    router.get('/api/v1/me/keys', () =>
+      jsonResponse({ keys: [{ ...key1, status: 'disabled' }, key2] }),
+    );
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['member-keys'] });
+    });
+    expect(await screen.findByText('已停用')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Codex CLI 配置模板' }));
+    expect(onOpenCodexGuide).toHaveBeenLastCalledWith('sk-second-802');
+
+    // Start banner copy, unmount before clipboard resolves -> no state update or orphan timer
+    let resolveBannerCopy!: () => void;
+    vi.spyOn(navigator.clipboard, 'writeText').mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveBannerCopy = r;
+        }),
+    );
+    await user.click(screen.getByRole('button', { name: '复制 Key' }));
+    unmount();
+    await act(async () => {
+      resolveBannerCopy();
+      await Promise.resolve();
+    });
+  });
+
   it('FE-01: does not poison auth-me cache or snapshot if cross-tab account switch occurs while dashboard fetch is in-flight', async () => {
     const userA = createMemberUser({ id: 101, email: 'a@example.com', username: 'UserA' });
     const userB = createMemberUser({ id: 202, email: 'b@example.com', username: 'UserB' });

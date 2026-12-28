@@ -124,13 +124,13 @@ wire_api = "responses"`;
     >
       {hasConcreteKey ? (
         <p className="text-[13px] text-[var(--text-secondary)]">
-          已自动将新生成的 API Key 填充至下方配置文件，可直接复制写入本地；或运行一键配置脚本按提示隐藏粘贴密钥（不会写入 shell 历史）。
+          已自动将您的 API Key 填充至下方配置文件，可直接复制写入本地；或运行一键配置脚本按提示隐藏粘贴密钥（不会写入 shell 历史）。
         </p>
       ) : (
         <div className="rounded-xl border border-[var(--sem-red)]/30 bg-[var(--sem-red-bg)] px-3.5 py-2.5 flex items-start gap-2 text-[12px] text-[var(--sem-red)]">
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            API Key 明文仅在创建时展示一次。请将下方占位符 <code className="font-mono-num font-semibold">sk-your-apicloud-key</code> 替换为您自行保存的真实密钥，直接复制占位符会触发 401 鉴权失败。
+            当前未指定具体 API Key。请将下方占位符 <code className="font-mono-num font-semibold">sk-your-apicloud-key</code> 替换为您在「我的 API Key」中查看/复制的真实密钥（历史旧 Key 无法找回明文，可新建替代），直接复制占位符会触发 401 鉴权失败。
           </span>
         </div>
       )}

@@ -1,5 +1,6 @@
 use apicloud_core::crypto::{
-    constant_time_eq, derive_hmac_subkey, generate_api_key, hmac_sha256, mask_api_key,
+    constant_time_eq, decrypt_secret, derive_hmac_subkey, encrypt_secret, generate_api_key,
+    hmac_sha256, mask_api_key,
 };
 use apicloud_core::error::AppError;
 use apicloud_core::validation::{
@@ -12,6 +13,7 @@ use apicloud_redis::cache::InvalidationEvent;
 use apicloud_redis::state::{check_ip_rate_limit, delete_api_key_quota_cache};
 use axum::Json;
 use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, header};
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -958,10 +960,10 @@ pub async fn list_member_groups(
 pub async fn list_member_keys(
     State(state): State<AppState>,
     user: AuthUser,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<(HeaderMap, Json<serde_json::Value>)> {
     let rows = sqlx::query(
         r#"
-        SELECT k.id, k.name, k.key_prefix, k.key_last4, k.group_id, g.name AS group_name,
+        SELECT k.id, k.name, k.key_prefix, k.key_last4, k.key_encrypted, k.group_id, g.name AS group_name,
                g.rate_multiplier, k.status, k.quota_limit, k.quota_used,
                k.rate_limit_5h, k.rate_limit_1d, k.rate_limit_7d,
                k.usage_5h, k.usage_1d, k.usage_7d,
@@ -986,13 +988,30 @@ pub async fn list_member_keys(
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
+            let key_id: i64 = r.get("id");
             let prefix: String = r.get("key_prefix");
             let last4: String = r.get("key_last4");
+            let key_encrypted: Option<String> = r.get("key_encrypted");
+            let plaintext_key = key_encrypted.and_then(|enc| {
+                match decrypt_secret(state.aes_key_ref(), &enc) {
+                    Ok(plain) => Some(plain),
+                    Err(e) => {
+                        warn!(
+                            user_id = user.user_id,
+                            key_id,
+                            error = %e,
+                            "Failed to decrypt stored API key plaintext; falling back to masked display"
+                        );
+                        None
+                    }
+                }
+            });
             let w1: Option<DateTime<Utc>> = r.get("window_1d_start");
             let w7: Option<DateTime<Utc>> = r.get("window_7d_start");
             json!({
-                "id": r.get::<i64, _>("id"),
+                "id": key_id,
                 "name": r.get::<String, _>("name"),
+                "key": plaintext_key,
                 "masked_key": mask_api_key(&prefix, &last4),
                 "group_id": r.get::<i64, _>("group_id"),
                 "group_name": r.get::<String, _>("group_name"),
@@ -1022,7 +1041,12 @@ pub async fn list_member_keys(
         })
         .collect();
 
-    Ok(Json(json!({ "keys": items })))
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok((resp_headers, Json(json!({ "keys": items }))))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1047,7 +1071,7 @@ pub async fn create_member_key(
     headers: axum::http::HeaderMap,
     user: AuthUser,
     AppJson(req): AppJson<CreateKeyReq>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<(HeaderMap, Json<serde_json::Value>)> {
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     if !check_ip_rate_limit(
         &state.redis,
@@ -1272,14 +1296,15 @@ pub async fn create_member_key(
     };
 
     let (plaintext, key_hash, key_prefix, key_last4) = generate_api_key(&state.cfg.api_key_prefix);
+    let key_encrypted = encrypt_secret(state.aes_key_ref(), &plaintext)?;
 
     let r = sqlx::query(
         r#"
         INSERT INTO api_keys (
-            user_id, group_id, name, key_hash, key_prefix, key_last4,
+            user_id, group_id, name, key_hash, key_prefix, key_last4, key_encrypted,
             quota_limit, rate_limit_5h, rate_limit_1d, rate_limit_7d,
             expires_at, ip_whitelist, ip_blacklist
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         RETURNING id, created_at
         "#,
     )
@@ -1289,6 +1314,7 @@ pub async fn create_member_key(
     .bind(key_hash.as_slice())
     .bind(&key_prefix)
     .bind(&key_last4)
+    .bind(&key_encrypted)
     .bind(quota_limit)
     .bind(rl_5h)
     .bind(rl_1d)
@@ -1322,14 +1348,22 @@ pub async fn create_member_key(
         warn!(user_id = user.user_id, key_id, error = %e, "Failed to record api_key.create audit log");
     }
 
-    Ok(Json(json!({
-        "id": key_id,
-        "name": name,
-        "key": plaintext,
-        "masked_key": mask_api_key(&key_prefix, &key_last4),
-        "group_id": target_group_id,
-        "created_at": created_at,
-    })))
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok((
+        resp_headers,
+        Json(json!({
+            "id": key_id,
+            "name": name,
+            "key": plaintext,
+            "masked_key": mask_api_key(&key_prefix, &key_last4),
+            "group_id": target_group_id,
+            "created_at": created_at,
+        })),
+    ))
 }
 
 pub async fn delete_member_key(
@@ -1340,7 +1374,7 @@ pub async fn delete_member_key(
     AppPath(key_id): AppPath<i64>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let row: Option<(Vec<u8>,)> = sqlx::query_as(
-        "UPDATE api_keys SET deleted_at = now(), status = 'disabled', updated_at = now() WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL RETURNING key_hash",
+        "UPDATE api_keys SET deleted_at = now(), status = 'disabled', key_encrypted = NULL, updated_at = now() WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL RETURNING key_hash",
     )
     .bind(key_id)
     .bind(user.user_id)
