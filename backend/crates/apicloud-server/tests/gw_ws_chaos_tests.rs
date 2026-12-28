@@ -4179,6 +4179,7 @@ async fn test_wave2b_ws_high_reasoning_timeout_pre_output_eof_sync_settle_and_ca
     let env = WsTestEnv::setup().await;
     {
         let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
         s.codex_client.first_output_timeout_seconds = 10;
         // Must NOT be overridden by any hardcoded `.max(300)`!
         s.codex_client.high_reasoning_first_output_timeout_seconds = 10;
