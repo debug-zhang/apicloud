@@ -30,3 +30,5 @@ ops/
 .cloudflare
 .cloudflare/
 AGENTS.md
+.agents
+.agents/

@@ -23,6 +23,7 @@ deploy/.env.*
 .cloudflare/
 ops/
 AGENTS.md
+.agents/
 *.pem
 *.key
 *.p12
