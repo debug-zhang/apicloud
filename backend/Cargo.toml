@@ -30,7 +30,7 @@ multer = "3"
 
 # Database & Redis (pure rustls/ring with OS native root certificates — honors container ca-certificates, R2-057)
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "chrono", "uuid", "json", "rust_decimal", "macros", "migrate"] }
-redis = { version = "0.28", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls", "connection-manager", "script", "aio"] }
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "tls-rustls", "connection-manager", "script", "aio"] }
 
 # Unified BoringSSL Firefox fingerprint + standard HTTP/2 + WebSocket client
 wreq = { version = "0.16", default-features = false, features = ["tokio-rt", "gzip", "brotli", "deflate", "zstd", "json", "form", "socks", "stream", "ws", "hickory-dns", "webpki-roots"] }
