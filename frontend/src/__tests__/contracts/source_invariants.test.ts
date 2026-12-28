@@ -68,12 +68,13 @@ describe('Frontend source static invariants', () => {
   });
 
   it('keeps index.html free of inline scripts and inline event handlers (strict CSP)', () => {
-    const scriptTags = indexHtml.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [];
-    expect(scriptTags.length).toBeGreaterThanOrEqual(1);
-    for (const tag of scriptTags) {
-      expect(tag, `inline script disallowed: ${tag}`).toMatch(
-        /<script\b[^>]*\bsrc="[^"]+"[^>]*><\/script>/i,
-      );
+    const doc = new DOMParser().parseFromString(indexHtml, 'text/html');
+    const scripts = Array.from(doc.querySelectorAll('script'));
+    expect(scripts.length).toBeGreaterThanOrEqual(1);
+    for (const el of scripts) {
+      const src = el.getAttribute('src') ?? '';
+      expect(src, `inline script disallowed: ${el.outerHTML}`).toMatch(/\S+/);
+      expect((el.textContent ?? '').trim(), `script body must be empty: ${el.outerHTML}`).toBe('');
     }
     expect(indexHtml).not.toMatch(/\son[a-z]+\s*=/i);
   });

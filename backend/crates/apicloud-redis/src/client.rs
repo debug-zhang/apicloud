@@ -16,10 +16,10 @@ impl RedisPool {
     /// TCP socket or transient blip never hangs the gateway for 60s+ per retry.
     pub async fn connect(redis_url: &str) -> AppResult<Self> {
         let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Duration::from_secs(5))
-            .set_response_timeout(Duration::from_secs(5))
-            .set_factor(2)
-            .set_max_delay(2_000);
+            .set_connection_timeout(Some(Duration::from_secs(5)))
+            .set_response_timeout(Some(Duration::from_secs(5)))
+            .set_exponent_base(2.0)
+            .set_max_delay(Duration::from_millis(2_000));
         Self::connect_with_config(redis_url, config).await
     }
 
@@ -71,8 +71,8 @@ mod tests {
         assert!(matches!(err, AppError::Redis(ref m) if m.contains("Invalid Redis URL")));
 
         let fast_cfg = ConnectionManagerConfig::new()
-            .set_connection_timeout(Duration::from_millis(500))
-            .set_response_timeout(Duration::from_millis(500))
+            .set_connection_timeout(Some(Duration::from_millis(500)))
+            .set_response_timeout(Some(Duration::from_millis(500)))
             .set_number_of_retries(0);
 
         // 1. Auth rejection on MockRespServer -> Failed to connect Redis immediately

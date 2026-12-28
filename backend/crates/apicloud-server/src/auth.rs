@@ -3,7 +3,6 @@ use apicloud_core::domain::{ApiKeyAuthSnapshot, SystemRole, TeamRole};
 use apicloud_core::error::{AppError, AppResult};
 use apicloud_core::validation::ip_matches_acl_entry;
 use apicloud_db::repos::load_api_key_auth_by_hash;
-use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::HeaderMap;
@@ -26,9 +25,8 @@ static ARGON2_SEMAPHORE: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(MAX_ARGON2_CONCURRENCY));
 // Precomputed valid Argon2id dummy hash for timing-equalized unknown-email login checks (R2-011).
 static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
-    let salt = SaltString::from_b64("YXBpY2xvdWRkdW1teXNhbHQ").expect("valid dummy salt");
     Argon2::default()
-        .hash_password(b"apicloud-dummy-password-for-timing", &salt)
+        .hash_password_with_salt(b"apicloud-dummy-password-for-timing", b"apiclouddummysalt")
         .expect("dummy hash")
         .to_string()
 });
@@ -67,9 +65,8 @@ impl AuthUser {
 }
 
 pub fn hash_password(plain: &str) -> AppResult<String> {
-    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
     Argon2::default()
-        .hash_password(plain.as_bytes(), &salt)
+        .hash_password(plain.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Password hash failed: {e}")))
 }

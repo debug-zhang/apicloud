@@ -248,7 +248,7 @@ fn spawn_pubsub_listener_with_timings(
                     .await
                     .unwrap_or_else(|_| {
                         Err(redis::RedisError::from((
-                            redis::ErrorKind::IoError,
+                            redis::ErrorKind::Io,
                             "PSUBSCRIBE timed out",
                         )))
                     }) {
@@ -263,7 +263,7 @@ fn spawn_pubsub_listener_with_timings(
                     .await
                     .unwrap_or_else(|_| {
                         Err(redis::RedisError::from((
-                            redis::ErrorKind::IoError,
+                            redis::ErrorKind::Io,
                             "SUBSCRIBE timed out",
                         )))
                     }) {

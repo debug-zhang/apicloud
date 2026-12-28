@@ -36,9 +36,9 @@ pub fn encrypt_secret(key: &[u8; 32], plaintext: &str) -> AppResult<String> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("AES key init failed: {e}")))?;
     let nonce_bytes: [u8; 12] = rand::rng().random();
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|e| AppError::Internal(anyhow::anyhow!("AES encrypt failed: {e}")))?;
     let mut combined = Vec::with_capacity(12 + ciphertext.len());
     combined.extend_from_slice(&nonce_bytes);
@@ -61,11 +61,15 @@ pub fn decrypt_secret(key: &[u8; 32], encoded: &str) -> AppResult<String> {
         )));
     }
     let (nonce_bytes, ciphertext) = combined.split_at(12);
+    let nonce_arr: [u8; 12] = nonce_bytes
+        .try_into()
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("Invalid AES nonce length")))?;
+    let nonce = Nonce::from(nonce_arr);
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("AES key init failed: {e}")))?;
     let plaintext = Zeroizing::new(
         cipher
-            .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+            .decrypt(&nonce, ciphertext)
             .map_err(|e| AppError::Internal(anyhow::anyhow!("AES decrypt failed: {e}")))?,
     );
     String::from_utf8(plaintext.to_vec())
@@ -242,8 +246,9 @@ mod tests {
         // Valid AES-GCM ciphertext containing non-UTF-8 bytes fails UTF-8 decoding
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
         let nonce_bytes: [u8; 12] = std::array::from_fn(|_| 7u8);
+        let nonce = Nonce::from(nonce_bytes);
         let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), [0xffu8, 0xfe, 0x80].as_ref())
+            .encrypt(&nonce, [0xffu8, 0xfe, 0x80].as_ref())
             .unwrap();
         let mut combined = Vec::with_capacity(12 + ct.len());
         combined.extend_from_slice(&nonce_bytes);

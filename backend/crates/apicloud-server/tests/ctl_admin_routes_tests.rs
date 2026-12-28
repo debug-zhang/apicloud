@@ -4414,10 +4414,10 @@ async fn test_admin_control_plane_be09_be12_be13_be14_be18_be19_be20_be22_be23()
         )
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+    let remaining_quota_sf = h.state.account_quota_refresh_sf.len();
     assert!(
-        h.state.account_quota_refresh_sf.len() <= 2,
-        "BE-20: idle account_quota_refresh_sf entries must be pruned, got len={}",
-        h.state.account_quota_refresh_sf.len()
+        remaining_quota_sf <= 2,
+        "BE-20: idle account_quota_refresh_sf entries must be pruned"
     );
     assert!(h.state.account_quota_refresh_sf.contains_key(&999_001));
     drop(kept_quota_sf);
@@ -4815,7 +4815,7 @@ async fn admin_account_reset_credits_and_7d_window_usage_flow() {
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "create oauth account failed: {oauth_res}");
+    assert_eq!(st, StatusCode::OK, "create oauth account failed");
     let oauth_id = oauth_res["id"].as_i64().unwrap();
 
     let (st, api_res) = h
@@ -5146,8 +5146,9 @@ async fn admin_account_reset_credits_and_7d_window_usage_flow() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+    let rc_member_pw = fixture_pw();
     let (member_tok, _) = h
-        .register_member("rc-member@example.com", "StrongPass!2026")
+        .register_member("rc-member@example.com", &rc_member_pw)
         .await;
     for ep in ["query", "consume"] {
         let (st, f_res) = h

@@ -108,12 +108,38 @@ describe('Vite production build and bundle chunk regression', () => {
       expect(htmlText).not.toContain('src="/theme-init.js"');
 
       // Every <script ...> in dist/index.html must carry a hashed /assets/ src attribute
-      const scriptTags = htmlText.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) ?? [];
-      expect(scriptTags.length).toBeGreaterThanOrEqual(2);
+      const lowerHtml = htmlText.toLowerCase();
+      const scriptOpenTags: string[] = [];
+      let searchPos = 0;
+      while (true) {
+        const start = lowerHtml.indexOf('<script', searchPos);
+        if (start === -1) break;
+        const nextCh = lowerHtml[start + 7] ?? '';
+        if (nextCh !== '' && !/[\s>/]/.test(nextCh)) {
+          searchPos = start + 7;
+          continue;
+        }
+        const openEnd = htmlText.indexOf('>', start);
+        expect(openEnd, 'unclosed <script> opening tag').toBeGreaterThan(start);
+        const closeStart = lowerHtml.indexOf('</script', openEnd + 1);
+        expect(closeStart, 'unclosed <script> element').toBeGreaterThan(openEnd);
+        const closeEnd = htmlText.indexOf('>', closeStart);
+        expect(closeEnd, 'unclosed </script> closing tag').toBeGreaterThan(closeStart);
+        expect(
+          htmlText.slice(closeStart + 8, closeEnd).trim(),
+          `malformed </script> closing tag: ${htmlText.slice(closeStart, closeEnd + 1)}`,
+        ).toBe('');
+        const openTag = htmlText.slice(start, openEnd + 1);
+        const body = htmlText.slice(openEnd + 1, closeStart).trim();
+        expect(body, `inline script body disallowed: ${openTag}`).toBe('');
+        scriptOpenTags.push(openTag);
+        searchPos = closeEnd + 1;
+      }
+      expect(scriptOpenTags.length).toBeGreaterThanOrEqual(2);
       const shellAssetPaths = new Set<string>();
-      for (const tag of scriptTags) {
-        const srcMatch = tag.match(/<script\b[^>]*\bsrc="([^"]+)"[^>]*><\/script>/i);
-        expect(srcMatch, `inline or invalid script tag: ${tag}`).not.toBeNull();
+      for (const openTag of scriptOpenTags) {
+        const srcMatch = openTag.match(/\bsrc="([^"]+)"/i);
+        expect(srcMatch, `inline or invalid script tag: ${openTag}`).not.toBeNull();
         expect(srcMatch![1], `unhashed script src: ${srcMatch![1]}`).toMatch(HASHED_ASSET_RE);
         shellAssetPaths.add(srcMatch![1].slice(1));
       }

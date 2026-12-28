@@ -7552,16 +7552,19 @@ mod model_allowlist_tests {
                 msg.contains("Invalid proxy URL configuration"),
                 "unexpected error message: {msg}"
             );
-            for secret in [
+            for (idx, secret) in [
                 "probe_secret_user",
                 "ProbeSuperSecretPass99",
                 "127.0.0.1",
                 "70000",
                 ":-1",
-            ] {
+            ]
+            .iter()
+            .enumerate()
+            {
                 assert!(
                     !msg.contains(secret),
-                    "BE-09: error leaked {secret:?} for {bad_url:?}: {msg}"
+                    "BE-09: error leaked forbidden token #{idx}: {msg}"
                 );
             }
         }
