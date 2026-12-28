@@ -58,10 +58,10 @@ jobs:
           fi
 
           if [ -n "${changed}" ]; then
-            if printf '%s\n' "${changed}" | grep -Eq '^(backend/|deploy/|\.dockerignore$|LICENSE$|THIRD_PARTY_NOTICES\.md$|\.github/workflows/|scripts/verify-cross-stack-contracts\.py$|scripts/coverage-report\.sh$)'; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(backend/|deploy/|\.dockerignore$|LICENSE$|THIRD_PARTY_NOTICES\.md$|\.github/workflows/|scripts/verify-cross-stack-contracts\.py$|scripts/tests/|scripts/coverage-report\.sh$)'; then
               backend="true"
             fi
-            if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|deploy/|\.dockerignore$|\.github/workflows/|scripts/verify-cross-stack-contracts\.py$|scripts/coverage-report\.sh$)'; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|deploy/|\.dockerignore$|\.github/workflows/|scripts/verify-cross-stack-contracts\.py$|scripts/tests/|scripts/coverage-report\.sh$)'; then
               frontend="true"
             fi
             if printf '%s\n' "${changed}" | grep -Eq '^(deploy/Dockerfile$|\.dockerignore$)'; then
@@ -101,6 +101,8 @@ jobs:
           shopt -s nullglob
           scripts=(backend/crates/apicloud-server/assets/codex-apicloud-setup.sh scripts/*.sh)
           shellcheck -S warning "${scripts[@]}"
+      - name: Run cross-stack contract verifier unit tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - name: Verify cross-stack contracts
         run: python3 scripts/verify-cross-stack-contracts.py
       - name: Lint GitHub Actions workflows with actionlint
