@@ -54,7 +54,7 @@ zstd = "0.14"
 # Security & Crypto
 argon2 = "0.5"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 sha2 = "0.11"
 hmac = "0.13"
 hex = "0.4"
