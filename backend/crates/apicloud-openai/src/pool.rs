@@ -189,7 +189,15 @@ impl UpstreamClientPool {
 
     /// Record an HTTP/2 stream/protocol error on a proxy; trips H2 -> H1 fallback if threshold met.
     pub fn record_proxy_h2_error(&self, proxy_id: i64, cfg: &TransportCooldownSettings) {
-        let now = Instant::now();
+        self.record_proxy_h2_error_at(proxy_id, cfg, Instant::now());
+    }
+
+    pub(crate) fn record_proxy_h2_error_at(
+        &self,
+        proxy_id: i64,
+        cfg: &TransportCooldownSettings,
+        now: Instant,
+    ) {
         // R2-125: Clamp durations and use checked_add so huge runtime settings can never panic Instant::add.
         let window_secs = cfg.h2_fallback_window_seconds.clamp(10, 3_600);
         let ttl_secs = cfg.h2_fallback_ttl_seconds.clamp(10, 86_400);
@@ -207,7 +215,12 @@ impl UpstreamClientPool {
                     errors: 0,
                     fallback_until: None,
                 });
-            if now.duration_since(entry.window_start) > window {
+            // Ignore late/concurrent H2 errors while the proxy is already in active H1 fallback
+            // so fallback TTL is never repeatedly extended or jittered.
+            if entry.fallback_until.is_some_and(|until| now < until) {
+                return;
+            }
+            if entry.errors == 0 || now.duration_since(entry.window_start) > window {
                 entry.window_start = now;
                 entry.errors = 0;
             }
@@ -216,6 +229,10 @@ impl UpstreamClientPool {
                 if let Some(until) = now.checked_add(ttl) {
                     entry.fallback_until = Some(until);
                 }
+                // Reset counter & window immediately upon tripping so `ttl < window` recovery
+                // requires a fresh `threshold` errors instead of re-tripping on the first error.
+                entry.errors = 0;
+                entry.window_start = now;
                 tripped = true;
             }
         }
@@ -237,16 +254,30 @@ impl UpstreamClientPool {
         }
     }
 
-    fn is_proxy_in_h1_fallback(&self, proxy_id: Option<i64>) -> bool {
-        let Some(pid) = proxy_id else {
-            return false;
-        };
-        if let Some(st) = self.h2_fallbacks.get(&pid)
-            && let Some(until) = st.fallback_until
-        {
-            return Instant::now() < until;
+    /// Returns remaining HTTP/1.1 fallback seconds for `proxy_id`, or `None` when not in fallback.
+    pub fn proxy_h1_fallback_remaining_secs(&self, proxy_id: i64) -> Option<u64> {
+        self.proxy_h1_fallback_remaining_secs_at(proxy_id, Instant::now())
+    }
+
+    pub(crate) fn proxy_h1_fallback_remaining_secs_at(
+        &self,
+        proxy_id: i64,
+        now: Instant,
+    ) -> Option<u64> {
+        let st = self.h2_fallbacks.get(&proxy_id)?;
+        let until = st.fallback_until?;
+        let rem = until.checked_duration_since(now)?;
+        if rem.is_zero() {
+            return None;
         }
-        false
+        let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+        Some(secs.max(1))
+    }
+
+    fn is_proxy_in_h1_fallback(&self, proxy_id: Option<i64>) -> bool {
+        proxy_id
+            .and_then(|pid| self.proxy_h1_fallback_remaining_secs(pid))
+            .is_some()
     }
 
     pub fn acquire_oauth_client(
@@ -408,9 +439,10 @@ pub async fn read_response_bytes_bounded(
         let mut out = BytesMut::new();
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res.map_err(|e| {
+                warn!(error = %e, "Upstream response body stream failed");
                 AppError::bad_gateway(
                     "UPSTREAM_BODY_READ_ERROR",
-                    format!("Upstream response body stream failed: {e}"),
+                    "Upstream response body stream failed",
                 )
             })?;
             if out.len().saturating_add(chunk.len()) > max_bytes {
@@ -485,7 +517,116 @@ mod tests {
         };
         pool.record_proxy_h2_error(42, &cfg);
         assert!(pool.is_proxy_in_h1_fallback(Some(42)));
+        assert!(pool.proxy_h1_fallback_remaining_secs(42).is_some());
         assert!(pool.clients.is_empty());
+    }
+
+    #[test]
+    fn test_h2_fallback_ttl_shorter_than_window_no_jitter_and_no_reextension() {
+        let pool = UpstreamClientPool::new();
+        let cfg = TransportCooldownSettings {
+            h2_fallback_error_threshold: 2,
+            h2_fallback_window_seconds: 600,
+            h2_fallback_ttl_seconds: 30,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(77, t0), None);
+
+        // First error within window does not trip
+        pool.record_proxy_h2_error_at(77, &cfg, t0);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(77, t0), None);
+
+        // Second error trips 30s fallback and resets `errors` to 0
+        let t1 = t0 + Duration::from_secs(5);
+        pool.record_proxy_h2_error_at(77, &cfg, t1);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(77, t1), Some(30));
+        assert_eq!(pool.h2_fallbacks.get(&77).unwrap().errors, 0);
+
+        // Late concurrent H2 error while already in fallback MUST NOT extend TTL or bump errors
+        let t2 = t1 + Duration::from_secs(10);
+        pool.record_proxy_h2_error_at(77, &cfg, t2);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(77, t2), Some(20));
+        assert_eq!(pool.h2_fallbacks.get(&77).unwrap().errors, 0);
+
+        // Sub-second remaining rounds up to 1s; exact expiry returns None
+        assert_eq!(
+            pool.proxy_h1_fallback_remaining_secs_at(77, t1 + Duration::from_millis(29_500)),
+            Some(1)
+        );
+        let t_after_ttl = t1 + Duration::from_secs(30);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(77, t_after_ttl), None);
+
+        // After TTL expires (still inside the 600s window!), a single error must NOT re-trip fallback
+        let t_recover = t1 + Duration::from_secs(31);
+        pool.record_proxy_h2_error_at(77, &cfg, t_recover);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(77, t_recover), None);
+        assert_eq!(pool.h2_fallbacks.get(&77).unwrap().errors, 1);
+
+        // A second fresh error trips fallback again
+        pool.record_proxy_h2_error_at(77, &cfg, t_recover + Duration::from_secs(1));
+        assert_eq!(
+            pool.proxy_h1_fallback_remaining_secs_at(77, t_recover + Duration::from_secs(1)),
+            Some(30)
+        );
+
+        // Regression: `window=60s, ttl=50s, threshold=2` — first post-recovery error at t=55s
+        // must refresh `window_start = t+55s` so a second error 6s later (t=61s > 60s) still trips!
+        let cfg_short_window = TransportCooldownSettings {
+            h2_fallback_error_threshold: 2,
+            h2_fallback_window_seconds: 60,
+            h2_fallback_ttl_seconds: 50,
+            ..Default::default()
+        };
+        pool.record_proxy_h2_error_at(88, &cfg_short_window, t0);
+        pool.record_proxy_h2_error_at(88, &cfg_short_window, t0);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(88, t0), Some(50));
+
+        // After TTL expires at t=50s: error 1 at t=55s starts a fresh 60s window
+        let t55 = t0 + Duration::from_secs(55);
+        pool.record_proxy_h2_error_at(88, &cfg_short_window, t55);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(88, t55), None);
+        assert_eq!(pool.h2_fallbacks.get(&88).unwrap().errors, 1);
+
+        // Error 2 at t=61s (only 6s after error 1, despite >60s after t0) MUST trip fallback
+        let t61 = t0 + Duration::from_secs(61);
+        pool.record_proxy_h2_error_at(88, &cfg_short_window, t61);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(88, t61), Some(50));
+    }
+
+    #[tokio::test]
+    async fn test_read_response_bytes_bounded_sanitizes_transport_error() {
+        let server = crate::test_support::spawn_mock_http_server(|_| {
+            crate::test_support::MockHttpAction::RawAndClose(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nhalf".to_vec(),
+            )
+        })
+        .await;
+        let pool = UpstreamClientPool::new();
+        let guard = pool.acquire_apikey_client(1, None).unwrap();
+        let resp = guard
+            .client()
+            .get(server.http_url("/trunc"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_response_bytes_bounded(resp, 4096, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        match err {
+            AppError::Api {
+                status,
+                code,
+                message,
+                ..
+            } => {
+                assert_eq!(status, 502);
+                assert_eq!(code, "UPSTREAM_BODY_READ_ERROR");
+                assert_eq!(message, "Upstream response body stream failed");
+                assert!(!message.contains("127.0.0.1"));
+            }
+            other => panic!("expected sanitized UPSTREAM_BODY_READ_ERROR, got {other:?}"),
+        }
     }
 }
 

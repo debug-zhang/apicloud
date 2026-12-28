@@ -172,26 +172,14 @@ pub fn classify_upstream_error(
     let snippet: String = body_text.chars().take(200).collect();
     let retry_after = extract_retry_after_seconds(Some(headers), body_text);
 
-    // 0. R2-250: Evaluate Cloudflare / WAF HTML 403 BEFORE text-matching rules 2/3 so HTML pages
-    // mentioning account/IP words NEVER trigger false-positive permanent deactivation!
-    if status == 403 {
-        let is_html = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
-            || lower.contains("<!doctype html")
-            || lower.contains("<html")
-            || lower.contains("just a moment")
-            || lower.contains("cf-ray")
-            || lower.contains("error code: 1010")
-            || lower.contains("browser_signature_banned")
-            || (lower.contains("cloudflare") && lower.contains("blocked"));
-        if is_html {
-            return UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 };
-        }
-    }
-
-    // Parse structured JSON `error.code` / `error.type` / `error.message` first.
+    // Parse structured JSON `error.code` / `error.type` / `error.message` first so Rule 0 can
+    // distinguish structured JSON 403 responses from Cloudflare/WAF HTML challenge pages.
+    let content_type_lower = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let is_html_ct = content_type_lower.contains("text/html");
     let parsed = serde_json::from_str::<Value>(body_text).ok();
     let err_obj = parsed
         .as_ref()
@@ -211,6 +199,29 @@ pub fn classify_upstream_error(
         .and_then(|v| v.as_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| lower.clone());
+
+    // 0. R2-250: Evaluate Cloudflare / WAF HTML 403 BEFORE text-matching rules 2/3 so HTML pages
+    // mentioning account/IP words NEVER trigger false-positive permanent deactivation!
+    // Tighten JSON 403 handling so JSON `account_deactivated` messages containing a diagnostic
+    // "cf-ray" string never bypass permanent deactivation; JSON 403s only exempt explicit CF 1010
+    // or `browser_signature_banned`.
+    if status == 403 {
+        let is_structured_json =
+            !is_html_ct && parsed.as_ref().is_some_and(Value::is_object);
+        let explicit_cf_waf = lower.contains("error code: 1010")
+            || lower.contains("browser_signature_banned")
+            || err_code == "browser_signature_banned";
+        let non_json_cf_html = !is_structured_json
+            && (is_html_ct
+                || lower.contains("<!doctype html")
+                || lower.contains("<html")
+                || lower.contains("just a moment")
+                || lower.contains("cf-ray")
+                || (lower.contains("cloudflare") && lower.contains("blocked")));
+        if explicit_cf_waf || non_json_cf_html {
+            return UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 };
+        }
+    }
 
     // 1. Cross-account encrypted reasoning mismatch (R2-039: require structured code on 400).
     if status == 400
@@ -271,7 +282,23 @@ pub fn classify_upstream_error(
         };
     }
 
-    // 5. Rate limits & quota exhaustion (R2-250: never let 400 trigger quota cooldown).
+    // 5. Request-level capacity shed (evaluated BEFORE HTTP 429 quota rule so `429 + slow_down`
+    // or `429 + overloaded_error` does not trigger a 60s account quota cooldown; never match HTTP 400).
+    if status != 400
+        && (matches!(
+            err_code.as_str(),
+            "server_is_overloaded"
+                | "model_at_capacity"
+                | "slow_down"
+                | "policy_capacity_unavailable"
+        ) || err_type == "overloaded_error")
+    {
+        return UpstreamErrorAction::CapacityShed {
+            retry_after_secs: retry_after,
+        };
+    }
+
+    // 6. Rate limits & quota exhaustion (R2-250: never let 400 trigger quota cooldown).
     let structured_quota_code = matches!(
         err_code.as_str(),
         "usage_limit_reached" | "insufficient_quota" | "rate_limit_exceeded"
@@ -291,7 +318,7 @@ pub fn classify_upstream_error(
         };
     }
 
-    // 6. R2-250: Remaining non-HTML JSON 403 (e.g. org/subscription/plan restriction) -> cooldown & failover.
+    // 7. R2-250: Remaining non-HTML JSON 403 (e.g. org/subscription/plan restriction) -> cooldown & failover.
     if status == 403 {
         return UpstreamErrorAction::ForbiddenAccount {
             cooldown_secs: 300,
@@ -299,22 +326,7 @@ pub fn classify_upstream_error(
         };
     }
 
-    // 7a. Request-level capacity shed (never match HTTP 400 echoed text; never cool down account or feed EWMA).
-    if status != 400
-        && (matches!(
-            err_code.as_str(),
-            "server_is_overloaded"
-                | "model_at_capacity"
-                | "slow_down"
-                | "policy_capacity_unavailable"
-        ) || err_type == "overloaded_error")
-    {
-        return UpstreamErrorAction::CapacityShed {
-            retry_after_secs: retry_after,
-        };
-    }
-
-    // 7b. Server overload / transient 5xx (R2-039: include Cloudflare 520..=530; never match 400 err_msg substrings).
+    // 8. Server overload / transient 5xx (R2-039: include Cloudflare 520..=530; never match 400 err_msg substrings).
     let structured_overload_code =
         err_code == "engine_overloaded_error" || err_type == "server_error";
     if matches!(status, 500 | 502 | 503 | 504 | 520..=530) || structured_overload_code {

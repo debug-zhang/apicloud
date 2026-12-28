@@ -21,6 +21,8 @@ pub struct SseTelemetry {
     pub retry_after_seconds: Option<u64>,
     pub invalid_encrypted_content: bool,
     pub error_message: Option<String>,
+    pub failed_error_code: Option<String>,
+    pub failed_error_type: Option<String>,
     /// Deduplicated SSE event `type` names seen in this stream (capped at 10).
     pub seen_event_types: Vec<String>,
     /// Count of parsed event frames inspected in this stream.
@@ -310,6 +312,12 @@ impl SseFrameInspector {
                     | "response.web_search_call.in_progress"
                     | "response.file_search_call.in_progress"
                     | "response.image_generation_call.partial_image"
+                    | "response.compaction.compacting"
+                    | "response.compaction.completed"
+                    | "response.compaction.done"
+                    | "response.code_interpreter_call.in_progress"
+                    | "response.code_interpreter_call.interpreting"
+                    | "response.mcp_call.in_progress"
             ) {
                 self.saw_semantic_output = true;
                 if !contains_subslice(payload, b"\"usage\"")
@@ -407,16 +415,26 @@ impl SseFrameInspector {
                 if let Some(u) = val.pointer("/response/usage").or_else(|| val.get("usage")) {
                     extract_usage_from_value(Some(u), &mut self.telemetry.usage);
                 }
-                let err_obj = val
-                    .pointer("/response/error")
-                    .or_else(|| val.get("error"))
-                    .unwrap_or(&val);
-                let code = err_obj.get("code").and_then(|v| v.as_str()).unwrap_or("");
-                let err_type = err_obj
-                    .get("type")
+                let nested_err = val.pointer("/response/error").or_else(|| val.get("error"));
+                let err_obj = nested_err.unwrap_or(&val);
+                let code = err_obj
+                    .get("code")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
+                    .trim()
                     .to_ascii_lowercase();
+                let err_type = nested_err
+                    .and_then(|o| o.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !code.is_empty() {
+                    self.telemetry.failed_error_code = Some(code.clone());
+                }
+                if !err_type.is_empty() {
+                    self.telemetry.failed_error_type = Some(err_type.clone());
+                }
                 let msg = err_obj
                     .get("message")
                     .and_then(|v| v.as_str())
@@ -433,7 +451,7 @@ impl SseFrameInspector {
                     self.telemetry.in_stream_rate_limit = true;
                     self.telemetry.retry_after_seconds = extract_retry_after_from_json(&val);
                 } else if matches!(
-                    code,
+                    code.as_str(),
                     "server_is_overloaded"
                         | "model_at_capacity"
                         | "slow_down"
@@ -536,8 +554,26 @@ pub fn rewrite_capacity_shed_json_event(val: &mut Value) -> bool {
 
 pub const MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES: usize = 256 * 1024; // 256 KiB
 
-/// Returns the exclusive end offset of the first SSE event boundary (`\n\n`, `\r\n\r\n`,
-/// `\r\n\n`, or `\n\r\n`).
+fn contains_subslice_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn may_contain_capacity_shed_marker(bytes: &[u8]) -> bool {
+    contains_subslice_ascii_case_insensitive(bytes, b"server_is_overloaded")
+        || contains_subslice_ascii_case_insensitive(bytes, b"model_at_capacity")
+        || contains_subslice_ascii_case_insensitive(bytes, b"slow_down")
+        || contains_subslice_ascii_case_insensitive(bytes, b"policy_capacity_unavailable")
+        || contains_subslice_ascii_case_insensitive(bytes, b"overloaded_error")
+}
+
+/// Returns the exclusive end offset of the first WHATWG-compliant SSE event boundary
+/// (`\n\n`, `\r\n\r\n`, `\r\n\n`, `\n\r\n`, `\n\r` followed by non-`\n`, `\r\n\r` followed
+/// by non-`\n`, `\r\r`, or `\r\r\n`).
 fn find_sse_event_boundary(data: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < data.len() {
@@ -545,8 +581,17 @@ fn find_sse_event_boundary(data: &[u8]) -> Option<usize> {
             if i + 1 < data.len() && data[i + 1] == b'\n' {
                 return Some(i + 2);
             }
-            if i + 2 < data.len() && data[i + 1] == b'\r' && data[i + 2] == b'\n' {
-                return Some(i + 3);
+            if i + 2 < data.len() && data[i + 1] == b'\r' {
+                return Some(if data[i + 2] == b'\n' { i + 3 } else { i + 2 });
+            }
+        } else if data[i] == b'\r' {
+            // CRLF (`\r\n`) is handled at the following `\n` so a split `\r\n\r` + `\n`
+            // is never torn before the trailing `\n` arrives.
+            if i + 1 < data.len() && data[i + 1] == b'\r' {
+                if i + 2 < data.len() && data[i + 2] == b'\n' {
+                    return Some(i + 3);
+                }
+                return Some(i + 2);
             }
         }
         i += 1;
@@ -556,29 +601,35 @@ fn find_sse_event_boundary(data: &[u8]) -> Option<usize> {
 
 /// Rewrite a complete SSE event block (possibly containing multi-line `data:` fields) when it
 /// carries a capacity-shed error JSON payload. Preserves non-`data:` lines and original line endings.
-/// Returns `None` when the event does not require rewriting.
+/// Returns `None` with zero heap allocation on the hot path when no capacity-shed marker is present.
 fn rewrite_capacity_shed_sse_event(event: &[u8]) -> Option<Bytes> {
-    if !contains_subslice(event, b"data:") {
+    if !contains_subslice(event, b"data:") || !may_contain_capacity_shed_marker(event) {
         return None;
     }
     let mut lines: Vec<(&[u8], &[u8])> = Vec::new();
     let mut pos = 0usize;
     while pos < event.len() {
         let line_start = pos;
-        let (line_end, ending): (usize, &[u8]) = match event[pos..].iter().position(|&b| b == b'\n') {
-            Some(off) => {
-                let nl_pos = pos + off;
-                pos = nl_pos + 1;
-                if nl_pos > line_start && event[nl_pos - 1] == b'\r' {
-                    (nl_pos - 1, b"\r\n")
+        let mut cur = pos;
+        while cur < event.len() && event[cur] != b'\n' && event[cur] != b'\r' {
+            cur += 1;
+        }
+        let (line_end, ending): (usize, &[u8]) = if cur < event.len() {
+            if event[cur] == b'\r' {
+                if cur + 1 < event.len() && event[cur + 1] == b'\n' {
+                    pos = cur + 2;
+                    (cur, b"\r\n")
                 } else {
-                    (nl_pos, b"\n")
+                    pos = cur + 1;
+                    (cur, b"\r")
                 }
+            } else {
+                pos = cur + 1;
+                (cur, b"\n")
             }
-            None => {
-                pos = event.len();
-                (event.len(), b"")
-            }
+        } else {
+            pos = event.len();
+            (event.len(), b"")
         };
         lines.push((&event[line_start..line_end], ending));
     }
@@ -683,9 +734,20 @@ impl SseCapacityShedRewriter {
     }
 
     /// Returns `true` only when no partial event is buffered and the last emitted chunk ended on
-    /// a complete SSE event boundary (`\n\n` or `\r\n\r\n`).
+    /// a complete SSE event boundary (`\n\n`, `\r\n\r\n`, or `\r\r`).
     pub fn is_at_boundary(&self) -> bool {
         self.buf.is_empty() && !self.passthrough_until_boundary && self.last_flushed_at_boundary
+    }
+
+    /// Returns `true` when the byte stream already flushed downstream sits at a clean SSE event
+    /// boundary, even if `self.buf` currently holds an unflushed partial event or single-line
+    /// comment (e.g. `: ping\n`).
+    ///
+    /// Because bytes inside `self.buf` have not been written to the downstream client yet,
+    /// injecting `: keepalive\n\n` while `!self.passthrough_until_boundary && self.last_flushed_at_boundary`
+    /// places the keepalive strictly before `self.buf` and never tears an SSE frame.
+    pub fn is_downstream_at_boundary(&self) -> bool {
+        !self.passthrough_until_boundary && self.last_flushed_at_boundary
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Bytes> {
@@ -703,11 +765,13 @@ impl SseCapacityShedRewriter {
                 probe[..tl].copy_from_slice(&self.tail[..tl]);
                 probe[tl..tl + take].copy_from_slice(&rest[..take]);
                 let boundary_end = find_sse_event_boundary(&probe[..tl + take])
-                    .filter(|&end| end > tl)
+                    .filter(|&end| end >= tl)
                     .map(|end| end - tl)
                     .or_else(|| find_sse_event_boundary(rest));
                 if let Some(end) = boundary_end {
-                    out.push(Bytes::copy_from_slice(&rest[..end]));
+                    if end > 0 {
+                        out.push(Bytes::copy_from_slice(&rest[..end]));
+                    }
                     rest = &rest[end..];
                     self.passthrough_until_boundary = false;
                     self.last_flushed_at_boundary = true;
@@ -722,14 +786,37 @@ impl SseCapacityShedRewriter {
             }
 
             if self.buf.is_empty() {
-                if let Some(end) = find_sse_event_boundary(rest) {
-                    let event = &rest[..end];
-                    let emitted = rewrite_capacity_shed_sse_event(event)
-                        .unwrap_or_else(|| Bytes::copy_from_slice(event));
-                    out.push(emitted);
-                    rest = &rest[end..];
-                    self.last_flushed_at_boundary = true;
-                } else if rest.len() > MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES {
+                // Coalesce consecutive unrewritten complete events into a single Bytes slice
+                // to avoid N-fold copies and downstream channel sends on delta-heavy chunks.
+                let mut raw_start: Option<usize> = None;
+                let mut cursor = 0usize;
+                while cursor < rest.len() {
+                    let slice = &rest[cursor..];
+                    if let Some(rel_end) = find_sse_event_boundary(slice) {
+                        let event_end = cursor + rel_end;
+                        let event = &rest[cursor..event_end];
+                        if let Some(rewritten) = rewrite_capacity_shed_sse_event(event) {
+                            if let Some(start) = raw_start.take() {
+                                out.push(Bytes::copy_from_slice(&rest[start..cursor]));
+                            }
+                            out.push(rewritten);
+                        } else if raw_start.is_none() {
+                            raw_start = Some(cursor);
+                        }
+                        cursor = event_end;
+                        self.last_flushed_at_boundary = true;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(start) = raw_start {
+                    out.push(Bytes::copy_from_slice(&rest[start..cursor]));
+                }
+                rest = &rest[cursor..];
+                if rest.is_empty() {
+                    break;
+                }
+                if rest.len() > MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES {
                     self.tail_len = 0;
                     self.update_tail(rest);
                     out.push(Bytes::copy_from_slice(rest));
@@ -741,30 +828,44 @@ impl SseCapacityShedRewriter {
                     break;
                 }
             } else {
-                let prev_len = self.buf.len();
-                let search_from = prev_len.saturating_sub(3);
-                self.buf.extend_from_slice(rest);
-                if let Some(rel_end) = find_sse_event_boundary(&self.buf[search_from..]) {
-                    let end = search_from + rel_end;
-                    let event = self.buf.split_to(end).freeze();
+                // Probe across the 3-byte tail of `self.buf` + head of `rest` before scanning `rest`,
+                // copying only the closing prefix into `self.buf` so trailing events stay zero-recopy.
+                let prev_tail_len = self.buf.len().min(3);
+                let take = rest.len().min(4);
+                let mut probe = [0u8; 7];
+                probe[..prev_tail_len]
+                    .copy_from_slice(&self.buf[self.buf.len() - prev_tail_len..]);
+                probe[prev_tail_len..prev_tail_len + take].copy_from_slice(&rest[..take]);
+                let end_in_rest = find_sse_event_boundary(&probe[..prev_tail_len + take])
+                    .filter(|&end| end >= prev_tail_len)
+                    .map(|end| end - prev_tail_len)
+                    .or_else(|| find_sse_event_boundary(rest));
+
+                if let Some(end) = end_in_rest {
+                    if end > 0 {
+                        self.buf.extend_from_slice(&rest[..end]);
+                    }
+                    let event = self.buf.split().freeze();
                     let emitted = rewrite_capacity_shed_sse_event(&event).unwrap_or(event);
                     out.push(emitted);
                     self.last_flushed_at_boundary = true;
-                    // Drain any remaining bytes in `self.buf` through the loop to split subsequent events.
-                    let trailing = self.buf.split();
-                    if !trailing.is_empty() {
-                        out.extend(self.push(&trailing));
-                    }
-                    break;
-                } else if self.buf.len() > MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES {
+                    rest = &rest[end..];
+                } else if self.buf.len().saturating_add(rest.len())
+                    > MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES
+                {
                     let raw = self.buf.split().freeze();
                     self.tail_len = 0;
                     self.update_tail(&raw);
-                    out.push(raw);
+                    self.update_tail(rest);
+                    if !raw.is_empty() {
+                        out.push(raw);
+                    }
+                    out.push(Bytes::copy_from_slice(rest));
                     self.passthrough_until_boundary = true;
                     self.last_flushed_at_boundary = false;
                     break;
                 } else {
+                    self.buf.extend_from_slice(rest);
                     break;
                 }
             }

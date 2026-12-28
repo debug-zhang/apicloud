@@ -4172,3 +4172,422 @@ async fn test_ws_cr_regressions_overloaded_type_second_conn_limit_and_prev_resp_
     env.assert_ws_leases_zero(uid, &[kid1, kid2], &[aid1, aid2, aid_solo]).await;
     env.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_wave2b_ws_high_reasoning_timeout_pre_output_eof_sync_settle_and_capacity_shed() {
+    let _lock = WS_TEST_MUTEX.lock().await;
+    let env = WsTestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.codex_client.first_output_timeout_seconds = 10;
+        // Must NOT be overridden by any hardcoded `.max(300)`!
+        s.codex_client.high_reasoning_first_output_timeout_seconds = 10;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let hang_ready1 = Arc::new(Notify::new());
+    let hang_rel1 = Arc::new(Notify::new());
+    let hang_ready2 = Arc::new(Notify::new());
+    let hang_rel2 = Arc::new(Notify::new());
+
+    let (hang1_url, hang1_mock) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_ws_sync_recover".into(),
+        delta: "sync-ok".into(),
+        input_tokens: 20,
+        output_tokens: 10,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+    let (hang2_url, hang2_mock) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_ws_bkp_ok".into(),
+        delta: "bkp-ok".into(),
+        input_tokens: 20,
+        output_tokens: 10,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+    let (eof_url, eof_mock) = spawn_mock_ws_upstream(MockWsTurn::ExplicitClosePreOutput).await;
+    let (cap_url, _cap_mock) = spawn_mock_ws_upstream(MockWsTurn::PreOutputError {
+        frame: json!({
+            "type": "error",
+            "error": {
+                // Intentionally uppercase to verify `.to_ascii_lowercase()` normalization
+                "code": "SERVER_IS_OVERLOADED",
+                "message": "cluster busy",
+                "retry_after": 90
+            }
+        }),
+    })
+    .await;
+    let (post_cap_url, _post_cap_mock) = spawn_mock_ws_upstream(MockWsTurn::PostCommitError {
+        frame: json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "SERVER_IS_OVERLOADED",
+                    "message": "post commit shed",
+                    "retry_after": 60
+                }
+            }
+        }),
+    })
+    .await;
+
+    let g_to = env
+        .create_group("w2b-ws-to", ModelAllowlist::default(), false, false)
+        .await;
+    let g_eof = env
+        .create_group("w2b-ws-eof", ModelAllowlist::default(), false, false)
+        .await;
+    let g_cap = env
+        .create_group("w2b-ws-cap", ModelAllowlist::default(), false, false)
+        .await;
+    let g_pcap = env
+        .create_group("w2b-ws-pcap", ModelAllowlist::default(), false, false)
+        .await;
+    let tid = env
+        .create_team("WsW2BTeam", "ws-w2b-team", &[g_to, g_eof, g_cap, g_pcap])
+        .await;
+
+    // Strict concurrency_limit = 1 user to verify synchronous `guard.settle_now(0).await` on early break!
+    let uid_strict = env.create_user("wsstrict@corp.test", tid, 1).await;
+    let uid_misc = env.create_user("wsmisc@corp.test", tid, 10).await;
+
+    let k_to = "sk-w2b-ws-to-1111111111111111111";
+    let k_eof = "sk-w2b-ws-eof-222222222222222222";
+    let k_cap = "sk-w2b-ws-cap-333333333333333333";
+    let k_pcap = "sk-w2b-ws-pcap-44444444444444444";
+
+    let kid_to = env.create_api_key(uid_strict, g_to, k_to).await;
+    let kid_eof = env.create_api_key(uid_misc, g_eof, k_eof).await;
+    let kid_cap = env.create_api_key(uid_misc, g_cap, k_cap).await;
+    let kid_pcap = env.create_api_key(uid_misc, g_pcap, k_pcap).await;
+
+    let aid_to1 = env
+        .create_account(
+            "ws-to-1",
+            "apikey",
+            json!({"api_key": "sk-to1", "base_url": hang1_url}),
+            json!({}),
+            1,
+            5,
+            &[g_to],
+        )
+        .await;
+    let aid_to2 = env
+        .create_account(
+            "ws-to-2",
+            "apikey",
+            json!({"api_key": "sk-to2", "base_url": hang2_url}),
+            json!({}),
+            2,
+            5,
+            &[g_to],
+        )
+        .await;
+    let aid_eof1 = env
+        .create_account(
+            "ws-eof-1",
+            "apikey",
+            json!({"api_key": "sk-eof1", "base_url": eof_url}),
+            json!({}),
+            1,
+            5,
+            &[g_eof],
+        )
+        .await;
+    let aid_eof2 = env
+        .create_account(
+            "ws-eof-2",
+            "apikey",
+            json!({"api_key": "sk-eof2", "base_url": hang2_url}),
+            json!({}),
+            10,
+            5,
+            &[g_eof],
+        )
+        .await;
+    let aid_cap1 = env
+        .create_account(
+            "ws-cap-1",
+            "apikey",
+            json!({"api_key": "sk-cap1", "base_url": cap_url}),
+            json!({}),
+            1,
+            5,
+            &[g_cap],
+        )
+        .await;
+    let aid_cap2 = env
+        .create_account(
+            "ws-cap-2",
+            "apikey",
+            json!({"api_key": "sk-cap2", "base_url": cap_url}),
+            json!({}),
+            2,
+            5,
+            &[g_cap],
+        )
+        .await;
+    let aid_pcap = env
+        .create_account(
+            "ws-pcap-1",
+            "apikey",
+            json!({"api_key": "sk-pcap1", "base_url": post_cap_url}),
+            json!({}),
+            1,
+            5,
+            &[g_pcap],
+        )
+        .await;
+
+    // Pre-pin sticky for post-commit CapacityShed test
+    let sk_pcap = {
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static("ws-pcap-sess"));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let key = apicloud_redis::lua::sticky_session_key(g_pcap, &sh);
+        let mut conn = env.state.redis.manager();
+        let _: () = redis::cmd("SET")
+            .arg(&key)
+            .arg(aid_pcap.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        key
+    };
+
+    // Push 1 hanging turn on each timeout-group account so Turn 1 hits `ws_first_output_timeout_switches > 1`
+    // in ~20s (proving `.max(300)` is gone!), then Turn 2 immediately succeeds on the same WS connection
+    // with `concurrency_limit = 1` (proving synchronous `guard.settle_now(0).await`!).
+    hang1_mock
+        .push_turn(MockWsTurn::WaitNotifyThenComplete {
+            ready_notify: hang_ready1.clone(),
+            proceed_notify: hang_rel1.clone(),
+            resp_id: "resp_hang_1".into(),
+        })
+        .await;
+    hang2_mock
+        .push_turn(MockWsTurn::WaitNotifyThenComplete {
+            ready_notify: hang_ready2.clone(),
+            proceed_notify: hang_rel2.clone(),
+            resp_id: "resp_hang_2".into(),
+        })
+        .await;
+
+    let started_to = std::time::Instant::now();
+    let mut ws_to = ws_client()
+        .websocket(&env.ws_url)
+        .header("User-Agent", CODEX_UA)
+        .header("Authorization", format!("Bearer {k_to}"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    ws_to
+        .send(WreqWsMsg::text(
+            json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "reasoning": {"effort": "high"},
+                "input": "high reasoning timeout test"
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let f_to_err =
+        recv_ws_json_until_terminal_with_timeout(&mut ws_to, std::time::Duration::from_secs(35))
+            .await;
+    let elapsed_to = started_to.elapsed();
+    assert_eq!(f_to_err.last().unwrap()["error"]["code"], "UPSTREAM_WS_ERROR");
+    assert!(
+        elapsed_to < std::time::Duration::from_secs(35),
+        "WS high_reasoning_first_output_timeout=10 must NOT be overridden by .max(300); elapsed={elapsed_to:?}"
+    );
+    hang_rel1.notify_one();
+    hang_rel2.notify_one();
+
+    // Immediately send Turn 2 on the SAME WS connection (zero sleep, concurrency_limit = 1)!
+    ws_to
+        .send(WreqWsMsg::text(
+            json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "input": "immediate same-conn retry after break"
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let f_to_ok =
+        recv_ws_json_until_terminal_with_timeout(&mut ws_to, std::time::Duration::from_secs(10))
+            .await;
+    assert_eq!(
+        f_to_ok.last().unwrap()["type"],
+        "response.completed",
+        "Same-connection immediate retry with concurrency_limit=1 must NOT hit stale slot: {f_to_ok:?}"
+    );
+    let _ = ws_to.close(CloseCode::NORMAL, "").await;
+
+    // 2. WS pre-output EOF -> 30s `temp_unschedulable` (NOT 180s `overload_until`) + `upstream_status = 200`
+    let _ = eof_mock.connections_accepted.load(Ordering::SeqCst);
+    {
+        let mut ws_eof = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {k_eof}"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws_eof
+            .send(WreqWsMsg::text(
+                json!({"type": "response.create", "model": "gpt-5.4", "input": "ws pre-output eof"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        let f_eof =
+            recv_ws_json_until_terminal_with_timeout(&mut ws_eof, std::time::Duration::from_secs(10))
+                .await;
+        assert_eq!(f_eof.last().unwrap()["response"]["id"], "resp_ws_bkp_ok");
+        let _ = ws_eof.close(CloseCode::NORMAL, "").await;
+    }
+    let (eof_ov, eof_tu, eof_reason): (
+        Option<chrono::DateTime<Utc>>,
+        Option<chrono::DateTime<Utc>>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT overload_until, temp_unschedulable_until, temp_unschedulable_reason FROM accounts WHERE id = $1",
+    )
+    .bind(aid_eof1)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        eof_ov.is_none(),
+        "WS pre-output EOF must NOT set 180s overload_until"
+    );
+    let tu_ts = eof_tu.expect("WS pre-output EOF must set 30s temp_unschedulable_until");
+    let tu_rem = (tu_ts - Utc::now()).num_seconds();
+    assert!(
+        (1..=35).contains(&tu_rem),
+        "WS pre-output EOF temp_unschedulable cooldown must be ~30s, got {tu_rem}s"
+    );
+    assert_eq!(eof_reason.as_deref(), Some("ws_pre_output_closed"));
+
+    // 3. All-CapacityShed WS pool (with uppercase error code) emits terminal `"code": "server_error"`, zero cooldown
+    {
+        let mut ws_cap = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {k_cap}"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws_cap
+            .send(WreqWsMsg::text(
+                json!({"type": "response.create", "model": "gpt-5.4", "input": "ws all cap shed"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        let f_cap =
+            recv_ws_json_until_terminal_with_timeout(&mut ws_cap, std::time::Duration::from_secs(10))
+                .await;
+        assert_eq!(
+            f_cap.last().unwrap()["error"]["code"],
+            "server_error",
+            "All-CapacityShed WS exhaustion must emit code `server_error`: {f_cap:?}"
+        );
+        let _ = ws_cap.close(CloseCode::NORMAL, "").await;
+    }
+    assert_eq!(env.state.ewma.get(aid_cap1).samples, 0);
+    assert_eq!(env.state.ewma.get(aid_cap2).samples, 0);
+
+    // 4. Post-commit WS CapacityShed preserves sticky session and records real `upstream_status = Some(200)`
+    {
+        let mut ws_pcap = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {k_pcap}"))
+            .header("session-id", "ws-pcap-sess")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws_pcap
+            .send(WreqWsMsg::text(
+                json!({"type": "response.create", "model": "gpt-5.4", "input": "ws post cap"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        let f_pcap =
+            recv_ws_json_until_terminal_with_timeout(&mut ws_pcap, std::time::Duration::from_secs(10))
+                .await;
+        assert_eq!(f_pcap.last().unwrap()["type"], "response.failed");
+        let _ = ws_pcap.close(CloseCode::NORMAL, "").await;
+    }
+    {
+        let mut conn = env.state.redis.manager();
+        let sticky_val: Option<String> = redis::cmd("GET")
+            .arg(&sk_pcap)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            sticky_val.as_deref(),
+            Some(aid_pcap.to_string().as_str()),
+            "WS post-commit CapacityShed must preserve sticky session"
+        );
+    }
+
+    env.state.batcher.flush_now().await.unwrap();
+    let eof_log: (i32, Option<i32>, String, bool) = sqlx::query_as(
+        "SELECT status_code, upstream_status_code, error_category, count_in_sla FROM ops_error_logs WHERE account_id = $1",
+    )
+    .bind(aid_eof1)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        eof_log,
+        (503, Some(200), "transport_or_stream".to_string(), false)
+    );
+
+    let pcap_log: (i32, Option<i32>, String) = sqlx::query_as(
+        "SELECT status_code, upstream_status_code, error_category FROM ops_error_logs WHERE account_id = $1",
+    )
+    .bind(aid_pcap)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(pcap_log, (503, Some(200), "capacity_shed".to_string()));
+
+    env.assert_ws_leases_zero(uid_strict, &[kid_to], &[aid_to1, aid_to2])
+        .await;
+    env.assert_ws_leases_zero(
+        uid_misc,
+        &[kid_eof, kid_cap, kid_pcap],
+        &[aid_eof1, aid_eof2, aid_cap1, aid_cap2, aid_pcap],
+    )
+    .await;
+    env.shutdown().await;
+}

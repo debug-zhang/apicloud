@@ -377,7 +377,7 @@ pub fn strip_invalid_encrypted_content_in_value(val: &mut Value) -> usize {
 
 pub fn strip_invalid_encrypted_content(body: &[u8]) -> AppResult<(Bytes, usize)> {
     let mut val: Value = serde_json::from_slice(body)
-        .map_err(|e| AppError::bad_request("INVALID_JSON", e.to_string()))?;
+        .map_err(|_| AppError::bad_request("INVALID_JSON", "Invalid JSON request body"))?;
     let removed = strip_invalid_encrypted_content_in_value(&mut val);
     let out = serde_json::to_vec(&val)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("Serialize stripped body: {e}")))?;
@@ -910,6 +910,21 @@ mod tests {
         assert!(count >= 2);
         let v: Value = serde_json::from_slice(&stripped).unwrap();
         assert_eq!(v["input"].as_array().unwrap().len(), 1);
+
+        // Malformed JSON returns sanitized constant message without raw serde parse detail
+        match strip_invalid_encrypted_content(b"{bad").unwrap_err() {
+            AppError::Api {
+                status,
+                code,
+                message,
+                ..
+            } => {
+                assert_eq!(status, 400);
+                assert_eq!(code, "INVALID_JSON");
+                assert_eq!(message, "Invalid JSON request body");
+            }
+            other => panic!("expected sanitized INVALID_JSON, got {other:?}"),
+        }
     }
 
     #[test]

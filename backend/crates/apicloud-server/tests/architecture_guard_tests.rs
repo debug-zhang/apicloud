@@ -1,4 +1,4 @@
-//! Hard static architecture invariants (G1..G8) covering the Rust backend workspace.
+//! Hard static architecture invariants (G1..G10) covering the Rust backend workspace.
 //! Every rule runs as an independent `#[test]` and reports exact `relative/path:line` locations.
 
 use std::path::{Path, PathBuf};
@@ -574,32 +574,132 @@ fn split_code_and_comment(line: &str) -> (String, String) {
     (code, String::new())
 }
 
-/// Strip Rust `//` line comments and `/* ... */` block comments outside string literals
-/// while keeping newlines intact for accurate line numbers.
+/// If `src[i..]` starts a Rust raw string (`r#"..."#`/`br#"..."#`/`cr#"..."#`), regular string (`"..."`),
+/// or char/byte literal (`'a'`/`'\''`/`'"'`/`b'"'`), return the byte index immediately after it.
+fn skip_rust_literal(src: &str, i: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    if i >= len {
+        return None;
+    }
+    let b = bytes[i];
+
+    // 1. Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+    let raw_start = if b == b'r' {
+        Some(i + 1)
+    } else if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+        Some(i + 2)
+    } else {
+        None
+    };
+    if let Some(mut j) = raw_start {
+        let prev_is_ident = i > 0 && is_ident_char(bytes[i - 1]);
+        if !prev_is_ident {
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                let mut k = j + 1;
+                while k < len {
+                    if bytes[k] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes
+                            && k + 1 + matched < len
+                            && bytes[k + 1 + matched] == b'#'
+                        {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            return Some(k + 1 + hashes);
+                        }
+                    }
+                    k += 1;
+                }
+                return Some(len);
+            }
+        }
+    }
+
+    // 2. Normal / byte / c-string literal
+    let str_quote = if b == b'"' {
+        Some(i)
+    } else if (b == b'b' || b == b'c')
+        && i + 1 < len
+        && bytes[i + 1] == b'"'
+        && !(i > 0 && is_ident_char(bytes[i - 1]))
+    {
+        Some(i + 1)
+    } else {
+        None
+    };
+    if let Some(q) = str_quote {
+        let mut k = q + 1;
+        while k < len {
+            if bytes[k] == b'\\' {
+                k = (k + 2).min(len);
+                continue;
+            }
+            if bytes[k] == b'"' {
+                return Some(k + 1);
+            }
+            k += 1;
+        }
+        return Some(len);
+    }
+
+    // 3. Char / byte literal (avoid lifetimes like `'a`)
+    let char_quote = if b == b'\'' {
+        Some(i)
+    } else if b == b'b'
+        && i + 1 < len
+        && bytes[i + 1] == b'\''
+        && !(i > 0 && is_ident_char(bytes[i - 1]))
+    {
+        Some(i + 1)
+    } else {
+        None
+    };
+    if let Some(q) = char_quote {
+        if q + 1 < len && bytes[q + 1] == b'\\' {
+            let mut k = (q + 3).min(len);
+            while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                k += 1;
+            }
+            if k < len && bytes[k] == b'\'' {
+                return Some(k + 1);
+            }
+        } else if q + 1 < len
+            && let Some(ch) = src[q + 1..].chars().next()
+        {
+            let next_idx = q + 1 + ch.len_utf8();
+            if next_idx < len && bytes[next_idx] == b'\'' {
+                return Some(next_idx + 1);
+            }
+        }
+    }
+
+    None
+}
+
+/// Strip Rust `//` line comments and `/* ... */` block comments outside string, raw-string,
+/// and char/byte literals while keeping newlines intact for accurate line numbers.
 fn strip_rust_comments(src: &str) -> String {
     let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
     let mut i = 0usize;
-    let mut in_str = false;
-    let mut in_line_comment = false;
     let mut block_depth = 0usize;
-    while i < bytes.len() {
+    while i < len {
         let b = bytes[i];
-        if in_line_comment {
-            if b == b'\n' {
-                in_line_comment = false;
-                out.push('\n');
-            }
-            i += 1;
-            continue;
-        }
         if block_depth > 0 {
-            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                 block_depth += 1;
                 i += 2;
                 continue;
             }
-            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                 block_depth -= 1;
                 i += 2;
                 continue;
@@ -610,35 +710,21 @@ fn strip_rust_comments(src: &str) -> String {
             i += 1;
             continue;
         }
-        if in_str {
-            let ch = src[i..].chars().next().unwrap();
-            out.push(ch);
-            if b == b'\\' && i + 1 < bytes.len() {
-                let next_ch = src[i + ch.len_utf8()..].chars().next().unwrap();
-                out.push(next_ch);
-                i += ch.len_utf8() + next_ch.len_utf8();
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            in_line_comment = true;
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
             continue;
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             block_depth = 1;
             i += 2;
             continue;
         }
-        if b == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
+        if let Some(end) = skip_rust_literal(src, i) {
+            out.push_str(&src[i..end]);
+            i = end;
             continue;
         }
         let ch = src[i..].chars().next().unwrap();
@@ -716,10 +802,13 @@ fn g2_no_raw_error_leak_in_client_app_error_messages() {
     let routes_dir = repo_root().join("backend/crates/apicloud-server/src/routes");
     let mut files = Vec::new();
     collect_files_with_ext(&routes_dir, "rs", &mut files);
+    let openai_src_dir = repo_root().join("backend/crates/apicloud-openai/src");
+    collect_files_with_ext(&openai_src_dir, "rs", &mut files);
     let repos_rs = repo_root().join("backend/crates/apicloud-db/src/repos.rs");
     if repos_rs.exists() {
         files.push(repos_rs);
     }
+    files.retain(|f| !is_test_only_file(&rel_path(f)));
     files.sort();
 
     let constructors = [
@@ -730,6 +819,10 @@ fn g2_no_raw_error_leak_in_client_app_error_messages() {
         "AppError::conflict(",
         "AppError::service_unavailable(",
         "AppError::rate_limited(",
+        "AppError::bad_gateway(",
+        "AppError::gateway_timeout(",
+        "AppError::upstream_service_unavailable(",
+        "AppError::upstream_rate_limited(",
     ];
     let mut violations = Vec::new();
 
@@ -1204,8 +1297,6 @@ fn g8_test_hygiene_no_conditional_skips_or_bare_sleeps() {
         ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 319, "mock WS handler latency"),
         ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 331, "mock WS handler latency"),
         ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 495, "mock WS handler latency"),
-        ("backend/crates/apicloud-redis/src/cache.rs", 529, "untouched legacy waiter settle yield"),
-        ("backend/crates/apicloud-redis/src/cache.rs", 531, "untouched legacy waiter settle yield"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 693, "MockAction::JsonOk delay_ms"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 713, "MockAction::Raw delay_ms"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 738, "MockAction::Sse abort delay"),
@@ -1313,4 +1404,629 @@ fn g8_test_hygiene_no_conditional_skips_or_bare_sleeps() {
         "G8 violations:\n{}",
         violations.join("\n")
     );
+}
+
+// =============================================================================
+// Shared balanced-delimiter helpers for G9 & G10 (expects comment-stripped Rust)
+// =============================================================================
+
+fn find_balanced_rust_delimiter(src: &str, open_idx: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    if open_idx >= len || bytes[open_idx] != open_ch {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut i = open_idx;
+    while i < len {
+        if let Some(end) = skip_rust_literal(src, i) {
+            i = end;
+            continue;
+        }
+        let b = bytes[i];
+        if b == open_ch {
+            depth += 1;
+        } else if b == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_rust_args(args_str: &str) -> Vec<&str> {
+    let bytes = args_str.as_bytes();
+    let len = bytes.len();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth_paren = 0i32;
+    let mut depth_brack = 0i32;
+    let mut depth_brace = 0i32;
+
+    while i < len {
+        if let Some(end) = skip_rust_literal(args_str, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth_paren += 1,
+            b')' => depth_paren -= 1,
+            b'[' => depth_brack += 1,
+            b']' => depth_brack -= 1,
+            b'{' => depth_brace += 1,
+            b'}' => depth_brace -= 1,
+            b',' if depth_paren == 0 && depth_brack == 0 && depth_brace == 0 => {
+                parts.push(args_str[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = args_str[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Extract `(1-based start_line, inner_block_slice)` for every `tokio::select! { ... }`.
+fn extract_tokio_select_blocks(src: &str) -> Vec<(usize, &str)> {
+    let mut blocks = Vec::new();
+    let needle = "tokio::select!";
+    let mut offset = 0usize;
+    while let Some(pos) = src[offset..].find(needle) {
+        let abs = offset + pos;
+        let after = abs + needle.len();
+        let rest = &src[after..];
+        let ws_len = rest.len() - rest.trim_start().len();
+        let open_idx = after + ws_len;
+        if let Some(close_idx) = find_balanced_rust_delimiter(src, open_idx, b'{', b'}') {
+            let line_no = src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+            blocks.push((line_no, &src[open_idx + 1..close_idx]));
+            offset = close_idx + 1;
+        } else {
+            offset = after;
+        }
+    }
+    blocks
+}
+
+/// Split a `tokio::select!` block body into top-level `(line_offset, header_before_arrow, arm_body)`.
+fn parse_select_arms(block: &str) -> Vec<(usize, &str, &str)> {
+    let bytes = block.as_bytes();
+    let len = bytes.len();
+    let mut arms = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        // Skip optional `biased;` directive
+        if block[i..].starts_with("biased") {
+            let after_kw = i + "biased".len();
+            if after_kw < len
+                && !is_ident_char(bytes[after_kw])
+                && let Some(semi) = block[after_kw..].find(';')
+            {
+                i = after_kw + semi + 1;
+                continue;
+            }
+        }
+
+        let arm_start = i;
+        let line_offset = block[..arm_start].bytes().filter(|&b| b == b'\n').count();
+        let mut depth_paren = 0i32;
+        let mut depth_brack = 0i32;
+        let mut depth_brace = 0i32;
+        let mut arrow_pos = None;
+
+        while i < len {
+            if let Some(end) = skip_rust_literal(block, i) {
+                i = end;
+                continue;
+            }
+            let b = bytes[i];
+            if b == b'='
+                && i + 1 < len
+                && bytes[i + 1] == b'>'
+                && depth_paren == 0
+                && depth_brack == 0
+                && depth_brace == 0
+            {
+                arrow_pos = Some(i);
+                break;
+            }
+            match b {
+                b'(' => depth_paren += 1,
+                b')' => depth_paren -= 1,
+                b'[' => depth_brack += 1,
+                b']' => depth_brack -= 1,
+                b'{' => depth_brace += 1,
+                b'}' => depth_brace -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+
+        let Some(arrow) = arrow_pos else {
+            break;
+        };
+        let header = block[arm_start..arrow].trim();
+        let mut body_start = arrow + 2;
+        while body_start < len && bytes[body_start].is_ascii_whitespace() {
+            body_start += 1;
+        }
+        if body_start >= len {
+            break;
+        }
+
+        let (arm_body, next_i) = if bytes[body_start] == b'{' {
+            if let Some(close) = find_balanced_rust_delimiter(block, body_start, b'{', b'}') {
+                (&block[body_start + 1..close], close + 1)
+            } else {
+                (&block[body_start..], len)
+            }
+        } else {
+            let mut j = body_start;
+            let mut dp = 0i32;
+            let mut dbk = 0i32;
+            let mut dbr = 0i32;
+            while j < len {
+                if let Some(end) = skip_rust_literal(block, j) {
+                    j = end;
+                    continue;
+                }
+                match bytes[j] {
+                    b'(' => dp += 1,
+                    b')' => dp -= 1,
+                    b'[' => dbk += 1,
+                    b']' => dbk -= 1,
+                    b'{' => dbr += 1,
+                    b'}' => dbr -= 1,
+                    b',' if dp == 0 && dbk == 0 && dbr == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            (&block[body_start..j], (j + 1).min(len))
+        };
+
+        arms.push((line_offset, header, arm_body));
+        i = next_i;
+    }
+
+    arms
+}
+
+fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut keepalive_select_count = 0usize;
+
+    for (select_line, block) in extract_tokio_select_blocks(cleaned_src) {
+        let has_keepalive = block.contains("keepalive_ticker");
+        if has_keepalive {
+            keepalive_select_count += 1;
+        }
+
+        for (arm_line_off, header, body) in parse_select_arms(block) {
+            let arm_line = select_line + arm_line_off;
+
+            // Rule 1: Inside a keepalive_ticker select!, forbid fixed Duration::from_* passed directly
+            // into `tokio::time::timeout(..., ...next())` or `tokio::time::sleep(...)` arm future.
+            if has_keepalive {
+                let mut t_off = 0usize;
+                while let Some(pos) = header[t_off..].find("tokio::time::timeout(") {
+                    let abs = t_off + pos;
+                    let open_idx = abs + "tokio::time::timeout".len();
+                    if let Some(close_idx) =
+                        find_balanced_rust_delimiter(header, open_idx, b'(', b')')
+                    {
+                        let args = split_top_level_rust_args(&header[open_idx + 1..close_idx]);
+                        if args.len() >= 2 {
+                            let dur_arg = args[0];
+                            let fut_arg = args[1];
+                            let fixed_dur = dur_arg.contains("Duration::from_secs(")
+                                || dur_arg.contains("Duration::from_millis(");
+                            if fixed_dur && fut_arg.contains(".next()") {
+                                violations.push(format!(
+                                    "{rel}:{arm_line}: keepalive select! arm passes fixed Duration directly to tokio::time::timeout(..., .next()); compute remaining budget from an Instant deadline instead"
+                                ));
+                            }
+                        }
+                        t_off = close_idx + 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                let mut s_off = 0usize;
+                while let Some(pos) = header[s_off..].find("tokio::time::sleep(") {
+                    let abs = s_off + pos;
+                    let open_idx = abs + "tokio::time::sleep".len();
+                    if let Some(close_idx) =
+                        find_balanced_rust_delimiter(header, open_idx, b'(', b')')
+                    {
+                        let dur_arg = &header[open_idx + 1..close_idx];
+                        if dur_arg.contains("Duration::from_secs(")
+                            || dur_arg.contains("Duration::from_millis(")
+                        {
+                            violations.push(format!(
+                                "{rel}:{arm_line}: keepalive select! arm passes fixed Duration directly to tokio::time::sleep(...); compute remaining budget from an Instant deadline instead"
+                            ));
+                        }
+                        s_off = close_idx + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            // Rule 2: Forbid unguarded `shutdown_token.cancelled() => { if !client_alive { ... } }`
+            // which busy-spins at 100% CPU during graceful shutdown while a client is still connected.
+            if let Some(cancel_pos) = header.find("shutdown_token.cancelled()") {
+                let after_cancel = &header[cancel_pos + "shutdown_token.cancelled()".len()..];
+                let compact_after: String =
+                    after_cancel.chars().filter(|c| !c.is_whitespace()).collect();
+                let has_branch_guard = compact_after.contains(",if");
+                let compact_body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+                if !has_branch_guard && compact_body.contains("if!client_alive") {
+                    violations.push(format!(
+                        "{rel}:{arm_line}: unguarded `shutdown_token.cancelled() =>` nests `if !client_alive` inside the arm body (SIGTERM 100% CPU busy-spin); move guard to `, if !client_alive =>`"
+                    ));
+                }
+            }
+        }
+    }
+
+    (keepalive_select_count, violations)
+}
+
+// =============================================================================
+// G9: Keepalive select! timeout starvation & SIGTERM shutdown branch guard
+// =============================================================================
+#[test]
+fn g9_select_keepalive_and_shutdown_guard() {
+    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
+    let content = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
+    let cleaned = strip_rust_comments(&extract_non_test_source(&content));
+
+    let (keepalive_select_count, violations) = check_g9_source(gw_rel, &cleaned);
+    assert!(
+        keepalive_select_count >= 2,
+        "G9 non-vacuous guard: expected at least 2 keepalive_ticker tokio::select! blocks in {gw_rel}, found {keepalive_select_count}"
+    );
+    assert!(
+        violations.is_empty(),
+        "G9 violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Self-check non-vacuity against synthetic anti-patterns
+    let bad_sample = r#"
+        loop {
+            tokio::select! {
+                _ = keepalive_ticker.tick() => { tick(); }
+                _ = state_bg.shutdown_token.cancelled() => {
+                    if !client_alive {
+                        break;
+                    }
+                }
+                res = tokio::time::timeout(std::time::Duration::from_secs(300), stream.next()) => {
+                    let _ = res;
+                }
+            }
+        }
+    "#;
+    let (_, bad_hits) = check_g9_source("synthetic.rs", bad_sample);
+    assert_eq!(
+        bad_hits.len(),
+        2,
+        "G9 self-check must catch both fixed timeout starvation and unguarded shutdown busy-spin: {bad_hits:?}"
+    );
+}
+
+/// Extract `(1-based start_line, arm_body)` for every match arm matching `UpstreamErrorAction::CapacityShed`.
+/// Automatically skips `matches!(expr, UpstreamErrorAction::CapacityShed ...)` expressions (no `=>`).
+fn extract_capacity_shed_match_arms(src: &str) -> Vec<(usize, &str)> {
+    let needle = "UpstreamErrorAction::CapacityShed";
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut arms = Vec::new();
+    let mut offset = 0usize;
+
+    while let Some(pos) = src[offset..].find(needle) {
+        let abs = offset + pos;
+        let line_no = src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        let mut i = abs + needle.len();
+
+        // Advance through optional payload pattern (`{ .. }` / `( .. )`), `|` alternatives, or `if` guard
+        // up to `=>`. Abort if we hit `,`, `;`, or `)` at depth 0 (meaning this is not a match arm).
+        let mut dp = 0i32;
+        let mut dbk = 0i32;
+        let mut dbr = 0i32;
+        let mut arrow_pos = None;
+        while i < len {
+            if let Some(end) = skip_rust_literal(src, i) {
+                i = end;
+                continue;
+            }
+            let b = bytes[i];
+            if b == b'=' && i + 1 < len && bytes[i + 1] == b'>' && dp == 0 && dbk == 0 && dbr == 0 {
+                arrow_pos = Some(i);
+                break;
+            }
+            if (b == b',' || b == b';' || b == b')') && dp == 0 && dbk == 0 && dbr == 0 {
+                break;
+            }
+            match b {
+                b'(' => dp += 1,
+                b')' => dp -= 1,
+                b'[' => dbk += 1,
+                b']' => dbk -= 1,
+                b'{' => dbr += 1,
+                b'}' => dbr -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+
+        let Some(arrow) = arrow_pos else {
+            offset = abs + needle.len();
+            continue;
+        };
+
+        let mut body_start = arrow + 2;
+        while body_start < len && bytes[body_start].is_ascii_whitespace() {
+            body_start += 1;
+        }
+        if body_start >= len {
+            break;
+        }
+
+        if bytes[body_start] == b'{' {
+            if let Some(close) = find_balanced_rust_delimiter(src, body_start, b'{', b'}') {
+                arms.push((line_no, &src[body_start + 1..close]));
+                offset = close + 1;
+                continue;
+            }
+            break;
+        }
+
+        // Single-expression match arm up to top-level `,` or enclosing `}`
+        let mut j = body_start;
+        let mut e_dp = 0i32;
+        let mut e_dbk = 0i32;
+        let mut e_dbr = 0i32;
+        while j < len {
+            if let Some(end) = skip_rust_literal(src, j) {
+                j = end;
+                continue;
+            }
+            let c = bytes[j];
+            if (c == b',' || c == b'}') && e_dp == 0 && e_dbk == 0 && e_dbr == 0 {
+                break;
+            }
+            match c {
+                b'(' => e_dp += 1,
+                b')' => e_dp -= 1,
+                b'[' => e_dbk += 1,
+                b']' => e_dbk -= 1,
+                b'{' => e_dbr += 1,
+                b'}' => e_dbr -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        arms.push((line_no, &src[body_start..j]));
+        offset = j;
+    }
+
+    arms
+}
+
+fn check_g10_h2_fn_body(rel: &str, start_line: usize, fn_body: &str, violations: &mut Vec<String>) {
+    // 1. Direct bare `.contains("h2")`, `.contains("reset")`, `.contains("stream error")`
+    for forbidden_call in [
+        ".contains(\"h2\")",
+        ".contains(\"reset\")",
+        ".contains(\"stream error\")",
+    ] {
+        if fn_body.contains(forbidden_call) {
+            violations.push(format!(
+                "{rel}:{start_line}: `is_h2_protocol_error` contains forbidden bare substring check `{forbidden_call}`"
+            ));
+        }
+    }
+
+    // 2. Also block putting bare `"h2"` or `"reset"` into keyword arrays checked via `.any(|kw| lower.contains(kw))`
+    for (lit_line, lit) in extract_string_literals(fn_body) {
+        let low = lit.to_ascii_lowercase();
+        if low == "h2" || low == "reset" {
+            violations.push(format!(
+                "{rel}:{}: `is_h2_protocol_error` uses bare keyword literal `\"{lit}\"` (risks matching oauth2 / tcp reset)",
+                start_line + lit_line.saturating_sub(1)
+            ));
+        }
+    }
+
+    // 3. Ensure `"stream error"` only appears inside a balanced `contains_delimited_h2_token(...)` call
+    let mut delimited_spans: Vec<(usize, usize)> = Vec::new();
+    let call_name = "contains_delimited_h2_token";
+    let fn_bytes = fn_body.as_bytes();
+    let mut c_off = 0usize;
+    while let Some(pos) = fn_body[c_off..].find(call_name) {
+        let abs = c_off + pos;
+        let prev_ok = abs == 0 || !is_ident_char(fn_bytes[abs - 1]);
+        let after = abs + call_name.len();
+        let next_ok = after == fn_bytes.len() || !is_ident_char(fn_bytes[after]);
+        if prev_ok && next_ok {
+            let rest = &fn_body[after..];
+            let ws_len = rest.len() - rest.trim_start().len();
+            let open_idx = after + ws_len;
+            if let Some(close_idx) = find_balanced_rust_delimiter(fn_body, open_idx, b'(', b')') {
+                delimited_spans.push((open_idx + 1, close_idx));
+                c_off = close_idx + 1;
+                continue;
+            }
+        }
+        c_off = after;
+    }
+
+    let mut off = 0usize;
+    let tok = "\"stream error\"";
+    while let Some(pos) = fn_body[off..].find(tok) {
+        let abs = off + pos;
+        let tok_end = abs + tok.len();
+        let line_no = start_line + fn_body[..abs].bytes().filter(|&b| b == b'\n').count();
+        let delimited = delimited_spans
+            .iter()
+            .any(|&(s, e)| abs >= s && tok_end <= e);
+        if !delimited {
+            violations.push(format!(
+                "{rel}:{line_no}: `is_h2_protocol_error` uses undelimited `\"stream error\"` outside `contains_delimited_h2_token(...)`"
+            ));
+        }
+        off = tok_end;
+    }
+}
+
+// =============================================================================
+// G10: CapacityShed isolation, H2 protocol error strictness & legacy beta header ban
+// =============================================================================
+#[test]
+fn g10_capacity_shed_isolation_and_protocol_headers() {
+    let mut violations = Vec::new();
+
+    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
+    let gw_raw = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    // 1. Forbid deprecated `"responses=experimental"` in non-test gateway_routes.rs & apicloud-openai/src
+    let mut header_scan_files = vec![repo_root().join(gw_rel)];
+    collect_files_with_ext(
+        &repo_root().join("backend/crates/apicloud-openai/src"),
+        "rs",
+        &mut header_scan_files,
+    );
+    header_scan_files.retain(|f| !is_test_only_file(&rel_path(f)));
+    header_scan_files.sort();
+
+    for file in header_scan_files {
+        let rel = rel_path(&file);
+        let raw = std::fs::read_to_string(&file).expect("read rs");
+        let cleaned = strip_rust_comments(&extract_non_test_source(&raw));
+        for (lit_line, lit) in extract_string_literals(&cleaned) {
+            if lit.to_ascii_lowercase().contains("responses=experimental") {
+                violations.push(format!(
+                    "{rel}:{lit_line}: deprecated `responses=experimental` header literal must not be reintroduced in non-test code"
+                ));
+            }
+        }
+    }
+
+    // 2. Inspect `is_h2_protocol_error` body for bare substring regressions
+    let mut found_h2_fn = false;
+    for (fn_name, start_line, body) in extract_fn_bodies(&gw_cleaned) {
+        if fn_name == "is_h2_protocol_error" {
+            found_h2_fn = true;
+            check_g10_h2_fn_body(gw_rel, start_line, &body, &mut violations);
+        }
+    }
+    assert!(
+        found_h2_fn,
+        "G10 non-vacuous guard: `is_h2_protocol_error` not found in {gw_rel}"
+    );
+
+    // 3. Inspect every `UpstreamErrorAction::CapacityShed` match arm in gateway_routes.rs
+    let cs_arms = extract_capacity_shed_match_arms(&gw_cleaned);
+    assert!(
+        cs_arms.len() >= 5,
+        "G10 non-vacuous guard: expected at least 5 UpstreamErrorAction::CapacityShed match arms in {gw_rel}, found {}",
+        cs_arms.len()
+    );
+    let forbidden_cs_calls = [
+        "set_account_overload",
+        "set_account_rate_limited",
+        "set_account_temp_unschedulable",
+        "set_account_error",
+        "record_overload",
+        "record_error",
+        "record_stream_timeout",
+        "record_forbidden_403",
+        "trigger_scheduler_reload_and_broadcast",
+    ];
+    for (arm_line, arm_body) in cs_arms {
+        for forbidden in forbidden_cs_calls {
+            if contains_word(arm_body, forbidden) {
+                violations.push(format!(
+                    "{gw_rel}:{arm_line}: UpstreamErrorAction::CapacityShed arm must never call `{forbidden}`"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "G10 violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Self-check non-vacuity & nested-call acceptance against synthetic fixtures
+    let mut good_h2_hits = Vec::new();
+    check_g10_h2_fn_body(
+        "synthetic_ok.rs",
+        1,
+        r#"fn is_h2_protocol_error(s: &str) -> bool { contains_delimited_h2_token(&s.to_ascii_lowercase(), "stream error") }"#,
+        &mut good_h2_hits,
+    );
+    assert!(
+        good_h2_hits.is_empty(),
+        "G10 self-check must accept nested call in first arg of contains_delimited_h2_token: {good_h2_hits:?}"
+    );
+
+    let mut bad_h2_hits = Vec::new();
+    check_g10_h2_fn_body(
+        "synthetic.rs",
+        1,
+        r#"fn is_h2_protocol_error(s: &str) -> bool { s.contains("h2") || s.contains("reset") || s.contains("stream error") }"#,
+        &mut bad_h2_hits,
+    );
+    assert!(
+        bad_h2_hits.len() >= 3,
+        "G10 self-check must catch bare h2/reset/stream error checks: {bad_h2_hits:?}"
+    );
+
+    let bad_cs_src = r#"
+        match action {
+            UpstreamErrorAction::CapacityShed { .. } => {
+                let _ = state.ewma.record_overload(acc.id);
+                state.ewma.record_error(acc.id);
+                let _ = state.ewma.record_stream_timeout(acc.id);
+                let _ = state.ewma.record_forbidden_403(acc.id);
+                let _ = set_account_overload(&state.db, acc.id, until).await;
+                let _ = set_account_rate_limited(&state.db, acc.id, until).await;
+                let _ = set_account_temp_unschedulable(&state.db, acc.id, until, "x").await;
+                let _ = set_account_error(&state.db, acc.id, "err").await;
+                state.trigger_scheduler_reload_and_broadcast();
+            }
+            _ => {}
+        }
+    "#;
+    let bad_arms = extract_capacity_shed_match_arms(bad_cs_src);
+    assert_eq!(bad_arms.len(), 1);
+    for forbidden in forbidden_cs_calls {
+        assert!(
+            contains_word(bad_arms[0].1, forbidden),
+            "G10 self-check must detect `{forbidden}` inside CapacityShed arm"
+        );
+    }
 }

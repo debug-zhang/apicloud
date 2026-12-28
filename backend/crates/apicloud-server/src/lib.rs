@@ -285,6 +285,7 @@ pub async fn init_app_state(
                     match ev {
                         InvalidationEvent::Scheduler => {
                             st.reload_scheduler_snapshot().await;
+                            st.account_usage_l1.invalidate_all();
                         }
                         InvalidationEvent::Settings => {
                             st.reload_runtime_settings().await;
@@ -299,6 +300,10 @@ pub async fn init_app_state(
                             st.ws_pool.evict_account(account_id);
                             st.http_pool.evict_account(account_id);
                         }
+                        InvalidationEvent::ProxyEvict { proxy_id } => {
+                            st.http_pool.evict_proxy(proxy_id);
+                            st.ws_pool.evict_proxy(proxy_id);
+                        }
                         InvalidationEvent::PricingOverrides => st.reload_pricing_overrides().await,
                         _ => {}
                     }
@@ -309,6 +314,7 @@ pub async fn init_app_state(
                 let st = state_resync.clone();
                 tokio::spawn(async move {
                     st.reload_scheduler_snapshot().await;
+                    st.account_usage_l1.invalidate_all();
                     st.reload_runtime_settings().await;
                     st.reload_pricing_overrides().await;
                     st.models_l1.invalidate_all();

@@ -8811,16 +8811,19 @@ async fn test_phase2_gateway_hardening_slow_reasoning_capacity_shed_headers_and_
             .unwrap();
     assert!(ov_slow.is_none());
 
-    // Assert Scenario A2: half-frame SlowReasoningCommit must NOT inject keepalive mid-frame
+    // Assert Scenario A2 (CODE P0-3): half-frame SlowReasoningCommit emits `: keepalive\n\n`
+    // BEFORE the buffered partial frame (closing the 0-byte silent window) without tearing the frame!
     assert_eq!(res_a2.0, StatusCode::OK);
     let body_a2 = String::from_utf8_lossy(&res_a2.2);
     assert!(
-        !body_a2.contains(": keepalive"),
-        "Half-frame SlowReasoningCommit must NOT inject keepalive mid-frame: {body_a2:?}"
+        body_a2.starts_with(": keepalive\n\n"),
+        "Half-frame SlowReasoningCommit must emit leading `: keepalive\\n\\n` before unflushed partial frame: {body_a2:?}"
     );
     assert!(
-        body_a2.contains("{\"type\":\"response.output_text.delta\",\"delta\":\"half ok\"}"),
-        "Split frame must be emitted intact without corruption: {body_a2:?}"
+        body_a2.contains(
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"half ok\"}\n\n"
+        ),
+        "Split frame must be emitted intact after keepalive without mid-frame corruption: {body_a2:?}"
     );
 
     // Assert Scenario B1: pre-output CapacityShed fails over with zero cooldown
@@ -8912,4 +8915,1019 @@ async fn test_phase2_gateway_hardening_slow_reasoning_capacity_shed_headers_and_
     env.assert_zero_slots(uid, kid_oauth, &[aid_oauth]).await;
     env.assert_zero_slots(uid, kid_dead, &[aid_dead]).await;
     env.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_wave2b_compaction_keepalive_abort_4xx_quota_throttle_and_capacity_shed() {
+    let _lock = TEST_MUTEX.lock().await;
+
+    // Mock OAuth endpoints for /v1/models and /v1/alpha/search `version` header verification
+    let mut model_entries = Vec::new();
+    for i in 1..=6 {
+        model_entries.push(json!({
+            "slug": format!("gpt-5.{i}"),
+            "display_name": format!("GPT 5.{i}"),
+            "visibility": "list",
+            "supported_in_api": true
+        }));
+    }
+    let (models_up_url, models_up_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({ "models": model_entries }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (alpha_up_url, alpha_up_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({ "results": [{ "title": "wave2b" }] }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_models_url: Some(format!("{models_up_url}/backend-api/codex/models")),
+        codex_alpha_search_url: Some(format!("{alpha_up_url}/backend-api/codex/alpha/search")),
+        ..Default::default()
+    })
+    .await;
+
+    // Configure deterministic tight timeouts:
+    // - first_output_timeout_seconds = 10s (non-high-reasoning compaction takes 12s > 10s!)
+    // - high_reasoning_first_output_timeout_seconds = 20s (commits at 15s, post-commit timeout at 20s!)
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.codex_client.first_output_timeout_seconds = 10;
+        s.codex_client.high_reasoning_first_output_timeout_seconds = 20;
+        s.quota_auto_pause.default_threshold_5h = 90.0;
+        s.quota_auto_pause.default_threshold_7d = 85.0;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    // 1. LIVE P0-1: Non-high-reasoning compaction event arrives early, then waits 12s (> 10s first_output_timeout)
+    let (compact_url, compact_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_compact_ok\",\"model\":\"gpt-5.4\"}}\n\nevent: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_compact_ok\"}}\n\nevent: response.compaction.compacting\ndata: {\"type\":\"response.compaction.compacting\",\"item_id\":\"cmp_1\"}\n\n",
+                ),
+            ),
+            (
+                12_000,
+                Bytes::from_static(
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"compacted ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_compact_ok\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":500,\"output_tokens\":20}}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+
+    // 2. CODE P0-3: Single-line comment `: ping\n` buffered during SlowReasoningCommit must NOT lock keepalive
+    let (comment_slow_url, _comment_slow_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (0, Bytes::from_static(b": ping\n")),
+            (
+                17_000,
+                Bytes::from_static(
+                    b"\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"comment ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_comment_ok\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+
+    // 3. CODE P0-4: Post-commit SlowReasoningCommit first-output timeout (commits at 15s, times out at 20s)
+    let (post_to_url, _post_to_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_post_to\"}}\n\n",
+                ),
+            ),
+            (
+                25_000,
+                Bytes::from_static(
+                    b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_post_to\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+
+    // 4. LIVE P1-2: Post-commit `context_length_exceeded` inside SSE `response.failed` -> 400 non-SLA, zero EWMA, preserve sticky
+    let (ctx400_url, _ctx400_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ctx400\"}}\n\n",
+                ),
+            ),
+            (
+                10,
+                Bytes::from_static(
+                    b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_ctx400\",\"error\":{\"code\":\"context_length_exceeded\",\"type\":\"invalid_request_error\",\"message\":\"Your input exceeds the context window of this model. Please adjust your input and try again.\"}}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+
+    // 5. CODE P1-4: Small pool where all 2 accounts return CapacityShed -> 503 UPSTREAM_CAPACITY_SHED (no Retry-After)
+    let (all_shed_url, _all_shed_mock) = spawn_mock_upstream(MockAction::Raw {
+        status: 503,
+        headers: vec![
+            ("content-type".into(), "application/json".into()),
+            ("retry-after".into(), "60".into()),
+        ],
+        body: Bytes::from_static(
+            br#"{"error":{"code":"server_is_overloaded","type":"overloaded_error","message":"busy"}}"#,
+        ),
+        delay_ms: 0,
+    })
+    .await;
+
+    // 6. CODE P1-4: Post-commit SSE CapacityShed preserves sticky session
+    let (post_shed_sticky_url, _post_shed_sticky_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                ),
+            ),
+            (
+                10,
+                Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"slow_down\",\"message\":\"shed\",\"retry_after\":45}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+
+    // 7. LIVE P1-1: Quota header throttle mock
+    let (quota_url, quota_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_quota_1", "gpt-5.4", 20, 10, 0),
+        headers: vec![
+            ("x-codex-primary-used-percent".into(), "12.0".into()),
+            ("x-codex-secondary-used-percent".into(), "20.0".into()),
+            ("x-codex-primary-reset-after-seconds".into(), "18000".into()),
+        ],
+        delay_ms: 0,
+    })
+    .await;
+
+    // 8. CODE P0-4: Real TCP client disconnect exceeding 8 MiB drain cap -> 499 non-SLA, zero EWMA, preserve sticky, settle partial cost
+    let big_pad = "x".repeat(256 * 1024);
+    let mut big_chunks = vec![(
+        0u64,
+        Bytes::from_static(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_disc499\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"start-499\"}\n\n",
+        ),
+    )];
+    for i in 0..38 {
+        big_chunks.push((
+            if i == 0 { 150 } else { 2 },
+            Bytes::from(format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{big_pad}\"}}\n\n"
+            )),
+        ));
+    }
+    let (disc_url, _disc_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: big_chunks,
+        abort_after_chunks: false,
+    })
+    .await;
+
+    let g_cmp = env.create_group("w2b-cmp", GroupOpts::default()).await;
+    let g_cmt = env.create_group("w2b-cmt", GroupOpts::default()).await;
+    let g_pto = env.create_group("w2b-pto", GroupOpts::default()).await;
+    let g_ctx = env.create_group("w2b-ctx", GroupOpts::default()).await;
+    let g_shed = env.create_group("w2b-shed", GroupOpts::default()).await;
+    let g_pshed = env.create_group("w2b-pshed", GroupOpts::default()).await;
+    let g_quota = env.create_group("w2b-quota", GroupOpts::default()).await;
+    let g_disc = env.create_group("w2b-disc", GroupOpts::default()).await;
+    let g_oauth = env
+        .create_group(
+            "w2b-oauth",
+            GroupOpts {
+                require_oauth_only: true,
+                allow_alpha_search: true,
+                ..Default::default()
+            },
+        )
+        .await;
+
+    let tid = env
+        .create_team(
+            "Wave2BTeam",
+            "wave2b-team",
+            &[g_cmp, g_cmt, g_pto, g_ctx, g_shed, g_pshed, g_quota, g_disc, g_oauth],
+        )
+        .await;
+    let uid = env
+        .create_user(
+            "wave2b@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(500)),
+            None,
+            20,
+            None,
+        )
+        .await;
+
+    let k_cmp = "sk-w2b-cmp-111111111111111111111";
+    let k_cmt = "sk-w2b-cmt-222222222222222222222";
+    let k_pto = "sk-w2b-pto-333333333333333333333";
+    let k_ctx = "sk-w2b-ctx-444444444444444444444";
+    let k_shed = "sk-w2b-shed-55555555555555555555";
+    let k_pshed = "sk-w2b-pshed-6666666666666666666";
+    let k_quota = "sk-w2b-quota-7777777777777777777";
+    let k_disc = "sk-w2b-disc-88888888888888888888";
+    let k_oauth = "sk-w2b-oauth-9999999999999999999";
+
+    let kid_cmp = env.create_api_key(uid, g_cmp, k_cmp, "active", None, None, json!([]), json!([])).await;
+    let kid_cmt = env.create_api_key(uid, g_cmt, k_cmt, "active", None, None, json!([]), json!([])).await;
+    let kid_pto = env.create_api_key(uid, g_pto, k_pto, "active", None, None, json!([]), json!([])).await;
+    let kid_ctx = env.create_api_key(uid, g_ctx, k_ctx, "active", None, None, json!([]), json!([])).await;
+    let kid_shed = env.create_api_key(uid, g_shed, k_shed, "active", None, None, json!([]), json!([])).await;
+    let kid_pshed = env.create_api_key(uid, g_pshed, k_pshed, "active", None, None, json!([]), json!([])).await;
+    let kid_quota = env.create_api_key(uid, g_quota, k_quota, "active", None, None, json!([]), json!([])).await;
+    let kid_disc = env.create_api_key(uid, g_disc, k_disc, "active", None, None, json!([]), json!([])).await;
+    let kid_oauth = env.create_api_key(uid, g_oauth, k_oauth, "active", None, None, json!([]), json!([])).await;
+
+    let aid_cmp = env.create_account("w2b-cmp-a", "apikey", json!({"api_key": "sk-1", "base_url": compact_url}), json!({}), 1, 5, None, &[g_cmp]).await;
+    let aid_cmt = env.create_account("w2b-cmt-a", "apikey", json!({"api_key": "sk-2", "base_url": comment_slow_url}), json!({}), 1, 5, None, &[g_cmt]).await;
+    let aid_pto = env.create_account("w2b-pto-a", "apikey", json!({"api_key": "sk-3", "base_url": post_to_url}), json!({}), 1, 5, None, &[g_pto]).await;
+    let aid_ctx = env.create_account("w2b-ctx-a", "apikey", json!({"api_key": "sk-4", "base_url": ctx400_url}), json!({}), 1, 5, None, &[g_ctx]).await;
+    let aid_shed1 = env.create_account("w2b-shed-1", "apikey", json!({"api_key": "sk-5a", "base_url": all_shed_url}), json!({}), 1, 5, None, &[g_shed]).await;
+    let aid_shed2 = env.create_account("w2b-shed-2", "apikey", json!({"api_key": "sk-5b", "base_url": all_shed_url}), json!({}), 2, 5, None, &[g_shed]).await;
+    let aid_pshed = env.create_account("w2b-pshed-a", "apikey", json!({"api_key": "sk-6", "base_url": post_shed_sticky_url}), json!({}), 1, 5, None, &[g_pshed]).await;
+    let aid_quota = env.create_account("w2b-quota-a", "apikey", json!({"api_key": "sk-7", "base_url": quota_url}), json!({}), 1, 5, None, &[g_quota]).await;
+    let aid_disc = env.create_account("w2b-disc-a", "apikey", json!({"api_key": "sk-8", "base_url": disc_url}), json!({}), 1, 5, None, &[g_disc]).await;
+    let aid_oauth = env
+        .create_account(
+            "w2b-oauth-a",
+            "oauth",
+            json!({
+                "access_token": "tok-w2b-oauth",
+                "refresh_token": "rt-w2b-oauth",
+                "chatgpt_account_id": "org-w2b-oauth"
+            }),
+            json!({}),
+            1,
+            5,
+            None,
+            &[g_oauth],
+        )
+        .await;
+
+    // Pre-pin sticky sessions for ctx400, post-shed, and disc499
+    let pin_sticky = |state: AppState, gid: i64, sid: &'static str, aid: i64| async move {
+        let mut h = HeaderMap::new();
+        h.insert("session-id", HeaderValue::from_static(sid));
+        let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+        let mut conn = state.redis.manager();
+        let _: () = redis::cmd("SET")
+            .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+            .arg(aid.to_string())
+            .arg("EX")
+            .arg(300)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        apicloud_redis::lua::sticky_session_key(gid, &sh)
+    };
+    let sk_ctx = pin_sticky(env.state.clone(), g_ctx, "w2b-ctx-sess", aid_ctx).await;
+    let sk_pshed = pin_sticky(env.state.clone(), g_pshed, "w2b-pshed-sess", aid_pshed).await;
+    let sk_disc = pin_sticky(env.state.clone(), g_disc, "w2b-disc-sess", aid_disc).await;
+
+    // Run slow concurrent SSE scenarios (12s compaction, 17s comment keepalive, 20s post-commit timeout)
+    // alongside fast fault scenarios in parallel (~20s total wall clock!).
+    let auth_cmp = format!("Bearer {k_cmp}");
+    let auth_cmt = format!("Bearer {k_cmt}");
+    let auth_pto = format!("Bearer {k_pto}");
+    let auth_ctx = format!("Bearer {k_ctx}");
+    let auth_shed = format!("Bearer {k_shed}");
+    let auth_pshed = format!("Bearer {k_pshed}");
+    let auth_oauth = format!("Bearer {k_oauth}");
+
+    let hdrs_cmp = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_cmp.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let hdrs_cmt = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_cmt.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let hdrs_pto = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_pto.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let hdrs_ctx = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_ctx.as_str()),
+        ("session-id", "w2b-ctx-sess"),
+        ("content-type", "application/json"),
+    ];
+    let hdrs_shed = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_shed.as_str()),
+    ];
+    let hdrs_pshed = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_pshed.as_str()),
+        ("session-id", "w2b-pshed-sess"),
+        ("content-type", "application/json"),
+    ];
+    let hdrs_oauth = [
+        ("user-agent", CODEX_UA),
+        ("authorization", auth_oauth.as_str()),
+    ];
+
+    let (res_cmp, res_cmt, res_pto, res_ctx, res_shed, res_pshed, res_models, res_alpha) = tokio::join!(
+        send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_cmp,
+            Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "reasoning": {"effort": "disabled"},
+                    "input": "large compaction"
+                })
+                .to_string(),
+            ),
+        ),
+        send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_cmt,
+            Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "reasoning": {"effort": "ultra"},
+                    "input": "comment slow"
+                })
+                .to_string(),
+            ),
+        ),
+        send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_pto,
+            Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "stream": true,
+                    "reasoning": {"effort": "high"},
+                    "input": "post commit timeout"
+                })
+                .to_string(),
+            ),
+        ),
+        send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_ctx,
+            Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "too long"}).to_string()),
+        ),
+        send_json(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_shed,
+            Some(json!({"model": "gpt-5.4", "stream": false, "input": "all shed"})),
+        ),
+        send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &hdrs_pshed,
+            Bytes::from(json!({"model": "gpt-5.4", "stream": true, "input": "post shed sticky"}).to_string()),
+        ),
+        send_req(
+            &env.app,
+            Method::GET,
+            "/v1/models?client_version=0.180.0",
+            &hdrs_oauth,
+            Bytes::new(),
+        ),
+        send_json(
+            &env.app,
+            Method::POST,
+            "/v1/alpha/search",
+            &hdrs_oauth,
+            Some(json!({"query": "codex version header"})),
+        ),
+    );
+
+    // Verify 1: compaction.compacting 12s (> 10s first_output_timeout) succeeds without timeout/failover
+    assert_eq!(res_cmp.0, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&res_cmp.2).contains("compacted ok"));
+    assert_eq!(compact_mock.hit_count(), 1);
+    assert_eq!(env.state.ewma.get(aid_cmp).stream_timeout_10m, 0);
+
+    // Verify 2: single-line comment `: ping\n` buffered in cs_rewriter does NOT lock `: keepalive\n\n`
+    assert_eq!(res_cmt.0, StatusCode::OK);
+    let body_cmt = String::from_utf8_lossy(&res_cmt.2);
+    assert!(
+        body_cmt.starts_with(": keepalive\n\n"),
+        "Single-line comment in staged_chunks must not block initial keepalive: {body_cmt:?}"
+    );
+    assert!(body_cmt.contains("comment ok"));
+
+    // Verify 3: post-commit SlowReasoningCommit first-output timeout emits canonical `event: error` + 504 + stream_timeout window
+    assert_eq!(res_pto.0, StatusCode::OK);
+    let body_pto = String::from_utf8_lossy(&res_pto.2);
+    assert!(
+        body_pto.contains("event: error\ndata:")
+            && body_pto.contains("UPSTREAM_SSE_FIRST_OUTPUT_TIMEOUT"),
+        "Post-commit SSE timeout must emit canonical error event frame: {body_pto:?}"
+    );
+    assert_eq!(env.state.ewma.get(aid_pto).stream_timeout_10m, 1);
+    assert_eq!(
+        env.state.ewma.get(aid_pto).samples,
+        0,
+        "Post-commit SSE timeout must use record_stream_timeout, not ewma.record_error"
+    );
+
+    // Verify 4: post-commit `context_length_exceeded` -> 400 client non-SLA, zero EWMA, sticky preserved
+    assert_eq!(res_ctx.0, StatusCode::OK);
+    assert_eq!(env.state.ewma.get(aid_ctx).samples, 0);
+    {
+        let mut conn = env.state.redis.manager();
+        let sticky_val: Option<String> = redis::cmd("GET")
+            .arg(&sk_ctx)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            sticky_val.as_deref(),
+            Some(aid_ctx.to_string().as_str()),
+            "Post-commit context_length_exceeded must preserve sticky session"
+        );
+    }
+
+    // Verify 5: all-CapacityShed small pool returns 503 UPSTREAM_CAPACITY_SHED with NO Retry-After header
+    assert_eq!(res_shed.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res_shed.2["error"]["code"], "UPSTREAM_CAPACITY_SHED");
+    assert!(
+        res_shed.1.get(header::RETRY_AFTER).is_none(),
+        "UPSTREAM_CAPACITY_SHED must NOT emit Retry-After: {:?}",
+        res_shed.1
+    );
+    assert_eq!(env.state.ewma.get(aid_shed1).samples, 0);
+    assert_eq!(env.state.ewma.get(aid_shed2).samples, 0);
+
+    // Verify 6: post-commit CapacityShed preserves sticky session
+    assert_eq!(res_pshed.0, StatusCode::OK);
+    {
+        let mut conn = env.state.redis.manager();
+        let sticky_val: Option<String> = redis::cmd("GET")
+            .arg(&sk_pshed)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            sticky_val.as_deref(),
+            Some(aid_pshed.to_string().as_str()),
+            "Post-commit CapacityShed must preserve sticky session"
+        );
+    }
+
+    // Verify 8 (part A): `/v1/models` and `/v1/alpha/search` send canonical `version` header
+    assert_eq!(res_models.0, StatusCode::OK);
+    assert_eq!(res_alpha.0, StatusCode::OK);
+    let m_reqs = models_up_mock.recorded_requests().await;
+    assert!(!m_reqs.is_empty());
+    assert!(
+        m_reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("version") && v == "0.180.0"),
+        "/v1/models OAuth probe must include `version` header: {:?}",
+        m_reqs[0].headers
+    );
+    let a_reqs = alpha_up_mock.recorded_requests().await;
+    assert_eq!(a_reqs.len(), 1);
+    assert!(
+        a_reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("version") && v == "0.180.0"),
+        "/v1/alpha/search OAuth request must include `version` header: {:?}",
+        a_reqs[0].headers
+    );
+
+    // Verify 7 (LIVE P1-1): Quota header throttling (first sample writes, duplicate skips, threshold crossing bypasses 5s debounce)
+    let auth_quota = format!("Bearer {k_quota}");
+    let (st_q1, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", auth_quota.as_str())],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "q1"})),
+    )
+    .await;
+    assert_eq!(st_q1, StatusCode::OK);
+    let mut ts1: Option<String> = None;
+    for _ in 0..80 {
+        let extra: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid_quota)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        if extra["codex_5h_used_percent"].as_f64() == Some(12.0) {
+            ts1 = extra["codex_usage_updated_at"].as_str().map(ToString::to_string);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let ts1 = ts1.expect("first quota sample must persist");
+    env.state.reload_scheduler_snapshot().await;
+
+    // Duplicate sample -> throttled (no DB write)
+    let (st_q2, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", auth_quota.as_str())],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "q2"})),
+    )
+    .await;
+    assert_eq!(st_q2, StatusCode::OK);
+    // MOCK-LATENCY: allow any accidental spawned quota write task to settle before asserting unchanged updated_at
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let extra_after_dup: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+        .bind(aid_quota)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        extra_after_dup["codex_usage_updated_at"].as_str(),
+        Some(ts1.as_str()),
+        "Unchanged quota header must be throttled and skip DB write"
+    );
+
+    // Threshold crossing (12% -> 92% >= 90%) within 5s bypasses debounce immediately!
+    quota_mock
+        .push(MockAction::JsonOk {
+            body: ok_response_json("resp_quota_3", "gpt-5.4", 20, 10, 0),
+            headers: vec![
+                ("x-codex-primary-used-percent".into(), "92.0".into()),
+                ("x-codex-secondary-used-percent".into(), "20.0".into()),
+            ],
+            delay_ms: 0,
+        })
+        .await;
+    let (st_q3, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", auth_quota.as_str())],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "q3"})),
+    )
+    .await;
+    assert_eq!(st_q3, StatusCode::OK);
+    let mut crossed_persisted = false;
+    for _ in 0..80 {
+        let extra: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid_quota)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        if extra["codex_5h_used_percent"].as_f64() == Some(92.0) {
+            crossed_persisted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        crossed_persisted,
+        "Threshold-crossing quota update must bypass 5s debounce and persist immediately"
+    );
+
+    // Verify 8 (part B, CODE P0-4): Client disconnect exceeding 8 MiB drain cap -> 499 non-SLA, zero EWMA, sticky preserved, partial cost settled
+    sqlx::query("UPDATE api_keys SET quota_used = 0 WHERE id = $1")
+        .bind(kid_disc)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    {
+        let mut tcp = TcpStream::connect(env.server_addr).await.unwrap();
+        let body_str = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "input": "client disconnect 8mib drain test prompt"
+        })
+        .to_string();
+        let raw_http = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: {CODEX_UA}\r\nAuthorization: Bearer {k_disc}\r\nSession-Id: w2b-disc-sess\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+            body_str.len()
+        );
+        tcp.write_all(raw_http.as_bytes()).await.unwrap();
+        let mut recv_buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let got_first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let n = tcp.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                recv_buf.extend_from_slice(&tmp[..n]);
+                if String::from_utf8_lossy(&recv_buf).contains("start-499") {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(got_first);
+        drop(tcp);
+    }
+    env.assert_zero_slots(uid, kid_disc, &[aid_disc]).await;
+    env.state.batcher.flush_now().await.unwrap();
+
+    assert_eq!(
+        env.state.ewma.get(aid_disc).samples,
+        0,
+        "Client disconnect 499 must NOT penalize account EWMA"
+    );
+    {
+        let mut conn = env.state.redis.manager();
+        let sticky_val: Option<String> = redis::cmd("GET")
+            .arg(&sk_disc)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            sticky_val.as_deref(),
+            Some(aid_disc.to_string().as_str()),
+            "Client disconnect 499 must NOT clear sticky session"
+        );
+    }
+    let disc_key_used: Decimal =
+        sqlx::query_scalar("SELECT quota_used FROM api_keys WHERE id = $1")
+            .bind(kid_disc)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert!(
+        disc_key_used > Decimal::ZERO,
+        "Client disconnect 499 must still settle consumed partial cost: {disc_key_used}"
+    );
+
+    // Check ops_error_logs rows for pto (504), ctx400 (400 non-SLA), disc499 (499 non-SLA), and all-shed (503 capacity_shed)
+    let pto_row: (i32, Option<i32>, String, bool) = sqlx::query_as(
+        "SELECT status_code, upstream_status_code, error_category, count_in_sla FROM ops_error_logs WHERE account_id = $1",
+    )
+    .bind(aid_pto)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(pto_row, (504, Some(200), "timeout".to_string(), true));
+
+    let ctx_row: (i32, Option<i32>, String, String, bool) = sqlx::query_as(
+        "SELECT status_code, upstream_status_code, error_phase, error_category, count_in_sla FROM ops_error_logs WHERE account_id = $1",
+    )
+    .bind(aid_ctx)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        ctx_row,
+        (
+            400,
+            Some(200),
+            "client".to_string(),
+            "context_limit".to_string(),
+            false
+        )
+    );
+
+    let disc_row: (i32, Option<i32>, String, String, bool) = sqlx::query_as(
+        "SELECT status_code, upstream_status_code, error_phase, error_category, count_in_sla FROM ops_error_logs WHERE account_id = $1",
+    )
+    .bind(aid_disc)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        disc_row,
+        (
+            499,
+            Some(200),
+            "client".to_string(),
+            "client_cancelled".to_string(),
+            false
+        )
+    );
+
+    let shed_term_cat: String = sqlx::query_scalar(
+        "SELECT error_category FROM ops_error_logs WHERE group_id = $1 AND count_in_sla = TRUE",
+    )
+    .bind(g_shed)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(shed_term_cat, "capacity_shed");
+
+    env.assert_zero_slots(uid, kid_cmp, &[aid_cmp]).await;
+    env.assert_zero_slots(uid, kid_cmt, &[aid_cmt]).await;
+    env.assert_zero_slots(uid, kid_pto, &[aid_pto]).await;
+    env.assert_zero_slots(uid, kid_ctx, &[aid_ctx]).await;
+    env.assert_zero_slots(uid, kid_shed, &[aid_shed1, aid_shed2]).await;
+    env.assert_zero_slots(uid, kid_pshed, &[aid_pshed]).await;
+    env.assert_zero_slots(uid, kid_quota, &[aid_quota]).await;
+    env.assert_zero_slots(uid, kid_oauth, &[aid_oauth]).await;
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_wave2b_active_sse_sigterm_no_busy_spin_and_pubsub_proxy_evict() {
+    let _lock = TEST_MUTEX.lock().await;
+    ensure_debug_tracing();
+
+    // Initialize AppState with `spawn_background_tasks = true` to verify real Redis Pub/Sub
+    // consumption of `InvalidationEvent::ProxyEvict` and `InvalidationEvent::Scheduler` (`lib.rs`).
+    let cfg = Arc::new(test_bootstrap_config());
+    let state = init_app_state(cfg.clone(), Arc::new(|_| {}), true)
+        .await
+        .expect("init_app_state(bg=true) failed");
+    {
+        let mut conn = state.redis.manager();
+        let mut cursor: u64 = 0;
+        loop {
+            let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("COUNT")
+                .arg(500)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            if !keys.is_empty() {
+                let _: i64 = redis::cmd("DEL").arg(&keys).query_async(&mut conn).await.unwrap();
+            }
+            if next_cursor == 0 {
+                break;
+            }
+            cursor = next_cursor;
+        }
+    }
+    sqlx::query(
+        "TRUNCATE audit_logs, email_verifications, api_keys, team_groups, team_members, account_groups, accounts, proxies, teams, groups, settings, users RESTART IDENTITY CASCADE",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("TRUNCATE usage_logs, ops_error_logs, usage_rollups_hourly, usage_billing_dedup")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    bootstrap_initial_admin_and_group(&state.db, &cfg)
+        .await
+        .unwrap();
+    state.reload_runtime_settings().await;
+    state.reload_scheduler_snapshot().await;
+
+    // --- Part A: Verify Pub/Sub `ProxyEvict` evicts H2 fallback and `Scheduler` invalidates `account_usage_l1` ---
+    let cd = apicloud_core::config::TransportCooldownSettings {
+        h2_fallback_error_threshold: 1,
+        h2_fallback_ttl_seconds: 300,
+        ..Default::default()
+    };
+    state.http_pool.record_proxy_h2_error(99, &cd);
+    assert!(
+        state.http_pool.proxy_h1_fallback_remaining_secs(99).is_some(),
+        "Precondition: proxy 99 must be in H1 fallback"
+    );
+    state
+        .account_usage_l1
+        .insert((), Arc::new(std::collections::HashMap::new()));
+    assert!(state.account_usage_l1.get(&()).is_some());
+
+    // Publish from a different node_id so local subscriber does not skip self-echo (retry briefly until subscribed)
+    let mut proxy_evicted = false;
+    let mut usage_invalidated = false;
+    for _ in 0..40 {
+        if !proxy_evicted {
+            let _ = apicloud_redis::cache::publish_invalidation_from(
+                &state.redis,
+                &apicloud_redis::cache::InvalidationEvent::ProxyEvict { proxy_id: 99 },
+                Some("peer-node-wave2b"),
+            )
+            .await;
+        }
+        if !usage_invalidated {
+            let _ = apicloud_redis::cache::publish_invalidation_from(
+                &state.redis,
+                &apicloud_redis::cache::InvalidationEvent::Scheduler,
+                Some("peer-node-wave2b"),
+            )
+            .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if state.http_pool.proxy_h1_fallback_remaining_secs(99).is_none() {
+            proxy_evicted = true;
+        }
+        if state.account_usage_l1.get(&()).is_none() {
+            usage_invalidated = true;
+        }
+        if proxy_evicted && usage_invalidated {
+            break;
+        }
+    }
+    assert!(
+        proxy_evicted,
+        "Pub/Sub InvalidationEvent::ProxyEvict must evict http_pool H2 fallback state"
+    );
+    assert!(
+        usage_invalidated,
+        "Pub/Sub InvalidationEvent::Scheduler must invalidate account_usage_l1"
+    );
+
+    // --- Part B (CODE P0-2): Active SSE (`client_alive == true`) during `shutdown_token.cancel()`
+    // must NOT busy-spin or tear down the active stream; it drains cleanly to `response.completed`! ---
+    let send_second = Arc::new(Notify::new());
+    let second_sent = Arc::new(Notify::new());
+    let release_end = Arc::new(Notify::new());
+    let (ctrl_url, _ctrl_mock) = spawn_mock_upstream(MockAction::SseControlled {
+        first_chunk: Bytes::from_static(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_sigterm_ok\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"before-sigterm\"}\n\n",
+        ),
+        second_chunk: Bytes::from_static(
+            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"after-sigterm\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_sigterm_ok\",\"usage\":{\"input_tokens\":100,\"output_tokens\":25}}}\n\n",
+        ),
+        send_second: send_second.clone(),
+        second_sent: second_sent.clone(),
+        release_end: release_end.clone(),
+    })
+    .await;
+
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app_srv = app.clone();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app_srv.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let gid: i64 = sqlx::query_scalar("SELECT id FROM groups LIMIT 1")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO teams (name, slug, status, join_policy, default_quota_7d, default_concurrency, default_group_id) VALUES ('SigTeam', 'sig-team', 'active', 'open', 100.0, 10, $1) RETURNING id",
+    )
+    .bind(gid)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2)")
+        .bind(tid)
+        .bind(gid)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let uid: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, username, password_hash, role, status, quota_limit_7d, concurrency_limit) VALUES ('sig@corp.test', 'sig', 'h', 'member', 'active', 100.0, 10) RETURNING id",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO team_members (team_id, user_id, team_role, join_status) VALUES ($1, $2, 'member', 'active')")
+        .bind(tid)
+        .bind(uid)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let raw_key = "sk-w2b-sigterm-11111111111111111";
+    let kh = hash_api_key(raw_key);
+    let _kid: i64 = sqlx::query_scalar(
+        "INSERT INTO api_keys (user_id, group_id, name, key_hash, key_prefix, key_last4, status) VALUES ($1, $2, 'sig-k', $3, 'sk-w2b-sig', '1111', 'active') RETURNING id",
+    )
+    .bind(uid)
+    .bind(gid)
+    .bind(&kh[..])
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let enc = encrypt_secret(
+        state.aes_key_ref(),
+        &json!({"api_key": "sk-sig", "base_url": ctrl_url}).to_string(),
+    )
+    .unwrap();
+    let aid: i64 = sqlx::query_scalar(
+        "INSERT INTO accounts (name, auth_type, status, credentials_encrypted, extra, priority, concurrency, schedulable) VALUES ('sig-acc', 'apikey', 'active', $1, '{}', 1, 5, TRUE) RETURNING id",
+    )
+    .bind(enc)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_groups (account_id, group_id) VALUES ($1, $2)")
+        .bind(aid)
+        .bind(gid)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    state.reload_scheduler_snapshot().await;
+
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let body_str = json!({"model": "gpt-5.4", "stream": true, "input": "active sigterm"}).to_string();
+    let raw_http = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: {CODEX_UA}\r\nAuthorization: Bearer {raw_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+        body_str.len()
+    );
+    tcp.write_all(raw_http.as_bytes()).await.unwrap();
+
+    let mut recv_buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let got_first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let n = tcp.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            recv_buf.extend_from_slice(&tmp[..n]);
+            if String::from_utf8_lossy(&recv_buf).contains("before-sigterm") {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(got_first);
+
+    // Cancel shutdown_token while client_alive == true, hold briefly to verify no busy-spin crash/abort, then finish stream
+    state.shutdown_token.cancel();
+    // MOCK-LATENCY: hold active SSE open after shutdown_token cancel to verify non-busy-spin drain
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    send_second.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), second_sent.notified())
+        .await
+        .unwrap();
+    release_end.notify_one();
+
+    let got_done = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let n = tcp.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            recv_buf.extend_from_slice(&tmp[..n]);
+        }
+        String::from_utf8_lossy(&recv_buf).to_string()
+    })
+    .await
+    .unwrap();
+    assert!(
+        got_done.contains("after-sigterm") && got_done.contains("resp_sigterm_ok"),
+        "Active SSE stream must complete cleanly during graceful shutdown: {got_done:?}"
+    );
+
+    state.bg_tasks.close();
+    tokio::time::timeout(std::time::Duration::from_secs(5), state.bg_tasks.wait())
+        .await
+        .unwrap();
+    state.batcher.flush_now().await.unwrap();
+    let usage_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usage_logs WHERE user_id = $1")
+        .bind(uid)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let err_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM ops_error_logs WHERE user_id = $1")
+        .bind(uid)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(usage_cnt, 1);
+    assert_eq!(err_cnt, 0);
+
+    state.batcher.shutdown().await;
+    srv_handle.abort();
 }

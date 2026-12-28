@@ -1,5 +1,7 @@
 use apicloud_core::config::{BootstrapConfig, EmailVerificationMode};
-use apicloud_core::crypto::{derive_hmac_subkey, encrypt_secret, hmac_sha256};
+use apicloud_core::crypto::{decrypt_secret, derive_hmac_subkey, encrypt_secret, hmac_sha256};
+use apicloud_redis::cache::INVALIDATE_CHANNEL;
+use apicloud_server::state::TestUpstreamOverrides;
 use apicloud_server::{
     bootstrap_initial_admin_and_group, build_router, init_app_state, run_builtin_healthcheck,
 };
@@ -8,9 +10,11 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use chrono::{Duration, Utc};
+use futures_util::StreamExt;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -172,6 +176,12 @@ impl MtpHarness {
             state,
             app,
         }
+    }
+
+    fn with_overrides(mut self, overrides: TestUpstreamOverrides) -> Self {
+        self.state = self.state.with_test_upstream_overrides(overrides);
+        self.app = build_router(self.state.clone());
+        self
     }
 
     async fn req(
@@ -2297,4 +2307,793 @@ async fn test_round2_member_rate_limits_admin_keys_dashboard_and_edge_branches()
         .await;
     assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(v["error"]["code"], "KEY_CREATE_RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn test_wave2b_control_plane_credentials_safety_observability_and_partial_indexes() {
+    use axum::routing::{get, post};
+
+    #[derive(Clone)]
+    struct MockWhamState {
+        usage_queue: Arc<Mutex<VecDeque<(StatusCode, Value)>>>,
+        sub_response: Arc<Mutex<(StatusCode, Value)>>,
+        reset_query_queue: Arc<Mutex<VecDeque<(StatusCode, Value)>>>,
+        reset_consume_queue: Arc<Mutex<VecDeque<(StatusCode, Value)>>>,
+        /// Optional hook executed during `/subscriptions` to simulate concurrent OAuth rotation.
+        on_sub_hook: Arc<Mutex<Option<(sqlx::PgPool, i64, String)>>>,
+    }
+
+    let mock_state = MockWhamState {
+        usage_queue: Arc::new(Mutex::new(VecDeque::new())),
+        sub_response: Arc::new(Mutex::new((StatusCode::OK, json!({})))),
+        reset_query_queue: Arc::new(Mutex::new(VecDeque::new())),
+        reset_consume_queue: Arc::new(Mutex::new(VecDeque::new())),
+        on_sub_hook: Arc::new(Mutex::new(None)),
+    };
+
+    let mock_router = Router::new()
+        .route(
+            "/wham/usage",
+            get({
+                let st = mock_state.clone();
+                move || {
+                    let st = st.clone();
+                    async move {
+                        let (code, body) = st.usage_queue.lock().await.pop_front().unwrap_or((
+                            StatusCode::OK,
+                            json!({
+                                "plan_type": "pro",
+                                "rate_limit": {
+                                    "primary_window": { "used_percent": 12.0, "limit_window_seconds": 18000, "reset_after_seconds": 3600 },
+                                    "secondary_window": { "used_percent": 20.0, "limit_window_seconds": 604800, "reset_after_seconds": 86400 }
+                                }
+                            }),
+                        ));
+                        (code, axum::Json(body))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/subscriptions",
+            get({
+                let st = mock_state.clone();
+                move || {
+                    let st = st.clone();
+                    async move {
+                        if let Some((pool, aid, rotated_enc)) = st.on_sub_hook.lock().await.take() {
+                            sqlx::query(
+                                "UPDATE accounts SET credentials_encrypted = $2, updated_at = now() WHERE id = $1",
+                            )
+                            .bind(aid)
+                            .bind(&rotated_enc)
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                        }
+                        let (code, body) = st.sub_response.lock().await.clone();
+                        (code, axum::Json(body))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/wham/rate-limit-reset-credits",
+            get({
+                let st = mock_state.clone();
+                move || {
+                    let st = st.clone();
+                    async move {
+                        let (code, body) = st
+                            .reset_query_queue
+                            .lock()
+                            .await
+                            .pop_front()
+                            .unwrap_or((StatusCode::OK, json!({ "available_count": 0, "credits": [] })));
+                        (code, axum::Json(body))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/wham/rate-limit-reset-credits/consume",
+            post({
+                let st = mock_state.clone();
+                move || {
+                    let st = st.clone();
+                    async move {
+                        let (code, body) = st
+                            .reset_consume_queue
+                            .lock()
+                            .await
+                            .pop_front()
+                            .unwrap_or((StatusCode::OK, json!({ "code": "reset", "windows_reset": 2 })));
+                        (code, axum::Json(body))
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let base = format!("http://{mock_addr}");
+    let h = MtpHarness::new().await.with_overrides(TestUpstreamOverrides {
+        wham_usage_url: Some(format!("{base}/wham/usage")),
+        subscriptions_url: Some(format!("{base}/subscriptions")),
+        wham_reset_credits_url: Some(format!("{base}/wham/rate-limit-reset-credits")),
+        wham_reset_credits_consume_url: Some(format!(
+            "{base}/wham/rate-limit-reset-credits/consume"
+        )),
+        ..TestUpstreamOverrides::default()
+    });
+    let (admin_tok, admin_id) = h.admin_login().await;
+
+    // -------------------------------------------------------------------------
+    // 1. Migration 0008: verify partial indexes exist on partitioned `ops_error_logs`
+    // -------------------------------------------------------------------------
+    let idx_rows: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT indexname, indexdef
+        FROM pg_indexes
+        WHERE schemaname = 'public'
+          AND tablename = 'ops_error_logs'
+          AND indexname IN (
+              'idx_ops_error_logs_has_account_created',
+              'idx_ops_error_logs_sla_created'
+          )
+        ORDER BY indexname
+        "#,
+    )
+    .fetch_all(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        idx_rows.len(),
+        2,
+        "migration 0008 must create both partial indexes on ops_error_logs, found: {idx_rows:?}"
+    );
+    assert_eq!(idx_rows[0].0, "idx_ops_error_logs_has_account_created");
+    assert!(
+        idx_rows[0].1.contains("account_id IS NOT NULL"),
+        "unexpected indexdef: {}",
+        idx_rows[0].1
+    );
+    assert_eq!(idx_rows[1].0, "idx_ops_error_logs_sla_created");
+    assert!(
+        idx_rows[1].1.contains("count_in_sla = true"),
+        "unexpected indexdef: {}",
+        idx_rows[1].1
+    );
+    // Verify child partitions inherit both partial indexes in PG19
+    let child_idx_cnt: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)::bigint
+        FROM pg_indexes
+        WHERE schemaname = 'public'
+          AND tablename = 'ops_error_logs_default'
+          AND (
+              indexdef LIKE '%WHERE (account_id IS NOT NULL)%'
+              OR indexdef LIKE '%WHERE (count_in_sla = true)%'
+          )
+        "#,
+    )
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        child_idx_cnt, 2,
+        "child partition ops_error_logs_default must inherit both partial indexes"
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. P0-1: `refresh_account_quota` persists `plan_type` & `subscription_expires_at`
+    //    into `accounts.extra` (and `expires_at`) WITHOUT overwriting `credentials_encrypted`.
+    // -------------------------------------------------------------------------
+    let (st, acc_r) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "Wave2BOAuthAcc",
+                "auth_type": "oauth",
+                "credentials": {
+                    "access_token": "ey-initial-access",
+                    "refresh_token": "rt-initial-single-use",
+                    "token_expires_at": (Utc::now() + Duration::hours(2)).to_rfc3339(),
+                    "plan_type": "plus",
+                    "chatgpt_account_id": "org_wave2b"
+                },
+                "group_ids": [1]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create oauth account failed: {acc_r}");
+    let oauth_id = acc_r["id"].as_i64().unwrap();
+    // Synchronous reload on create_account makes the new account immediately visible
+    assert!(
+        h.state.snapshots.load().by_id.contains_key(&oauth_id),
+        "create_account must synchronously reload scheduler snapshot"
+    );
+
+    // Simulate concurrent OAuth refresh rotating `refresh_token` while `/subscriptions` is in flight.
+    let rotated_creds = json!({
+        "access_token": "ey-rotated-access",
+        "refresh_token": "rt-rotated-concurrently",
+        "token_expires_at": (Utc::now() + Duration::hours(3)).to_rfc3339(),
+        "plan_type": "plus",
+        "chatgpt_account_id": "org_wave2b"
+    });
+    let rotated_enc = encrypt_secret(h.state.aes_key_ref(), &rotated_creds.to_string()).unwrap();
+    *mock_state.on_sub_hook.lock().await =
+        Some((h.state.db.clone(), oauth_id, rotated_enc.clone()));
+    let new_sub_exp = (Utc::now() + Duration::days(45))
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_utc();
+    *mock_state.sub_response.lock().await = (
+        StatusCode::OK,
+        json!({
+            "plan_type": "pro",
+            "active_until": new_sub_exp.to_rfc3339()
+        }),
+    );
+
+    let (st, q_res) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{oauth_id}/quota/refresh"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "refresh_account_quota failed: {q_res}");
+
+    let (db_creds_enc, db_extra, db_exp): (String, Value, Option<chrono::DateTime<Utc>>) =
+        sqlx::query_as("SELECT credentials_encrypted, extra, expires_at FROM accounts WHERE id = $1")
+            .bind(oauth_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        db_creds_enc, rotated_enc,
+        "P0-1: refresh_account_quota must NEVER overwrite credentials_encrypted"
+    );
+    let decrypted: Value =
+        serde_json::from_str(&decrypt_secret(h.state.aes_key_ref(), &db_creds_enc).unwrap())
+            .unwrap();
+    assert_eq!(decrypted["refresh_token"], "rt-rotated-concurrently");
+    assert_eq!(db_extra["plan_type"], "pro");
+    assert!(db_extra["subscription_expires_at"].is_string());
+    assert_eq!(db_exp, Some(new_sub_exp));
+    assert_eq!(
+        h.state.snapshots.load().by_id.get(&oauth_id).unwrap().plan_type(),
+        Some("pro"),
+        "extra.plan_type must override stale credentials.plan_type"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. P1-1 / P1-2 / P2-5: Pub/Sub broadcasts, EWMA 403/timeout sliding window
+    //    exposure & reset on update_account / consume_reset_credit / delete_account,
+    //    plus proxy h1_fallback_remaining_secs & ProxyEvict broadcast.
+    // -------------------------------------------------------------------------
+    let redis_client = redis::Client::open(h.cfg.redis_url.as_str()).unwrap();
+    let mut pubsub = redis_client.get_async_pubsub().await.unwrap();
+    pubsub.subscribe(INVALIDATE_CHANNEL).await.unwrap();
+    let mut ps_stream = pubsub.into_on_message();
+
+    async fn expect_pubsub_event(
+        stream: &mut (impl futures_util::Stream<Item = redis::Msg> + Unpin),
+        expected_kind: &str,
+        id_field: Option<(&str, i64)>,
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut seen = Vec::new();
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for PubSub kind={expected_kind} id={id_field:?}; seen={seen:?}"
+            );
+            let msg = tokio::time::timeout(rem, stream.next())
+                .await
+                .expect("pubsub timeout")
+                .expect("pubsub closed");
+            let payload: String = msg.get_payload().unwrap();
+            let v: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
+            let ev = v.get("event").unwrap_or(&v);
+            seen.push(payload.clone());
+            if ev.get("kind").and_then(|k| k.as_str()) == Some(expected_kind) {
+                if let Some((f, expected_id)) = id_field {
+                    if ev.get(f).and_then(|x| x.as_i64()) == Some(expected_id) {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Seed sliding-window 403s, stream timeouts, and overload streak
+    h.state.ewma.record_forbidden_403(oauth_id);
+    h.state.ewma.record_forbidden_403(oauth_id);
+    h.state.ewma.record_stream_timeout(oauth_id);
+    h.state.ewma.record_stream_timeout(oauth_id);
+    h.state.ewma.record_overload(oauth_id);
+
+    // Also verify `overload_until` & `temp_unschedulable_until` future vs expired filtering
+    let future_ts = Utc::now() + Duration::minutes(10);
+    let past_ts = Utc::now() - Duration::minutes(10);
+    sqlx::query(
+        "UPDATE accounts SET status = 'error', overload_until = $2, temp_unschedulable_until = $2 WHERE id = $1",
+    )
+    .bind(oauth_id)
+    .bind(future_ts)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    let (st, acc_b_r) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "Wave2BExpiredCooldownAcc",
+                "auth_type": "apikey",
+                "credentials": { "api_key": "sk-wave2b-exp" },
+                "group_ids": [1]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let exp_acc_id = acc_b_r["id"].as_i64().unwrap();
+    sqlx::query(
+        "UPDATE accounts SET overload_until = $2, temp_unschedulable_until = $2 WHERE id = $1",
+    )
+    .bind(exp_acc_id)
+    .bind(past_ts)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    h.state.reload_scheduler_snapshot().await;
+
+    let (st, list_obs) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = list_obs["accounts"].as_array().unwrap();
+    let dto_a = arr.iter().find(|a| a["id"] == oauth_id).unwrap();
+    assert_eq!(dto_a["plan_type"], "pro");
+    assert_eq!(dto_a["health_metrics"]["forbidden_403_3h"], 2);
+    assert_eq!(dto_a["health_metrics"]["stream_timeout_10m"], 2);
+    assert!(
+        dto_a["overload_until"].is_string(),
+        "future overload_until must be exposed"
+    );
+    assert!(
+        dto_a["temp_unschedulable_until"].is_string(),
+        "future temp_unschedulable_until must be exposed"
+    );
+    let dto_b = arr.iter().find(|a| a["id"] == exp_acc_id).unwrap();
+    assert!(
+        dto_b["overload_until"].is_null(),
+        "expired overload_until must be filtered as null"
+    );
+    assert!(
+        dto_b["temp_unschedulable_until"].is_null(),
+        "expired temp_unschedulable_until must be filtered as null"
+    );
+
+    // Recover account from `error` -> `active` via `update_account` -> clears 403/timeout/overload EWMA & broadcasts EwmaReset + Scheduler
+    let (st, upd_r) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/accounts/{oauth_id}"),
+            Some(&admin_tok),
+            Some(json!({ "status": "active" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "update_account failed: {upd_r}");
+    expect_pubsub_event(&mut ps_stream, "ewma_reset", Some(("account_id", oauth_id))).await;
+    expect_pubsub_event(&mut ps_stream, "scheduler", None).await;
+    let health_after_upd = h.state.ewma.get(oauth_id);
+    assert_eq!(health_after_upd.forbidden_403_3h, 0);
+    assert_eq!(health_after_upd.stream_timeout_10m, 0);
+    assert_eq!(health_after_upd.overload_streak, 0);
+
+    // Immediate `list_accounts` sees active status and cleared sliding windows without manual reload
+    let (st, list_after_upd) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let dto_a_upd = list_after_upd["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == oauth_id)
+        .unwrap();
+    assert_eq!(dto_a_upd["status"], "active");
+    assert_eq!(dto_a_upd["health_metrics"]["forbidden_403_3h"], 0);
+    assert_eq!(dto_a_upd["health_metrics"]["stream_timeout_10m"], 0);
+
+    // Also verify `schedulable = true` and `fingerprint_changed` reset EWMA & broadcast EwmaReset
+    h.state.ewma.record_forbidden_403(oauth_id);
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/accounts/{oauth_id}"),
+            Some(&admin_tok),
+            Some(json!({ "schedulable": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    expect_pubsub_event(&mut ps_stream, "ewma_reset", Some(("account_id", oauth_id))).await;
+    assert_eq!(h.state.ewma.get(oauth_id).forbidden_403_3h, 0);
+
+    h.state.ewma.record_stream_timeout(oauth_id);
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/accounts/{oauth_id}"),
+            Some(&admin_tok),
+            Some(json!({ "codex_fingerprint_mode": "session" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    expect_pubsub_event(&mut ps_stream, "ewma_reset", Some(("account_id", oauth_id))).await;
+    assert_eq!(h.state.ewma.get(oauth_id).stream_timeout_10m, 0);
+
+    // Consume reset credit with degraded follow-up `/wham/usage` (500):
+    // must clear stale `codex_5h_reset_at` & `codex_7d_reset_at` to null AND reset EWMA + broadcast EwmaReset.
+    h.state.ewma.record_overload(oauth_id);
+    h.state.ewma.record_overload(oauth_id);
+    {
+        let exp_soon = (Utc::now() + Duration::days(3)).to_rfc3339();
+        let mut rq = mock_state.reset_query_queue.lock().await;
+        rq.push_back((
+            StatusCode::OK,
+            json!({
+                "available_count": 1,
+                "credits": [{ "credit_id": "rc_deg_1", "status": "available", "expires_at": exp_soon }]
+            }),
+        ));
+        rq.push_back((StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "transient"})));
+    }
+    mock_state
+        .reset_consume_queue
+        .lock()
+        .await
+        .push_back((StatusCode::OK, json!({"code": "reset", "windows_reset": 2})));
+    mock_state
+        .usage_queue
+        .lock()
+        .await
+        .push_back((StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "transient"})));
+
+    let (st, cons_r) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/accounts/{oauth_id}/reset-credits/consume"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "consume_account_reset_credit failed: {cons_r}");
+    expect_pubsub_event(&mut ps_stream, "ewma_reset", Some(("account_id", oauth_id))).await;
+    assert_eq!(h.state.ewma.get(oauth_id).overload_streak, 0);
+    let (st, list_after_cons) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let dto_after_cons = list_after_cons["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == oauth_id)
+        .unwrap();
+    assert!(
+        dto_after_cons["codex_5h_reset_at"].is_null(),
+        "P2-5: degraded reset-credit consume must clear stale codex_5h_reset_at"
+    );
+    assert!(
+        dto_after_cons["codex_7d_reset_at"].is_null(),
+        "P2-5: degraded reset-credit consume must clear stale codex_7d_reset_at"
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Proxy `h1_fallback_remaining_secs` + `ProxyEvict` cluster broadcast
+    // -------------------------------------------------------------------------
+    let (st, px_r) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/proxies",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "Wave2BH2Proxy",
+                "protocol": "http",
+                "host": "93.184.216.34",
+                "port": 8080
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create_proxy failed: {px_r}");
+    let proxy_id = px_r["id"].as_i64().unwrap();
+
+    let (st, px_list1) = h
+        .req(Method::GET, "/api/v1/admin/proxies", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let px1 = px_list1["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proxy_id)
+        .unwrap();
+    assert!(px1["h1_fallback_remaining_secs"].is_null());
+
+    // Trigger H2->H1 fallback on this proxy
+    let h2_cfg = apicloud_core::config::TransportCooldownSettings {
+        h2_fallback_error_threshold: 1,
+        h2_fallback_window_seconds: 60,
+        h2_fallback_ttl_seconds: 120,
+        ..Default::default()
+    };
+    h.state.http_pool.record_proxy_h2_error(proxy_id, &h2_cfg);
+    let (st, px_list2) = h
+        .req(Method::GET, "/api/v1/admin/proxies", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let px2 = px_list2["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proxy_id)
+        .unwrap();
+    let rem_secs = px2["h1_fallback_remaining_secs"].as_u64().unwrap_or(0);
+    assert!(
+        rem_secs > 0 && rem_secs <= 120,
+        "expected positive h1_fallback_remaining_secs <= 120, got {px2}"
+    );
+
+    // Updating proxy clears local H1 fallback and broadcasts ProxyEvict
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/proxies/{proxy_id}"),
+            Some(&admin_tok),
+            Some(json!({ "name": "Wave2BH2ProxyUpd" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    expect_pubsub_event(&mut ps_stream, "proxy_evict", Some(("proxy_id", proxy_id))).await;
+    let (st, px_list3) = h
+        .req(Method::GET, "/api/v1/admin/proxies", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let px3 = px_list3["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == proxy_id)
+        .unwrap();
+    assert!(px3["h1_fallback_remaining_secs"].is_null());
+
+    // Deleting proxy broadcasts ProxyEvict
+    let (st, _) = h
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/admin/proxies/{proxy_id}"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    expect_pubsub_event(&mut ps_stream, "proxy_evict", Some(("proxy_id", proxy_id))).await;
+
+    // -------------------------------------------------------------------------
+    // 5. P1-7: `list_accounts` skips 90d scan by default, supports `?include_local_90d=true`
+    // -------------------------------------------------------------------------
+    let (st, key_r) = h
+        .req(
+            Method::POST,
+            "/api/v1/me/keys",
+            Some(&admin_tok),
+            Some(json!({ "name": "Wave2BUsageKey" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let key_id = key_r["id"].as_i64().unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO usage_logs (
+            request_id, user_id, api_key_id, account_id, group_id,
+            model, requested_model, upstream_model, inbound_endpoint, upstream_endpoint,
+            stream, input_tokens, output_tokens, cache_read_tokens,
+            total_cost, actual_cost, account_cost, duration_ms, first_token_ms, created_at
+        ) VALUES (
+            'req_wave2b_45d', $1, $2, $3, 1,
+            'gpt-5.4', 'gpt-5.4', 'gpt-5.4', '/v1/responses', '/v1/responses',
+            TRUE, 200, 100, 50, 0.02, 0.02, 0.02, 120, 40, $4
+        )
+        "#,
+    )
+    .bind(admin_id)
+    .bind(key_id)
+    .bind(exp_acc_id)
+    .bind(Utc::now() - Duration::days(45))
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    h.state.account_usage_l1.invalidate_all();
+
+    let (st, list_default) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_default = list_default["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == exp_acc_id)
+        .unwrap();
+    assert_eq!(
+        acc_default["local_usage"]["requests"], 0,
+        "default list_accounts must skip 90d scan"
+    );
+    assert_eq!(acc_default["window_7d_usage"]["requests"], 0);
+
+    let (st, list_90d) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/accounts?include_local_90d=true",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_90d = list_90d["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == exp_acc_id)
+        .unwrap();
+    assert_eq!(
+        acc_90d["local_usage"]["requests"], 1,
+        "include_local_90d=true must include 45d historical usage"
+    );
+    assert_eq!(acc_90d["window_7d_usage"]["requests"], 0);
+
+    // -------------------------------------------------------------------------
+    // 6. P1-2: `list_admin_errors` filtering by `count_in_sla` & `error_category`
+    // -------------------------------------------------------------------------
+    sqlx::query(
+        r#"
+        INSERT INTO ops_error_logs (
+            request_id, user_id, api_key_id, account_id, model, endpoint,
+            status_code, upstream_status_code, error_phase, error_category,
+            user_safe_category, user_safe_message, internal_message, duration_ms, count_in_sla
+        ) VALUES
+        ('err_w2b_shed', $1, $2, $3, 'gpt-5.4', '/v1/responses', 503, 503, 'upstream', 'capacity_shed', 'upstream', 'busy', 'shed', 200, FALSE),
+        ('err_w2b_timeout', $1, $2, $3, 'gpt-5.4', '/v1/responses', 504, 200, 'upstream', 'timeout', 'upstream', 'timeout', 'timeout', 45000, TRUE),
+        ('err_w2b_client', $1, $2, NULL, 'gpt-5.4', '/v1/responses', 429, NULL, 'client', 'rate_or_capacity', 'rate_limit', 'limited', 'limited', 10, TRUE)
+        "#,
+    )
+    .bind(admin_id)
+    .bind(key_id)
+    .bind(oauth_id)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+
+    let (st, e_nonsla) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?count_in_sla=false",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "count_in_sla=false failed: {e_nonsla}");
+    assert_eq!(e_nonsla["total"], 1);
+    assert_eq!(e_nonsla["items"][0]["error_category"], "capacity_shed");
+    assert_eq!(e_nonsla["items"][0]["count_in_sla"], false);
+
+    let (st, e_sla) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?count_in_sla=true",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_sla["total"], 2);
+
+    let (st, e_cat) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?has_account=true&count_in_sla=true&error_category=timeout",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_cat["total"], 1);
+    assert_eq!(e_cat["items"][0]["request_id"], "err_w2b_timeout");
+
+    // Exercise `range=all` and joined count branches (`account_q`) with new filters
+    let (st, e_all) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?range=all&count_in_sla=false&error_category=capacity_shed",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_all["total"], 1);
+
+    let (st, e_join_ranged) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?account_q=Wave2BOAuthAcc&count_in_sla=false&error_category=capacity_shed",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_join_ranged["total"], 1);
+
+    let (st, e_join_all) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?range=all&account_q=Wave2BOAuthAcc&count_in_sla=true&error_category=timeout",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_join_all["total"], 1);
+
+    // -------------------------------------------------------------------------
+    // 7. `delete_account` broadcasts `EwmaReset` and synchronously updates snapshot
+    // -------------------------------------------------------------------------
+    let (st, _) = h
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/admin/accounts/{exp_acc_id}"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    expect_pubsub_event(&mut ps_stream, "ewma_reset", Some(("account_id", exp_acc_id))).await;
+    assert!(
+        !h.state.snapshots.load().by_id.contains_key(&exp_acc_id),
+        "delete_account must synchronously remove account from local snapshot"
+    );
+
+    // -------------------------------------------------------------------------
+    // 8. P1-7 negative cache guard: DB error during 7d usage aggregation must NOT
+    //    insert zero/partial data into `account_usage_l1`.
+    // -------------------------------------------------------------------------
+    h.state.account_usage_l1.invalidate_all();
+    h.state.db.close().await;
+    let (st, list_degraded) = h
+        .req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "degraded list_accounts should still succeed");
+    assert!(list_degraded["accounts"].is_array());
+    assert!(
+        h.state.account_usage_l1.get(&()).is_none(),
+        "P1-7: DB error must never populate account_usage_l1 negative cache"
+    );
+
+    mock_srv.abort();
 }

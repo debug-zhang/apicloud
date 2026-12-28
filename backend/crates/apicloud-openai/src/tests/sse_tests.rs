@@ -979,3 +979,253 @@ fn test_sse_capacity_shed_rewriter_split_chunks_multiline_and_boundary() {
     assert!(!s9.contains("server_is_overloaded"));
     assert!(!s9.contains("retry_after"));
 }
+
+#[test]
+fn test_sse_inspector_compaction_and_active_progress_events_and_lowercase_failed_codes() {
+    // LIVE P0-1: All 6 newly added active progress events mark saw_semantic_output = true
+    for ev_type in [
+        "response.compaction.compacting",
+        "response.compaction.completed",
+        "response.compaction.done",
+        "response.code_interpreter_call.in_progress",
+        "response.code_interpreter_call.interpreting",
+        "response.mcp_call.in_progress",
+    ] {
+        let mut insp = SseFrameInspector::new();
+        insp.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_cmp\"}}\n\n");
+        insp.feed(b"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"r_cmp\"}}\n\n");
+        assert!(!insp.saw_semantic_output, "pre-progress must remain false for {ev_type}");
+        insp.feed(format!("data: {{\"type\":\"{ev_type}\",\"item_id\":\"it_1\"}}\n\n").as_bytes());
+        assert!(insp.saw_semantic_output, "active progress must commit stream: {ev_type}");
+    }
+
+    // Active progress event with attached usage still falls through to extract usage
+    let mut cmp_usage = SseFrameInspector::new();
+    cmp_usage.feed(
+        b"data: {\"type\":\"response.compaction.completed\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":25}}\n\n",
+    );
+    assert!(cmp_usage.saw_semantic_output);
+    assert_eq!(cmp_usage.telemetry.usage.input_tokens, 1000);
+    assert_eq!(cmp_usage.telemetry.usage.output_tokens, 25);
+
+    // LIVE P1-2: `failed_error_code` / `failed_error_type` normalized lowercase, plus case-insensitive CapacityShed
+    let mut ctx_fail = SseFrameInspector::new();
+    ctx_fail.feed(
+        b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"Invalid_Request_Error\",\"code\":\"Context_Length_Exceeded\",\"message\":\"Your input exceeds the context window\"}}}\n\n",
+    );
+    assert!(ctx_fail.telemetry.failed);
+    assert_eq!(
+        ctx_fail.telemetry.failed_error_code.as_deref(),
+        Some("context_length_exceeded")
+    );
+    assert_eq!(
+        ctx_fail.telemetry.failed_error_type.as_deref(),
+        Some("invalid_request_error")
+    );
+    assert!(!ctx_fail.telemetry.in_stream_capacity_shed);
+    assert!(!ctx_fail.telemetry.in_stream_overload);
+
+    // Uppercase capacity shed code & type are normalized and detected
+    let mut cap_upper = SseFrameInspector::new();
+    cap_upper.feed(
+        b"data: {\"type\":\"error\",\"error\":{\"type\":\"OVERLOADED_ERROR\",\"code\":\"SERVER_IS_OVERLOADED\",\"message\":\"busy\",\"retry_after\":18}}\n\n",
+    );
+    assert!(cap_upper.telemetry.failed);
+    assert!(cap_upper.telemetry.in_stream_capacity_shed);
+    assert_eq!(
+        cap_upper.telemetry.failed_error_code.as_deref(),
+        Some("server_is_overloaded")
+    );
+    assert_eq!(
+        cap_upper.telemetry.failed_error_type.as_deref(),
+        Some("overloaded_error")
+    );
+    assert_eq!(cap_upper.telemetry.retry_after_seconds, Some(18));
+
+    // Flat top-level error without nested `error` object records `code` but does NOT pollute `failed_error_type` with `"error"`
+    let mut flat_err = SseFrameInspector::new();
+    flat_err.feed(b"data: {\"type\":\"error\",\"code\":\"SLOW_DOWN\",\"message\":\"slow\"}\n\n");
+    assert!(flat_err.telemetry.in_stream_capacity_shed);
+    assert_eq!(flat_err.telemetry.failed_error_code.as_deref(), Some("slow_down"));
+    assert_eq!(flat_err.telemetry.failed_error_type, None);
+}
+
+#[test]
+fn test_sse_capacity_shed_rewriter_hot_path_coalescing_cr_cr_downstream_boundary_and_passthrough_3byte() {
+    // 1. Hot-path coalescing: consecutive unrewritten delta events collapse into a single Bytes slice
+    let mut rw = SseCapacityShedRewriter::new();
+    let multi_deltas = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"b\"}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"c\"}\n\n"
+    );
+    let coalesced = rw.push(multi_deltas.as_bytes());
+    assert_eq!(coalesced.len(), 1, "consecutive unrewritten events must coalesce into 1 Bytes");
+    assert_eq!(coalesced[0].as_ref(), multi_deltas.as_bytes());
+    assert!(rw.is_at_boundary());
+    assert!(rw.is_downstream_at_boundary());
+
+    // Mixed run: 2 normal deltas + 1 uppercase capacity shed + 2 normal deltas => 3 slices
+    let mixed_runs = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"1\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"2\"}\n\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"SLOW_DOWN\",\"retry_after\":7}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"3\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"4\"}\n\n"
+    );
+    let mixed_out = rw.push(mixed_runs.as_bytes());
+    assert_eq!(mixed_out.len(), 3);
+    assert!(std::str::from_utf8(&mixed_out[0]).unwrap().contains("\"delta\":\"2\""));
+    let err_s = std::str::from_utf8(&mixed_out[1]).unwrap();
+    assert!(err_s.contains("\"server_error\""));
+    assert!(!err_s.contains("SLOW_DOWN"));
+    assert!(!err_s.contains("retry_after"));
+    assert!(std::str::from_utf8(&mixed_out[2]).unwrap().contains("\"delta\":\"4\""));
+
+    // 2. WHATWG standalone `\r\r` and `\r\r\n` boundaries + `\r` line endings inside rewritten event
+    let cr_event = b"event: error\rdata: {\"type\":\"error\",\"error\":{\"code\":\"model_at_capacity\",\"retry_after\":9}}\r\r";
+    let cr_out = rw.push(cr_event);
+    assert_eq!(cr_out.len(), 1);
+    assert!(rw.is_at_boundary());
+    let cr_s = std::str::from_utf8(&cr_out[0]).unwrap();
+    assert!(cr_s.starts_with("event: error\r"));
+    assert!(cr_s.ends_with("\r\r"));
+    assert!(cr_s.contains("\"server_error\""));
+    assert!(!cr_s.contains("model_at_capacity"));
+
+    // Mixed LF+CR (`\n\r` + non-`\n`) and CRLF+CR (`\r\n\r` + non-`\n`) boundaries must split cleanly
+    // so adjacent events are never merged and CapacityShed frames remain rewritten.
+    let lf_cr_combo = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\r",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"retry_after\":11}}\r\n\r",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"tail\"}\n\n"
+    );
+    let lf_cr_out = rw.push(lf_cr_combo.as_bytes());
+    assert!(rw.is_at_boundary());
+    assert_eq!(lf_cr_out.len(), 3);
+    assert!(std::str::from_utf8(&lf_cr_out[0]).unwrap().ends_with("\n\r"));
+    let lf_cr_err = std::str::from_utf8(&lf_cr_out[1]).unwrap();
+    assert!(lf_cr_err.contains("\"server_error\""));
+    assert!(!lf_cr_err.contains("server_is_overloaded"));
+    assert!(!lf_cr_err.contains("retry_after"));
+    assert!(lf_cr_err.ends_with("\r\n\r"));
+    assert!(std::str::from_utf8(&lf_cr_out[2]).unwrap().contains("\"delta\":\"tail\""));
+
+    // Split `\n\r` + non-`\n` across chunks: trailing `\n\r` waits for next byte, then splits cleanly
+    let split_lf_cr1 = rw.push(b"data: {\"type\":\"error\",\"error\":{\"code\":\"slow_down\",\"retry_after\":4}}\n\r");
+    assert!(split_lf_cr1.is_empty());
+    assert!(rw.is_downstream_at_boundary());
+    let split_lf_cr2 = rw.push(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"after\"}\n\n");
+    assert_eq!(split_lf_cr2.len(), 2);
+    assert!(std::str::from_utf8(&split_lf_cr2[0]).unwrap().contains("\"server_error\""));
+    assert!(std::str::from_utf8(&split_lf_cr2[0]).unwrap().ends_with("\n\r"));
+    assert!(std::str::from_utf8(&split_lf_cr2[1]).unwrap().contains("\"delta\":\"after\""));
+    assert!(rw.is_at_boundary());
+
+    // Split `\r\n\r` + `\n` across chunks must NOT tear CRLFCRLF prematurely
+    let p1 = rw.push(b"data: {\"type\":\"error\",\"error\":{\"code\":\"slow_down\"}}\r\n\r");
+    assert!(p1.is_empty());
+    assert!(!rw.is_at_boundary());
+    assert!(rw.is_downstream_at_boundary());
+    let p2 = rw.push(b"\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"next\"}\r\n\r\n");
+    assert_eq!(p2.len(), 2);
+    assert!(std::str::from_utf8(&p2[0]).unwrap().contains("\"server_error\""));
+    assert!(std::str::from_utf8(&p2[0]).unwrap().ends_with("\r\n\r\n"));
+    assert!(std::str::from_utf8(&p2[1]).unwrap().contains("\"delta\":\"next\""));
+    assert!(rw.is_at_boundary());
+
+    // 3. CODE P0-3: `is_downstream_at_boundary()` stays true when `buf` holds partial frame or `: ping\n`
+    let mut rw_ka = SseCapacityShedRewriter::new();
+    assert!(rw_ka.is_at_boundary());
+    assert!(rw_ka.is_downstream_at_boundary());
+
+    // Single-line comment buffered (nothing flushed downstream) -> downstream is still at boundary!
+    assert!(rw_ka.push(b": ping\n").is_empty());
+    assert!(!rw_ka.is_at_boundary());
+    assert!(rw_ka.is_downstream_at_boundary());
+
+    // Partial event buffered -> downstream still at boundary
+    assert!(rw_ka.push(b"event: response.created\n").is_empty());
+    assert!(!rw_ka.is_at_boundary());
+    assert!(rw_ka.is_downstream_at_boundary());
+
+    // Completing the event flushes it cleanly
+    let done = rw_ka.push(b"data: {\"type\":\"response.created\"}\n\n");
+    assert_eq!(done.len(), 1);
+    assert!(rw_ka.is_at_boundary());
+    assert!(rw_ka.is_downstream_at_boundary());
+
+    // Complete event + trailing partial frame -> complete flushed at boundary, partial buffered
+    let partial_combo = rw_ka.push(
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"half",
+    );
+    assert_eq!(partial_combo.len(), 1);
+    assert!(!rw_ka.is_at_boundary());
+    assert!(rw_ka.is_downstream_at_boundary());
+    let _ = rw_ka.finish();
+
+    // 4. Oversized >256 KiB passthrough across 3-byte `\r\n\r` + `\n` split boundary
+    let mut rw_pt = SseCapacityShedRewriter::new();
+    // First buffer small prefix, then overflow with >256 KiB ending in `\r\n\r`
+    assert!(rw_pt.push(b"data: ").is_empty());
+    assert!(rw_pt.is_downstream_at_boundary());
+    let huge_body = format!("{}\r\n\r", "z".repeat(MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES + 16));
+    let pt1 = rw_pt.push(huge_body.as_bytes());
+    assert!(!pt1.is_empty());
+    assert!(!rw_pt.is_at_boundary());
+    assert!(
+        !rw_pt.is_downstream_at_boundary(),
+        "passthrough must forbid keepalive injection mid-frame"
+    );
+
+    // Next chunk starts with `\n` completing the 4-byte `\r\n\r\n` boundary, followed by capacity shed
+    let pt2 = rw_pt.push(
+        b"\ndata: {\"type\":\"error\",\"error\":{\"code\":\"policy_capacity_unavailable\",\"retry_after\":22}}\n\n",
+    );
+    assert!(rw_pt.is_at_boundary());
+    assert!(rw_pt.is_downstream_at_boundary());
+    assert_eq!(pt2.len(), 2);
+    assert_eq!(pt2[0].as_ref(), b"\n");
+    let pt2_s = std::str::from_utf8(&pt2[1]).unwrap();
+    assert!(pt2_s.contains("\"server_error\""));
+    assert!(!pt2_s.contains("policy_capacity_unavailable"));
+    assert!(!pt2_s.contains("retry_after"));
+
+    // Oversized passthrough ending in `\r` recovered by leading `\r`
+    let huge_cr = format!("data: {}\r", "k".repeat(MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES + 8));
+    let pt_cr1 = rw_pt.push(huge_cr.as_bytes());
+    assert_eq!(pt_cr1.len(), 1);
+    assert!(!rw_pt.is_downstream_at_boundary());
+    let pt_cr2 = rw_pt.push(
+        b"\rdata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"retry_after\":5}}\n\n",
+    );
+    assert!(rw_pt.is_at_boundary());
+    assert!(rw_pt.is_downstream_at_boundary());
+    assert_eq!(pt_cr2.len(), 2);
+    assert_eq!(pt_cr2[0].as_ref(), b"\r");
+    assert!(std::str::from_utf8(&pt_cr2[1]).unwrap().contains("\"server_error\""));
+
+    // Oversized passthrough ending in `\n\r` followed by non-`\n` next chunk recovers cleanly (`end == 0`)
+    let huge_lf_cr = format!("data: {}\n\r", "m".repeat(MAX_CAPACITY_SHED_REWRITE_BUFFER_BYTES + 8));
+    let pt_lf_cr1 = rw_pt.push(huge_lf_cr.as_bytes());
+    assert_eq!(pt_lf_cr1.len(), 1);
+    assert!(!rw_pt.is_downstream_at_boundary());
+    let pt_lf_cr2 = rw_pt.push(
+        b"data: {\"type\":\"error\",\"error\":{\"code\":\"slow_down\",\"retry_after\":3}}\n\n",
+    );
+    assert!(rw_pt.is_at_boundary());
+    assert!(rw_pt.is_downstream_at_boundary());
+    assert_eq!(pt_lf_cr2.len(), 1);
+    let pt_lf_cr2_s = std::str::from_utf8(&pt_lf_cr2[0]).unwrap();
+    assert!(pt_lf_cr2_s.contains("\"server_error\""));
+    assert!(!pt_lf_cr2_s.contains("slow_down"));
+    assert!(!pt_lf_cr2_s.contains("retry_after"));
+
+    // Fast helper edge checks
+    assert!(!contains_subslice_ascii_case_insensitive(b"abc", b""));
+    assert!(!contains_subslice_ascii_case_insensitive(b"ab", b"abc"));
+    assert!(contains_subslice_ascii_case_insensitive(b"xxSLOW_DOWNyy", b"slow_down"));
+}

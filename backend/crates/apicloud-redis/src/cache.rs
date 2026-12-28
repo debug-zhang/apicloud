@@ -22,6 +22,7 @@ pub enum InvalidationEvent {
     Settings,
     ModelsCache,
     EwmaReset { account_id: i64 },
+    ProxyEvict { proxy_id: i64 },
     PricingOverrides,
 }
 
@@ -517,18 +518,29 @@ mod tests {
         let woken = Arc::new(AtomicUsize::new(0));
         let w1 = woken.clone();
         let w2 = woken.clone();
+        // Register both waiters deterministically before spawning so notify_one cannot race task startup.
+        let mut fut1 = Box::pin(n1.notified_owned());
+        let mut fut2 = Box::pin(n2.notified_owned());
+        assert!(!fut1.as_mut().enable());
+        assert!(!fut2.as_mut().enable());
         let t1 = tokio::spawn(async move {
-            n1.notified().await;
+            fut1.await;
             w1.fetch_add(1, Ordering::SeqCst);
         });
         let t2 = tokio::spawn(async move {
-            n2.notified().await;
+            fut2.await;
             w2.fetch_add(1, Ordering::SeqCst);
         });
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
         caches.notify_slot_released(10);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..100 {
+            if woken.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(woken.load(Ordering::SeqCst), 1, "notify_one must wake exactly one waiter");
         caches.notify_slot_released(10);
         let _ = tokio::join!(t1, t2);
@@ -575,6 +587,7 @@ mod tests {
             InvalidationEvent::Settings,
             InvalidationEvent::ModelsCache,
             InvalidationEvent::EwmaReset { account_id: 42 },
+            InvalidationEvent::ProxyEvict { proxy_id: 7 },
             InvalidationEvent::PricingOverrides,
         ];
         for ev in events {
@@ -582,6 +595,12 @@ mod tests {
             let round: InvalidationEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&round).unwrap(), json);
         }
+        let proxy_json = serde_json::to_string(&InvalidationEvent::ProxyEvict { proxy_id: 7 }).unwrap();
+        assert_eq!(proxy_json, r#"{"kind":"proxy_evict","proxy_id":7}"#);
+        assert!(matches!(
+            serde_json::from_str::<InvalidationEvent>(&proxy_json).unwrap(),
+            InvalidationEvent::ProxyEvict { proxy_id: 7 }
+        ));
     }
 
     #[tokio::test]
@@ -689,6 +708,9 @@ mod tests {
         publish_invalidation(&pub_redis, &InvalidationEvent::EwmaReset { account_id: 99 })
             .await
             .unwrap();
+        publish_invalidation(&pub_redis, &InvalidationEvent::ProxyEvict { proxy_id: 17 })
+            .await
+            .unwrap();
         publish_invalidation(&pub_redis, &InvalidationEvent::PricingOverrides)
             .await
             .unwrap();
@@ -736,6 +758,7 @@ mod tests {
         );
         assert!(evs.iter().any(|s| s.contains("models_cache")));
         assert!(evs.iter().any(|s| s.contains("ewma_reset")));
+        assert!(evs.iter().any(|s| s.contains("proxy_evict")));
         assert!(evs.iter().any(|s| s.contains("pricing_overrides")));
         assert!(evs.iter().any(|s| s.contains("auth_all")));
 

@@ -347,10 +347,18 @@ impl std::fmt::Debug for AccountSnapshot {
 
 impl AccountSnapshot {
     pub fn plan_type(&self) -> Option<&str> {
-        self.credentials
+        self.extra
             .get("plan_type")
             .and_then(|v| v.as_str())
-            .or_else(|| self.extra.get("plan_type").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.credentials
+                    .get("plan_type")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
     }
 
     pub fn is_free_plan(&self) -> bool {
@@ -743,9 +751,10 @@ mod tests {
         assert!(!dbg.contains("SECRET_OAUTH_TOKEN_XYZ"));
         assert!(dbg.contains("[REDACTED]"));
 
-        // credentials.plan_type takes precedence over extra.plan_type
-        assert_eq!(acc.plan_type(), Some("FREE"));
-        assert!(acc.is_free_plan());
+        // Non-empty extra.plan_type takes precedence over credentials.plan_type so quota/subscription
+        // probes can persist plan updates to `accounts.extra` without touching encrypted credentials.
+        assert_eq!(acc.plan_type(), Some("pro"));
+        assert!(!acc.is_free_plan());
         assert_eq!(acc.base_url(), "https://custom.openai.example/v1");
         assert_eq!(acc.ws_mode(), "passthrough");
         assert!(acc.codex_cli_only());
@@ -755,7 +764,36 @@ mod tests {
         assert_eq!(acc.map_model("bad-val"), "bad-val");
         assert_eq!(acc.map_model("unmapped"), "unmapped");
 
-        // Fallback to extra.plan_type and defaults when fields omitted / empty
+        // Blank/empty extra.plan_type falls back to credentials.plan_type, trimming whitespace
+        acc.credentials = serde_json::json!({
+            "plan_type": "  FREE  "
+        });
+        acc.extra = serde_json::json!({
+            "plan_type": "   ",
+            "openai_ws_mode": "passthrough",
+            "codex_cli_only": true,
+            "openai_long_context_billing_enabled": false
+        });
+        assert_eq!(acc.plan_type(), Some("FREE"));
+        assert!(acc.is_free_plan());
+
+        // Surrounding whitespace on extra.plan_type is also trimmed
+        acc.extra = serde_json::json!({
+            "plan_type": "  pro \t",
+            "openai_ws_mode": "passthrough",
+            "codex_cli_only": true,
+            "openai_long_context_billing_enabled": false
+        });
+        assert_eq!(acc.plan_type(), Some("pro"));
+        assert!(!acc.is_free_plan());
+
+        // Fallback to extra.plan_type and defaults when credentials fields omitted / empty
+        acc.extra = serde_json::json!({
+            "plan_type": "pro",
+            "openai_ws_mode": "passthrough",
+            "codex_cli_only": true,
+            "openai_long_context_billing_enabled": false
+        });
         acc.credentials = serde_json::json!({
             "base_url": "   ",
             "model_mapping": {}

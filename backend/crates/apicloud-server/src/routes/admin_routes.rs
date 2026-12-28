@@ -3116,10 +3116,11 @@ pub async fn list_proxies(
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
+            let proxy_id: i64 = r.get("id");
             let acc_cnt: i64 = r.get("account_count");
             let max_acc: i32 = r.get("max_accounts");
             json!({
-                "id": r.get::<i64, _>("id"),
+                "id": proxy_id,
                 "name": r.get::<String, _>("name"),
                 "protocol": r.get::<String, _>("protocol"),
                 "host": r.get::<String, _>("host"),
@@ -3140,6 +3141,7 @@ pub async fn list_proxies(
                 "last_checked_at": r.get::<Option<DateTime<Utc>>, _>("last_checked_at"),
                 "account_count": acc_cnt,
                 "over_capacity_warning": acc_cnt > i64::from(max_acc),
+                "h1_fallback_remaining_secs": state.http_pool.proxy_h1_fallback_remaining_secs(proxy_id),
             })
         })
         .collect();
@@ -3591,7 +3593,14 @@ pub async fn update_proxy(
 
     state.http_pool.evict_proxy(proxy_id);
     state.ws_pool.evict_proxy(proxy_id);
-    state.trigger_scheduler_reload_and_broadcast();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::ProxyEvict { proxy_id })
+        .await;
+    state.reload_scheduler_snapshot().await;
+    state.account_usage_l1.invalidate_all();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
 
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     audit_or_warn(
@@ -4023,7 +4032,14 @@ pub async fn delete_proxy(
 
     state.http_pool.evict_proxy(proxy_id);
     state.ws_pool.evict_proxy(proxy_id);
-    state.trigger_scheduler_reload_and_broadcast();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::ProxyEvict { proxy_id })
+        .await;
+    state.reload_scheduler_snapshot().await;
+    state.account_usage_l1.invalidate_all();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
     audit_or_warn(
         &state,
@@ -4105,9 +4121,16 @@ fn default_window_7d_usage_json(window_start: DateTime<Utc>) -> serde_json::Valu
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ListAccountsQuery {
+    #[serde(default)]
+    pub include_local_90d: bool,
+}
+
 pub async fn list_accounts(
     State(state): State<AppState>,
     user: AuthUser,
+    AppQuery(q): AppQuery<ListAccountsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
     let snap = state.snapshots.load();
@@ -4115,16 +4138,6 @@ pub async fn list_accounts(
     let now = Utc::now();
 
     let ids: Vec<i64> = snap.accounts.iter().map(|a| a.id).collect();
-    let window_starts: Vec<DateTime<Utc>> = snap
-        .accounts
-        .iter()
-        .map(|a| compute_account_7d_window_start(a, now))
-        .collect();
-    let window_start_map: HashMap<i64, DateTime<Utc>> = ids
-        .iter()
-        .copied()
-        .zip(window_starts.iter().copied())
-        .collect();
 
     let conc_fut = async {
         get_account_concurrency_batch(&state.redis, &ids, now.timestamp())
@@ -4132,7 +4145,8 @@ pub async fn list_accounts(
             .unwrap_or_default()
     };
 
-    // Singleflight-protected (20s TTL) bounded 90-day local usage + per-account current 7d window usage (R2-054, R2-238)
+    // Singleflight-protected (20s TTL) per-account current 7d window usage (R2-054, R2-238).
+    // Default path skips 90d full-partition scans and never writes DB failures into L1 cache.
     let usage_fut = async {
         if let Some(cached) = state.account_usage_l1.get(&()) {
             return cached;
@@ -4141,30 +4155,21 @@ pub async fn list_accounts(
         if let Some(cached) = state.account_usage_l1.get(&()) {
             return cached;
         }
-        let since_90d = now - Duration::days(90);
         let upper_ts = now + Duration::seconds(60);
+        let window_starts: Vec<DateTime<Utc>> = snap
+            .accounts
+            .iter()
+            .map(|a| compute_account_7d_window_start(a, now))
+            .collect();
+        let window_start_map: HashMap<i64, DateTime<Utc>> = ids
+            .iter()
+            .copied()
+            .zip(window_starts.iter().copied())
+            .collect();
 
-        let local_90d_fut = sqlx::query(
-            r#"
-            SELECT account_id,
-                   COUNT(*) AS requests,
-                   COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
-                   COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
-                   COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-                   COALESCE(SUM(account_cost), 0) AS total_cost
-            FROM usage_logs
-            WHERE created_at >= $1 AND created_at <= $2
-            GROUP BY account_id
-            "#,
-        )
-        .bind(since_90d)
-        .bind(upper_ts)
-        .fetch_all(&state.db);
-
-        let win_7d_fut = async {
-            if ids.is_empty() {
-                return Ok(Vec::new());
-            }
+        let win_res = if ids.is_empty() {
+            Ok(Vec::new())
+        } else {
             let min_win_start = window_starts
                 .iter()
                 .copied()
@@ -4198,27 +4203,7 @@ pub async fn list_accounts(
             .await
         };
 
-        let (local_res, win_res) = tokio::join!(local_90d_fut, win_7d_fut);
-
         let mut map: HashMap<i64, serde_json::Value> = HashMap::with_capacity(ids.len());
-        match local_res {
-            Ok(usage_rows) => {
-                for r in usage_rows {
-                    let aid: i64 = r.get("account_id");
-                    let entry = map.entry(aid).or_insert_with(|| json!({}));
-                    entry["local_usage"] = json!({
-                        "requests": r.get::<i64, _>("requests"),
-                        "total_tokens": r.get::<i64, _>("total_tokens"),
-                        "real_tokens": r.get::<i64, _>("real_tokens"),
-                        "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
-                        "total_cost": r.get::<Decimal, _>("total_cost"),
-                    });
-                }
-            }
-            Err(e) => {
-                tracing::warn!("Failed to aggregate 90d account usage summary: {e}");
-            }
-        }
         match win_res {
             Ok(win_rows) => {
                 for r in win_rows {
@@ -4227,29 +4212,94 @@ pub async fn list_accounts(
                         .get(&aid)
                         .copied()
                         .unwrap_or_else(|| now - Duration::days(7));
+                    let reqs = r.get::<i64, _>("requests");
+                    let total_tokens = r.get::<i64, _>("total_tokens");
+                    let real_tokens = r.get::<i64, _>("real_tokens");
+                    let cache_read_tokens = r.get::<i64, _>("cache_read_tokens");
+                    let account_cost = r.get::<Decimal, _>("account_cost");
+                    let actual_cost = r.get::<Decimal, _>("actual_cost");
+                    let total_cost = r.get::<Decimal, _>("total_cost");
                     let entry = map.entry(aid).or_insert_with(|| json!({}));
                     entry["window_7d_usage"] = json!({
-                        "requests": r.get::<i64, _>("requests"),
-                        "total_tokens": r.get::<i64, _>("total_tokens"),
-                        "real_tokens": r.get::<i64, _>("real_tokens"),
-                        "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
-                        "account_cost": r.get::<Decimal, _>("account_cost"),
-                        "actual_cost": r.get::<Decimal, _>("actual_cost"),
-                        "total_cost": r.get::<Decimal, _>("total_cost"),
+                        "requests": reqs,
+                        "total_tokens": total_tokens,
+                        "real_tokens": real_tokens,
+                        "cache_read_tokens": cache_read_tokens,
+                        "account_cost": account_cost,
+                        "actual_cost": actual_cost,
+                        "total_cost": total_cost,
                         "window_start": ws.to_rfc3339(),
                     });
+                    // Populate compatible `local_usage` summary from the 7d window so callers
+                    // do not pay for a 90d multi-partition scan unless explicitly requested.
+                    entry["local_usage"] = json!({
+                        "requests": reqs,
+                        "total_tokens": total_tokens,
+                        "real_tokens": real_tokens,
+                        "cache_read_tokens": cache_read_tokens,
+                        "total_cost": account_cost,
+                    });
                 }
+                let arc_map = Arc::new(map);
+                state.account_usage_l1.insert((), arc_map.clone());
+                arc_map
             }
             Err(e) => {
                 tracing::warn!("Failed to aggregate 7d window account usage summary: {e}");
+                Arc::new(map)
             }
         }
-        let arc_map = Arc::new(map);
-        state.account_usage_l1.insert((), arc_map.clone());
-        arc_map
     };
 
-    let (conc_map, usage_map) = tokio::join!(conc_fut, usage_fut);
+    let local_90d_fut = async {
+        if !q.include_local_90d || ids.is_empty() {
+            return None;
+        }
+        let since_90d = now - Duration::days(90);
+        let upper_ts = now + Duration::seconds(60);
+        match sqlx::query(
+            r#"
+            SELECT account_id,
+                   COUNT(*) AS requests,
+                   COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+                   COALESCE(SUM(input_tokens + output_tokens), 0)::bigint AS real_tokens,
+                   COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                   COALESCE(SUM(account_cost), 0) AS total_cost
+            FROM usage_logs
+            WHERE created_at >= $1 AND created_at <= $2
+            GROUP BY account_id
+            "#,
+        )
+        .bind(since_90d)
+        .bind(upper_ts)
+        .fetch_all(&state.db)
+        .await
+        {
+            Ok(usage_rows) => {
+                let mut m = HashMap::with_capacity(usage_rows.len());
+                for r in usage_rows {
+                    let aid: i64 = r.get("account_id");
+                    m.insert(
+                        aid,
+                        json!({
+                            "requests": r.get::<i64, _>("requests"),
+                            "total_tokens": r.get::<i64, _>("total_tokens"),
+                            "real_tokens": r.get::<i64, _>("real_tokens"),
+                            "cache_read_tokens": r.get::<i64, _>("cache_read_tokens"),
+                            "total_cost": r.get::<Decimal, _>("total_cost"),
+                        }),
+                    );
+                }
+                Some(m)
+            }
+            Err(e) => {
+                tracing::warn!("Failed to aggregate 90d account usage summary: {e}");
+                None
+            }
+        }
+    };
+
+    let (conc_map, usage_map, local_90d_map) = tokio::join!(conc_fut, usage_fut, local_90d_fut);
 
     let default_thr_5h = settings.quota_auto_pause.default_threshold_5h;
     let default_thr_7d = settings.quota_auto_pause.default_threshold_7d;
@@ -4279,22 +4329,27 @@ pub async fn list_accounts(
         let health = state.ewma.get(a.id);
         let eff_conc = health.effective_concurrency(a.concurrency, settings.scheduler.adaptive_concurrency_enabled);
         let oauth_email = a.credentials.get("email").and_then(|v| v.as_str());
-        let ws = window_start_map
-            .get(&a.id)
-            .copied()
-            .unwrap_or_else(|| now - Duration::days(7));
 
         let cached_entry = usage_map.get(&a.id);
-        let local_usage = cached_entry
-            .and_then(|v| v.get("local_usage"))
-            .filter(|v| !v.is_null())
-            .cloned()
-            .unwrap_or_else(default_local_usage_json);
+        let local_usage = if let Some(ref map_90d) = local_90d_map {
+            map_90d
+                .get(&a.id)
+                .cloned()
+                .unwrap_or_else(default_local_usage_json)
+        } else {
+            cached_entry
+                .and_then(|v| v.get("local_usage"))
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(default_local_usage_json)
+        };
         let window_7d_usage = cached_entry
             .and_then(|v| v.get("window_7d_usage"))
             .filter(|v| !v.is_null())
             .cloned()
-            .unwrap_or_else(|| default_window_7d_usage_json(ws));
+            .unwrap_or_else(|| {
+                default_window_7d_usage_json(compute_account_7d_window_start(a, now))
+            });
 
         let health_metrics = json!({
             "rpm_1m": health.rpm_1m,
@@ -4304,6 +4359,8 @@ pub async fn list_accounts(
             "overload_count": health.overload_count,
             "overload_streak": health.overload_streak,
             "effective_concurrency": eff_conc,
+            "stream_timeout_10m": health.stream_timeout_10m,
+            "forbidden_403_3h": health.forbidden_403_3h,
         });
 
         let mut dto = json!({
@@ -4347,6 +4404,14 @@ pub async fn list_accounts(
             "local_usage": local_usage,
         });
         if let Some(obj) = dto.as_object_mut() {
+            obj.insert(
+                "overload_until".into(),
+                json!(a.overload_until.filter(|t| *t > now)),
+            );
+            obj.insert(
+                "temp_unschedulable_until".into(),
+                json!(a.temp_unschedulable_until.filter(|t| *t > now)),
+            );
             obj.insert(
                 "codex_usage_updated_at".into(),
                 a.extra
@@ -4680,7 +4745,11 @@ pub async fn create_account(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    state.trigger_scheduler_reload_and_broadcast();
+    state.reload_scheduler_snapshot().await;
+    state.account_usage_l1.invalidate_all();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
     invalidate_models_everywhere(&state).await;
 
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
@@ -4962,11 +5031,25 @@ pub async fn update_account(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    if proxy_changed || fingerprint_changed || req.status.as_deref() == Some("disabled") {
+    let should_reset_ewma = req.status.as_deref() == Some("active")
+        || req.schedulable == Some(true)
+        || proxy_changed
+        || fingerprint_changed;
+    if should_reset_ewma || req.status.as_deref() == Some("disabled") {
         state.http_pool.evict_account(account_id);
         state.ws_pool.evict_account(account_id);
     }
-    state.trigger_scheduler_reload_and_broadcast();
+    if should_reset_ewma {
+        state.ewma.reset_account(account_id);
+        state
+            .publish_invalidation_cluster(&InvalidationEvent::EwmaReset { account_id })
+            .await;
+    }
+    state.reload_scheduler_snapshot().await;
+    state.account_usage_l1.invalidate_all();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
     invalidate_models_everywhere(&state).await;
 
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
@@ -5132,7 +5215,14 @@ pub async fn delete_account(
     state.http_pool.evict_account(account_id);
     state.ws_pool.evict_account(account_id);
     state.ewma.reset_account(account_id);
-    state.trigger_scheduler_reload_and_broadcast();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::EwmaReset { account_id })
+        .await;
+    state.reload_scheduler_snapshot().await;
+    state.account_usage_l1.invalidate_all();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
     invalidate_models_everywhere(&state).await;
 
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
@@ -5315,7 +5405,17 @@ pub async fn openai_oauth_exchange(
 
     // Default to "unknown" (never silently promote to "pro" when subscription probe fails, R2-222)
     let plan_type = sub_plan
-        .or(claims.plan_type)
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            claims
+                .plan_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToString::to_string)
         .unwrap_or_else(|| "unknown".into());
     let token_exp = Utc::now() + Duration::seconds(clamp_oauth_expires_in(tok.expires_in));
     let creds = json!({
@@ -5331,9 +5431,16 @@ pub async fn openai_oauth_exchange(
     });
     let creds_enc = encrypt_secret(state.aes_key_ref(), &creds.to_string())?;
 
-    let initial_extra = json!({
-        CODEX_FINGERPRINT_SEED_KEY: generate_fingerprint_seed(),
-    });
+    let mut initial_extra_map = serde_json::Map::new();
+    initial_extra_map.insert(
+        CODEX_FINGERPRINT_SEED_KEY.into(),
+        json!(generate_fingerprint_seed()),
+    );
+    initial_extra_map.insert("plan_type".into(), json!(plan_type));
+    if let Some(exp) = sub_exp {
+        initial_extra_map.insert("subscription_expires_at".into(), json!(exp.to_rfc3339()));
+    }
+    let initial_extra = serde_json::Value::Object(initial_extra_map);
     let mut tx = state
         .db
         .begin()
@@ -5378,7 +5485,11 @@ pub async fn openai_oauth_exchange(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    state.trigger_scheduler_reload_and_broadcast();
+    state.reload_scheduler_snapshot().await;
+    state.account_usage_l1.invalidate_all();
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
+        .await;
     invalidate_models_everywhere(&state).await;
 
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
@@ -5520,30 +5631,10 @@ pub async fn refresh_account_quota(
     }
     .unwrap_or((None, None));
 
-    // Persist updated `plan_type` into encrypted credentials when probe returns a newer value (R2-237)
-    if let Some(ref new_plan) = sub_plan
-        && let Some(fresh_acc) = state.snapshots.load().by_id.get(&account_id)
-        && fresh_acc.plan_type() != Some(new_plan.as_str())
-    {
-        let mut updated_creds = fresh_acc.credentials.clone();
-        if let Some(obj) = updated_creds.as_object_mut() {
-            obj.insert("plan_type".into(), json!(new_plan));
-            if let Some(exp) = sub_exp {
-                obj.insert("subscription_expires_at".into(), json!(exp.to_rfc3339()));
-            }
-            if let Ok(enc) = encrypt_secret(state.aes_key_ref(), &updated_creds.to_string()) {
-                let _ = sqlx::query(
-                    "UPDATE accounts SET credentials_encrypted = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
-                )
-                .bind(account_id)
-                .bind(&enc)
-                .execute(&state.db)
-                .await;
-            }
-        }
-    }
-
-    let patch = json!({
+    // Persist refreshed `plan_type` & `subscription_expires_at` into `accounts.extra` (and `expires_at`
+    // column via `update_account_codex_extra`) without rewriting `credentials_encrypted`, avoiding
+    // lockless CAS-free races against concurrent single-use OAuth `refresh_token` rotation (R2-237).
+    let mut patch = json!({
         "codex_5h_used_percent": quota.five_hour_used_percent,
         "codex_5h_reset_at": quota.five_hour_reset_at.map(|d| d.to_rfc3339()),
         "codex_7d_used_percent": quota.seven_day_used_percent,
@@ -5554,6 +5645,18 @@ pub async fn refresh_account_quota(
         "codex_credits_unlimited": quota.credits_unlimited,
         "codex_usage_updated_at": Utc::now().to_rfc3339(),
     });
+    if let Some(obj) = patch.as_object_mut() {
+        if let Some(new_plan) = sub_plan
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("plan_type".into(), json!(new_plan));
+        }
+        if let Some(exp) = sub_exp {
+            obj.insert("subscription_expires_at".into(), json!(exp.to_rfc3339()));
+        }
+    }
     update_account_codex_extra(&state.db, account_id, patch, sub_exp).await?;
     // Synchronously reload local snapshot before invalidating usage L1 so immediate list_accounts never reads stale extra/window_start
     state.reload_scheduler_snapshot().await;
@@ -6002,9 +6105,11 @@ pub async fn consume_account_reset_credit(
         patch["codex_credits_unlimited"] = json!(q.credits_unlimited);
         patch["codex_usage_updated_at"] = json!(now.to_rfc3339());
     } else {
-        // Optimistically clear 5h/7d utilization if immediate follow-up probe transiently failed
+        // Optimistically clear 5h/7d utilization and stale reset timestamps if immediate follow-up probe transiently failed
         patch["codex_5h_used_percent"] = json!(0.0);
+        patch["codex_5h_reset_at"] = serde_json::Value::Null;
         patch["codex_7d_used_percent"] = json!(0.0);
+        patch["codex_7d_reset_at"] = serde_json::Value::Null;
         patch["codex_usage_updated_at"] = json!(now.to_rfc3339());
     }
 
@@ -6027,6 +6132,10 @@ pub async fn consume_account_reset_credit(
     .execute(&state.db)
     .await;
 
+    state.ewma.reset_account(account_id);
+    state
+        .publish_invalidation_cluster(&InvalidationEvent::EwmaReset { account_id })
+        .await;
     state.reload_scheduler_snapshot().await;
     state.account_usage_l1.invalidate_all();
     state
@@ -6850,10 +6959,38 @@ pub async fn list_admin_usage(
     Ok(Json(resp))
 }
 
+fn default_admin_errors_page() -> i64 {
+    1
+}
+fn default_admin_errors_page_size() -> i64 {
+    20
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminErrorsQuery {
+    #[serde(default = "default_admin_errors_page")]
+    pub page: i64,
+    #[serde(default = "default_admin_errors_page_size")]
+    pub page_size: i64,
+    pub range: Option<String>,
+    pub model: Option<String>,
+    pub endpoint: Option<String>,
+    pub api_key_id: Option<i64>,
+    pub api_key_name: Option<String>,
+    pub user_id: Option<i64>,
+    pub user_q: Option<String>,
+    pub account_id: Option<i64>,
+    pub account_q: Option<String>,
+    pub has_account: Option<bool>,
+    pub status_code: Option<i32>,
+    pub count_in_sla: Option<bool>,
+    pub error_category: Option<String>,
+}
+
 pub async fn list_admin_errors(
     State(state): State<AppState>,
     user: AuthUser,
-    AppQuery(q): AppQuery<PageQuery>,
+    AppQuery(q): AppQuery<AdminErrorsQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
     let (page, limit, offset) = safe_pagination(q.page, q.page_size, 100);
@@ -6862,6 +6999,8 @@ pub async fn list_admin_errors(
     let account_like = normalize_filter_like("account_q", q.account_q.as_deref())?;
     let model_exact = normalize_filter_exact("model", q.model.as_deref())?;
     let endpoint_exact = normalize_filter_exact("endpoint", q.endpoint.as_deref())?;
+    let error_category_exact =
+        normalize_filter_exact("error_category", q.error_category.as_deref())?;
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
     let now_ts = Utc::now();
     let since_ts = since_days.map(|d| now_ts - Duration::days(i64::from(d)));
@@ -6885,6 +7024,8 @@ pub async fn list_admin_errors(
                       AND ($5::text IS NULL OR e.endpoint = $5)
                       AND ($7::int IS NULL OR e.status_code = $7)
                       AND ($9::bool IS NULL OR ($9 AND e.account_id IS NOT NULL) OR (NOT $9 AND e.account_id IS NULL))
+                      AND ($10::bool IS NULL OR e.count_in_sla = $10)
+                      AND ($11::text IS NULL OR e.error_category = $11)
                     "#,
                 )
                 .bind(q.user_id)
@@ -6896,6 +7037,8 @@ pub async fn list_admin_errors(
                 .bind(q.status_code)
                 .bind(upper_ts)
                 .bind(q.has_account)
+                .bind(q.count_in_sla)
+                .bind(&error_category_exact)
                 .fetch_one(&state.db)
                 .await
             } else {
@@ -6909,6 +7052,8 @@ pub async fn list_admin_errors(
                       AND ($5::text IS NULL OR e.endpoint = $5)
                       AND ($6::int IS NULL OR e.status_code = $6)
                       AND ($7::bool IS NULL OR ($7 AND e.account_id IS NOT NULL) OR (NOT $7 AND e.account_id IS NULL))
+                      AND ($8::bool IS NULL OR e.count_in_sla = $8)
+                      AND ($9::text IS NULL OR e.error_category = $9)
                     "#,
                 )
                 .bind(q.user_id)
@@ -6918,6 +7063,8 @@ pub async fn list_admin_errors(
                 .bind(&endpoint_exact)
                 .bind(q.status_code)
                 .bind(q.has_account)
+                .bind(q.count_in_sla)
+                .bind(&error_category_exact)
                 .fetch_one(&state.db)
                 .await
             }
@@ -6940,6 +7087,8 @@ pub async fn list_admin_errors(
                   AND ($8::text IS NULL OR e.endpoint = $8)
                   AND ($10::int IS NULL OR e.status_code = $10)
                   AND ($12::bool IS NULL OR ($12 AND e.account_id IS NOT NULL) OR (NOT $12 AND e.account_id IS NULL))
+                  AND ($13::bool IS NULL OR e.count_in_sla = $13)
+                  AND ($14::text IS NULL OR e.error_category = $14)
                 "#,
             )
             .bind(q.user_id)
@@ -6954,6 +7103,8 @@ pub async fn list_admin_errors(
             .bind(q.status_code)
             .bind(upper_ts)
             .bind(q.has_account)
+            .bind(q.count_in_sla)
+            .bind(&error_category_exact)
             .fetch_one(&state.db)
             .await
         } else {
@@ -6973,6 +7124,8 @@ pub async fn list_admin_errors(
                   AND ($8::text IS NULL OR e.endpoint = $8)
                   AND ($9::int IS NULL OR e.status_code = $9)
                   AND ($10::bool IS NULL OR ($10 AND e.account_id IS NOT NULL) OR (NOT $10 AND e.account_id IS NULL))
+                  AND ($11::bool IS NULL OR e.count_in_sla = $11)
+                  AND ($12::text IS NULL OR e.error_category = $12)
                 "#,
             )
             .bind(q.user_id)
@@ -6985,6 +7138,8 @@ pub async fn list_admin_errors(
             .bind(&endpoint_exact)
             .bind(q.status_code)
             .bind(q.has_account)
+            .bind(q.count_in_sla)
+            .bind(&error_category_exact)
             .fetch_one(&state.db)
             .await
         }
@@ -7016,6 +7171,8 @@ pub async fn list_admin_errors(
                   AND ($8::text IS NULL OR e.endpoint = $8)
                   AND ($10::int IS NULL OR e.status_code = $10)
                   AND ($14::bool IS NULL OR ($14 AND e.account_id IS NOT NULL) OR (NOT $14 AND e.account_id IS NULL))
+                  AND ($15::bool IS NULL OR e.count_in_sla = $15)
+                  AND ($16::text IS NULL OR e.error_category = $16)
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT $11 OFFSET $12
                 "#,
@@ -7034,6 +7191,8 @@ pub async fn list_admin_errors(
             .bind(offset)
             .bind(upper_ts)
             .bind(q.has_account)
+            .bind(q.count_in_sla)
+            .bind(&error_category_exact)
             .fetch_all(&state.db)
             .await
         } else {
@@ -7059,6 +7218,8 @@ pub async fn list_admin_errors(
                   AND ($8::text IS NULL OR e.endpoint = $8)
                   AND ($9::int IS NULL OR e.status_code = $9)
                   AND ($12::bool IS NULL OR ($12 AND e.account_id IS NOT NULL) OR (NOT $12 AND e.account_id IS NULL))
+                  AND ($13::bool IS NULL OR e.count_in_sla = $13)
+                  AND ($14::text IS NULL OR e.error_category = $14)
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT $10 OFFSET $11
                 "#,
@@ -7075,6 +7236,8 @@ pub async fn list_admin_errors(
             .bind(limit)
             .bind(offset)
             .bind(q.has_account)
+            .bind(q.count_in_sla)
+            .bind(&error_category_exact)
             .fetch_all(&state.db)
             .await
         }

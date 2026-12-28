@@ -33,6 +33,7 @@ pub enum ErrorCategory {
     QuotaOrBalance,
     AccountPoolUnavailable,
     RateOrCapacity,
+    CapacityShed,
     Timeout,
     TransportOrStream,
     UpstreamForbidden,
@@ -55,6 +56,7 @@ impl ErrorCategory {
             Self::QuotaOrBalance => "quota_or_balance",
             Self::AccountPoolUnavailable => "account_pool_unavailable",
             Self::RateOrCapacity => "rate_or_capacity",
+            Self::CapacityShed => "capacity_shed",
             Self::Timeout => "timeout",
             Self::TransportOrStream => "transport_or_stream",
             Self::UpstreamForbidden => "upstream_forbidden",
@@ -71,7 +73,9 @@ impl ErrorCategory {
         match self {
             Self::Authentication | Self::GroupAccess | Self::UpstreamForbidden => "auth",
             Self::AccountPoolUnavailable => "service_unavailable",
-            Self::Upstream5xx | Self::TransportOrStream | Self::Timeout => "upstream",
+            Self::Upstream5xx | Self::TransportOrStream | Self::Timeout | Self::CapacityShed => {
+                "upstream"
+            }
             Self::Internal => "internal",
             Self::RateOrCapacity => "rate_limit",
             Self::QuotaOrBalance => "quota",
@@ -193,6 +197,22 @@ impl AppError {
         }
     }
 
+    pub fn upstream_rate_limited(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retry_after: Option<u64>,
+    ) -> Self {
+        Self::Api {
+            status: 429,
+            code: code.into(),
+            error_type: "rate_limit_error".into(),
+            message: message.into(),
+            phase: ErrorPhase::Upstream,
+            category: ErrorCategory::RateOrCapacity,
+            retry_after,
+        }
+    }
+
     pub fn service_unavailable(
         phase: ErrorPhase,
         code: impl Into<String>,
@@ -210,6 +230,23 @@ impl AppError {
             error_type: "api_error".into(),
             message: message.into(),
             phase,
+            category,
+            retry_after,
+        }
+    }
+
+    pub fn upstream_service_unavailable(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        category: ErrorCategory,
+        retry_after: Option<u64>,
+    ) -> Self {
+        Self::Api {
+            status: 503,
+            code: code.into(),
+            error_type: "api_error".into(),
+            message: message.into(),
+            phase: ErrorPhase::Upstream,
             category,
             retry_after,
         }
@@ -259,7 +296,7 @@ impl AppError {
                 ErrorPhase::Client => message.clone(),
                 ErrorPhase::Routing => "Service temporarily unavailable".to_string(),
                 ErrorPhase::Upstream => match category {
-                    ErrorCategory::RateOrCapacity => {
+                    ErrorCategory::RateOrCapacity | ErrorCategory::CapacityShed => {
                         "Upstream capacity is temporarily busy, please retry shortly".to_string()
                     }
                     ErrorCategory::Timeout => "Upstream request timed out".to_string(),
@@ -328,6 +365,7 @@ mod tests {
             (ErrorCategory::QuotaOrBalance, "quota_or_balance", "quota"),
             (ErrorCategory::AccountPoolUnavailable, "account_pool_unavailable", "service_unavailable"),
             (ErrorCategory::RateOrCapacity, "rate_or_capacity", "rate_limit"),
+            (ErrorCategory::CapacityShed, "capacity_shed", "upstream"),
             (ErrorCategory::Timeout, "timeout", "upstream"),
             (ErrorCategory::TransportOrStream, "transport_or_stream", "upstream"),
             (ErrorCategory::UpstreamForbidden, "upstream_forbidden", "auth"),
@@ -415,6 +453,68 @@ mod tests {
         assert!(matches!(
             s_int,
             AppError::Api { category: ErrorCategory::Internal, .. }
+        ));
+
+        // Upstream-specific constructors preserve ErrorPhase::Upstream and exact category
+        let up_cs = AppError::upstream_service_unavailable(
+            "UPSTREAM_CAPACITY_SHED",
+            "secret proxy 10.0.0.2 busy",
+            ErrorCategory::CapacityShed,
+            None,
+        );
+        assert_eq!(up_cs.status_code(), 503);
+        assert_eq!(
+            up_cs.user_safe_message(),
+            "Upstream capacity is temporarily busy, please retry shortly"
+        );
+        assert!(!up_cs.user_safe_message().contains("10.0.0.2"));
+        assert!(matches!(
+            up_cs,
+            AppError::Api {
+                phase: ErrorPhase::Upstream,
+                category: ErrorCategory::CapacityShed,
+                retry_after: None,
+                ..
+            }
+        ));
+
+        let up_forb = AppError::upstream_service_unavailable(
+            "UPSTREAM_FORBIDDEN",
+            "org forbidden",
+            ErrorCategory::UpstreamForbidden,
+            Some(30),
+        );
+        assert_eq!(up_forb.status_code(), 503);
+        assert_eq!(up_forb.user_safe_message(), "Upstream service error");
+        assert!(matches!(
+            up_forb,
+            AppError::Api {
+                phase: ErrorPhase::Upstream,
+                category: ErrorCategory::UpstreamForbidden,
+                retry_after: Some(30),
+                ..
+            }
+        ));
+
+        let up_rl = AppError::upstream_rate_limited(
+            "UPSTREAM_RATE_LIMITED",
+            "acc#7 hit 429",
+            Some(60),
+        );
+        assert_eq!(up_rl.status_code(), 429);
+        assert_eq!(
+            up_rl.user_safe_message(),
+            "Upstream capacity is temporarily busy, please retry shortly"
+        );
+        assert!(!up_rl.user_safe_message().contains("acc#7"));
+        assert!(matches!(
+            up_rl,
+            AppError::Api {
+                phase: ErrorPhase::Upstream,
+                category: ErrorCategory::RateOrCapacity,
+                retry_after: Some(60),
+                ..
+            }
         ));
 
         let e502 = AppError::bad_gateway("BG", "upstream raw secret");

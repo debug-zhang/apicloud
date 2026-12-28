@@ -391,3 +391,85 @@ fn test_multibyte_utf8_snippet_truncation_is_char_safe() {
         other => panic!("expected ForbiddenAccount, got {other:?}"),
     }
 }
+
+#[test]
+fn test_p1_5_429_capacity_shed_precedence_and_json_403_cf_ray_hardening() {
+    let empty = HeaderMap::new();
+    let mut json_hdrs = HeaderMap::new();
+    json_hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+
+    // 1. HTTP 429 with structured capacity-shed code/type MUST classify as CapacityShed (NOT UsageLimitOrQuota)
+    for body in [
+        r#"{"error":{"code":"slow_down","message":"please slow down","retry_after":15}}"#,
+        r#"{"error":{"code":"server_is_overloaded","retry_after":20}}"#,
+        r#"{"error":{"code":"model_at_capacity","retry_after":10}}"#,
+        r#"{"error":{"code":"policy_capacity_unavailable","retry_after":12}}"#,
+        r#"{"error":{"type":"overloaded_error","message":"overloaded","retry_after":8}}"#,
+    ] {
+        assert!(
+            matches!(
+                classify_upstream_error(429, &json_hdrs, body),
+                UpstreamErrorAction::CapacityShed { retry_after_secs: Some(_) }
+            ),
+            "429 capacity shed must NOT fall into UsageLimitOrQuota: {body}"
+        );
+    }
+    // Ordinary HTTP 429 quota/rate-limit still maps to UsageLimitOrQuota
+    assert_eq!(
+        classify_upstream_error(
+            429,
+            &json_hdrs,
+            r#"{"error":{"code":"rate_limit_exceeded","retry_after":45}}"#
+        ),
+        UpstreamErrorAction::UsageLimitOrQuota {
+            retry_after_secs: Some(45)
+        }
+    );
+
+    // 2. JSON 403 `account_deactivated` mentioning diagnostic "cf-ray" MUST NOT bypass permanent deactivation
+    let deactivated_with_cfray = r#"{"error":{"code":"account_deactivated","message":"Account deactivated (cf-ray: 8a1b2c3d4e-SJC)"}}"#;
+    for hdrs in [&json_hdrs, &empty] {
+        assert!(
+            matches!(
+                classify_upstream_error(403, hdrs, deactivated_with_cfray),
+                UpstreamErrorAction::AccountDeactivated { .. }
+            ),
+            "JSON 403 account_deactivated with cf-ray text must remain AccountDeactivated"
+        );
+    }
+
+    // JSON 403 with non-deactivation code + cf-ray text maps to ForbiddenAccount (not CloudflareHtml403)
+    assert!(matches!(
+        classify_upstream_error(
+            403,
+            &json_hdrs,
+            r#"{"error":{"code":"org_permission_denied","message":"denied, cf-ray: 112233-SIN"}}"#
+        ),
+        UpstreamErrorAction::ForbiddenAccount { cooldown_secs: 300, .. }
+    ));
+
+    // 3. JSON 403 explicitly citing CF error code 1010 or browser_signature_banned stays exempt as CloudflareHtml403
+    for body in [
+        r#"{"error":{"code":"browser_signature_banned","message":"blocked"}}"#,
+        r#"{"error":{"message":"Access denied: error code: 1010"}}"#,
+    ] {
+        assert_eq!(
+            classify_upstream_error(403, &json_hdrs, body),
+            UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 },
+            "explicit WAF exemption must hold on JSON 403: {body}"
+        );
+    }
+
+    // 4. Malformed JSON with application/json header containing HTML/cf-ray falls back to CloudflareHtml403
+    assert_eq!(
+        classify_upstream_error(
+            403,
+            &json_hdrs,
+            "<!DOCTYPE html><html>Just a moment cf-ray: 998877-NRT</html>"
+        ),
+        UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 }
+    );
+}

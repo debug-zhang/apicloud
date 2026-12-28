@@ -1,3 +1,4 @@
+use apicloud_core::config::CodexClientPolicy;
 use apicloud_core::domain::ProxySnapshot;
 use apicloud_core::error::{AppError, AppResult, ErrorPhase};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -7,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::time::Duration;
+use tracing::warn;
 
 use crate::pool::{UpstreamClientPool, read_response_text_bounded};
 
@@ -27,6 +29,51 @@ const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const OAUTH_MAX_BODY_BYTES: usize = 512 * 1024; // 512 KiB (R2-121)
 const MIN_OAUTH_EXPIRES_IN_SECS: i64 = 60;
 const MAX_OAUTH_EXPIRES_IN_SECS: i64 = 86_400 * 365;
+
+/// Build canonical Codex OAuth client headers (`version`, `originator`, `User-Agent`)
+/// from runtime `CodexClientPolicy` (falling back to policy defaults when `None` or blank).
+pub fn build_codex_oauth_client_headers(
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> [(&'static str, String); 3] {
+    let defaults = CodexClientPolicy::default();
+    let version = codex_cfg
+        .map(|c| c.canonical_client_version.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&defaults.canonical_client_version)
+        .to_string();
+    let originator = codex_cfg
+        .map(|c| c.canonical_originator.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&defaults.canonical_originator)
+        .to_string();
+    let user_agent = format!("{originator}/{version} (Ubuntu 22.04; x86_64) xterm-256color");
+    [
+        ("version", version),
+        ("originator", originator),
+        ("User-Agent", user_agent),
+    ]
+}
+
+fn with_codex_wham_headers(
+    mut req: wreq::RequestBuilder,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    include_account_header: bool,
+) -> wreq::RequestBuilder {
+    req = req
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("Accept", "application/json");
+    for (k, v) in build_codex_oauth_client_headers(None) {
+        req = req.header(k, v);
+    }
+    if include_account_header
+        && let Some(cid) = chatgpt_account_id
+        && !cid.is_empty()
+    {
+        req = req.header("chatgpt-account-id", cid);
+    }
+    req
+}
 
 /// Enforce that `*_at` OAuth endpoint overrides either match the exact official URL constant
 /// or target a strict loopback IP literal (`127.0.0.1` or `[::1]`) over `http`/`https`,
@@ -346,10 +393,11 @@ pub async fn exchange_oauth_code_at(
             AppError::gateway_timeout("OAUTH_EXCHANGE_TIMEOUT", "OAuth token exchange timed out")
         })?
         .map_err(|e| {
+            warn!(account_id, error = %e, "OAuth token exchange network error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "OAUTH_EXCHANGE_TRANSPORT_ERROR",
-                format!("OAuth exchange network error: {e}"),
+                "OAuth token exchange failed due to upstream network error",
                 Some(10),
             )
         })?;
@@ -429,10 +477,11 @@ pub async fn refresh_oauth_token_at(
             )
         })?
         .map_err(|e| {
+            warn!(account_id, error = %e, "OAuth token refresh transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "OAUTH_REFRESH_TRANSIENT",
-                format!("OAuth refresh transport error: {e}"),
+                "OAuth token refresh failed due to upstream network error",
                 Some(30),
             )
         })?;
@@ -499,26 +548,23 @@ pub async fn fetch_wham_usage_at(
 ) -> AppResult<CodexQuotaSnapshot> {
     validate_oauth_endpoint_url(wham_url, CHATGPT_WHAM_USAGE_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
-    let mut req = guard
-        .client()
-        .get(wham_url)
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("Accept", "application/json");
-    if let Some(cid) = chatgpt_account_id
-        && !cid.is_empty()
-    {
-        req = req.header("chatgpt-account-id", cid);
-    }
+    let req = with_codex_wham_headers(
+        guard.client().get(wham_url),
+        access_token,
+        chatgpt_account_id,
+        true,
+    );
     let resp = tokio::time::timeout(timeout, req.send())
         .await
         .map_err(|_| {
             AppError::gateway_timeout("WHAM_USAGE_TIMEOUT", "wham/usage request timed out")
         })?
         .map_err(|e| {
+            warn!(account_id, error = %e, "wham/usage transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "WHAM_USAGE_TRANSPORT_ERROR",
-                format!("wham/usage transport error: {e}"),
+                "Failed to reach upstream usage endpoint",
                 Some(30),
             )
         })?;
@@ -684,16 +730,12 @@ pub async fn fetch_wham_reset_credits_at(
 ) -> AppResult<ResetCreditsSnapshot> {
     validate_oauth_endpoint_url(reset_credits_url, CHATGPT_WHAM_RESET_CREDITS_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
-    let mut req = guard
-        .client()
-        .get(reset_credits_url)
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("Accept", "application/json");
-    if let Some(cid) = chatgpt_account_id
-        && !cid.is_empty()
-    {
-        req = req.header("chatgpt-account-id", cid);
-    }
+    let req = with_codex_wham_headers(
+        guard.client().get(reset_credits_url),
+        access_token,
+        chatgpt_account_id,
+        true,
+    );
     let resp = tokio::time::timeout(timeout, req.send())
         .await
         .map_err(|_| {
@@ -703,10 +745,11 @@ pub async fn fetch_wham_reset_credits_at(
             )
         })?
         .map_err(|e| {
+            warn!(account_id, error = %e, "wham/rate-limit-reset-credits transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "WHAM_RESET_CREDITS_TRANSPORT_ERROR",
-                format!("wham/rate-limit-reset-credits transport error: {e}"),
+                "Failed to reach upstream reset credits endpoint",
                 Some(30),
             )
         })?;
@@ -792,7 +835,28 @@ pub async fn fetch_wham_reset_credits_at(
         .map(|n| n.max(0));
 
     let available_count = match explicit_available {
-        Some(n) => n,
+        Some(n) => {
+            // When `raw_items` is non-empty and not truncated (< 100), prevent stale upstream
+            // `available_count > 0` from contradicting all-expired / non-available parsed items.
+            if let Some(arr) = raw_items
+                && !arr.is_empty()
+                && arr.len() < 100
+            {
+                let parsed_len = available_items.len() as i64;
+                if n > parsed_len {
+                    warn!(
+                        account_id,
+                        explicit_available = n,
+                        parsed_available = parsed_len,
+                        raw_items_len = arr.len(),
+                        "wham/rate-limit-reset-credits available_count exceeds non-truncated available items; clamping"
+                    );
+                }
+                n.min(parsed_len)
+            } else {
+                n
+            }
+        }
         None if raw_items.is_some() => available_items.len() as i64,
         None => raw
             .get("count")
@@ -858,17 +922,15 @@ pub async fn consume_wham_reset_credit_at(
         serde_json::Value::String(redeem_request_id.to_string()),
     );
 
-    let mut req = guard
-        .client()
-        .post(consume_url)
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("Accept", "application/json")
-        .json(&serde_json::Value::Object(payload));
-    if let Some(cid) = chatgpt_account_id
-        && !cid.is_empty()
-    {
-        req = req.header("chatgpt-account-id", cid);
-    }
+    let req = with_codex_wham_headers(
+        guard
+            .client()
+            .post(consume_url)
+            .json(&serde_json::Value::Object(payload)),
+        access_token,
+        chatgpt_account_id,
+        true,
+    );
 
     let resp = tokio::time::timeout(timeout, req.send())
         .await
@@ -879,10 +941,11 @@ pub async fn consume_wham_reset_credit_at(
             )
         })?
         .map_err(|e| {
+            warn!(account_id, error = %e, "wham/rate-limit-reset-credits/consume transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "WHAM_RESET_CONSUME_TRANSPORT_ERROR",
-                format!("wham/rate-limit-reset-credits/consume transport error: {e}"),
+                "Failed to reach upstream reset credit consume endpoint",
                 Some(30),
             )
         })?;
@@ -958,27 +1021,26 @@ pub async fn fetch_subscription_expiry_at(
     {
         url.query_pairs_mut().append_pair("account_id", cid);
     }
-    let resp = tokio::time::timeout(
-        timeout,
-        guard
-            .client()
-            .get(url.as_str())
-            .header("Authorization", format!("Bearer {access_token}"))
-            .header("Accept", "application/json")
-            .send(),
-    )
-    .await
-    .map_err(|_| {
-        AppError::gateway_timeout("SUBSCRIPTIONS_TIMEOUT", "subscriptions fetch timed out")
-    })?
-    .map_err(|e| {
-        AppError::service_unavailable(
-            ErrorPhase::Upstream,
-            "SUBSCRIPTIONS_TRANSPORT_ERROR",
-            format!("subscriptions fetch error: {e}"),
-            Some(30),
-        )
-    })?;
+    let req = with_codex_wham_headers(
+        guard.client().get(url.as_str()),
+        access_token,
+        chatgpt_account_id,
+        false,
+    );
+    let resp = tokio::time::timeout(timeout, req.send())
+        .await
+        .map_err(|_| {
+            AppError::gateway_timeout("SUBSCRIPTIONS_TIMEOUT", "subscriptions fetch timed out")
+        })?
+        .map_err(|e| {
+            warn!(account_id, error = %e, "subscriptions fetch transport error");
+            AppError::service_unavailable(
+                ErrorPhase::Upstream,
+                "SUBSCRIPTIONS_TRANSPORT_ERROR",
+                "Failed to reach upstream subscriptions endpoint",
+                Some(30),
+            )
+        })?;
     if !resp.status().is_success() {
         return Ok((None, None));
     }
@@ -989,6 +1051,8 @@ pub async fn fetch_subscription_expiry_at(
     let plan = val
         .get("plan_type")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let expires = val
         .get("active_until")
@@ -1128,6 +1192,257 @@ mod tests {
             consume_wham_reset_credit_at(&pool, 1, None, "at", None, Some("rc_1"), "req-1", "https://evil.example.com/rcc", to).await.unwrap_err(),
             AppError::Api { ref code, status: 400, .. } if code == "FORBIDDEN_OAUTH_ENDPOINT"
         ));
+    }
+
+    #[test]
+    fn test_build_codex_oauth_client_headers_defaults_and_override() {
+        let def = CodexClientPolicy::default();
+        let h_default = build_codex_oauth_client_headers(None);
+        assert_eq!(h_default[0], ("version", def.canonical_client_version.clone()));
+        assert_eq!(h_default[1], ("originator", def.canonical_originator.clone()));
+        assert_eq!(
+            h_default[2],
+            (
+                "User-Agent",
+                format!(
+                    "{}/{} (Ubuntu 22.04; x86_64) xterm-256color",
+                    def.canonical_originator, def.canonical_client_version
+                )
+            )
+        );
+
+        let custom = CodexClientPolicy {
+            canonical_client_version: "0.199.0".into(),
+            canonical_originator: "custom_codex".into(),
+            ..Default::default()
+        };
+        let h_custom = build_codex_oauth_client_headers(Some(&custom));
+        assert_eq!(h_custom[0], ("version", "0.199.0".to_string()));
+        assert_eq!(h_custom[1], ("originator", "custom_codex".to_string()));
+        assert_eq!(
+            h_custom[2],
+            (
+                "User-Agent",
+                "custom_codex/0.199.0 (Ubuntu 22.04; x86_64) xterm-256color".to_string()
+            )
+        );
+
+        // Blank fields safely fall back to defaults
+        let blank = CodexClientPolicy {
+            canonical_client_version: "   ".into(),
+            canonical_originator: "".into(),
+            ..Default::default()
+        };
+        let h_blank = build_codex_oauth_client_headers(Some(&blank));
+        assert_eq!(h_blank, h_default);
+    }
+
+    #[tokio::test]
+    async fn test_wham_endpoints_attach_codex_headers_sanitize_errors_and_clamp_expired_credits() {
+        use crate::test_support::{MockHttpAction, spawn_mock_http_server};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<HashMap<String, HashMap<String, String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let captured_srv = captured.clone();
+        let past_ts = (Utc::now() - TimeDelta::days(2)).timestamp();
+
+        let server = spawn_mock_http_server(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            captured_srv
+                .lock()
+                .unwrap()
+                .insert(path.clone(), req.headers.clone());
+            match path.as_str() {
+                "/usage" => MockHttpAction::Respond {
+                    status: 200,
+                    headers: vec![],
+                    body: json!({"plan_type": "pro"}).to_string().into_bytes(),
+                },
+                "/credits-all-expired" => MockHttpAction::Respond {
+                    status: 200,
+                    headers: vec![],
+                    body: json!({
+                        "available_count": 3,
+                        "credits": [
+                            {"credit_id": "rc_1", "status": "available", "expires_at": past_ts},
+                            {"credit_id": "rc_2", "status": "consumed", "expires_at": past_ts}
+                        ]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                },
+                "/credits-truncated" => {
+                    // 100 items all expired -> treated as potentially truncated, keeps explicit_available
+                    let items: Vec<_> = (0..100)
+                        .map(|i| json!({"credit_id": format!("rc_{i}"), "status": "expired", "expires_at": past_ts}))
+                        .collect();
+                    MockHttpAction::Respond {
+                        status: 200,
+                        headers: vec![],
+                        body: json!({"available_count": 5, "credits": items})
+                            .to_string()
+                            .into_bytes(),
+                    }
+                }
+                "/consume" => MockHttpAction::Respond {
+                    status: 200,
+                    headers: vec![],
+                    body: json!({"code": "reset", "windows_reset": 1})
+                        .to_string()
+                        .into_bytes(),
+                },
+                "/sub" => MockHttpAction::Respond {
+                    status: 200,
+                    headers: vec![],
+                    body: json!({"plan_type": " team "}).to_string().into_bytes(),
+                },
+                "/sub-blank-plan" => MockHttpAction::Respond {
+                    status: 200,
+                    headers: vec![],
+                    body: json!({"plan_type": "   "}).to_string().into_bytes(),
+                },
+                "/drop" => MockHttpAction::DropConnection,
+                _ => MockHttpAction::Respond {
+                    status: 404,
+                    headers: vec![],
+                    body: b"{}".to_vec(),
+                },
+            }
+        })
+        .await;
+
+        let pool = UpstreamClientPool::new();
+        let to = Duration::from_secs(5);
+        let expected = build_codex_oauth_client_headers(None);
+
+        // 1. All 4 WHAM endpoints send canonical Codex User-Agent / originator / version
+        let _ = fetch_wham_usage_at(&pool, 1, None, "at", Some("cid"), &server.http_url("/usage"), to)
+            .await
+            .unwrap();
+        let rc_expired = fetch_wham_reset_credits_at(
+            &pool,
+            1,
+            None,
+            "at",
+            Some("cid"),
+            &server.http_url("/credits-all-expired"),
+            to,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rc_expired.available_count, 0);
+        assert!(rc_expired.credits.is_empty());
+
+        let rc_trunc = fetch_wham_reset_credits_at(
+            &pool,
+            1,
+            None,
+            "at",
+            Some("cid"),
+            &server.http_url("/credits-truncated"),
+            to,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rc_trunc.available_count, 5);
+
+        let _ = consume_wham_reset_credit_at(
+            &pool,
+            1,
+            None,
+            "at",
+            Some("cid"),
+            Some("rc_1"),
+            "req-1",
+            &server.http_url("/consume"),
+            to,
+        )
+        .await
+        .unwrap();
+        let (sub_plan, _) = fetch_subscription_expiry_at(
+            &pool,
+            1,
+            None,
+            "at",
+            Some("cid"),
+            &server.http_url("/sub"),
+            to,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sub_plan.as_deref(), Some("team"));
+
+        let (blank_plan, _) = fetch_subscription_expiry_at(
+            &pool,
+            1,
+            None,
+            "at",
+            Some("cid"),
+            &server.http_url("/sub-blank-plan"),
+            to,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blank_plan, None);
+
+        {
+            let cap = captured.lock().unwrap();
+            for path in ["/usage", "/credits-all-expired", "/consume", "/sub"] {
+                let hdrs = cap.get(path).unwrap_or_else(|| panic!("missing capture for {path}"));
+                assert_eq!(
+                    hdrs.get("version").map(String::as_str),
+                    Some(expected[0].1.as_str()),
+                    "path={path}"
+                );
+                assert_eq!(
+                    hdrs.get("originator").map(String::as_str),
+                    Some(expected[1].1.as_str()),
+                    "path={path}"
+                );
+                assert_eq!(
+                    hdrs.get("user-agent").map(String::as_str),
+                    Some(expected[2].1.as_str()),
+                    "path={path}"
+                );
+            }
+        }
+
+        // 2. All 6 transport error paths return sanitized fixed messages without raw socket/URL details
+        let drop_url = server.http_url("/drop");
+        let errs = [
+            exchange_oauth_code_at(&pool, 2, None, "c", "v", "http://localhost/cb", &drop_url, to)
+                .await
+                .unwrap_err(),
+            refresh_oauth_token_at(&pool, 2, None, "rt", &drop_url, to)
+                .await
+                .unwrap_err(),
+            fetch_wham_usage_at(&pool, 2, None, "at", None, &drop_url, to)
+                .await
+                .unwrap_err(),
+            fetch_wham_reset_credits_at(&pool, 2, None, "at", None, &drop_url, to)
+                .await
+                .unwrap_err(),
+            consume_wham_reset_credit_at(&pool, 2, None, "at", None, None, "r1", &drop_url, to)
+                .await
+                .unwrap_err(),
+            fetch_subscription_expiry_at(&pool, 2, None, "at", None, &drop_url, to)
+                .await
+                .unwrap_err(),
+        ];
+        for err in errs {
+            match err {
+                AppError::Api { message, .. } => {
+                    assert!(
+                        !message.contains("127.0.0.1") && !message.contains("http://"),
+                        "raw transport detail leaked in message: {message}"
+                    );
+                }
+                other => panic!("expected AppError::Api, got {other:?}"),
+            }
+        }
     }
 }
 
