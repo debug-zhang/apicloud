@@ -738,7 +738,10 @@ fn test_fresh_install_umask_077_permissions_and_clean_temps() {
     assert!(cfg.contains("[model_providers.OpenAI]"));
     assert!(cfg.contains(&format!("base_url = \"{}\"", server.base_url())));
     assert!(cfg.contains("experimental_bearer_token = \"sk-fresh-key-001\""));
-    assert!(cfg.contains(&format!("model_catalog_url = \"{}/models\"", server.base_url())));
+    assert!(cfg.contains(&format!(
+        "model_catalog_url = \"{}/backend-api/codex/models\"",
+        server.origin()
+    )));
     assert!(cfg.contains("requires_openai_auth = false"));
     assert!(cfg.contains("wire_api = \"responses\""));
 
@@ -1885,4 +1888,116 @@ fn test_validate_connection_http_status_matrix_and_headers() {
             "must never duplicate zeros as HTTP 000000 (R2-086), got:\n{stdout}"
         );
     }
+}
+
+#[test]
+fn test_strip_conflicting_model_catalog_json_on_write_and_preserve_on_uninstall() {
+    let tmp = TestTempDir::new("catalog_json");
+    let server = start_ok_mock_server();
+    let script = materialize_script(tmp.path(), &server.origin(), &server.base_url());
+
+    // 1. Write mode: strips conflicting top-level `model_catalog_json` (including quoted key),
+    //    writes `/backend-api/codex/models`, warns user, preserves other sections & untouched `models.json` file.
+    let codex_write = tmp.path().join("codex_write");
+    fs::create_dir_all(&codex_write).unwrap();
+    let stale_models_file = codex_write.join("models.json");
+    fs::write(&stale_models_file, r#"{"models":[{"slug":"gpt-6.2-astra"}]}"#).unwrap();
+    let initial_cfg = r#"model_catalog_json = "/Users/demo/.codex/models.json"
+"model_catalog_json" = """
+/Users/demo/.codex/models-v2.json
+"""
+approval_policy = "on-request"
+
+[mcp_servers.fs]
+command = "npx"
+"#;
+    fs::write(codex_write.join("config.toml"), initial_cfg).unwrap();
+
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", codex_write.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-catalog-test-01"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "write failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let cfg = fs::read_to_string(codex_write.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&cfg);
+    assert!(
+        !cfg.contains("model_catalog_json"),
+        "write mode must strip conflicting top-level model_catalog_json:\n{cfg}"
+    );
+    assert!(
+        cfg.contains(&format!(
+            "model_catalog_url = \"{}/backend-api/codex/models\"",
+            server.origin()
+        )),
+        "write mode must point model_catalog_url to /backend-api/codex/models:\n{cfg}"
+    );
+    assert!(cfg.contains("approval_policy = \"on-request\""));
+    assert!(cfg.contains("[mcp_servers.fs]"));
+    assert!(
+        stdout.contains("model_catalog_json"),
+        "must warn user that stale model_catalog_json was removed:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("models.json"),
+        "must inform user about existing local models.json:\n{stdout}"
+    );
+    assert!(
+        stale_models_file.is_file(),
+        "must NOT delete user's local models.json file"
+    );
+    let backup_cfg = fs::read_to_string(codex_write.join("config.toml.apicloud.bak")).unwrap();
+    assert!(
+        backup_cfg.contains("model_catalog_json"),
+        "backup must preserve original model_catalog_json"
+    );
+
+    // 2. Option 8 (restore/uninstall): preserves user's `model_catalog_json` untouched
+    let codex_uninstall = tmp.path().join("codex_uninstall");
+    fs::create_dir_all(&codex_uninstall).unwrap();
+    let uninstall_initial = format!(
+        r#"# Managed by APICloud ({origin})
+model_provider = "OpenAI"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "high"
+model_catalog_json = "/Users/demo/.codex/custom-models.json"
+approval_policy = "on-request"
+
+[model_providers.OpenAI]
+base_url = "{base}"
+experimental_bearer_token = "sk-old"
+model_catalog_url = "{origin}/backend-api/codex/models"
+name = "OpenAI"
+requires_openai_auth = false
+wire_api = "responses"
+"#,
+        origin = server.origin(),
+        base = server.base_url()
+    );
+    fs::write(codex_uninstall.join("config.toml"), uninstall_initial).unwrap();
+
+    let (ucode, uout, uerr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", codex_uninstall.to_str().unwrap()),
+        ],
+        &["APICLOUD_API_KEY"],
+        "8\n",
+    );
+    assert_eq!(ucode, 0, "uninstall failed:\nstdout:\n{uout}\nstderr:\n{uerr}");
+
+    let after_uninstall = fs::read_to_string(codex_uninstall.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&after_uninstall);
+    assert!(
+        after_uninstall.contains("model_catalog_json = \"/Users/demo/.codex/custom-models.json\""),
+        "option 8 uninstall must preserve user's model_catalog_json:\n{after_uninstall}"
+    );
+    assert!(!after_uninstall.contains("[model_providers.OpenAI]"));
 }

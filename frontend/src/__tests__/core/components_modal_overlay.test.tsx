@@ -537,6 +537,10 @@ describe('CodexConfigModal: TOML escaping, model selector, shell safety & clipbo
     expect(screen.queryByText(/API Key 明文仅在创建时展示一次/)).not.toBeInTheDocument();
     expect(screen.getByText(/experimental_bearer_token = "sk-your-apicloud-key"/)).toBeInTheDocument();
     expect(
+      screen.getByText(/model_catalog_url = "https:\/\/gw\.example\.com\/backend-api\/codex\/models"/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/静态模型表会覆盖网关实时目录/)).toBeInTheDocument();
+    expect(
       screen.getByText("bash <(curl -fsSL 'https://gw.example.com/codex-apicloud-setup.sh')"),
     ).toBeInTheDocument();
 

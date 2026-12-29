@@ -157,7 +157,7 @@ model_reasoning_effort = "high"
 [model_providers.OpenAI]
 base_url = "https://your-team-apicloud.example/v1"
 experimental_bearer_token = "sk-your-generated-key"
-model_catalog_url = "https://your-team-apicloud.example/v1/models"
+model_catalog_url = "https://your-team-apicloud.example/backend-api/codex/models"
 name = "OpenAI"
 requires_openai_auth = false
 wire_api = "responses"

@@ -650,8 +650,12 @@ PY
     local out_top="$2"
     local out_sections="$3"
     local mode="${4:-write}"
+    local out_catalog_flag="${5:-}"
     : > "$out_top" || return 1
     : > "$out_sections" || return 1
+    if [ -n "$out_catalog_flag" ]; then
+      : > "$out_catalog_flag" || return 1
+    fi
     if [ ! -f "$src_file" ]; then
       return 0
     fi
@@ -726,7 +730,12 @@ PY
       ' "$src_file")" || return 1
     fi
 
-    OUT_TOP="$out_top" OUT_SEC="$out_sections" PRESERVE_MODEL="$preserve_user_model" LC_ALL=C awk '
+    local strip_catalog="0"
+    if [ "$mode" = "write" ]; then
+      strip_catalog="1"
+    fi
+
+    OUT_TOP="$out_top" OUT_SEC="$out_sections" PRESERVE_MODEL="$preserve_user_model" STRIP_CATALOG="$strip_catalog" OUT_CATALOG_FLAG="$out_catalog_flag" LC_ALL=C awk '
       function parse_table_header(line, out_parts,    i, n, ch, is_arr, in_dq1, in_sq1, esc, content_len, rest, seg, seg_count) {
         n = length(line)
         i = 1
@@ -838,9 +847,13 @@ PY
         return 0
       }
 
-      function is_managed_top_key(kparts, kcnt, preserve_model) {
+      function is_managed_top_key(kparts, kcnt, preserve_model, strip_catalog) {
         if (kcnt == 1) {
           if (preserve_model == "0" && (kparts[1] == "model_provider" || kparts[1] == "model" || kparts[1] == "model_reasoning_effort")) {
+            return 1
+          }
+          if (strip_catalog == "1" && kparts[1] == "model_catalog_json") {
+            removed_catalog = 1
             return 1
           }
         }
@@ -912,6 +925,9 @@ PY
         top_file = ENVIRON["OUT_TOP"]
         sec_file = ENVIRON["OUT_SEC"]
         preserve_model = ENVIRON["PRESERVE_MODEL"]
+        strip_catalog = ENVIRON["STRIP_CATALOG"]
+        out_catalog_flag = ENVIRON["OUT_CATALOG_FLAG"]
+        removed_catalog = 0
         in_section = 0
         skip_openai = 0
         skip_managed_value = 0
@@ -960,7 +976,7 @@ PY
             if (!in_multiline && bracket_depth == 0 && brace_depth == 0) {
               kcnt = parse_key_path(line, key_parts)
             }
-            is_managed_key = (kcnt > 0 && is_managed_top_key(key_parts, kcnt, preserve_model))
+            is_managed_key = (kcnt > 0 && is_managed_top_key(key_parts, kcnt, preserve_model, strip_catalog))
             if (!in_multiline && bracket_depth == 0 && brace_depth == 0 && (is_managed_comment || is_managed_key)) {
               scan_toml_line(line)
               if (in_dq || in_sq || bracket_depth > 0 || brace_depth > 0) {
@@ -980,6 +996,9 @@ PY
       END {
         if (in_dq || in_sq || bracket_depth != 0 || brace_depth != 0) {
           exit 2
+        }
+        if (removed_catalog == 1 && out_catalog_flag != "") {
+          print "1" > out_catalog_flag
         }
       }
     ' "$src_file"
@@ -1007,7 +1026,7 @@ PY
 
     backup_existing_config || return 1
 
-    local tmp_file tmp_top tmp_sec tmp_raw
+    local tmp_file tmp_top tmp_sec tmp_raw tmp_cat_flag
     tmp_file="$(mktemp "${target_dir}/.config.toml.apicloud.XXXXXX")" || { err "无法创建临时文件"; return 1; }
     register_temp_file "$tmp_file"
     tmp_top="$(mktemp "${target_dir}/.config.toml.top.XXXXXX")" || { err "无法创建临时文件"; return 1; }
@@ -1016,11 +1035,19 @@ PY
     register_temp_file "$tmp_sec"
     tmp_raw="$(mktemp "${target_dir}/.config.toml.raw.XXXXXX")" || { err "无法创建临时文件"; return 1; }
     register_temp_file "$tmp_raw"
+    tmp_cat_flag="$(mktemp "${target_dir}/.config.toml.cat.XXXXXX")" || { err "无法创建临时文件"; return 1; }
+    register_temp_file "$tmp_cat_flag"
 
-    if ! strip_apicloud_toml "$CONFIG_FILE" "$tmp_top" "$tmp_sec" "write"; then
+    if ! strip_apicloud_toml "$CONFIG_FILE" "$tmp_top" "$tmp_sec" "write" "$tmp_cat_flag"; then
       err "现有配置文件 ${CONFIG_FILE} 存在未闭合的多行字符串或括号（TOML 语法损坏），已中止以防误删配置。"
       return 1
     fi
+
+    local clean_origin
+    clean_origin="$APICLOUD_ORIGIN"
+    while [ "${clean_origin%/}" != "$clean_origin" ]; do
+      clean_origin="${clean_origin%/}"
+    done
 
     {
       printf '# Managed by APICloud (%s)\n' "$APICLOUD_ORIGIN"
@@ -1033,7 +1060,7 @@ PY
       printf '\n[model_providers.OpenAI]\n'
       printf 'base_url = "%s"\n' "$APICLOUD_BASE_URL"
       printf 'experimental_bearer_token = "%s"\n' "$escaped_key"
-      printf 'model_catalog_url = "%s/models"\n' "$APICLOUD_BASE_URL"
+      printf 'model_catalog_url = "%s/backend-api/codex/models"\n' "$clean_origin"
       printf 'name = "OpenAI"\n'
       printf 'requires_openai_auth = false\n'
       printf 'wire_api = "responses"\n'
@@ -1059,6 +1086,12 @@ PY
     fi
     chmod 600 "$target_file" 2>/dev/null || true
     ok "已无损合并写入 ${CONFIG_FILE} (model = ${model}，其余配置段已完整保留)"
+    if [ -s "$tmp_cat_flag" ]; then
+      warn "检测到旧配置包含顶层 model_catalog_json（本地静态模型表），会覆盖 APICloud 实时目录导致新模型显示为 Custom，已自动移除（原配置已备份至 ${LAST_TS_BACKUP:-$BACKUP_FILE}）。"
+    fi
+    if [ -f "${CODEX_DIR}/models.json" ]; then
+      info "提示：检测到本地旧文件 ${CODEX_DIR}/models.json，当前已启用 APICloud 实时目录，该文件已不再生效（保留未删除）。"
+    fi
     return 0
   }
 

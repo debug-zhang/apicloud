@@ -73,7 +73,7 @@ export function CodexConfigModal({
   const cleanBaseUrl = apiBaseUrl.trim().replace(/\/+$/, '');
   const hasConcreteKey = Boolean(keyHint && keyHint.trim() && keyHint !== 'sk-your-apicloud-key');
   const effectiveKey = hasConcreteKey ? keyHint!.trim() : 'sk-your-apicloud-key';
-  const origin = cleanBaseUrl.replace(/\/v1$/, '');
+  const origin = cleanBaseUrl.replace(/\/+v1$/, '').replace(/\/+$/, '');
 
   const codexToml = `model_provider = "OpenAI"
 model = "${escapeTomlBasicString(selectedModel)}"
@@ -82,7 +82,7 @@ model_reasoning_effort = "high"
 [model_providers.OpenAI]
 base_url = "${escapeTomlBasicString(cleanBaseUrl)}"
 experimental_bearer_token = "${escapeTomlBasicString(effectiveKey)}"
-model_catalog_url = "${escapeTomlBasicString(cleanBaseUrl)}/models"
+model_catalog_url = "${escapeTomlBasicString(origin)}/backend-api/codex/models"
 name = "OpenAI"
 requires_openai_auth = false
 wire_api = "responses"`;
@@ -164,6 +164,9 @@ wire_api = "responses"`;
         <pre className="p-3.5 rounded-xl bg-[var(--bg-surface-alt)] font-mono-num text-[12px] whitespace-pre-wrap break-all border border-[var(--border-hairline)]">
           {codexToml}
         </pre>
+        <p className="text-[12px] text-[var(--text-tertiary)]">
+          若本地旧配置中存在顶层 <code className="font-mono-num">model_catalog_json</code>（指向静态 <code className="font-mono-num">models.json</code>），请删除该行，否则静态模型表会覆盖网关实时目录，导致新模型在界面显示为 Custom。
+        </p>
       </div>
 
       <div className="flex flex-col gap-2">
@@ -182,7 +185,7 @@ wire_api = "responses"`;
           {oneClickScriptCmd}
         </pre>
         <p className="text-[12px] text-[var(--text-tertiary)]">
-          支持无损合并现有 ~/.codex/config.toml（保留 MCP、profiles 等其他配置），交互隐藏输入密钥不留命令历史：1–7 切换模型，8 无损移除 APICloud 配置并保留其余用户配置。
+          支持无损合并现有 ~/.codex/config.toml（保留 MCP、profiles 等其他配置，并自动清理冲突的旧 model_catalog_json），交互隐藏输入密钥不留命令历史：1–7 切换模型，8 无损移除 APICloud 配置并保留其余用户配置。
         </p>
       </div>
     </ModalDialog>
