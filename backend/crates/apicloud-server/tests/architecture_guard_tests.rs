@@ -2938,21 +2938,32 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
             check_g10_h2_fn_body(gw_rel, start_line, &body, &mut violations);
         }
     }
+    let gw_h2_delegated = gw_cleaned.matches("record_proxy_h2_transport_error(").count();
     assert!(
-        found_gw_h2,
-        "G10 non-vacuous guard: `is_h2_protocol_error*` not found in {gw_rel}"
+        found_gw_h2 || gw_h2_delegated >= 2,
+        "G10 non-vacuous guard: expected `is_h2_protocol_error*` or >= 2 `record_proxy_h2_transport_error(` calls in {gw_rel}, found {gw_h2_delegated}"
     );
 
     let mut found_pool_h2 = false;
+    let mut found_pool_transport_delegation = false;
     for (fn_name, start_line, body) in extract_fn_bodies(&pool_cleaned) {
         if fn_name.starts_with("is_h2_protocol_error") {
             found_pool_h2 = true;
             check_g10_h2_fn_body(pool_rel, start_line, &body, &mut violations);
+        } else if fn_name == "record_proxy_h2_transport_error"
+            && (body.contains("record_proxy_h2_error_if_detected(")
+                || body.contains("is_h2_protocol_error_message("))
+        {
+            found_pool_transport_delegation = true;
         }
     }
     assert!(
         found_pool_h2,
         "G10 non-vacuous guard: `is_h2_protocol_error_message` not found in {pool_rel}"
+    );
+    assert!(
+        found_pool_transport_delegation,
+        "G10 non-vacuous guard: `record_proxy_h2_transport_error` in {pool_rel} must delegate to `record_proxy_h2_error_if_detected` or `is_h2_protocol_error_message`"
     );
 
     // 3. Inspect CapacityShed arms across:

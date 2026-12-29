@@ -26,7 +26,7 @@ use apicloud_openai::fingerprint::{
     resolve_codex_fingerprint_ids,
 };
 use apicloud_openai::oauth::build_codex_oauth_client_headers;
-use apicloud_openai::pool::{is_h2_protocol_error_message, read_response_bytes_bounded};
+use apicloud_openai::pool::{format_error_source_chain, read_response_bytes_bounded};
 use apicloud_openai::sse::{
     FirstOutputStage, MAX_FIRST_OUTPUT_STAGE_BYTES, ResponsesToChatSseTranslator,
     SseCapacityShedRewriter, SseFrameInspector, extract_usage_from_value,
@@ -34,9 +34,9 @@ use apicloud_openai::sse::{
 };
 use apicloud_openai::transform::{
     chat_completions_to_responses, compress_zstd_async, derive_session_hash,
-    estimate_input_tokens_safe, parse_and_validate_ingress, parse_unique_json_object,
-    responses_json_to_chat_completion, strip_invalid_encrypted_content_in_value,
-    transform_for_codex_oauth,
+    estimate_input_tokens_safe, has_unstrippable_account_bound_reference,
+    parse_and_validate_ingress, parse_unique_json_object, responses_json_to_chat_completion,
+    strip_invalid_encrypted_content_in_value, transform_for_codex_oauth,
 };
 use apicloud_openai::upstream_error::{
     UpstreamErrorAction, classify_upstream_error, extract_retry_after_from_json,
@@ -99,6 +99,113 @@ const MAX_NON_STREAM_RESPONSE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (R2-121
 const MAX_ERROR_BODY_BYTES: usize = 256 * 1024; // 256 KiB (R2-121)
 const MAX_MODELS_MANIFEST_BYTES: usize = 2 * 1024 * 1024; // 2 MiB (R2-121)
 const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const CLIENT_DISCONNECT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const SSE_POST_COMPLETE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+const SSE_POST_COMPLETE_DRAIN_MAX_BYTES: usize = 512;
+const AUTO_ZSTD_MIN_BYTES: usize = 256 * 1024;
+
+const SAFE_CODEX_RESPONSE_HEADERS: &[&str] = &[
+    "x-codex-turn-state",
+    "x-models-etag",
+    "x-model-etag",
+    "x-reasoning-included",
+    "openai-model",
+];
+
+fn forward_safe_codex_response_headers(src: &HeaderMap, dst: &mut HeaderMap) {
+    for &name in SAFE_CODEX_RESPONSE_HEADERS {
+        if let Some(val) = src.get(name)
+            && !val.as_bytes().iter().all(|b| b.is_ascii_whitespace())
+        {
+            dst.insert(header::HeaderName::from_static(name), val.clone());
+        }
+    }
+}
+
+fn redact_transport_error_for_log(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(scheme_sep) = rest.find("://") {
+        let after_scheme = scheme_sep + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let authority_end = rest
+            .find(|c: char| {
+                c.is_ascii_whitespace()
+                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ')' | ']')
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("<redacted>");
+            out.push_str(&authority[at_pos..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn compute_failover_wall_budget(first_output_timeout_seconds: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        first_output_timeout_seconds
+            .max(5)
+            .saturating_add(45)
+            .clamp(90, 120),
+    )
+}
+
+fn should_commit_sse_on_stage_timeout(
+    use_slow_reasoning_commit: bool,
+    saw_safety_buffering: bool,
+    attempt: usize,
+    staged_event_count: u32,
+    first_output_timeout_switches: u32,
+) -> bool {
+    let hop2_already_started =
+        attempt > 0 && staged_event_count > 0 && first_output_timeout_switches >= 1;
+    use_slow_reasoning_commit || saw_safety_buffering || hop2_already_started
+}
+
+fn try_strip_encrypted_for_retry(working_val: &mut Value, err_lower: &str) -> bool {
+    let mut candidate = working_val.clone();
+    let removed = strip_invalid_encrypted_content_in_value(&mut candidate);
+    if err_lower.contains("account-bound history")
+        && has_unstrippable_account_bound_reference(&candidate)
+    {
+        return false;
+    }
+    if removed > 0 {
+        *working_val = candidate;
+        return true;
+    }
+    false
+}
+
+fn should_retry_zstd_uncompressed(
+    use_zstd: bool,
+    zstd_fallback_retried: bool,
+    attempt: usize,
+    status: u16,
+    err_lower: &str,
+) -> bool {
+    use_zstd
+        && !zstd_fallback_retried
+        && attempt + 1 < 4
+        && (status == 415
+            || (status == 400
+                && (err_lower.contains("zstd")
+                    || err_lower.contains("content-encoding")
+                    || err_lower.contains("content encoding")
+                    || err_lower.contains("unsupported encoding")
+                    || err_lower.contains("decompress")
+                    || err_lower.contains("invalid_json")
+                    || err_lower.contains("invalid json")
+                    || err_lower.contains("malformed json")
+                    || err_lower.contains("could not parse"))))
+}
 
 /// Pre-buffer middleware rejecting unauthenticated, forbidden, or over-budget POST payloads
 /// BEFORE Axum buffers large bodies into heap memory (R2-004).
@@ -258,10 +365,21 @@ fn classify_in_stream_client_4xx(
 
     match code_l.as_str() {
         "context_length_exceeded" => return Some(ErrorCategory::ContextLimit),
-        "content_policy_violation" => return Some(ErrorCategory::ContentPolicy),
+        "content_policy_violation"
+        | "cyber_policy"
+        | "bio_policy"
+        | "misalignment_policy_violation"
+        | "inference_hook_denied" => return Some(ErrorCategory::ContentPolicy),
         "model_not_found" => return Some(ErrorCategory::ModelUnsupported),
         "invalid_request_error"
         | "invalid_prompt"
+        | "budget_reached"
+        | "audio_too_large"
+        | "audio_too_short"
+        | "invalid_audio"
+        | "invalid_audio_data"
+        | "invalid_audio_format"
+        | "missing_audio_sample_rate"
         | "invalid_image"
         | "invalid_image_format"
         | "unsupported_value"
@@ -1268,19 +1386,21 @@ async fn send_upstream_with_ct_and_proxy_failover(
         match tokio::time::timeout(timeout, rb.body(body_for_try).send()).await {
             Ok(Ok(r)) => return Ok((r, *px_id)),
             Ok(Err(e)) => {
-                let err_str = e.to_string();
-                if let Some(pid) = *px_id
-                    && is_h2_protocol_error(&err_str)
-                {
-                    let cooldowns = state.settings.load().cooldowns.clone();
-                    state.http_pool.record_proxy_h2_error(pid, &cooldowns);
-                }
-                last_err = (err_str, false, *px_id);
+                let cooldowns = state.settings.load().cooldowns.clone();
+                let h2_recorded = state.http_pool.record_proxy_h2_transport_error(
+                    *px_id,
+                    &e,
+                    Some(&cooldowns),
+                );
+                state.http_pool.evict_account_for_proxy(acc.id, *px_id);
+                let err_str = redact_transport_error_for_log(&format_error_source_chain(&e));
+                last_err = (err_str.clone(), false, *px_id);
                 if idx + 1 < proxies_to_try.len() {
                     warn!(
                         account_id = acc.id,
                         proxy_id = ?px_id,
-                        error = %e,
+                        h2_recorded,
+                        error = %err_str,
                         "Primary proxy transport failed; attempting backup proxy/fallback"
                     );
                 }
@@ -1444,8 +1564,9 @@ fn extract_ws_error_fields(ev: &Value) -> (String, String, String) {
     (code, err_type, msg_raw)
 }
 
+#[cfg(test)]
 fn is_h2_protocol_error(err_str: &str) -> bool {
-    is_h2_protocol_error_message(err_str)
+    apicloud_openai::pool::is_h2_protocol_error_message(err_str)
 }
 
 fn resolve_ws_openai_beta(inbound_headers: &HeaderMap) -> String {
@@ -1549,6 +1670,7 @@ fn should_emit_post_commit_sse_timeout_error_frame(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SseReadWaitKind {
+    PostCompleteDrain,
     DisconnectDrain,
     FirstOutput,
     Idle,
@@ -1673,6 +1795,8 @@ async fn handle_responses_inner(
     let mut body_modified = false;
     let mut compact_fallback_used = false;
     let mut stripped_encrypted_once = false;
+    let mut zstd_fallback_retried = false;
+    let mut force_same_account_once: Option<i64> = None;
     let mut last_fail_account_id: Option<i64> = None;
     let mut last_fail_proxy_id: Option<i64> = None;
     let mut last_fail_status: Option<i32> = None;
@@ -1682,11 +1806,8 @@ async fn handle_responses_inner(
     let mut skip_retry_backoff_once = false;
     let mut dispatched_hops: u32 = 0;
     let mut all_hops_capacity_shed = true;
-    let failover_wall_budget = if raw_body.len() > 512 * 1024 {
-        std::time::Duration::from_secs(60)
-    } else {
-        std::time::Duration::from_secs(90)
-    };
+    let failover_wall_budget =
+        compute_failover_wall_budget(settings.codex_client.first_output_timeout_seconds);
 
     let is_codex_client = matches!(client_kind, InboundClientKind::CodexOfficial);
 
@@ -1750,7 +1871,7 @@ async fn handle_responses_inner(
             exclude_free_plan: false,
             exclude_codex_cli_only_oauth: !is_codex_client,
             sticky_account_id: sticky_aid,
-            response_account_id: resp_aid,
+            response_account_id: force_same_account_once.take().or(resp_aid),
             excluded_accounts: excluded.clone(),
         };
 
@@ -1870,17 +1991,29 @@ async fn handle_responses_inner(
             }
         };
 
-        // R2-216: Offload >= 64 KiB zstd compression to blocking thread pool.
-        let use_zstd = is_oauth
-            && acc
-                .extra
-                .get("codex_request_compression")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let send_bytes = if use_zstd {
-            compress_zstd_async(outbound_body).await?
+        // Auto-compress >= 256 KiB ChatGPT OAuth request bodies with zstd (unless explicitly disabled
+        // on the account or already retried uncompressed after upstream rejection).
+        let raw_outbound_bytes = outbound_body.len();
+        let explicit_zstd = acc
+            .extra
+            .get("codex_request_compression")
+            .and_then(|v| v.as_bool());
+        let want_zstd = !zstd_fallback_retried
+            && is_oauth
+            && !is_compact
+            && match explicit_zstd {
+                Some(v) => v,
+                None => raw_outbound_bytes >= AUTO_ZSTD_MIN_BYTES,
+            };
+        let (send_bytes, use_zstd) = if want_zstd {
+            let compressed = compress_zstd_async(outbound_body.clone()).await?;
+            if compressed.len() < raw_outbound_bytes {
+                (compressed, true)
+            } else {
+                (outbound_body, false)
+            }
         } else {
-            outbound_body
+            (outbound_body, false)
         };
 
         let is_high_reasoning = is_high_reasoning_effort(meta.reasoning_effort.as_deref())
@@ -1917,6 +2050,8 @@ async fn handle_responses_inner(
             upstream_model = %upstream_model,
             upstream_url = %redact_url_for_log(&upstream_url),
             outbound_bytes = send_bytes.len(),
+            raw_outbound_bytes,
+            compressed_zstd = use_zstd,
             timeout_secs = hop_first_output_timeout.as_secs(),
             "Dispatching upstream HTTP request"
         );
@@ -2120,6 +2255,27 @@ async fn handle_responses_inner(
             let err_text = String::from_utf8_lossy(&err_bytes).to_string();
             let err_lower = err_text.to_ascii_lowercase();
 
+            if should_retry_zstd_uncompressed(
+                use_zstd,
+                zstd_fallback_retried,
+                attempt,
+                code_u16,
+                &err_lower,
+            ) {
+                debug!(
+                    req_id = %req_id,
+                    account_id = acc.id,
+                    status = code_u16,
+                    attempt = attempt + 1,
+                    "Upstream rejected zstd-compressed request body; retrying once uncompressed"
+                );
+                zstd_fallback_retried = true;
+                force_same_account_once = Some(acc.id);
+                skip_retry_backoff_once = true;
+                last_attempt_was_timeout = false;
+                continue;
+            }
+
             // R2-049 / R2-119: `/compact` fallback checks `fb != meta.model && allowlist.allows(&fb)` and sets `body_modified=true`.
             if is_compact
                 && !compact_fallback_used
@@ -2154,16 +2310,15 @@ async fn handle_responses_inner(
             );
             match action {
                 UpstreamErrorAction::InvalidEncryptedContent => {
-                    if !stripped_encrypted_once {
-                        let removed = strip_invalid_encrypted_content_in_value(&mut working_val);
-                        if removed > 0 {
-                            stripped_encrypted_once = true;
-                            body_modified = true;
-                            skip_retry_backoff_once = true;
-                            // R2-206: Clear response_account_id so retry doesn't pin back to conflicting account.
-                            resp_aid = None;
-                            continue;
-                        }
+                    if !stripped_encrypted_once
+                        && try_strip_encrypted_for_retry(&mut working_val, &err_lower)
+                    {
+                        stripped_encrypted_once = true;
+                        body_modified = true;
+                        skip_retry_backoff_once = true;
+                        // R2-206: Clear response_account_id so retry doesn't pin back to conflicting account.
+                        resp_aid = None;
+                        continue;
                     }
                 }
                 UpstreamErrorAction::AccountDeactivated { ref snippet } => {
@@ -2540,6 +2695,9 @@ async fn handle_responses_inner(
             let mut stage = FirstOutputStage::default();
             let mut staged_chunks_count: usize = 0;
             let mut first_token_ms: Option<i32> = None;
+            let mut attempt_first_token_ms: Option<f64> = None;
+            let mut safety_buffering_deadline_capped = false;
+            let mut hop2_commit_deadline_capped = false;
             let mut stage_exit = SseStageExit::Ready;
             let mut stage_eof = false;
 
@@ -2551,7 +2709,7 @@ async fn handle_responses_inner(
             } else {
                 hop_first_output_timeout
             };
-            let stage_deadline = if use_slow_reasoning_commit {
+            let mut stage_deadline = if use_slow_reasoning_commit {
                 Instant::now() + std::time::Duration::from_secs(15).min(stage_budget)
             } else {
                 Instant::now() + stage_budget
@@ -2559,7 +2717,24 @@ async fn handle_responses_inner(
             loop {
                 let remaining = stage_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    if use_slow_reasoning_commit {
+                    if should_commit_sse_on_stage_timeout(
+                        use_slow_reasoning_commit,
+                        inspector.telemetry.saw_safety_buffering,
+                        attempt,
+                        inspector.telemetry.staged_event_count,
+                        first_output_timeout_switches,
+                    ) {
+                        if !use_slow_reasoning_commit {
+                            info!(
+                                req_id = %req_id,
+                                attempt = attempt + 1,
+                                account_id = acc.id,
+                                staged_events = inspector.telemetry.staged_event_count,
+                                saw_safety_buffering = inspector.telemetry.saw_safety_buffering,
+                                first_output_timeout_switches,
+                                "Committing SSE 200 with keepalive instead of failing over or returning 504"
+                            );
+                        }
                         stage_exit = SseStageExit::SlowReasoningCommit;
                     } else {
                         warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
@@ -2570,6 +2745,40 @@ async fn handle_responses_inner(
                 match tokio::time::timeout(remaining, stream.next()).await {
                     Ok(Some(Ok(chunk))) => {
                         inspector.feed(&chunk);
+                        if inspector.telemetry.saw_safety_buffering
+                            && !safety_buffering_deadline_capped
+                        {
+                            safety_buffering_deadline_capped = true;
+                            let cap =
+                                Instant::now() + std::time::Duration::from_secs(15).min(stage_budget);
+                            if cap < stage_deadline {
+                                stage_deadline = cap;
+                            }
+                            debug!(
+                                req_id = %req_id,
+                                account_id = acc.id,
+                                "Observed safety_buffering event during SSE staging; capping stage deadline to commit keepalive"
+                            );
+                        }
+                        if attempt > 0
+                            && first_output_timeout_switches >= 1
+                            && inspector.telemetry.staged_event_count > 0
+                            && !hop2_commit_deadline_capped
+                        {
+                            hop2_commit_deadline_capped = true;
+                            let cap =
+                                Instant::now() + std::time::Duration::from_secs(15).min(stage_budget);
+                            if cap < stage_deadline {
+                                stage_deadline = cap;
+                            }
+                            debug!(
+                                req_id = %req_id,
+                                attempt = attempt + 1,
+                                account_id = acc.id,
+                                staged_events = inspector.telemetry.staged_event_count,
+                                "Hop 2 received SSE progress event after prior timeout; capping stage deadline to commit keepalive"
+                            );
+                        }
                         if inspector.telemetry.invalid_encrypted_content
                             && !inspector.saw_semantic_output
                         {
@@ -2608,6 +2817,8 @@ async fn handle_responses_inner(
                         {
                             if inspector.saw_semantic_output || inspector.telemetry.completed {
                                 first_token_ms = Some(started.elapsed().as_millis() as i32);
+                                attempt_first_token_ms =
+                                    Some(attempt_started.elapsed().as_millis() as f64);
                             }
                             stage_exit = SseStageExit::Ready;
                             break;
@@ -2623,7 +2834,24 @@ async fn handle_responses_inner(
                         break;
                     }
                     Err(_) => {
-                        if use_slow_reasoning_commit {
+                        if should_commit_sse_on_stage_timeout(
+                            use_slow_reasoning_commit,
+                            inspector.telemetry.saw_safety_buffering,
+                            attempt,
+                            inspector.telemetry.staged_event_count,
+                            first_output_timeout_switches,
+                        ) {
+                            if !use_slow_reasoning_commit {
+                                info!(
+                                    req_id = %req_id,
+                                    attempt = attempt + 1,
+                                    account_id = acc.id,
+                                    staged_events = inspector.telemetry.staged_event_count,
+                                    saw_safety_buffering = inspector.telemetry.saw_safety_buffering,
+                                    first_output_timeout_switches,
+                                    "Committing SSE 200 with keepalive instead of failing over or returning 504"
+                                );
+                            }
                             stage_exit = SseStageExit::SlowReasoningCommit;
                         } else {
                             warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
@@ -2679,15 +2907,20 @@ async fn handle_responses_inner(
             match stage_exit {
                 SseStageExit::InvalidEncryptedContent => {
                     last_attempt_was_timeout = false;
-                    if !stripped_encrypted_once {
-                        let removed = strip_invalid_encrypted_content_in_value(&mut working_val);
-                        if removed > 0 {
-                            stripped_encrypted_once = true;
-                            body_modified = true;
-                            skip_retry_backoff_once = true;
-                            resp_aid = None;
-                            continue;
-                        }
+                    let stage_err_lower = inspector
+                        .telemetry
+                        .error_message
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !stripped_encrypted_once
+                        && try_strip_encrypted_for_retry(&mut working_val, &stage_err_lower)
+                    {
+                        stripped_encrypted_once = true;
+                        body_modified = true;
+                        skip_retry_backoff_once = true;
+                        resp_aid = None;
+                        continue;
                     }
                 }
                 SseStageExit::InStreamRateLimit(retry_after_hint) => {
@@ -2983,6 +3216,13 @@ async fn handle_responses_inner(
             let force_tier_bg = force_tier.map(ToString::to_string);
             let header_latency_ms_bg = header_latency_ms;
             let attempt_started_bg = attempt_started;
+            let is_extended_keepalive_commit = inspector.telemetry.saw_safety_buffering
+                || (is_slow_reasoning_commit && !use_slow_reasoning_commit);
+            let post_commit_first_output_timeout = if is_extended_keepalive_commit {
+                first_output_timeout.max(std::time::Duration::from_secs(120))
+            } else {
+                first_output_timeout
+            };
             let post_output_idle_timeout = effective_post_output_idle_timeout(if is_high_reasoning {
                 first_output_timeout.max(std::time::Duration::from_secs(300))
             } else {
@@ -3044,8 +3284,13 @@ async fn handle_responses_inner(
 
                 const MAX_DRAIN_BYTES_AFTER_DISCONNECT: usize = 8 * 1024 * 1024;
                 let mut disconnect_drain_deadline: Option<Instant> = (!client_alive)
-                    .then(|| Instant::now() + std::time::Duration::from_secs(15));
+                    .then(|| Instant::now() + CLIENT_DISCONNECT_DRAIN_TIMEOUT);
                 let mut disconnect_drained_bytes: usize = 0;
+                let mut post_complete_drain_deadline: Option<Instant> = inspector
+                    .telemetry
+                    .completed
+                    .then(|| Instant::now() + SSE_POST_COMPLETE_DRAIN_TIMEOUT);
+                let mut post_complete_drained_bytes: usize = 0;
                 // R2-028: Refresh Redis concurrency slots every 300s during long SSE streams (>900s).
                 let mut slot_refresh_ticker =
                     tokio::time::interval(std::time::Duration::from_secs(300));
@@ -3062,16 +3307,29 @@ async fn handle_responses_inner(
                         {
                             TEST_SSE_LOOP_ITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        let (read_timeout, wait_kind) = if let Some(dl) = disconnect_drain_deadline {
+                        let (read_timeout, wait_kind) = if let Some(dl) = post_complete_drain_deadline {
                             let rem = dl.saturating_duration_since(Instant::now());
                             if rem.is_zero() {
-                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 15s timeout");
+                                break;
+                            }
+                            (rem, SseReadWaitKind::PostCompleteDrain)
+                        } else if let Some(dl) = disconnect_drain_deadline {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 3s timeout");
                                 abort_reason = SseAbortReason::ClientDisconnected;
                                 break;
                             }
                             (rem, SseReadWaitKind::DisconnectDrain)
                         } else if !inspector.saw_semantic_output && !inspector.telemetry.completed {
-                            let rem = (attempt_started_bg + first_output_timeout)
+                            let effective_first_output_timeout =
+                                if inspector.telemetry.saw_safety_buffering {
+                                    post_commit_first_output_timeout
+                                        .max(std::time::Duration::from_secs(120))
+                                } else {
+                                    post_commit_first_output_timeout
+                                };
+                            let rem = (attempt_started_bg + effective_first_output_timeout)
                                 .saturating_duration_since(Instant::now());
                             if rem.is_zero() {
                                 warn!(req_id = %req_id_bg, "Upstream SSE first-output timeout after commit");
@@ -3102,7 +3360,7 @@ async fn handle_responses_inner(
                                     if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
                                         client_alive = false;
                                         disconnect_drain_deadline = Some(
-                                            Instant::now() + std::time::Duration::from_secs(15),
+                                            Instant::now() + CLIENT_DISCONNECT_DRAIN_TIMEOUT,
                                         );
                                     } else {
                                         last_downstream_write = Instant::now();
@@ -3126,14 +3384,31 @@ async fn handle_responses_inner(
                                                 break;
                                             }
                                         }
+                                        let already_completed_before_chunk =
+                                            post_complete_drain_deadline.is_some();
                                         inspector.feed(&c);
+                                        if !already_completed_before_chunk
+                                            && inspector.telemetry.completed
+                                        {
+                                            post_complete_drain_deadline = Some(
+                                                Instant::now() + SSE_POST_COMPLETE_DRAIN_TIMEOUT,
+                                            );
+                                        }
                                         // BE-02: Capture first_token_ms when staging exited early at the 4 MiB cap before semantic output.
-                                        if first_token_ms.is_none()
+                                        if (first_token_ms.is_none()
+                                            || attempt_first_token_ms.is_none())
                                             && (inspector.saw_semantic_output
                                                 || inspector.telemetry.completed)
                                         {
-                                            first_token_ms =
-                                                Some(started.elapsed().as_millis() as i32);
+                                            if first_token_ms.is_none() {
+                                                first_token_ms =
+                                                    Some(started.elapsed().as_millis() as i32);
+                                            }
+                                            if attempt_first_token_ms.is_none() {
+                                                attempt_first_token_ms = Some(
+                                                    attempt_started_bg.elapsed().as_millis() as f64,
+                                                );
+                                            }
                                         }
                                         for outbound_chunk in cs_rewriter.push(&c) {
                                             if let Some(tr) = chat_translator.as_mut() {
@@ -3142,7 +3417,8 @@ async fn handle_responses_inner(
                                                         if tx.send(Ok(out_frame)).await.is_err() {
                                                             client_alive = false;
                                                             disconnect_drain_deadline = Some(
-                                                                Instant::now() + std::time::Duration::from_secs(15),
+                                                                Instant::now()
+                                                                    + CLIENT_DISCONNECT_DRAIN_TIMEOUT,
                                                             );
                                                         } else {
                                                             last_downstream_write = Instant::now();
@@ -3153,11 +3429,21 @@ async fn handle_responses_inner(
                                                 if tx.send(Ok(outbound_chunk)).await.is_err() {
                                                     client_alive = false;
                                                     disconnect_drain_deadline = Some(
-                                                        Instant::now() + std::time::Duration::from_secs(15),
+                                                        Instant::now()
+                                                            + CLIENT_DISCONNECT_DRAIN_TIMEOUT,
                                                     );
                                                 } else {
                                                     last_downstream_write = Instant::now();
                                                 }
+                                            }
+                                        }
+                                        if already_completed_before_chunk {
+                                            post_complete_drained_bytes =
+                                                post_complete_drained_bytes.saturating_add(c.len());
+                                            if post_complete_drained_bytes
+                                                >= SSE_POST_COMPLETE_DRAIN_MAX_BYTES
+                                            {
+                                                break;
                                             }
                                         }
                                     }
@@ -3169,8 +3455,11 @@ async fn handle_responses_inner(
                                     Ok(None) => break,
                                     Err(_) => {
                                         match wait_kind {
+                                            SseReadWaitKind::PostCompleteDrain => {
+                                                // Stream already emitted `response.completed`; trailing EOF/DONE did not arrive within 100ms.
+                                            }
                                             SseReadWaitKind::DisconnectDrain => {
-                                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 15s timeout");
+                                                warn!(req_id = %req_id_bg, "Stopped draining disconnected SSE stream after 3s timeout");
                                                 abort_reason = SseAbortReason::ClientDisconnected;
                                             }
                                             SseReadWaitKind::FirstOutput => {
@@ -3248,10 +3537,16 @@ async fn handle_responses_inner(
                         client_alive = false;
                     }
                 }
-                if first_token_ms.is_none()
+                if (first_token_ms.is_none() || attempt_first_token_ms.is_none())
                     && (inspector.saw_semantic_output || inspector.telemetry.completed)
                 {
-                    first_token_ms = Some(started.elapsed().as_millis() as i32);
+                    if first_token_ms.is_none() {
+                        first_token_ms = Some(started.elapsed().as_millis() as i32);
+                    }
+                    if attempt_first_token_ms.is_none() {
+                        attempt_first_token_ms =
+                            Some(attempt_started_bg.elapsed().as_millis() as f64);
+                    }
                 }
                 // R2-034: Apply fallback input-token estimate if stream ended without terminal usage.
                 inspector.apply_fallback_input_tokens(estimated_input_tokens);
@@ -3392,8 +3687,8 @@ async fn handle_responses_inner(
                     // BE-02: Decouple account health EWMA latency from high-reasoning thinking time;
                     // `usage_logs.first_token_ms` still faithfully records true semantic TTFT.
                     state_bg.ewma.record_success(acc_bg.id, header_latency_ms_bg);
-                } else if let Some(ft) = first_token_ms {
-                    state_bg.ewma.record_success(acc_bg.id, ft as f64);
+                } else if let Some(ft) = attempt_first_token_ms {
+                    state_bg.ewma.record_success(acc_bg.id, ft);
                 } else {
                     state_bg.ewma.record_success_no_ttft(acc_bg.id);
                 }
@@ -3572,14 +3867,11 @@ async fn handle_responses_inner(
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
                 .header(header::CACHE_CONTROL, "private, no-store")
-                .header("X-Accel-Buffering", "no");
-
-            if let Some(ts) = up_headers.get("x-codex-turn-state") {
-                resp = resp.header("x-codex-turn-state", ts);
-            }
-            return Ok(resp
+                .header("X-Accel-Buffering", "no")
                 .body(Body::from_stream(body_stream))
-                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
+                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            forward_safe_codex_response_headers(&up_headers, resp.headers_mut());
+            return Ok(resp);
         }
 
         // R2-186 / R2-036 / R2-121: Non-streaming body read & billing decoupled inside a spawned task
@@ -3600,7 +3892,7 @@ async fn handle_responses_inner(
 
         enum NonStreamResult {
             Success(Response),
-            RetryStripEncrypted(Box<AdmissionGuard>),
+            RetryStripEncrypted(Box<AdmissionGuard>, Option<String>),
             RetryRateLimit(Box<AdmissionGuard>, Option<u64>),
             RetryCapacityShed(Box<AdmissionGuard>),
             RetryOverload(Box<AdmissionGuard>, Option<u64>),
@@ -3678,7 +3970,10 @@ async fn handle_responses_inner(
                     insp.feed(&resp_bytes);
                     insp.finish();
                     if insp.telemetry.invalid_encrypted_content && !stripped_encrypted_once {
-                        return NonStreamResult::RetryStripEncrypted(Box::new(guard));
+                        return NonStreamResult::RetryStripEncrypted(
+                            Box::new(guard),
+                            insp.telemetry.error_message.clone(),
+                        );
                     }
                     if insp.telemetry.in_stream_rate_limit {
                         return NonStreamResult::RetryRateLimit(
@@ -3925,21 +4220,19 @@ async fn handle_responses_inner(
                 final_json
             };
             let mut resp = with_no_store_headers(Json(out_val).into_response());
-            if let Some(ts) = up_hdrs_ns.get("x-codex-turn-state") {
-                resp.headers_mut().insert("x-codex-turn-state", ts.clone());
-            }
+            forward_safe_codex_response_headers(&up_hdrs_ns, resp.headers_mut());
             NonStreamResult::Success(resp)
         });
 
         match ns_handle.await {
             Ok(NonStreamResult::Success(resp)) => return Ok(resp),
             Ok(NonStreamResult::Fatal(err)) => return Err(err.into()),
-            Ok(NonStreamResult::RetryStripEncrypted(returned_guard)) => {
+            Ok(NonStreamResult::RetryStripEncrypted(returned_guard, err_msg_opt)) => {
                 // Reuse the already-admitted guard without double-counting RPM or racing async slot release
                 last_attempt_was_timeout = false;
                 guard = *returned_guard;
-                let removed = strip_invalid_encrypted_content_in_value(&mut working_val);
-                if removed > 0 {
+                let err_lower = err_msg_opt.as_deref().unwrap_or("").to_ascii_lowercase();
+                if try_strip_encrypted_for_retry(&mut working_val, &err_lower) {
                     stripped_encrypted_once = true;
                     body_modified = true;
                     skip_retry_backoff_once = true;
@@ -5571,6 +5864,7 @@ async fn run_ws_session(
                             let mut ws_post_commit_idle_timeout = false;
                             let mut forwarded_terminal_frame = false;
                             let mut first_ms: Option<i32> = None;
+                            let mut attempt_first_ms: Option<f64> = None;
                             let mut first_frame_ms: Option<f64> = None;
                             let mut staged_frames: Vec<String> = Vec::new();
                             let mut staged_bytes: usize = 0;
@@ -5697,7 +5991,7 @@ async fn run_ws_session(
                                             turn_healthy = false;
                                             client_closed_during_turn = true;
                                             client_disconnected = true;
-                                            client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                            client_drain_deadline = Some(Instant::now() + CLIENT_DISCONNECT_DRAIN_TIMEOUT);
                                         }
                                     }
                                     _ = tokio::time::sleep(read_budget) => {
@@ -5737,7 +6031,7 @@ async fn run_ws_session(
                                                             ).await {
                                                                 client_closed_during_turn = true;
                                                                 client_disconnected = true;
-                                                                client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                                client_drain_deadline = Some(Instant::now() + CLIENT_DISCONNECT_DRAIN_TIMEOUT);
                                                             }
                                                         }
                                                         _ => {}
@@ -5748,15 +6042,15 @@ async fn run_ws_session(
                                                 if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Pong(p)).await {
                                                     client_closed_during_turn = true;
                                                     client_disconnected = true;
-                                                    client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                    client_drain_deadline = Some(Instant::now() + CLIENT_DISCONNECT_DRAIN_TIMEOUT);
                                                 }
                                             }
                                             Some(Ok(AxumWsMsg::Close(_))) | None => {
-                                                // R2-034: Drain upstream briefly (up to 15s) on client close to capture terminal usage!
+                                                // Drain upstream briefly (up to 3s) on client close to capture terminal usage.
                                                 turn_healthy = false;
                                                 client_closed_during_turn = true;
                                                 client_disconnected = true;
-                                                client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                client_drain_deadline = Some(Instant::now() + CLIENT_DISCONNECT_DRAIN_TIMEOUT);
                                             }
                                             _ => {}
                                         }
@@ -5967,13 +6261,14 @@ async fn run_ws_session(
                                                             emitted_semantic = true;
                                                             if is_semantic_frame || turn_completed {
                                                                 first_ms = Some(turn_started.elapsed().as_millis() as i32);
+                                                                attempt_first_ms = Some(ws_attempt_started.elapsed().as_millis() as f64);
                                                             }
                                                             let mut sent_all_staged = true;
                                                             for sf in staged_frames.drain(..) {
                                                                 if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Text(sf.into())).await {
                                                                     client_closed_during_turn = true;
                                                                     client_disconnected = true;
-                                                                    client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                                    client_drain_deadline = Some(Instant::now() + CLIENT_DISCONNECT_DRAIN_TIMEOUT);
                                                                     sent_all_staged = false;
                                                                     break;
                                                                 }
@@ -5984,23 +6279,33 @@ async fn run_ws_session(
                                                         }
                                                     } else {
                                                         // BE-02: Record first_ms if staging exited at 4 MiB cap before semantic frame.
-                                                        if first_ms.is_none()
+                                                        if (first_ms.is_none() || attempt_first_ms.is_none())
                                                             && (is_semantic_frame || turn_completed)
                                                         {
-                                                            first_ms = Some(turn_started.elapsed().as_millis() as i32);
+                                                            if first_ms.is_none() {
+                                                                first_ms = Some(turn_started.elapsed().as_millis() as i32);
+                                                            }
+                                                            if attempt_first_ms.is_none() {
+                                                                attempt_first_ms = Some(ws_attempt_started.elapsed().as_millis() as f64);
+                                                            }
                                                         }
                                                         if !send_client_ws_bounded(&mut client_ws, AxumWsMsg::Text(outbound_t.into())).await {
                                                             client_closed_during_turn = true;
                                                             client_disconnected = true;
-                                                            client_drain_deadline = Some(Instant::now() + std::time::Duration::from_secs(15));
+                                                            client_drain_deadline = Some(Instant::now() + CLIENT_DISCONNECT_DRAIN_TIMEOUT);
                                                         } else if is_terminal {
                                                             forwarded_terminal_frame = true;
                                                         }
                                                     }
-                                                } else if first_ms.is_none()
+                                                } else if (first_ms.is_none() || attempt_first_ms.is_none())
                                                     && (is_semantic_frame || turn_completed)
                                                 {
-                                                    first_ms = Some(turn_started.elapsed().as_millis() as i32);
+                                                    if first_ms.is_none() {
+                                                        first_ms = Some(turn_started.elapsed().as_millis() as i32);
+                                                    }
+                                                    if attempt_first_ms.is_none() {
+                                                        attempt_first_ms = Some(ws_attempt_started.elapsed().as_millis() as f64);
+                                                    }
                                                 }
 
                                                 if is_terminal {
@@ -6116,10 +6421,14 @@ async fn run_ws_session(
                             }
 
                             // R2-206: Self-heal invalid_encrypted_content on WS pre-output
+                            let ws_err_lower = turn_error_msg
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
                             if !emitted_semantic
                                 && ws_need_strip_retry
                                 && !ws_stripped_encrypted
-                                && strip_invalid_encrypted_content_in_value(&mut val) > 0
+                                && try_strip_encrypted_for_retry(&mut val, &ws_err_lower)
                             {
                                 ws_close_with_timeout(up_conn.ws);
                                 ws_stripped_encrypted = true;
@@ -6485,8 +6794,8 @@ async fn run_ws_session(
                                 } else {
                                     state.ewma.record_success_no_ttft(acc.id);
                                 }
-                            } else if let Some(ft) = first_ms {
-                                state.ewma.record_success(acc.id, ft as f64);
+                            } else if let Some(ft) = attempt_first_ms {
+                                state.ewma.record_success(acc.id, ft);
                             } else {
                                 state.ewma.record_success_no_ttft(acc.id);
                             }
@@ -7017,18 +7326,20 @@ async fn fetch_codex_models_manifest_from_upstream(
                     break;
                 }
                 Ok(Err(e)) => {
-                    if let Some(pid) = *px_id
-                        && is_h2_protocol_error(&e.to_string())
-                    {
-                        state
-                            .http_pool
-                            .record_proxy_h2_error(pid, &settings.cooldowns);
-                    }
+                    let h2_recorded = state.http_pool.record_proxy_h2_transport_error(
+                        *px_id,
+                        &e,
+                        Some(&settings.cooldowns),
+                    );
+                    state.http_pool.evict_account_for_proxy(acc.id, *px_id);
+                    let err_str = redact_transport_error_for_log(&format_error_source_chain(&e));
                     warn!(
                         account_id = acc.id,
                         proxy_id = ?px_id,
                         is_timeout = e.is_timeout(),
                         is_connect = e.is_connect(),
+                        h2_recorded,
+                        error = %err_str,
                         has_fallback,
                         "Upstream Codex models manifest probe transport error"
                     );
@@ -10878,5 +11189,168 @@ mod unit_tests {
                 "root fallback".to_string()
             )
         );
+    }
+
+    #[test]
+    fn test_wave2_pure_helpers_and_guards() {
+        // 1. failover_wall_budget default >= 90s and clamped [90, 120]
+        assert_eq!(
+            compute_failover_wall_budget(45),
+            std::time::Duration::from_secs(90)
+        );
+        assert_eq!(
+            compute_failover_wall_budget(10),
+            std::time::Duration::from_secs(90)
+        );
+        assert_eq!(
+            compute_failover_wall_budget(60),
+            std::time::Duration::from_secs(105)
+        );
+        assert_eq!(
+            compute_failover_wall_budget(120),
+            std::time::Duration::from_secs(120)
+        );
+
+        // 2. should_commit_sse_on_stage_timeout covers high-reasoning, safety_buffering, and Hop 2 started
+        assert!(should_commit_sse_on_stage_timeout(true, false, 0, 0, 0));
+        assert!(should_commit_sse_on_stage_timeout(false, true, 0, 0, 0));
+        assert!(should_commit_sse_on_stage_timeout(false, false, 1, 1, 1));
+        assert!(!should_commit_sse_on_stage_timeout(false, false, 0, 1, 0));
+        assert!(!should_commit_sse_on_stage_timeout(false, false, 1, 0, 1));
+        assert!(!should_commit_sse_on_stage_timeout(false, false, 1, 1, 0));
+
+        // 3. forward_safe_codex_response_headers allowlist + drops sensitive/quota/empty headers
+        let mut src = HeaderMap::new();
+        src.insert("x-codex-turn-state", HeaderValue::from_static("ts-1"));
+        src.insert("x-models-etag", HeaderValue::from_static("etag-1"));
+        src.insert("x-model-etag", HeaderValue::from_static("etag-2"));
+        src.insert("x-reasoning-included", HeaderValue::from_static("true"));
+        src.insert("openai-model", HeaderValue::from_static("gpt-5"));
+        src.insert("set-cookie", HeaderValue::from_static("sid=secret"));
+        src.insert("x-codex-primary-used-percent", HeaderValue::from_static("42"));
+        src.insert("x-codex-secondary-used-percent", HeaderValue::from_static("10"));
+        src.insert("x-codex-credits-balance", HeaderValue::from_static("99"));
+        let mut dst = HeaderMap::new();
+        forward_safe_codex_response_headers(&src, &mut dst);
+        assert_eq!(dst.len(), 5);
+        assert_eq!(dst.get("x-codex-turn-state").and_then(|v| v.to_str().ok()), Some("ts-1"));
+        assert_eq!(dst.get("x-models-etag").and_then(|v| v.to_str().ok()), Some("etag-1"));
+        assert_eq!(dst.get("x-model-etag").and_then(|v| v.to_str().ok()), Some("etag-2"));
+        assert_eq!(dst.get("x-reasoning-included").and_then(|v| v.to_str().ok()), Some("true"));
+        assert_eq!(dst.get("openai-model").and_then(|v| v.to_str().ok()), Some("gpt-5"));
+        assert!(dst.get("set-cookie").is_none());
+        assert!(dst.get("x-codex-primary-used-percent").is_none());
+        assert!(dst.get("x-codex-secondary-used-percent").is_none());
+        assert!(dst.get("x-codex-credits-balance").is_none());
+
+        // Blank/whitespace-only allowlisted value is skipped
+        let mut src_blank = HeaderMap::new();
+        src_blank.insert("x-codex-turn-state", HeaderValue::from_static("   "));
+        let mut dst_blank = HeaderMap::new();
+        forward_safe_codex_response_headers(&src_blank, &mut dst_blank);
+        assert!(dst_blank.is_empty());
+
+        // 4. redact_transport_error_for_log strips proxy user:pass credentials safely
+        assert_eq!(
+            redact_transport_error_for_log(
+                "connect error: socks5h://alice:s3cr3t@10.0.0.2:1080/path refused"
+            ),
+            "connect error: socks5h://<redacted>@10.0.0.2:1080/path refused"
+        );
+        assert_eq!(
+            redact_transport_error_for_log("proxy auth 407 failed at http://u:p@127.0.0.1:8080"),
+            "proxy auth 407 failed at http://<redacted>@127.0.0.1:8080"
+        );
+        assert_eq!(
+            redact_transport_error_for_log("tcp reset 中文错误"),
+            "tcp reset 中文错误"
+        );
+
+        // 5. classify_in_stream_client_4xx extended policy & audio/budget codes
+        for code in [
+            "cyber_policy",
+            "bio_policy",
+            "misalignment_policy_violation",
+            "inference_hook_denied",
+        ] {
+            assert_eq!(
+                classify_in_stream_client_4xx(Some(code), None, Some("blocked")),
+                Some(ErrorCategory::ContentPolicy),
+                "expected ContentPolicy for {code}"
+            );
+        }
+        for code in [
+            "invalid_prompt",
+            "budget_reached",
+            "audio_too_large",
+            "audio_too_short",
+            "invalid_audio",
+            "invalid_audio_data",
+            "invalid_audio_format",
+            "missing_audio_sample_rate",
+        ] {
+            assert_eq!(
+                classify_in_stream_client_4xx(Some(code), None, Some("bad input")),
+                Some(ErrorCategory::InvalidRequest),
+                "expected InvalidRequest for {code}"
+            );
+        }
+
+        // 6. account-bound history strip guard: unstrippable file_id skips retry;
+        //    previous_response_id + encrypted_content strips cleanly and allows retry.
+        let mut with_file_id = json!({
+            "model": "gpt-5",
+            "previous_response_id": "resp_1",
+            "input": [
+                {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc"},
+                {"type": "input_file", "file_id": "file_abc"}
+            ]
+        });
+        assert!(!try_strip_encrypted_for_retry(
+            &mut with_file_id,
+            "cannot verify account-bound history across accounts"
+        ));
+        // Original payload untouched when retry is skipped
+        assert_eq!(
+            with_file_id.get("previous_response_id").and_then(Value::as_str),
+            Some("resp_1")
+        );
+
+        let mut strippable_only = json!({
+            "model": "gpt-5",
+            "previous_response_id": "resp_2",
+            "input": [
+                {"type": "reasoning", "id": "rs_2", "encrypted_content": "enc"},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        assert!(try_strip_encrypted_for_retry(
+            &mut strippable_only,
+            "cannot verify account-bound history across accounts"
+        ));
+        assert!(strippable_only.get("previous_response_id").is_none());
+
+        // 7. Short disconnect drain constant is 3s (not 15s)
+        assert_eq!(
+            CLIENT_DISCONNECT_DRAIN_TIMEOUT,
+            std::time::Duration::from_secs(3)
+        );
+        assert_eq!(
+            SSE_POST_COMPLETE_DRAIN_TIMEOUT,
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(SSE_POST_COMPLETE_DRAIN_MAX_BYTES, 512);
+
+        // 8. Zstd fallback retry guards attempt + 1 < 4 and uses tightened 400 keywords
+        assert!(should_retry_zstd_uncompressed(true, false, 0, 415, ""));
+        assert!(should_retry_zstd_uncompressed(true, false, 2, 415, ""));
+        assert!(!should_retry_zstd_uncompressed(true, false, 3, 415, "unsupported media type"));
+        assert!(!should_retry_zstd_uncompressed(true, true, 0, 415, ""));
+        assert!(!should_retry_zstd_uncompressed(false, false, 0, 415, ""));
+        assert!(should_retry_zstd_uncompressed(true, false, 0, 400, "unsupported content-encoding"));
+        assert!(should_retry_zstd_uncompressed(true, false, 0, 400, "failed to decompress body"));
+        assert!(should_retry_zstd_uncompressed(true, false, 0, 400, "invalid json payload"));
+        assert!(!should_retry_zstd_uncompressed(true, false, 0, 400, "invalid character encoding in prompt"));
+        assert!(!should_retry_zstd_uncompressed(true, false, 0, 400, "gzip option is unsupported"));
     }
 }

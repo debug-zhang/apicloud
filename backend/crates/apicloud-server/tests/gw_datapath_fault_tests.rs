@@ -9968,3 +9968,603 @@ async fn test_wave2b_active_sse_sigterm_no_busy_spin_and_pubsub_proxy_evict() {
     state.batcher.shutdown().await;
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn test_wave2_single_hop_ewma_ttft_isolation() {
+    let _guard = TEST_MUTEX.lock().await;
+    let (up1_base, up1_mock) = spawn_mock_upstream(MockAction::Raw {
+        status: 500,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(br#"{"error":{"message":"hop1 boom"}}"#),
+        delay_ms: 450,
+    })
+    .await;
+    let (up2_base, up2_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![(
+            0,
+            Bytes::from_static(
+                b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hop2\"}}\n\n\
+event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n\
+event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_hop2\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+            ),
+        )],
+        abort_after_chunks: false,
+    })
+    .await;
+
+    let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let gid = env.create_group("w2-ttft-pool", GroupOpts::default()).await;
+    let tid = env.create_team("W2TtftTeam", "w2-ttft-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "w2-ttft@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let raw_key = "sk-w2-ttft-111111111111111111111";
+    env.create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let _aid1 = env
+        .create_account(
+            "w2-ttft-hop1",
+            "apikey",
+            json!({"api_key": "sk-1", "base_url": up1_base}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "w2-ttft-hop2",
+            "apikey",
+            json!({"api_key": "sk-2", "base_url": up2_base}),
+            json!({}),
+            2,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    let req_body = json!({"model": "gpt-5.4", "stream": true, "input": "hi"}).to_string();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::USER_AGENT, CODEX_UA)
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(req_body))
+        .unwrap();
+    let resp = env.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+
+    env.state.bg_tasks.close();
+    tokio::time::timeout(std::time::Duration::from_secs(5), env.state.bg_tasks.wait())
+        .await
+        .unwrap();
+    env.state.batcher.flush_now().await.unwrap();
+
+    assert_eq!(up1_mock.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(up2_mock.hits.load(Ordering::SeqCst), 1);
+    let hop2_ewma = env.state.ewma.get(aid2);
+    assert!(
+        hop2_ewma.ttft_ms > 0.0 && hop2_ewma.ttft_ms < 250.0,
+        "Expected Hop 2 EWMA TTFT to reflect single-hop latency (<250ms), not Hop 1's 450ms stall: {}",
+        hop2_ewma.ttft_ms
+    );
+
+    env.state.batcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_wave2_auto_zstd_415_fallback_safe_headers_and_account_bound_skip() {
+    let _guard = TEST_MUTEX.lock().await;
+    let (codex_base, codex_mock) = spawn_mock_upstream(MockAction::Raw {
+        status: 500,
+        headers: vec![],
+        body: Bytes::from_static(b"unexpected"),
+        delay_ms: 0,
+    })
+    .await;
+
+    // 1st req: auto-zstd compressed >= 256 KiB -> upstream returns 415
+    codex_mock
+        .push(MockAction::Raw {
+            status: 415,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(br#"{"error":{"message":"unsupported media type"}}"#),
+            delay_ms: 0,
+        })
+        .await;
+    // 2nd req: uncompressed retry on same account -> 200 with safe + forbidden headers
+    codex_mock
+        .push(MockAction::JsonOk {
+            body: json!({
+                "id": "resp_zstd_fb",
+                "model": "gpt-5.4",
+                "output": [],
+                "usage": {"input_tokens": 10, "output_tokens": 2}
+            }),
+            headers: vec![
+                ("x-codex-turn-state".into(), "ts-ok".into()),
+                ("x-models-etag".into(), "m-etag".into()),
+                ("x-model-etag".into(), "one-etag".into()),
+                ("x-reasoning-included".into(), "true".into()),
+                ("openai-model".into(), "gpt-5.4".into()),
+                ("set-cookie".into(), "session=secret".into()),
+                ("x-codex-primary-used-percent".into(), "77".into()),
+            ],
+            delay_ms: 0,
+        })
+        .await;
+    // 3rd req: account-bound history with unstrippable file_id -> must NOT retry
+    codex_mock
+        .push(MockAction::Raw {
+            status: 400,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"error":{"code":"invalid_encrypted_content","message":"cannot verify account-bound history"}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("{codex_base}/backend-api/codex/responses")),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let gid = env
+        .create_group(
+            "w2-zstd-pool",
+            GroupOpts {
+                require_oauth_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("W2ZstdTeam", "w2-zstd-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "w2-zstd@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let raw_key = "sk-w2-zstd-111111111111111111111";
+    env.create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    // No codex_request_compression key in extra -> exercises auto-zstd >= 256 KiB
+    env.create_account(
+        "w2-zstd-oauth",
+        "oauth",
+        json!({
+            "access_token": "tok-zstd-1",
+            "refresh_token": "rt-zstd-1",
+            "chatgpt_account_id": "org-zstd"
+        }),
+        json!({}),
+        1,
+        5,
+        None,
+        &[gid],
+    )
+    .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    let big_input = "a".repeat(270 * 1024);
+    let req_body = json!({"model": "gpt-5.4", "stream": false, "input": big_input}).to_string();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::USER_AGENT, CODEX_UA)
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(req_body))
+        .unwrap();
+    let resp = env.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rh = resp.headers();
+    assert_eq!(rh.get("x-codex-turn-state").and_then(|v| v.to_str().ok()), Some("ts-ok"));
+    assert_eq!(rh.get("x-models-etag").and_then(|v| v.to_str().ok()), Some("m-etag"));
+    assert_eq!(rh.get("x-model-etag").and_then(|v| v.to_str().ok()), Some("one-etag"));
+    assert_eq!(rh.get("x-reasoning-included").and_then(|v| v.to_str().ok()), Some("true"));
+    assert_eq!(rh.get("openai-model").and_then(|v| v.to_str().ok()), Some("gpt-5.4"));
+    assert!(rh.get("set-cookie").is_none());
+    assert!(rh.get("x-codex-primary-used-percent").is_none());
+
+    {
+        let rec = codex_mock.recorded.lock().await;
+        assert_eq!(rec.len(), 2, "Expected 1 zstd attempt + 1 uncompressed fallback");
+        assert_eq!(rec[0].header("content-encoding"), Some("zstd"));
+        assert_eq!(rec[1].header("content-encoding"), None);
+    }
+
+    // Account-bound history with unstrippable file_id must NOT retry
+    let ab_body = json!({
+        "model": "gpt-5.4",
+        "stream": false,
+        "input": [
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc"},
+            {"type": "input_file", "file_id": "file_123"}
+        ]
+    })
+    .to_string();
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::USER_AGENT, CODEX_UA)
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(ab_body))
+        .unwrap();
+    let resp2 = env.app.clone().oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        codex_mock.hits.load(Ordering::SeqCst),
+        3,
+        "Unstrippable account-bound history must not trigger retry"
+    );
+
+    env.state.batcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_wave2_post_complete_tail_drain_and_3s_client_disconnect_drain() {
+    let _guard = TEST_MUTEX.lock().await;
+    let send_second_a = Arc::new(Notify::new());
+    let second_sent_a = Arc::new(Notify::new());
+    let release_end_a = Arc::new(Notify::new());
+    let (up_a_base, _up_a_mock) = spawn_mock_upstream(MockAction::SseControlled {
+        first_chunk: Bytes::from_static(
+            b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tail_ok\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n",
+        ),
+        second_chunk: Bytes::from_static(b"data: [DONE]\n\n"),
+        send_second: send_second_a.clone(),
+        second_sent: second_sent_a.clone(),
+        release_end: release_end_a.clone(),
+    })
+    .await;
+
+    let client_dropped = Arc::new(Notify::new());
+    let client_dropped_srv = client_dropped.clone();
+    let release_end_b = Arc::new(Notify::new());
+    let release_end_b_srv = release_end_b.clone();
+    let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_addr = b_listener.local_addr().unwrap();
+    let up_b_base = format!("http://{b_addr}");
+    let b_app = Router::new().route(
+        "/v1/responses",
+        any(move || {
+            let dropped = client_dropped_srv.clone();
+            let release = release_end_b_srv.clone();
+            async move {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(Bytes::from_static(
+                            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+                        )))
+                        .await;
+                    dropped.notified().await;
+                    // First post-drop chunk makes Axum hit EPIPE/Reset and drop `rx`.
+                    let _ = tx
+                        .send(Ok(Bytes::from_static(
+                            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"!\"}\n\n",
+                        )))
+                        .await;
+                    // MOCK-LATENCY: brief gap so Axum drops `rx` before next send detects disconnect.
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    // Second post-drop chunk causes `tx.send().is_err()`, arming 3s drain deadline.
+                    let _ = tx
+                        .send(Ok(Bytes::from_static(
+                            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"?\"}\n\n",
+                        )))
+                        .await;
+                    // Upstream stays silently open until test finishes verifying 3s drain timeout.
+                    release.notified().await;
+                });
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let b_srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(b_listener, b_app).await;
+    });
+
+    let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app_for_srv = env.app.clone();
+    let srv_handle = tokio::spawn(async move {
+        let make_svc = app_for_srv.into_make_service_with_connect_info::<SocketAddr>();
+        let _ = axum::serve(listener, make_svc).await;
+    });
+
+    let gid_a = env.create_group("w2-drain-a", GroupOpts::default()).await;
+    let gid_b = env.create_group("w2-drain-b", GroupOpts::default()).await;
+    let tid = env
+        .create_team("W2DrainTeam", "w2-drain-team", &[gid_a, gid_b])
+        .await;
+    let uid = env
+        .create_user(
+            "w2-drain@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let key_a = "sk-w2-draina-1111111111111111111";
+    let key_b = "sk-w2-drainb-1111111111111111111";
+    env.create_api_key(uid, gid_a, key_a, "active", None, None, json!([]), json!([]))
+        .await;
+    env.create_api_key(uid, gid_b, key_b, "active", None, None, json!([]), json!([]))
+        .await;
+    env.create_account(
+        "w2-drain-acc-a",
+        "apikey",
+        json!({"api_key": "sk-a", "base_url": up_a_base}),
+        json!({}),
+        1,
+        5,
+        None,
+        &[gid_a],
+    )
+    .await;
+    env.create_account(
+        "w2-drain-acc-b",
+        "apikey",
+        json!({"api_key": "sk-b", "base_url": up_b_base}),
+        json!({}),
+        1,
+        5,
+        None,
+        &[gid_b],
+    )
+    .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    // Part A: post-complete 100ms tail drain finishes well before upstream closes
+    let t_a = std::time::Instant::now();
+    let req_a = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::USER_AGENT, CODEX_UA)
+        .header(header::AUTHORIZATION, format!("Bearer {key_a}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model": "gpt-5.4", "stream": true, "input": "tail"}).to_string(),
+        ))
+        .unwrap();
+    let resp_a = env.app.clone().oneshot(req_a).await.unwrap();
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    let body_a = axum::body::to_bytes(resp_a.into_body(), 64 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&body_a).contains("resp_tail_ok"));
+    assert!(
+        t_a.elapsed() < std::time::Duration::from_millis(1200),
+        "Expected post-complete tail drain to finish promptly (~100ms), took {:?}",
+        t_a.elapsed()
+    );
+    send_second_a.notify_one();
+    release_end_a.notify_one();
+
+    // Part B: 499 client disconnect stops draining after 3s (not 15s)
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let body_b = json!({"model": "gpt-5.4", "stream": true, "input": "disconnect"}).to_string();
+    let raw_http = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: {CODEX_UA}\r\nAuthorization: Bearer {key_b}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_b}",
+        body_b.len()
+    );
+    tcp.write_all(raw_http.as_bytes()).await.unwrap();
+    let mut recv_buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let n = tcp.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            recv_buf.extend_from_slice(&tmp[..n]);
+            if String::from_utf8_lossy(&recv_buf).contains("\"delta\":\"hi\"") {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let t_b = std::time::Instant::now();
+    drop(tcp);
+    // MOCK-LATENCY: brief delay for loopback TCP FIN delivery before sending probe chunks.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    client_dropped.notify_one();
+
+    env.state.bg_tasks.close();
+    tokio::time::timeout(std::time::Duration::from_secs(6), env.state.bg_tasks.wait())
+        .await
+        .expect("499 disconnect drain must stop after 3s timeout, not 15s");
+    let drain_elapsed = t_b.elapsed();
+    assert!(
+        drain_elapsed < std::time::Duration::from_millis(5000),
+        "Expected ~3s disconnect drain, took {drain_elapsed:?}"
+    );
+    release_end_b.notify_one();
+
+    env.state.batcher.shutdown().await;
+    srv_handle.abort();
+    b_srv_handle.abort();
+}
+
+#[tokio::test]
+async fn test_wave2_hop2_slow_reasoning_commit_continues_after_timeout() {
+    let _guard = TEST_MUTEX.lock().await;
+    // Hop 1 stalls 6s before headers so default 5s first_output_timeout trips failover (`first_output_timeout_switches = 1`).
+    let (up1_base, up1_mock) = spawn_mock_upstream(MockAction::Raw {
+        status: 500,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(br#"{"error":{"message":"hop1 slow"}}"#),
+        delay_ms: 6000,
+    })
+    .await;
+    // Hop 2 returns 200 SSE + `response.created` immediately, then holds 6s (> 5s stage_budget!)
+    // before emitting semantic delta + `response.completed`.
+    // Without the post-commit 120s budget for `is_slow_reasoning_commit`, Hop 2 would immediately
+    // abort with `FirstOutputTimeout` upon entering the post-commit loop.
+    let (up2_base, up2_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_hop2_keepalive\"}}\n\n",
+                ),
+            ),
+            (
+                6000,
+                Bytes::from_static(
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"survived\"}\n\n\
+event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_hop2_keepalive\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":6,\"output_tokens\":2}}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+
+    let env = TestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        s.codex_client.first_output_timeout_seconds = 5;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let gid = env.create_group("w2-hop2-kc-pool", GroupOpts::default()).await;
+    let tid = env.create_team("W2Hop2KcTeam", "w2-hop2-kc-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "w2-hop2-kc@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let raw_key = "sk-w2-hop2kc-1111111111111111111";
+    env.create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let _aid1 = env
+        .create_account(
+            "w2-hop2-kc-acc1",
+            "apikey",
+            json!({"api_key": "sk-1", "base_url": up1_base}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "w2-hop2-kc-acc2",
+            "apikey",
+            json!({"api_key": "sk-2", "base_url": up2_base}),
+            json!({}),
+            2,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::USER_AGENT, CODEX_UA)
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model": "gpt-5.4", "stream": true, "input": "hop2 keepalive"}).to_string(),
+        ))
+        .unwrap();
+    let resp = env.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(
+        body_str.contains("\"delta\":\"survived\"") && body_str.contains("response.completed"),
+        "Expected Hop 2 SlowReasoningCommit to survive past 5s and complete cleanly: {body_str:?}"
+    );
+    assert!(
+        !body_str.contains("UPSTREAM_SSE_FIRST_OUTPUT_TIMEOUT"),
+        "Must NOT abort with FirstOutputTimeout after Hop 2 commit: {body_str:?}"
+    );
+
+    env.state.bg_tasks.close();
+    tokio::time::timeout(std::time::Duration::from_secs(5), env.state.bg_tasks.wait())
+        .await
+        .unwrap();
+    env.state.batcher.flush_now().await.unwrap();
+
+    assert_eq!(up1_mock.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(up2_mock.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        env.state.ewma.get(aid2).stream_timeout_10m,
+        0,
+        "Hop 2 must NOT be penalized with stream timeout after SlowReasoningCommit success"
+    );
+    let usage_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usage_logs WHERE user_id = $1")
+            .bind(uid)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(usage_cnt, 1);
+
+    env.state.batcher.shutdown().await;
+}
