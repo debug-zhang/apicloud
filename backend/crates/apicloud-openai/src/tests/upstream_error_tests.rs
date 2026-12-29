@@ -764,3 +764,120 @@ fn test_classify_upstream_error_560_cartesian_priority_matrix_and_7_invariants()
 
     assert_eq!(total_cells, 560, "Cartesian product must cover 10 x 4 x 14 = 560 cells");
 }
+
+#[test]
+fn test_wave1_account_bound_prefix_and_json_403_policy_rejections() {
+    let empty = HeaderMap::new();
+    let mut json_hdrs = HeaderMap::new();
+    json_hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    let mut html_hdrs = HeaderMap::new();
+    html_hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+
+    // 1. Exact prefix match on HTTP 400 (sub2api #9708) -> InvalidEncryptedContent
+    for body in [
+        r#"{"error":{"code":"invalid_request_error","message":"This request contains account-bound history or file references from another account."}}"#,
+        r#"{"error":{"message":"   this request contains account-bound history or file references   "}}"#,
+        "This request contains account-bound history or file references",
+    ] {
+        assert_eq!(
+            classify_upstream_error(400, &json_hdrs, body),
+            UpstreamErrorAction::InvalidEncryptedContent,
+            "expected InvalidEncryptedContent for body={body}"
+        );
+    }
+
+    // Negative: substring appearing mid-message (e.g. echoing user text) MUST stay ClientOrPolicyError
+    for non_prefix in [
+        r#"{"error":{"type":"invalid_request_error","message":"User quoted: this request contains account-bound history or file references"}}"#,
+        r#"{"error":{"type":"invalid_request_error","message":"Unknown mention of account-bound history in prompt"}}"#,
+        "prefix: this request contains account-bound history or file references",
+    ] {
+        assert_eq!(
+            classify_upstream_error(400, &json_hdrs, non_prefix),
+            UpstreamErrorAction::ClientOrPolicyError,
+            "mid-message quote must NOT trigger InvalidEncryptedContent: {non_prefix}"
+        );
+    }
+
+    // Non-400 status with account-bound prefix does NOT map to InvalidEncryptedContent
+    assert!(matches!(
+        classify_upstream_error(
+            403,
+            &json_hdrs,
+            r#"{"error":{"message":"This request contains account-bound history or file references"}}"#
+        ),
+        UpstreamErrorAction::ForbiddenAccount { cooldown_secs: 300, .. }
+    ));
+
+    // 2. Structured JSON 403 content safety / policy / model_not_found -> ClientOrPolicyError (sub2api #9755, codex #67964)
+    for code in [
+        "content_policy_violation",
+        "cyber_policy",
+        "bio_policy",
+        "misalignment_policy_violation",
+        "inference_hook_denied",
+        "model_not_found",
+    ] {
+        let upper = code.to_ascii_uppercase();
+        for body in [
+            format!(r#"{{"error":{{"code":"{code}","message":"blocked"}}}}"#),
+            format!(r#"{{"error":{{"code":"{upper}","message":"blocked"}}}}"#),
+            format!(r#"{{"error":{{"type":"{code}","message":"blocked"}}}}"#),
+            format!(r#"{{"response":{{"error":{{"type":"{upper}","message":"blocked"}}}}}}"#),
+        ] {
+            for hdrs in [&empty, &json_hdrs] {
+                assert_eq!(
+                    classify_upstream_error(403, hdrs, &body),
+                    UpstreamErrorAction::ClientOrPolicyError,
+                    "structured JSON 403 policy code must map to ClientOrPolicyError: code={code}, body={body}"
+                );
+            }
+        }
+    }
+
+    // 3. Priority preservation: Rule 0 HTML 403 and Rule 2 AccountDeactivated beat Rule 6b
+    assert_eq!(
+        classify_upstream_error(
+            403,
+            &html_hdrs,
+            r#"{"error":{"code":"content_policy_violation","message":"html wrapper"}}"#
+        ),
+        UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 }
+    );
+    assert!(matches!(
+        classify_upstream_error(
+            403,
+            &json_hdrs,
+            r#"{"error":{"code":"account_deactivated","type":"content_policy_violation","message":"deactivated"}}"#
+        ),
+        UpstreamErrorAction::AccountDeactivated { .. }
+    ));
+
+    // 4. Non-JSON 403 mentioning policy code stays ForbiddenAccount (requires structured JSON)
+    assert!(matches!(
+        classify_upstream_error(403, &empty, "plain text content_policy_violation"),
+        UpstreamErrorAction::ForbiddenAccount { cooldown_secs: 300, .. }
+    ));
+
+    // 5. Account-level access gates MUST remain Rule 7 ForbiddenAccount
+    for gate_body in [
+        r#"{"error":{"code":"daybreak_red_strong_session_required","message":"strong session required"}}"#,
+        r#"{"error":{"code":"access_program_not_enabled","message":"program disabled"}}"#,
+        r#"{"error":{"code":"org_access_denied","message":"organization lacks access"}}"#,
+        r#"{"error":{"type":"permission_error","message":"forbidden"}}"#,
+    ] {
+        assert!(
+            matches!(
+                classify_upstream_error(403, &json_hdrs, gate_body),
+                UpstreamErrorAction::ForbiddenAccount { cooldown_secs: 300, .. }
+            ),
+            "account access gate 403 must stay ForbiddenAccount: {gate_body}"
+        );
+    }
+}

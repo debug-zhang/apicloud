@@ -198,6 +198,27 @@ impl Resolve for SsrfSafeDnsResolver {
     }
 }
 
+fn join_error_source_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut chain = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        chain.push_str(": ");
+        chain.push_str(&src.to_string());
+        cur = src.source();
+    }
+    chain
+}
+
+/// Format an error and its full `.source()` chain joined by `": "`, truncated char-safely to 400 chars.
+pub fn format_error_source_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let chain = join_error_source_chain(err);
+    if chain.chars().count() > 400 {
+        chain.chars().take(400).collect()
+    } else {
+        chain
+    }
+}
+
 /// Strictly account+proxy+mode isolated HTTP/2 + WebSocket connection pool.
 pub struct UpstreamClientPool {
     clients: DashMap<PoolKey, Arc<PooledClient>>,
@@ -243,6 +264,13 @@ impl UpstreamClientPool {
     /// Evict all pooled clients for an account (e.g., immediately after `proxy_id` changes).
     pub fn evict_account(&self, account_id: i64) {
         self.clients.retain(|k, _| k.account_id != account_id);
+    }
+
+    /// Evict pooled clients matching both `account_id` and `proxy_id`, leaving other
+    /// accounts and other proxies bound to the same account intact.
+    pub fn evict_account_for_proxy(&self, account_id: i64, proxy_id: Option<i64>) {
+        self.clients
+            .retain(|k, _| !(k.account_id == account_id && k.proxy_id == proxy_id));
     }
 
     /// Evict all pooled clients using a specific proxy (e.g., immediately after proxy config/password changes).
@@ -293,13 +321,7 @@ impl UpstreamClientPool {
         let Some(pid) = proxy_id else {
             return false;
         };
-        let mut chain = err.to_string();
-        let mut cur = err.source();
-        while let Some(src) = cur {
-            chain.push_str(": ");
-            chain.push_str(&src.to_string());
-            cur = src.source();
-        }
+        let chain = join_error_source_chain(err);
         self.record_proxy_h2_error_if_detected(Some(pid), &chain, transport_cfg)
     }
 
@@ -488,14 +510,14 @@ fn build_wreq_client(
         UpstreamProtocolMode::OAuthFirefoxH2 => {
             let mut emu = Emulation::Firefox136.into_emulation();
             if let Some(h2) = emu.http2_options.as_mut() {
-                h2.keep_alive_interval = Some(Duration::from_secs(15));
-                h2.keep_alive_timeout = Duration::from_secs(15);
+                h2.keep_alive_interval = Some(Duration::from_secs(10));
+                h2.keep_alive_timeout = Duration::from_secs(10);
                 h2.keep_alive_while_idle = true;
             } else {
                 emu.http2_options = Some(
                     Http2Options::builder()
-                        .keep_alive_interval(Duration::from_secs(15))
-                        .keep_alive_timeout(Duration::from_secs(15))
+                        .keep_alive_interval(Duration::from_secs(10))
+                        .keep_alive_timeout(Duration::from_secs(10))
                         .keep_alive_while_idle(true)
                         .build(),
                 );
@@ -507,8 +529,8 @@ fn build_wreq_client(
         }
         UpstreamProtocolMode::ApiKeyH2 => {
             let h2 = Http2Options::builder()
-                .keep_alive_interval(Duration::from_secs(15))
-                .keep_alive_timeout(Duration::from_secs(15))
+                .keep_alive_interval(Duration::from_secs(10))
+                .keep_alive_timeout(Duration::from_secs(10))
                 .keep_alive_while_idle(true)
                 .build();
             builder = builder.http2_options(h2);

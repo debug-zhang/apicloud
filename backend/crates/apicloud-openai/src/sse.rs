@@ -18,6 +18,7 @@ pub struct SseTelemetry {
     pub in_stream_capacity_shed: bool,
     pub in_stream_overload: bool,
     pub in_stream_rate_limit: bool,
+    pub saw_safety_buffering: bool,
     pub retry_after_seconds: Option<u64>,
     pub invalid_encrypted_content: bool,
     pub error_message: Option<String>,
@@ -347,18 +348,21 @@ impl SseFrameInspector {
                 {
                     return;
                 }
-            } else if !matches!(
-                ev_type,
-                "response.created"
-                    | "response.completed"
-                    | "response.done"
-                    | "response.incomplete"
-                    | "response.cancelled"
-                    | "response.canceled"
-                    | "response.failed"
-                    | "error"
-            ) && !contains_subslice(payload, b"\"usage\"")
-                && !contains_subslice(payload, b"\"error\"")
+            } else if (ev_type == "response.metadata"
+                && !contains_subslice(payload, b"safety_buffering"))
+                || (!matches!(
+                    ev_type,
+                    "response.created"
+                        | "response.completed"
+                        | "response.done"
+                        | "response.incomplete"
+                        | "response.cancelled"
+                        | "response.canceled"
+                        | "response.failed"
+                        | "error"
+                        | "response.metadata"
+                ) && !contains_subslice(payload, b"\"usage\"")
+                    && !contains_subslice(payload, b"\"error\""))
             {
                 return;
             }
@@ -390,6 +394,25 @@ impl SseFrameInspector {
 
         let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match ev_type {
+            "response.metadata" => {
+                let meta_type = val
+                    .pointer("/metadata/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let has_non_empty_top = val.get("safety_buffering").is_some_and(|v| match v {
+                    Value::Null => false,
+                    Value::Bool(b) => *b,
+                    Value::String(s) => !s.trim().is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(o) => !o.is_empty(),
+                    Value::Number(_) => true,
+                });
+                if matches!(meta_type, "safety_buffering" | "safety_buffering_released")
+                    || has_non_empty_top
+                {
+                    telemetry.saw_safety_buffering = true;
+                }
+            }
             "response.created" => {
                 if let Some(id) = val.pointer("/response/id").and_then(|v| v.as_str()) {
                     telemetry.response_id = Some(id.to_string());

@@ -543,3 +543,119 @@ fn test_shared_is_h2_protocol_error_message_strict_boundaries_and_pool_recording
     // Default `transport_cfg = None` uses TransportCooldownSettings::default() without panic
     assert!(pool.record_proxy_h2_transport_error(Some(502), &h2_wrapped, None));
 }
+
+#[test]
+fn test_format_error_source_chain_and_utf8_char_safe_truncation() {
+    #[derive(Debug)]
+    struct ChainErr {
+        msg: String,
+        src: Option<Box<ChainErr>>,
+    }
+    impl std::fmt::Display for ChainErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.msg)
+        }
+    }
+    impl std::error::Error for ChainErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.src.as_deref().map(|s| s as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    let single = ChainErr {
+        msg: "single failure".into(),
+        src: None,
+    };
+    assert_eq!(format_error_source_chain(&single), "single failure");
+
+    let multi = ChainErr {
+        msg: "outer".into(),
+        src: Some(Box::new(ChainErr {
+            msg: "middle".into(),
+            src: Some(Box::new(ChainErr {
+                msg: "root cause".into(),
+                src: None,
+            })),
+        })),
+    };
+    assert_eq!(
+        format_error_source_chain(&multi),
+        "outer: middle: root cause"
+    );
+
+    // Multi-byte UTF-8 chain exceeding 400 chars must truncate on char boundary to exactly 400 chars
+    let long_utf8 = ChainErr {
+        msg: "前置错误".into(),
+        src: Some(Box::new(ChainErr {
+            msg: "中🔥".repeat(250),
+            src: None,
+        })),
+    };
+    let formatted = format_error_source_chain(&long_utf8);
+    assert_eq!(formatted.chars().count(), 400);
+    assert!(formatted.starts_with("前置错误: 中🔥"));
+    assert!(formatted.is_char_boundary(formatted.len()));
+}
+
+#[test]
+fn test_evict_account_for_proxy_is_precisely_isolated() {
+    let pool = UpstreamClientPool::new();
+    let p1 = mk_test_proxy(10, "http", "1.2.3.10", 8080, None, None);
+    let p2 = mk_test_proxy(20, "http", "1.2.3.20", 8080, None, None);
+
+    let g_a1_p1 = pool.acquire_oauth_client(1, Some(&p1)).unwrap();
+    let g_a1_p2 = pool.acquire_oauth_client(1, Some(&p2)).unwrap();
+    let g_a1_direct = pool.acquire_oauth_client(1, None).unwrap();
+    let g_a2_p1 = pool.acquire_oauth_client(2, Some(&p1)).unwrap();
+    drop(g_a1_p1);
+    drop(g_a1_p2);
+    drop(g_a1_direct);
+    drop(g_a2_p1);
+
+    assert_eq!(pool.clients.len(), 4);
+
+    // Evict only (account=1, proxy=Some(10))
+    pool.evict_account_for_proxy(1, Some(10));
+    assert_eq!(pool.clients.len(), 3);
+    assert!(
+        !pool
+            .clients
+            .iter()
+            .any(|r| r.key().account_id == 1 && r.key().proxy_id == Some(10))
+    );
+    assert!(
+        pool.clients
+            .iter()
+            .any(|r| r.key().account_id == 1 && r.key().proxy_id == Some(20))
+    );
+    assert!(
+        pool.clients
+            .iter()
+            .any(|r| r.key().account_id == 1 && r.key().proxy_id.is_none())
+    );
+    assert!(
+        pool.clients
+            .iter()
+            .any(|r| r.key().account_id == 2 && r.key().proxy_id == Some(10))
+    );
+
+    // Evict only (account=1, proxy=None)
+    pool.evict_account_for_proxy(1, None);
+    assert_eq!(pool.clients.len(), 2);
+    assert!(
+        !pool
+            .clients
+            .iter()
+            .any(|r| r.key().account_id == 1 && r.key().proxy_id.is_none())
+    );
+    assert!(
+        pool.clients
+            .iter()
+            .any(|r| r.key().account_id == 1 && r.key().proxy_id == Some(20))
+    );
+    assert!(
+        pool.clients
+            .iter()
+            .any(|r| r.key().account_id == 2 && r.key().proxy_id == Some(10))
+    );
+}

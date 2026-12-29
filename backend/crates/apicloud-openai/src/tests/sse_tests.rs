@@ -1374,3 +1374,49 @@ fn test_in_stream_capacity_shed_and_rewrite_parity_plus_rate_limit_types() {
         );
     }
 }
+
+#[test]
+fn test_sse_inspector_response_metadata_safety_buffering() {
+    // 1. metadata.type == "safety_buffering" / "safety_buffering_released" sets saw_safety_buffering
+    //    without marking saw_semantic_output (does not commit stream or pollute TTFT).
+    for payload in [
+        r#"{"type":"response.metadata","metadata":{"type":"safety_buffering"}}"#,
+        r#"{"type":"response.metadata","metadata":{"type":"safety_buffering_released"}}"#,
+        r#"{"type":"response.metadata","safety_buffering":true}"#,
+        r#"{"type":"response.metadata","safety_buffering":{"active":true}}"#,
+        r#"{"type":"response.metadata","safety_buffering":"pending"}"#,
+    ] {
+        let mut insp = SseFrameInspector::new();
+        insp.feed(format!("data: {payload}\n\n").as_bytes());
+        assert!(
+            insp.telemetry.saw_safety_buffering,
+            "expected saw_safety_buffering=true for {payload}"
+        );
+        assert!(
+            !insp.saw_semantic_output,
+            "response.metadata must NOT mark saw_semantic_output for {payload}"
+        );
+    }
+
+    // 2. Ordinary response.metadata (and empty/false/null/non-matching) leaves both flags false
+    for payload in [
+        r#"{"type":"response.metadata","metadata":{"type":"trace","id":"t1"}}"#,
+        r#"{"type":"response.metadata","safety_buffering":false}"#,
+        r#"{"type":"response.metadata","safety_buffering":""}"#,
+        r#"{"type":"response.metadata","safety_buffering":null}"#,
+        r#"{"type":"response.metadata","safety_buffering":{}}"#,
+        r#"{"type":"response.metadata","safety_buffering":[]}"#,
+        r#"{"type":"response.metadata","metadata":{"type":"other","note":"safety_buffering"}}"#,
+    ] {
+        let mut insp = SseFrameInspector::new();
+        insp.feed(format!("data: {payload}\n\n").as_bytes());
+        assert!(
+            !insp.telemetry.saw_safety_buffering,
+            "expected saw_safety_buffering=false for {payload}"
+        );
+        assert!(
+            !insp.saw_semantic_output,
+            "response.metadata must NOT mark saw_semantic_output for {payload}"
+        );
+    }
+}

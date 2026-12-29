@@ -788,3 +788,90 @@ fn test_deterministic_fuzz_transform_malformed_json_type_boundaries() {
         assert!(est >= 0);
     }
 }
+
+#[test]
+fn test_strip_invalid_encrypted_content_drops_encrypted_compaction_items() {
+    let payload = json!({
+        "model": "gpt-5.4",
+        "input": [
+            { "type": "compaction", "id": "cmp_1", "encrypted_content": "enc_cmp_1" },
+            { "type": "context_compaction", "id": "cmp_2", "encrypted_content": "enc_cmp_2" },
+            { "type": "compaction", "id": "cmp_plain", "summary": "keep non-encrypted" },
+            { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hello" }] }
+        ]
+    });
+    let (stripped_bytes, removed) =
+        strip_invalid_encrypted_content(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    assert_eq!(removed, 2, "must drop both encrypted compaction items cleanly");
+    let v: Value = serde_json::from_slice(&stripped_bytes).unwrap();
+    let arr = v["input"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], "cmp_plain");
+    assert_eq!(arr[1]["role"], "user");
+}
+
+#[test]
+fn test_has_unstrippable_account_bound_reference_matrix() {
+    // Clean request without references -> false
+    assert!(!has_unstrippable_account_bound_reference(&json!({
+        "model": "gpt-5.4",
+        "input": [{ "type": "message", "role": "user", "content": "hi" }]
+    })));
+
+    // Empty / null / whitespace values -> false
+    assert!(!has_unstrippable_account_bound_reference(&json!({
+        "previous_response_id": "",
+        "conversation": null,
+        "file_id": "   ",
+        "file_ids": [],
+        "vector_store_ids": ["", "   "],
+        "container_id": null,
+        "container": "   "
+    })));
+
+    // Tool JSON Schema `parameters` object mentioning reference property names MUST be ignored
+    assert!(!has_unstrippable_account_bound_reference(&json!({
+        "model": "gpt-5.4",
+        "tools": [{
+            "type": "function",
+            "name": "read_file",
+            "parameters": {
+                "type": "object",
+                "file_id": "schema-example",
+                "properties": {
+                    "file_id": { "type": "string", "description": "File ID" },
+                    "conversation": { "type": "string" },
+                    "previous_response_id": { "type": "string" },
+                    "container": "inline-schema"
+                }
+            }
+        }],
+        "input": "call tool"
+    })));
+
+    // `container` as object without nested references -> false; with non-empty `file_ids` -> true
+    assert!(!has_unstrippable_account_bound_reference(&json!({
+        "container": { "type": "auto", "file_ids": [] }
+    })));
+    assert!(has_unstrippable_account_bound_reference(&json!({
+        "container": { "type": "auto", "file_ids": ["file_nested_1"] }
+    })));
+
+    // Every unstrippable reference form MUST return true
+    for positive in [
+        json!({ "previous_response_id": "resp_123" }),
+        json!({ "conversation": "conv_123" }),
+        json!({ "conversation": { "id": "conv_obj" } }),
+        json!({ "input": [{ "type": "item_reference", "id": "msg_abc" }] }),
+        json!({ "input": [{ "type": "input_file", "file_id": "file_123" }] }),
+        json!({ "file_ids": ["file_1"] }),
+        json!({ "vector_store_ids": ["vs_1"] }),
+        json!({ "container_id": "cntr_1" }),
+        json!({ "container": "cntr_str" }),
+    ] {
+        assert!(
+            has_unstrippable_account_bound_reference(&positive),
+            "expected unstrippable reference detected for {positive}"
+        );
+    }
+}

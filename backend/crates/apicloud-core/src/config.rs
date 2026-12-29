@@ -366,7 +366,7 @@ impl Default for SchedulerSettings {
             sticky_session_max_waiting: 3,
             sticky_session_wait_timeout_seconds: 120,
             sticky_escape_enabled: true,
-            sticky_escape_ttft_ms: 15_000.0,
+            sticky_escape_ttft_ms: 25_000.0,
             sticky_escape_error_rate: 0.5,
             response_id_ttl_seconds: 3600,
             adaptive_concurrency_enabled: true,
@@ -493,7 +493,7 @@ impl RuntimeSettings {
         self.scheduler.sticky_escape_ttft_ms = if self.scheduler.sticky_escape_ttft_ms.is_finite() {
             self.scheduler.sticky_escape_ttft_ms.clamp(0.0, 300_000.0)
         } else {
-            15_000.0
+            25_000.0
         };
         self.scheduler.sticky_escape_error_rate =
             if self.scheduler.sticky_escape_error_rate.is_finite() {
@@ -853,7 +853,7 @@ mod tests {
         assert_eq!(lo.scheduler.sticky_session_ttl_seconds, 30);
         assert_eq!(lo.scheduler.sticky_session_max_waiting, 0);
         assert_eq!(lo.scheduler.sticky_session_wait_timeout_seconds, 0);
-        assert_eq!(lo.scheduler.sticky_escape_ttft_ms, 15_000.0);
+        assert_eq!(lo.scheduler.sticky_escape_ttft_ms, 25_000.0);
         assert_eq!(lo.scheduler.sticky_escape_error_rate, 0.5);
         assert_eq!(lo.scheduler.response_id_ttl_seconds, 60);
         assert_eq!(lo.cooldowns.retry_after_max_seconds, 1);

@@ -1816,7 +1816,7 @@ mod tests {
         ewma.reset_account(aid2);
         ewma.reset_account(aid3);
         for _ in 0..3 {
-            ewma.record_success(aid1, 25_000.0);
+            ewma.record_success(aid1, 35_000.0);
         }
         let mut req_no_peer_samples = base_req(1, unique_req("no-esc-cold-peers"));
         req_no_peer_samples.sticky_account_id = Some(aid1);
@@ -1828,8 +1828,8 @@ mod tests {
 
         // (b) When ALL peers also have high TTFT (e.g. high-reasoning workload), forbid ping-pong escape!
         for _ in 0..3 {
-            ewma.record_success(aid2, 22_000.0);
-            ewma.record_success(aid3, 19_000.0);
+            ewma.record_success(aid2, 30_000.0);
+            ewma.record_success(aid3, 28_000.0);
         }
         let mut req_all_high = base_req(1, unique_req("no-esc-all-high"));
         req_all_high.sticky_account_id = Some(aid1);
@@ -1839,12 +1839,12 @@ mod tests {
         drop(got_all_high);
         wait_until_redis_slots_zero(&redis, &[aid1]).await;
 
-        // (c) When a peer is within 0.7x boundary (e.g. 14_000 vs 18_000 -> 14k >= 12.6k), still stay sticky
+        // (c) When a peer is within 0.7x boundary (e.g. 22_000 vs 30_000 -> 22k >= 21k), still stay sticky
         ewma.reset_account(aid1);
         ewma.reset_account(aid2);
         for _ in 0..3 {
-            ewma.record_success(aid1, 18_000.0);
-            ewma.record_success(aid2, 14_000.0);
+            ewma.record_success(aid1, 30_000.0);
+            ewma.record_success(aid2, 22_000.0);
         }
         let mut req_close = base_req(1, unique_req("no-esc-marginal"));
         req_close.sticky_account_id = Some(aid1);
@@ -1854,11 +1854,11 @@ mod tests {
         drop(got_close);
         wait_until_redis_slots_zero(&redis, &[aid1]).await;
 
-        // (d) Single degraded account (25s) while peer aid2 is healthy (2s < 17.5s and <= 15s) -> escapes normally!
+        // (d) Single degraded account (35s) while peer aid2 is healthy (2s < 24.5s and <= 25s) -> escapes normally!
         ewma.reset_account(aid1);
         ewma.reset_account(aid2);
         for _ in 0..3 {
-            ewma.record_success(aid1, 25_000.0);
+            ewma.record_success(aid1, 35_000.0);
             ewma.record_success(aid2, 2_000.0);
         }
         let mut req_ttft = base_req(1, unique_req("esc-ttft"));

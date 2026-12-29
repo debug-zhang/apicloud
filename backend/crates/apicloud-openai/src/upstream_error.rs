@@ -223,13 +223,17 @@ pub fn classify_upstream_error(
         }
     }
 
-    // 1. Cross-account encrypted reasoning mismatch (R2-039: require structured code on 400).
+    // 1. Cross-account encrypted reasoning mismatch (R2-039: require structured code on 400)
+    //    or exact account-bound history/file-reference prefix (sub2api #9708).
     if status == 400
         && (err_code == "invalid_encrypted_content"
             || err_type == "invalid_encrypted_content"
             || (err_obj.is_some()
                 && err_msg.contains("encrypted content")
-                && err_msg.contains("could not be verified")))
+                && err_msg.contains("could not be verified"))
+            || err_msg
+                .trim()
+                .starts_with("this request contains account-bound history or file references"))
     {
         return UpstreamErrorAction::InvalidEncryptedContent;
     }
@@ -316,6 +320,34 @@ pub fn classify_upstream_error(
         return UpstreamErrorAction::UsageLimitOrQuota {
             retry_after_secs: retry_after,
         };
+    }
+
+    // 6b. Deterministic content safety / policy / model-not-found rejections on structured JSON 403
+    // -> ZERO account cooldown, ZERO EWMA penalty, no failover (sub2api #9755, codex #67964).
+    // Account-level gates (e.g. `daybreak_red_strong_session_required`, `access_program_not_enabled`,
+    // generic org/plan 403) MUST remain in Rule 7 `ForbiddenAccount`.
+    if status == 403
+        && !is_html_ct
+        && parsed.as_ref().is_some_and(Value::is_object)
+        && (matches!(
+            err_code.as_str(),
+            "content_policy_violation"
+                | "cyber_policy"
+                | "bio_policy"
+                | "misalignment_policy_violation"
+                | "inference_hook_denied"
+                | "model_not_found"
+        ) || matches!(
+            err_type.as_str(),
+            "content_policy_violation"
+                | "cyber_policy"
+                | "bio_policy"
+                | "misalignment_policy_violation"
+                | "inference_hook_denied"
+                | "model_not_found"
+        ))
+    {
+        return UpstreamErrorAction::ClientOrPolicyError;
     }
 
     // 7. R2-250: Remaining non-HTML JSON 403 (e.g. org/subscription/plan restriction) -> cooldown & failover.

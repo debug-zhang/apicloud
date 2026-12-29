@@ -25,6 +25,10 @@ const OFFICIAL_CODEX_ORIGINATORS: &[&str] = &[
     "codex_sdk_ts",
     "codex-browser-use",
     "codex_browser_use",
+    "codex-computer-use",
+    "codex_computer_use",
+    "codex_sdk_py",
+    "codex-sdk-py",
 ];
 
 const OFFICIAL_CODEX_UA_PREFIXES: &[&str] = &[
@@ -39,6 +43,10 @@ const OFFICIAL_CODEX_UA_PREFIXES: &[&str] = &[
     "codex_sdk_ts/",
     "codex-browser-use/",
     "codex_browser_use/",
+    "codex-computer-use/",
+    "codex_computer_use/",
+    "codex_sdk_py/",
+    "codex-sdk-py/",
     "codex ",
 ];
 
@@ -515,12 +523,89 @@ mod tests {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X) codex_cli_rs/0.177.3",
             "curl/8.7.1",
             "PostmanRuntime/7.42.0",
+            "oar/0.177.3",
+            "xiaohu_codex_provider",
             "",
         ] {
             assert_eq!(
                 classify_inbound_client(Some(ua), None, false),
                 InboundClientKind::Other,
                 "Expected rejection for UA={ua}"
+            );
+        }
+
+        // Official codex-computer-use and codex_sdk_py clients allowed; Anthropic/Claude variants hard-blocked
+        assert_eq!(
+            classify_inbound_client(
+                Some("codex-computer-use/0.180.0-alpha.5.1 (Mac OS 26.5.1; arm64) unknown (codex-computer-use; 26.1222.1002638)"),
+                None,
+                false
+            ),
+            InboundClientKind::CodexOfficial
+        );
+        assert_eq!(
+            classify_inbound_client(Some("codex_sdk_py/0.1.0"), None, false),
+            InboundClientKind::CodexOfficial
+        );
+        assert_eq!(
+            enforce_gateway_client_allowlist(
+                Some("codex-computer-use/0.180.0-alpha.5.1 (Mac OS 26.5.1; arm64) unknown (codex-computer-use; 26.1222.1002638)"),
+                Some("codex-computer-use"),
+                false,
+                &policy_be07
+            )
+            .unwrap(),
+            InboundClientKind::CodexOfficial
+        );
+        assert_eq!(
+            enforce_gateway_client_allowlist(
+                Some("codex_sdk_py/0.1.0"),
+                Some("codex_sdk_py"),
+                false,
+                &policy_be07
+            )
+            .unwrap(),
+            InboundClientKind::CodexOfficial
+        );
+        assert_eq!(
+            enforce_gateway_client_allowlist(
+                Some("oar/0.177.3"),
+                None,
+                false,
+                &policy_be07
+            )
+            .unwrap_err()
+            .status_code(),
+            403
+        );
+        assert_eq!(
+            enforce_gateway_client_allowlist(
+                Some("xiaohu_codex_provider"),
+                Some("xiaohu_codex_provider"),
+                false,
+                &policy_be07
+            )
+            .unwrap_err()
+            .status_code(),
+            403
+        );
+        for blocked_variant in [
+            ("codex-computer-use/0.180.0-alpha.5.1 claude-code/1.0", None),
+            ("codex-computer-use/0.180.0-alpha.5.1", Some("anthropic-ai")),
+            ("codex_sdk_py/0.1.0 (Claude-Agent/1.0)", None),
+            ("codex_sdk_py/0.1.0", Some("claude_code")),
+        ] {
+            assert_eq!(
+                enforce_gateway_client_allowlist(
+                    Some(blocked_variant.0),
+                    blocked_variant.1,
+                    false,
+                    &policy_be07
+                )
+                .unwrap_err()
+                .status_code(),
+                403,
+                "Anthropic/Claude variant must remain blocked: {blocked_variant:?}"
             );
         }
     }

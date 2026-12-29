@@ -322,14 +322,30 @@ pub fn transform_for_codex_oauth(
     Ok(Bytes::from(bytes))
 }
 
-/// Recursively strip `encrypted_content`, hollow `reasoning` items, and cross-account item IDs
-/// when retrying after cross-account `invalid_encrypted_content` error (R2-206).
+/// Recursively strip `encrypted_content`, encrypted `compaction`/`context_compaction` items,
+/// hollow `reasoning` items, and cross-account item IDs when retrying after cross-account
+/// `invalid_encrypted_content` error (R2-206).
 pub fn strip_invalid_encrypted_content_in_value(val: &mut Value) -> usize {
     fn walk(node: &mut Value, removed: &mut usize) {
         match node {
             Value::Object(map) => {
                 if map.remove("previous_response_id").is_some() {
                     *removed += 1;
+                }
+                // Drop encrypted compaction items wholesale before recursing so no empty shell remains.
+                if let Some(Value::Array(arr)) = map.get_mut("input") {
+                    let before = arr.len();
+                    arr.retain(|item| {
+                        let Some(io) = item.as_object() else {
+                            return true;
+                        };
+                        let is_compaction = matches!(
+                            io.get("type").and_then(|v| v.as_str()),
+                            Some("compaction" | "context_compaction")
+                        );
+                        !(is_compaction && io.contains_key("encrypted_content"))
+                    });
+                    *removed += before.saturating_sub(arr.len());
                 }
                 if map.remove("encrypted_content").is_some() {
                     *removed += 1;
@@ -386,6 +402,61 @@ pub fn strip_invalid_encrypted_content_in_value(val: &mut Value) -> usize {
     let mut removed = 0usize;
     walk(val, &mut removed);
     removed
+}
+
+/// Returns `true` when the request payload retains unstrippable cross-account dependencies
+/// (`previous_response_id`, `conversation`, `type == "item_reference"`, or non-empty
+/// `file_id`/`file_ids`/`vector_store_ids`/`container_id`/non-empty string `container`).
+/// Skips `"parameters"` tool JSON Schema objects to avoid false positives on schema property names.
+pub fn has_unstrippable_account_bound_reference(val: &Value) -> bool {
+    fn is_non_empty_ref(v: &Value) -> bool {
+        match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(arr) => arr.iter().any(is_non_empty_ref),
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(_) => true,
+            Value::Object(m) => !m.is_empty(),
+        }
+    }
+
+    fn walk(node: &Value) -> bool {
+        match node {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("item_reference") {
+                    return true;
+                }
+                for key in [
+                    "previous_response_id",
+                    "conversation",
+                    "file_id",
+                    "file_ids",
+                    "vector_store_ids",
+                    "container_id",
+                ] {
+                    if map.get(key).is_some_and(is_non_empty_ref) {
+                        return true;
+                    }
+                }
+                if matches!(map.get("container"), Some(Value::String(s)) if !s.trim().is_empty()) {
+                    return true;
+                }
+                for (k, child) in map {
+                    if k == "parameters" && child.is_object() {
+                        continue;
+                    }
+                    if walk(child) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Value::Array(arr) => arr.iter().any(walk),
+            _ => false,
+        }
+    }
+
+    walk(val)
 }
 
 pub fn strip_invalid_encrypted_content(body: &[u8]) -> AppResult<(Bytes, usize)> {
