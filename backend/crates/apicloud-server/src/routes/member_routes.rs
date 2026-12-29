@@ -961,6 +961,42 @@ pub async fn list_member_keys(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> ApiResult<(HeaderMap, Json<serde_json::Value>)> {
+    // Use a single REPEATABLE READ READ ONLY transaction so personal quota and per-key
+    // usage counters come from the exact same PostgreSQL MVCC snapshot (preventing skew
+    // where a single key's usage appears higher than the user's overall usage).
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let user_row_opt = sqlx::query(
+        r#"
+        SELECT quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total,
+               usage_5h, usage_1d, usage_7d, usage_total,
+               window_5h_start, window_1d_start, window_7d_start,
+               concurrency_limit, rpm_limit
+        FROM users
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(user.user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let Some(user_row) = user_row_opt else {
+        return Err(AppError::unauthorized(
+            "USER_NOT_FOUND",
+            "User account no longer exists",
+        )
+        .into());
+    };
+
     let rows = sqlx::query(
         r#"
         SELECT k.id, k.name, k.key_prefix, k.key_last4, k.key_encrypted, k.group_id, g.name AS group_name,
@@ -977,13 +1013,39 @@ pub async fn list_member_keys(
         "#,
     )
     .bind(user.user_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     let now = Utc::now();
     let day_start = business_day_midnight_epoch(now, state.cfg.timezone);
     let week_start = business_week_monday_midnight_epoch(now, state.cfg.timezone);
+
+    let uw1: Option<DateTime<Utc>> = user_row.get("window_1d_start");
+    let uw7: Option<DateTime<Utc>> = user_row.get("window_7d_start");
+    let quota = json!({
+        "limit_5h": user_row.get::<Option<Decimal>, _>("quota_limit_5h"),
+        "limit_1d": user_row.get::<Option<Decimal>, _>("quota_limit_1d"),
+        "limit_7d": user_row.get::<Option<Decimal>, _>("quota_limit_7d"),
+        "limit_total": user_row.get::<Option<Decimal>, _>("quota_limit_total"),
+        "usage_5h": effective_rolling_5h_usage(
+            user_row.get::<Decimal, _>("usage_5h"),
+            user_row.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+            now,
+        ),
+        "usage_1d": effective_calendar_usage(user_row.get::<Decimal, _>("usage_1d"), uw1, day_start),
+        "usage_7d": effective_calendar_usage(user_row.get::<Decimal, _>("usage_7d"), uw7, week_start),
+        "usage_total": user_row.get::<Decimal, _>("usage_total"),
+        "window_5h_start": user_row.get::<Option<DateTime<Utc>>, _>("window_5h_start"),
+        "window_1d_start": uw1,
+        "window_7d_start": uw7,
+    });
+    let concurrency_limit: i32 = user_row.get("concurrency_limit");
+    let rpm_limit: Option<i32> = user_row.get("rpm_limit");
 
     let items: Vec<serde_json::Value> = rows
         .into_iter()
@@ -1046,7 +1108,15 @@ pub async fn list_member_keys(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
     );
-    Ok((resp_headers, Json(json!({ "keys": items }))))
+    Ok((
+        resp_headers,
+        Json(json!({
+            "keys": items,
+            "quota": quota,
+            "concurrency_limit": concurrency_limit,
+            "rpm_limit": rpm_limit,
+        })),
+    ))
 }
 
 #[derive(Debug, Deserialize)]

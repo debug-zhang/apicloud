@@ -15,7 +15,12 @@ import {
   sortApiKeysByUsage,
   toNum,
 } from '../utils/format';
-import { META_STALE_TIME } from '../utils/prefetch';
+import {
+  META_STALE_TIME,
+  type MemberKeysQuotaSnapshot,
+  type MemberKeysResponse,
+  syncAuthMeQuotaFromKeysResponse,
+} from '../utils/prefetch';
 
 function isKeyExpired(k: ApiKeyItem): boolean {
   if (!k.expires_at) return false;
@@ -99,12 +104,23 @@ export function MemberKeysPage({
   } = useQuery<ApiKeyItem[]>({
     queryKey: ['member-keys'],
     queryFn: async ({ signal }) => {
-      const res = await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys', { signal });
+      const reqToken = getStoredToken();
+      const res = await apiFetch<MemberKeysResponse>('/api/v1/me/keys', { signal });
+      syncAuthMeQuotaFromKeysResponse(qc, reqToken, res);
       return res.keys ?? [];
     },
     enabled: hasToken,
+    refetchInterval: () => (getStoredToken() ? 60_000 : false),
+    refetchIntervalInBackground: false,
   });
   const keys = useMemo(() => sortApiKeysByUsage(rawKeys), [rawKeys]);
+
+  // Subscribe reactively to the same-snapshot quota written by GET /api/v1/me/keys (zero extra network calls).
+  const { data: syncedQuota } = useQuery<MemberKeysQuotaSnapshot | null>({
+    queryKey: ['member-keys-quota'],
+    queryFn: () => null,
+    enabled: false,
+  });
 
   const { data: groups = [], isLoading: groupsLoading } = useQuery<GroupItem[]>({
     queryKey: ['member-groups'],
@@ -308,13 +324,16 @@ export function MemberKeysPage({
     return matched.status === 'active' && !isKeyExpired(matched) ? newPlainKey : undefined;
   }, [keys, newPlainKey, newPlainKeyId]);
 
-  const limit1dNum = parseLimit(user.quota.limit_1d);
-  const limit7dNum = parseLimit(user.quota.limit_7d);
+  const effectiveQuota = syncedQuota?.quota ?? user.quota;
+  const effectiveConcurrencyLimit = syncedQuota?.concurrency_limit ?? user.concurrency_limit;
+
+  const limit1dNum = parseLimit(effectiveQuota.limit_1d);
+  const limit7dNum = parseLimit(effectiveQuota.limit_7d);
   const quotaBlocked =
     (limit1dNum !== null && limit1dNum <= 0) || (limit7dNum !== null && limit7dNum <= 0);
   const quotaExhausted =
-    (limit1dNum !== null && limit1dNum > 0 && toNum(user.quota.usage_1d) >= limit1dNum) ||
-    (limit7dNum !== null && limit7dNum > 0 && toNum(user.quota.usage_7d) >= limit7dNum);
+    (limit1dNum !== null && limit1dNum > 0 && toNum(effectiveQuota.usage_1d) >= limit1dNum) ||
+    (limit7dNum !== null && limit7dNum > 0 && toNum(effectiveQuota.usage_7d) >= limit7dNum);
 
   return (
     <div className="flex flex-col gap-6">
@@ -355,12 +374,12 @@ export function MemberKeysPage({
             个人维度实时额度总览（名下全部 {keys.length} 个 API Key 共享）
           </div>
           <span className="text-[12px] font-mono-num text-[var(--text-secondary)]">
-            并发上限：{user.concurrency_limit}
+            并发上限：{effectiveConcurrencyLimit}
           </span>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 md:gap-8">
-          <QuotaBar label="1d" used={toNum(user.quota.usage_1d)} limit={limit1dNum} />
-          <QuotaBar label="7d" used={toNum(user.quota.usage_7d)} limit={limit7dNum} />
+          <QuotaBar label="1d" used={toNum(effectiveQuota.usage_1d)} limit={limit1dNum} />
+          <QuotaBar label="7d" used={toNum(effectiveQuota.usage_7d)} limit={limit7dNum} />
         </div>
       </div>
 

@@ -1088,4 +1088,137 @@ describe('MemberKeysPage', () => {
     expect(qc.getQueryData(['auth-me'])).toEqual(userB);
     expect(loadMatchingAuthSnapshot()?.data).toEqual(userB);
   });
+
+  it('syncs same-snapshot personal quota from GET /api/v1/me/keys into auth-me cache and guards cross-tab switch', async () => {
+    const staleUser = createMemberUser({
+      id: 301,
+      email: 'qishu@example.com',
+      username: 'qishu',
+      concurrency_limit: 5,
+      quota: {
+        limit_5h: null,
+        limit_1d: '500.00',
+        limit_7d: '500.00',
+        limit_total: null,
+        usage_5h: '0.95',
+        usage_1d: '0.95',
+        usage_7d: '0.95',
+        usage_total: '0.95',
+      },
+    });
+    const freshQuota = {
+      limit_5h: null,
+      limit_1d: '500.00',
+      limit_7d: '500.00',
+      limit_total: null,
+      usage_5h: '1.01',
+      usage_1d: '1.01',
+      usage_7d: '1.01',
+      usage_total: '1.01',
+    };
+    const keyItem = createApiKeyItem({
+      id: 901,
+      name: 'codex-poolab',
+      usage_1d: '1.01',
+      usage_7d: '1.01',
+    });
+
+    const { router } = installFetchMock();
+    router.get('/api/v1/me/keys', () =>
+      jsonResponse({
+        keys: [keyItem],
+        quota: freshQuota,
+        concurrency_limit: 8,
+        rpm_limit: 60,
+      }),
+    );
+    router.get('/api/v1/me/groups', () => jsonResponse({ groups: [createGroupItem()] }));
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+    });
+    setStoredToken('token-qishu');
+    saveMatchingAuthSnapshot(staleUser, 'token-qishu');
+    const validatedUpdatedAt = Date.now() - 5_000;
+    qc.setQueryData(['auth-me'], staleUser, { updatedAt: validatedUpdatedAt });
+
+    const { unmount: unmountFirst, rerender } = renderWithProviders(
+      <MemberKeysPage user={staleUser} onOpenCodexGuide={vi.fn()} />,
+      { token: 'token-qishu', queryClient: qc },
+    );
+
+    await screen.findByText('codex-poolab');
+    // Same-snapshot quota renders directly in DOM even while user prop still holds stale $0.95
+    expect(screen.getAllByTitle('$1.01 / $500.00 (0%)')).toHaveLength(2);
+    expect(screen.getByText('并发上限：8')).toBeInTheDocument();
+    expect(qc.getQueryData(['auth-me'])).toEqual({
+      ...staleUser,
+      quota: freshQuota,
+      concurrency_limit: 8,
+      rpm_limit: 60,
+    });
+    // Preserves existing dataUpdatedAt without silently extending stale validation window
+    expect(qc.getQueryState(['auth-me'])?.dataUpdatedAt).toBe(validatedUpdatedAt);
+    expect(loadMatchingAuthSnapshot()?.data).toEqual({
+      ...staleUser,
+      quota: freshQuota,
+      concurrency_limit: 8,
+      rpm_limit: 60,
+    });
+
+    // Late out-of-order /api/v1/auth/me returning stale $0.95 must NOT regress MemberKeysPage DOM
+    rerender(<MemberKeysPage user={staleUser} onOpenCodexGuide={vi.fn()} />);
+    expect(screen.getAllByTitle('$1.01 / $500.00 (0%)')).toHaveLength(2);
+    expect(screen.getByText('并发上限：8')).toBeInTheDocument();
+    unmountFirst();
+
+    // Cold-start (no ['auth-me'] cached yet) & unvalidated snapshot (updatedAt = 0):
+    // MemberKeysPage still renders same-snapshot quota without extending unvalidated snapshot TTL
+    const qcCold = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+    });
+    setStoredToken('token-cold');
+    saveMatchingAuthSnapshot(staleUser, 'token-cold');
+    qcCold.setQueryData(['auth-me'], staleUser, { updatedAt: 0 });
+    const { unmount: unmountCold } = renderWithProviders(
+      <MemberKeysPage user={staleUser} onOpenCodexGuide={vi.fn()} />,
+      { token: 'token-cold', queryClient: qcCold },
+    );
+    await screen.findByText('codex-poolab');
+    expect(screen.getAllByTitle('$1.01 / $500.00 (0%)')).toHaveLength(2);
+    expect(qcCold.getQueryState(['auth-me'])?.dataUpdatedAt).toBe(0);
+    // Unvalidated localStorage snapshot must NOT be overwritten/extended before /auth/me validates
+    expect(loadMatchingAuthSnapshot()?.data).toEqual(staleUser);
+    unmountCold();
+
+    // Cross-tab account switch while /api/v1/me/keys is in-flight must NOT poison User B
+    const userB = createMemberUser({ id: 302, email: 'other@example.com', username: 'Other' });
+    let resolveKeys!: (res: Response) => void;
+    router.get('/api/v1/me/keys', () => new Promise<Response>((r) => {
+      resolveKeys = r;
+    }));
+    const qc2 = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000, staleTime: 0 } },
+    });
+    qc2.setQueryData(['auth-me'], staleUser);
+    const { unmount: unmountRace } = renderWithProviders(
+      <MemberKeysPage user={staleUser} onOpenCodexGuide={vi.fn()} />,
+      { token: 'token-A-keys', queryClient: qc2 },
+    );
+    await waitFor(() => expect(resolveKeys).toBeDefined());
+
+    setStoredToken('token-B-keys');
+    saveMatchingAuthSnapshot(userB, 'token-B-keys');
+    qc2.setQueryData(['auth-me'], userB);
+
+    await act(async () => {
+      resolveKeys(jsonResponse({ keys: [keyItem], quota: freshQuota, concurrency_limit: 9 }));
+      await Promise.resolve();
+    });
+
+    expect(qc2.getQueryData(['auth-me'])).toEqual(userB);
+    expect(qc2.getQueryData(['member-keys-quota'])).toBeUndefined();
+    expect(loadMatchingAuthSnapshot()?.data).toEqual(userB);
+    unmountRace();
+  });
 });

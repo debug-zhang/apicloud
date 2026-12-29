@@ -1,5 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query';
-import { apiFetch, getStoredToken, saveSnapshot } from '../api/client';
+import { apiFetch, getStoredToken, saveMatchingAuthSnapshot, saveSnapshot } from '../api/client';
 import type {
   AccountItem,
   AdminUserItem,
@@ -7,9 +7,67 @@ import type {
   ChannelMonitorResponse,
   GroupItem,
   ProxyItem,
+  QuotaWindow,
   TeamItem,
   UserProfile,
 } from '../types';
+
+export interface MemberKeysQuotaSnapshot {
+  quota: QuotaWindow;
+  concurrency_limit?: number;
+  rpm_limit?: number | null;
+}
+
+export interface MemberKeysResponse {
+  keys?: ApiKeyItem[];
+  quota?: QuotaWindow;
+  concurrency_limit?: number;
+  rpm_limit?: number | null;
+}
+
+/**
+ * Sync the same-snapshot personal quota returned by GET /api/v1/me/keys into both:
+ * 1) ['member-keys-quota'] so MemberKeysPage always renders personal overview from the
+ *    exact same PostgreSQL snapshot as the key table (immune to cold-start missing
+ *    auth-me or late out-of-order /api/v1/auth/me overwrites);
+ * 2) ['auth-me'] preserving its existing dataUpdatedAt so unvalidated initial snapshots
+ *    (updatedAt = 0) still trigger immediate /api/v1/auth/me revalidation and never get
+ *    their localStorage TTL silently extended.
+ * Guarded against cross-tab account switches (FE-01).
+ */
+export function syncAuthMeQuotaFromKeysResponse(
+  qc: QueryClient,
+  reqToken: string | null,
+  res: MemberKeysResponse | null | undefined,
+): void {
+  if (!reqToken || getStoredToken() !== reqToken || !res?.quota) return;
+  const snapshot: MemberKeysQuotaSnapshot = {
+    quota: res.quota,
+    ...(typeof res.concurrency_limit === 'number'
+      ? { concurrency_limit: res.concurrency_limit }
+      : {}),
+    ...(res.rpm_limit !== undefined ? { rpm_limit: res.rpm_limit } : {}),
+  };
+  qc.setQueryData<MemberKeysQuotaSnapshot>(['member-keys-quota'], snapshot);
+
+  const prev = qc.getQueryData<UserProfile | null>(['auth-me']);
+  if (!prev) return;
+  const prevUpdatedAt = qc.getQueryState(['auth-me'])?.dataUpdatedAt;
+  const next: UserProfile = {
+    ...prev,
+    quota: res.quota,
+    ...(typeof res.concurrency_limit === 'number'
+      ? { concurrency_limit: res.concurrency_limit }
+      : {}),
+    ...(res.rpm_limit !== undefined ? { rpm_limit: res.rpm_limit } : {}),
+  };
+  if (typeof prevUpdatedAt === 'number' && prevUpdatedAt > 0) {
+    saveMatchingAuthSnapshot(next, reqToken);
+    qc.setQueryData(['auth-me'], next, { updatedAt: prevUpdatedAt });
+  } else {
+    qc.setQueryData(['auth-me'], next, { updatedAt: 0 });
+  }
+}
 
 export const META_STALE_TIME = 3 * 60_000;
 
@@ -73,7 +131,7 @@ function prefetchPrivate<T>(
   queryKey: readonly unknown[],
   path: string,
   staleTime: number,
-  select?: (raw: unknown) => T,
+  select?: (raw: unknown, reqToken: string) => T,
 ): void {
   const reqToken = getStoredToken();
   if (!reqToken) return;
@@ -87,7 +145,7 @@ function prefetchPrivate<T>(
       if (sessionSignal.aborted || getStoredToken() !== reqToken) {
         throw new DOMException('Prefetch discarded after session change', 'AbortError');
       }
-      return select ? select(raw) : (raw as T);
+      return select ? select(raw, reqToken) : (raw as T);
     },
     staleTime,
   });
@@ -204,7 +262,11 @@ export function prefetchRouteData(
       ['member-keys'],
       '/api/v1/me/keys',
       15_000,
-      (raw) => (raw as { keys?: ApiKeyItem[] }).keys ?? [],
+      (raw, reqToken) => {
+        const res = raw as MemberKeysResponse;
+        syncAuthMeQuotaFromKeysResponse(qc, reqToken, res);
+        return res.keys ?? [];
+      },
     );
     prefetchPrivate<GroupItem[]>(
       qc,
@@ -223,7 +285,11 @@ export function prefetchRouteData(
       ['member-keys'],
       '/api/v1/me/keys',
       15_000,
-      (raw) => (raw as { keys?: ApiKeyItem[] }).keys ?? [],
+      (raw, reqToken) => {
+        const res = raw as MemberKeysResponse;
+        syncAuthMeQuotaFromKeysResponse(qc, reqToken, res);
+        return res.keys ?? [];
+      },
     );
     prefetchPrivate(
       qc,

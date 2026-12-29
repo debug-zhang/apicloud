@@ -817,6 +817,53 @@ async fn test_member_dashboard_keys_crud_and_concurrent_team_switch_toctou_409()
     let list: Value = serde_json::from_slice(&list_bytes).unwrap();
     assert_eq!(list["keys"].as_array().unwrap().len(), 1);
     assert_eq!(list["keys"][0]["key"].as_str(), Some(plaintext.as_str()));
+    assert!(
+        list["quota"].is_object(),
+        "GET /api/v1/me/keys must include same-snapshot personal quota"
+    );
+    assert!(
+        list["concurrency_limit"].as_i64().is_some(),
+        "GET /api/v1/me/keys must include concurrency_limit"
+    );
+    assert!(
+        list.get("rpm_limit").is_some() && list["rpm_limit"].is_null(),
+        "GET /api/v1/me/keys must include rpm_limit (null when unset)"
+    );
+
+    // Same-snapshot consistency: personal quota usage and per-key usage returned together
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET usage_1d = 1.01, usage_7d = 1.01,
+            window_1d_start = now(), window_7d_start = now(),
+            concurrency_limit = 7, rpm_limit = 120
+        WHERE id = $1
+        "#,
+    )
+    .bind(m_id)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        UPDATE api_keys
+        SET usage_1d = 1.01, usage_7d = 1.01,
+            window_1d_start = now(), window_7d_start = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(kid)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    let (st, synced_list) = h.req(Method::GET, "/api/v1/me/keys", Some(&m_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(synced_list["quota"]["usage_1d"].as_str(), Some("1.01000000"));
+    assert_eq!(synced_list["quota"]["usage_7d"].as_str(), Some("1.01000000"));
+    assert_eq!(synced_list["keys"][0]["usage_1d"].as_str(), Some("1.01000000"));
+    assert_eq!(synced_list["keys"][0]["usage_7d"].as_str(), Some("1.01000000"));
+    assert_eq!(synced_list["concurrency_limit"].as_i64(), Some(7));
+    assert_eq!(synced_list["rpm_limit"].as_i64(), Some(120));
 
     // Other user & admin key list MUST NOT expose plaintext
     let (st, other_list) = h.req(Method::GET, "/api/v1/me/keys", Some(&other_tok), None).await;
@@ -864,6 +911,15 @@ async fn test_member_dashboard_keys_crud_and_concurrent_team_switch_toctou_409()
         .req(Method::DELETE, &format!("/api/v1/me/keys/{kid}"), Some(&other_tok), None)
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Soft-deleted user (with cached valid JWT) gets clean 401 USER_NOT_FOUND from list_member_keys
+    sqlx::query("UPDATE users SET deleted_at = now() WHERE email = 'other@example.com'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let (st, deleted_err) = h.req(Method::GET, "/api/v1/me/keys", Some(&other_tok), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(deleted_err["error"]["code"].as_str(), Some("USER_NOT_FOUND"));
 
     // -------------------------------------------------------------------------
     // 3. DETERMINISTIC CONCURRENT TEAM SWITCH TOCTOU REGRESSION -> 409 TEAM_CHANGED_CONCURRENTLY!

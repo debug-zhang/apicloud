@@ -1,5 +1,5 @@
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   CheckCircle2,
@@ -13,6 +13,7 @@ import { EmptyState } from '../components/EmptyState';
 import { RelativeTime } from '../components/RelativeTime';
 import type { ApiKeyItem, ErrorLogItem, UsageLogItem } from '../types';
 import { formatCompactNumber, formatDurationMs, formatUsd } from '../utils/format';
+import { type MemberKeysResponse, syncAuthMeQuotaFromKeysResponse } from '../utils/prefetch';
 
 const PAGE_SIZE = 30;
 const ERR_PAGE_SIZE = 30;
@@ -148,12 +149,17 @@ export function MemberUsageErrorsPage() {
     }
   };
 
+  const qc = useQueryClient();
   const hasToken = Boolean(getStoredToken());
 
   const { data: myKeys = [] } = useQuery<ApiKeyItem[]>({
     queryKey: ['member-keys'],
-    queryFn: async ({ signal }) =>
-      (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys', { signal })).keys ?? [],
+    queryFn: async ({ signal }) => {
+      const reqToken = getStoredToken();
+      const res = await apiFetch<MemberKeysResponse>('/api/v1/me/keys', { signal });
+      syncAuthMeQuotaFromKeysResponse(qc, reqToken, res);
+      return res.keys ?? [];
+    },
     enabled: hasToken,
   });
 

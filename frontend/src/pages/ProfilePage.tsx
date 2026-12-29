@@ -5,6 +5,7 @@ import { apiFetch, getStoredToken, saveMatchingAuthSnapshot, setStoredToken } fr
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useToast } from '../components/ToastProvider';
 import type { ApiKeyItem, TeamItem, UserProfile } from '../types';
+import { type MemberKeysResponse, syncAuthMeQuotaFromKeysResponse } from '../utils/prefetch';
 
 export function ProfilePage({
   user,
@@ -73,8 +74,12 @@ export function ProfilePage({
   // Load user's active keys when preparing to switch team so confirmation dialog lists affected keys (R2-170)
   const { data: myKeys = [] } = useQuery<ApiKeyItem[]>({
     queryKey: ['member-keys'],
-    queryFn: async ({ signal }) =>
-      (await apiFetch<{ keys: ApiKeyItem[] }>('/api/v1/me/keys', { signal })).keys ?? [],
+    queryFn: async ({ signal }) => {
+      const reqToken = getStoredToken();
+      const res = await apiFetch<MemberKeysResponse>('/api/v1/me/keys', { signal });
+      syncAuthMeQuotaFromKeysResponse(qc, reqToken, res);
+      return res.keys ?? [];
+    },
     enabled: hasToken && confirmSwitch,
   });
 
