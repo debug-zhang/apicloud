@@ -1,4 +1,4 @@
-//! Hard static architecture invariants (G1..G15) covering the Rust backend workspace.
+//! Hard static architecture invariants (G1..G16) covering the Rust backend workspace.
 //! Every rule runs as an independent `#[test]` and reports exact `relative/path:line` locations.
 
 use std::path::{Path, PathBuf};
@@ -4060,6 +4060,140 @@ fn g15_multi_account_tests_disable_weighted_scheduling() {
     assert!(
         violations.is_empty(),
         "G15 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// G16: Cross-table personal quota + per-key usage snapshot isolation
+//      `list_member_keys` must read `users` and `api_keys` inside a single
+//      `REPEATABLE READ READ ONLY` transaction so personal overview and per-key
+//      usage never diverge across separate queries or concurrent billing writes.
+// ---------------------------------------------------------------------------
+
+fn check_g16_list_member_keys_body(body: &str) -> Vec<String> {
+    let code = strip_rust_comments(body);
+    let mut violations = Vec::new();
+    let begin_idx = code.find(".begin()");
+    let iso_idx = code.find("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    let users_idx = code.find("FROM users");
+    let keys_idx = code.find("FROM api_keys");
+    let commit_idx = code.find("tx.commit()");
+
+    if begin_idx.is_none() {
+        violations.push("missing `.begin()` transaction for cross-table snapshot read".to_string());
+    }
+    if iso_idx.is_none() {
+        violations.push(
+            "missing `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`".to_string(),
+        );
+    }
+    if users_idx.is_none() || keys_idx.is_none() {
+        violations.push(
+            "must query both `FROM users` and `FROM api_keys` in the same handler".to_string(),
+        );
+    }
+    for banned in [
+        ".fetch_all(&state.db)",
+        ".fetch_optional(&state.db)",
+        ".fetch_one(&state.db)",
+        ".fetch(&state.db)",
+        ".execute(&state.db)",
+    ] {
+        if code.contains(banned) {
+            violations.push(format!(
+                "must execute queries/statements on `&mut *tx`, not directly via `{banned}`"
+            ));
+        }
+    }
+    if commit_idx.is_none() {
+        violations.push(
+            "must explicitly commit the read-only transaction to release connection promptly"
+                .to_string(),
+        );
+    }
+    if let (Some(b), Some(i), Some(u), Some(k), Some(c)) =
+        (begin_idx, iso_idx, users_idx, keys_idx, commit_idx)
+        && !(b < i && i < u && i < k && u < c && k < c)
+    {
+        violations.push(
+            "transaction ordering violation: require .begin() < SET TRANSACTION ... < (FROM users & FROM api_keys) < tx.commit()".to_string(),
+        );
+    }
+    if !code.contains("\"USER_NOT_FOUND\"") {
+        violations.push(
+            "must fail closed with 401 `USER_NOT_FOUND` when user row is soft-deleted".to_string(),
+        );
+    }
+    for field in ["\"keys\"", "\"quota\"", "\"concurrency_limit\"", "\"rpm_limit\""] {
+        if !code.contains(field) {
+            violations.push(format!("response payload missing same-snapshot field {field}"));
+        }
+    }
+    violations
+}
+
+#[test]
+fn g16_cross_table_quota_snapshot_isolation() {
+    let member_routes_path =
+        repo_root().join("backend/crates/apicloud-server/src/routes/member_routes.rs");
+    let raw = std::fs::read_to_string(&member_routes_path).expect("read member_routes.rs");
+    let prod_src = extract_non_test_source(&raw);
+    let fns = extract_fn_bodies(&prod_src);
+    let (_, _, list_body) = fns
+        .iter()
+        .find(|(name, _, _)| name == "list_member_keys")
+        .expect("G16 non-vacuous guard: list_member_keys must exist in member_routes.rs");
+
+    // Self-check non-vacuity: broken implementations must be caught
+    let bad_split_queries = r#"{
+        // SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
+        let rows = sqlx::query("SELECT * FROM api_keys WHERE user_id = $1")
+            .fetch_all(&state.db).await?;
+        Ok(Json(json!({ "keys": rows })))
+    }"#;
+    let bad_hits = check_g16_list_member_keys_body(bad_split_queries);
+    assert!(
+        bad_hits.len() >= 5,
+        "G16 self-check must ignore comments and reject non-transactional / quota-less list_member_keys, got: {bad_hits:?}"
+    );
+
+    let bad_direct_db = r#"{
+        let mut tx = state.db.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&state.db).await?;
+        let _u = sqlx::query("SELECT 1 FROM users").fetch_optional(&state.db).await?;
+        let _k = sqlx::query("SELECT 1 FROM api_keys").fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        let _err = "USER_NOT_FOUND";
+        Ok(json!({ "keys": [], "quota": {}, "concurrency_limit": 1, "rpm_limit": null }))
+    }"#;
+    let direct_hits = check_g16_list_member_keys_body(bad_direct_db);
+    assert_eq!(
+        direct_hits.len(),
+        2,
+        "G16 self-check must catch direct `&state.db` execute & fetch_optional bypassing `&mut *tx`: {direct_hits:?}"
+    );
+
+    let bad_ordering = r#"{
+        let mut tx = state.db.begin().await?;
+        let _u = sqlx::query("SELECT 1 FROM users").fetch_optional(&mut *tx).await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
+        let _k = sqlx::query("SELECT 1 FROM api_keys").fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        let _err = "USER_NOT_FOUND";
+        Ok(json!({ "keys": [], "quota": {}, "concurrency_limit": 1, "rpm_limit": null }))
+    }"#;
+    let order_hits = check_g16_list_member_keys_body(bad_ordering);
+    assert_eq!(
+        order_hits.len(),
+        1,
+        "G16 self-check must catch SET TRANSACTION placed after FROM users: {order_hits:?}"
+    );
+
+    let violations = check_g16_list_member_keys_body(list_body);
+    assert!(
+        violations.is_empty(),
+        "G16 violations in member_routes.rs::list_member_keys:\n{}",
         violations.join("\n")
     );
 }

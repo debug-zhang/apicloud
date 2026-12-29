@@ -3,7 +3,11 @@ import userEvent from '@testing-library/user-event';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 import type { ReactElement } from 'react';
-import { setStoredToken } from '../../api/client';
+import {
+  loadMatchingAuthSnapshot,
+  saveMatchingAuthSnapshot,
+  setStoredToken,
+} from '../../api/client';
 import { ToastProvider } from '../../components/ToastProvider';
 import { AdminAccountsPage } from '../../pages/AdminAccountsPage';
 import { AdminKeysGroupsProxiesPage } from '../../pages/AdminKeysGroupsProxiesPage';
@@ -922,5 +926,112 @@ describe('Prefetch zero-extra-request contract & real page integrations', () => 
     );
 
     expect(screen.queryByText('sk-LEAKED-FROM-ACCOUNT-A')).not.toBeInTheDocument();
+  });
+
+  it('keeps MemberKeysPage personal quota overview in sync with per-key usage across prefetch, cold-start, and late stale auth-me overwrite', async () => {
+    const staleMember = createMemberUser({
+      id: 401,
+      email: 'qishu@example.com',
+      username: 'qishu',
+      concurrency_limit: 5,
+      quota: {
+        limit_5h: null,
+        limit_1d: '500.00',
+        limit_7d: '500.00',
+        limit_total: null,
+        usage_5h: '0.95',
+        usage_1d: '0.95',
+        usage_7d: '0.95',
+        usage_total: '0.95',
+      },
+    });
+    const freshQuota = {
+      limit_5h: null,
+      limit_1d: '500.00',
+      limit_7d: '500.00',
+      limit_total: null,
+      usage_5h: '1.01',
+      usage_1d: '1.01',
+      usage_7d: '1.01',
+      usage_total: '1.01',
+    };
+    const freshKey = createApiKeyItem({
+      id: 951,
+      name: 'codex-poolab',
+      usage_1d: '1.01',
+      usage_7d: '1.01',
+    });
+
+    const { router } = installCompleteStrictBackend();
+    router.get('/api/v1/me/keys', () =>
+      jsonResponse({
+        keys: [freshKey],
+        quota: freshQuota,
+        concurrency_limit: 7,
+        rpm_limit: 90,
+      }),
+    );
+
+    // Scenario A: Warm session with stale ['auth-me'] ($0.95) -> prefetch me-keys -> mount MemberKeysPage
+    // Zero extra /me/keys requests, and both personal overview & key row show $1.01 consistently.
+    setStoredToken('token-qishu-prefetch');
+    saveMatchingAuthSnapshot(staleMember, 'token-qishu-prefetch');
+    const qcWarm = createProdLikeQueryClient();
+    const validatedTs = Date.now() - 10_000;
+    qcWarm.setQueryData(['auth-me'], staleMember, { updatedAt: validatedTs });
+
+    prefetchRouteData(qcWarm, 'me-keys', staleMember);
+    await waitFor(() => {
+      expect(qcWarm.getQueryState(['member-keys'])?.status).toBe('success');
+      expect(qcWarm.getQueryState(['member-groups'])?.status).toBe('success');
+    });
+    expect(router.callsFor('/api/v1/me/keys', 'GET')).toHaveLength(1);
+    expect(router.callsFor('/api/v1/me/groups', 'GET')).toHaveLength(1);
+
+    const warmView = render(
+      <QueryClientProvider client={qcWarm}>
+        <ToastProvider>
+          <MemberKeysPage user={staleMember} onOpenCodexGuide={vi.fn()} />
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByText('codex-poolab');
+    expect(router.callsFor('/api/v1/me/keys', 'GET')).toHaveLength(1);
+    expect(router.callsFor('/api/v1/me/groups', 'GET')).toHaveLength(1);
+    expect(screen.getAllByTitle('$1.01 / $500.00 (0%)')).toHaveLength(2);
+    expect(screen.getByText('并发上限：7')).toBeInTheDocument();
+    expect(qcWarm.getQueryData<UserProfile>(['auth-me'])?.quota.usage_1d).toBe('1.01');
+    expect(qcWarm.getQueryState(['auth-me'])?.dataUpdatedAt).toBe(validatedTs);
+    expect(loadMatchingAuthSnapshot()?.data.quota.usage_1d).toBe('1.01');
+    warmView.unmount();
+
+    // Scenario B: Cold-start (['auth-me'] empty) -> prefetch me-keys resolves first ($1.01) ->
+    // late /api/v1/auth/me resolves with stale $0.95 -> MemberKeysPage still renders $1.01 (never $0.95 < $1.01).
+    setStoredToken('token-qishu-cold');
+    const qcCold = createProdLikeQueryClient();
+    prefetchRouteData(qcCold, 'me-keys', null);
+    await waitFor(() => {
+      expect(qcCold.getQueryState(['member-keys'])?.status).toBe('success');
+      expect(qcCold.getQueryState(['member-groups'])?.status).toBe('success');
+    });
+    expect(router.callsFor('/api/v1/me/keys', 'GET')).toHaveLength(2);
+    expect(router.callsFor('/api/v1/me/groups', 'GET')).toHaveLength(2);
+    expect(qcCold.getQueryData(['auth-me'])).toBeUndefined();
+
+    // Simulate late out-of-order /api/v1/auth/me populating stale $0.95
+    qcCold.setQueryData(['auth-me'], staleMember);
+    const coldView = render(
+      <QueryClientProvider client={qcCold}>
+        <ToastProvider>
+          <MemberKeysPage user={staleMember} onOpenCodexGuide={vi.fn()} />
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByText('codex-poolab');
+    expect(router.callsFor('/api/v1/me/keys', 'GET')).toHaveLength(2);
+    expect(router.callsFor('/api/v1/me/groups', 'GET')).toHaveLength(2);
+    expect(screen.getAllByTitle('$1.01 / $500.00 (0%)')).toHaveLength(2);
+    expect(screen.getByText('并发上限：7')).toBeInTheDocument();
+    coldView.unmount();
   });
 });

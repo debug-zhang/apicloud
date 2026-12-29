@@ -1073,4 +1073,161 @@ describe('Frontend source static invariants', () => {
     // Must not falsely flag status inversion toggle (active -> disabled, non-active -> active)
     expect(S12_BINARY_FOLD_RE.test(`k.status === 'active' ? 'disabled' : 'active'`)).toBe(false);
   });
+
+  it('[S13] enforces same-snapshot quota synchronization on every [member-keys] consumer and forbids stale user.quota reads in pages', () => {
+    const countMemberKeysFetchers = (clean: string): number => {
+      // Count every ['member-keys'] query/prefetch fetcher definition in the file
+      // (excluding invalidateQueries({ queryKey: ['member-keys'] }) calls).
+      const matches = clean.match(
+        /(?:queryKey\s*:\s*\[\s*['"]member-keys['"]\s*\]\s*,\s*queryFn\b|prefetchPrivate(?:<[^>]+>)?\s*\([\s\S]{0,120}?\[\s*['"]member-keys['"]\s*\])/g,
+      );
+      return matches ? matches.length : 0;
+    };
+    const countSyncCalls = (clean: string): number => {
+      // Exclude `function syncAuthMeQuotaFromKeysResponse(` declarations so the defining file
+      // (prefetch.ts) cannot pass vacuously without calling it inside each fetcher.
+      const withoutDecl = clean.replace(
+        /\bfunction\s+syncAuthMeQuotaFromKeysResponse\s*\(/g,
+        'function __DECL__(',
+      );
+      const matches = withoutDecl.match(/\bsyncAuthMeQuotaFromKeysResponse\s*\(/g);
+      return matches ? matches.length : 0;
+    };
+
+    // Self-check non-vacuity: declaration alone or partial coverage across multi-fetch files must fail
+    const syntheticDeclOnly = `
+      export function syncAuthMeQuotaFromKeysResponse(qc: any) {}
+      prefetchPrivate(qc, ['member-keys'], '/api/v1/me/keys', 15_000);
+    `;
+    expect(countMemberKeysFetchers(syntheticDeclOnly)).toBe(1);
+    expect(countSyncCalls(syntheticDeclOnly)).toBe(0);
+
+    const syntheticPartial = `
+      prefetchPrivate(qc, ['member-keys'], '/api/v1/me/keys', 15_000, (raw) => { syncAuthMeQuotaFromKeysResponse(qc, t, raw); return []; });
+      prefetchPrivate(qc, ['member-keys'], '/api/v1/me/keys', 15_000, (raw) => []);
+    `;
+    expect(countMemberKeysFetchers(syntheticPartial)).toBe(2);
+    expect(countSyncCalls(syntheticPartial)).toBe(1);
+
+    const memberKeysConsumers: string[] = [];
+    let totalFetchers = 0;
+    const missingSyncViolations: string[] = [];
+
+    for (const [path, src] of Object.entries(appSrcFiles)) {
+      const clean = stripComments(src);
+      const fetchCount = countMemberKeysFetchers(clean);
+      if (fetchCount > 0 && /\/api\/v1\/me\/keys/.test(clean)) {
+        memberKeysConsumers.push(path);
+        totalFetchers += fetchCount;
+        const callCount = countSyncCalls(clean);
+        if (callCount < fetchCount) {
+          missingSyncViolations.push(
+            `${path}: has ${fetchCount} ['member-keys'] fetcher(s) but only ${callCount} syncAuthMeQuotaFromKeysResponse() call(s)`,
+          );
+        }
+      }
+    }
+
+    expect(
+      memberKeysConsumers.length,
+      `S13 non-vacuous guard: expected >= 4 ['member-keys'] consumer files, found: ${memberKeysConsumers.join(', ')}`,
+    ).toBeGreaterThanOrEqual(4);
+    expect(
+      totalFetchers,
+      `S13 non-vacuous guard: expected >= 5 ['member-keys'] fetchers total, found ${totalFetchers}`,
+    ).toBeGreaterThanOrEqual(5);
+    expect(missingSyncViolations, missingSyncViolations.join('\n')).toEqual([]);
+
+    // MemberKeysPage must subscribe to ['member-keys-quota'] and render from effectiveQuota,
+    // never reading raw user.quota.usage_* / limit_* directly into QuotaBar or exhaustion checks.
+    const memberKeysPageEntry = Object.entries(pageFiles).find(([p]) =>
+      p.endsWith('/MemberKeysPage.tsx'),
+    );
+    expect(memberKeysPageEntry).toBeDefined();
+    const memberKeysClean = stripComments(memberKeysPageEntry![1]);
+    expect(memberKeysClean).toContain("['member-keys-quota']");
+    expect(memberKeysClean).not.toMatch(/\buser(?:\?)?\.quota(?:\?)?\.usage_/);
+    expect(memberKeysClean).not.toMatch(/\buser(?:\?)?\.quota(?:\?)?\.limit_/);
+
+    // No other page may directly render stale user.quota from top-level ['auth-me']
+    // without an explicit same-snapshot contract.
+    const staleUserQuotaPages: string[] = [];
+    for (const [path, src] of Object.entries(pageFiles)) {
+      if (path.endsWith('/MemberKeysPage.tsx')) continue;
+      const clean = stripComments(src);
+      if (/\buser(?:\?)?\.quota\b/.test(clean)) {
+        staleUserQuotaPages.push(path);
+      }
+    }
+    expect(
+      staleUserQuotaPages,
+      `pages reading top-level user.quota directly (risk of stale auth-me skew): ${staleUserQuotaPages.join(', ')}`,
+    ).toEqual([]);
+  });
+
+  it('[S14] protects [' + "'auth-me'" + '] cache writes: partial quota sync must preserve dataUpdatedAt and never extend unvalidated snapshots', () => {
+    const ALLOWED_AUTH_ME_WRITERS = [
+      '/App.tsx',
+      '/MemberDashboardPage.tsx',
+      '/ProfilePage.tsx',
+      '/prefetch.ts',
+    ];
+    const authMeWriteRe = /setQueryData(?:<[^>]+>)?\s*\(\s*\[\s*['"]auth-me['"]\s*\]/;
+    const matchedWriters: string[] = [];
+    const unauthorizedWriters: string[] = [];
+    for (const [path, src] of Object.entries(appSrcFiles)) {
+      const clean = stripComments(src);
+      if (authMeWriteRe.test(clean)) {
+        matchedWriters.push(path);
+        if (!ALLOWED_AUTH_ME_WRITERS.some((suffix) => path.endsWith(suffix))) {
+          unauthorizedWriters.push(path);
+        }
+      }
+    }
+    expect(
+      matchedWriters.length,
+      `S14 non-vacuous guard: expected all ${ALLOWED_AUTH_ME_WRITERS.length} whitelisted ['auth-me'] writers to match, got: ${matchedWriters.join(', ')}`,
+    ).toBe(ALLOWED_AUTH_ME_WRITERS.length);
+    expect(
+      unauthorizedWriters,
+      `unauthorized ['auth-me'] cache writers: ${unauthorizedWriters.join(', ')}`,
+    ).toEqual([]);
+
+    const prefetchEntry = Object.entries(appSrcFiles).find(([p]) => p.endsWith('/prefetch.ts'));
+    expect(prefetchEntry).toBeDefined();
+    const prefetchClean = stripComments(prefetchEntry![1]);
+    const fnStart = prefetchClean.indexOf('export function syncAuthMeQuotaFromKeysResponse');
+    expect(fnStart).toBeGreaterThan(-1);
+    const fnEnd = prefetchClean.indexOf('\nexport ', fnStart + 1);
+    const syncFn = fnEnd > -1 ? prefetchClean.slice(fnStart, fnEnd) : prefetchClean.slice(fnStart);
+
+    // 1. FE-01 cross-tab token guard
+    expect(syncFn).toContain('getStoredToken() !== reqToken');
+    // 2. Writes ['member-keys-quota'] BEFORE early-returning on missing ['auth-me']
+    const quotaWriteIdx = syncFn.indexOf("['member-keys-quota']");
+    const authReadIdx = syncFn.indexOf("getQueryData<UserProfile | null>(['auth-me'])");
+    expect(quotaWriteIdx).toBeGreaterThan(-1);
+    expect(authReadIdx).toBeGreaterThan(quotaWriteIdx);
+    // 3. Preserves dataUpdatedAt and restricts saveMatchingAuthSnapshot strictly to the prevUpdatedAt > 0 branch
+    expect(syncFn).toContain("getQueryState(['auth-me'])?.dataUpdatedAt");
+    const ifMatch = syncFn.match(/if\s*\([^)]*prevUpdatedAt\s*>\s*0[^)]*\)/);
+    expect(ifMatch?.index).toBeGreaterThan(-1);
+    const ifIdx = ifMatch!.index!;
+    const elseIdx = syncFn.indexOf('} else {', ifIdx);
+    expect(elseIdx).toBeGreaterThan(ifIdx);
+
+    const beforeIf = syncFn.slice(0, ifIdx);
+    const validatedBranch = syncFn.slice(ifIdx, elseIdx);
+    const unvalidatedBranch = syncFn.slice(elseIdx);
+
+    expect(beforeIf).not.toContain('saveMatchingAuthSnapshot(');
+    expect(validatedBranch).toContain('saveMatchingAuthSnapshot(');
+    expect(validatedBranch).toMatch(
+      /setQueryData\(\s*\[\s*['"]auth-me['"]\s*\],\s*next,\s*\{\s*updatedAt:\s*prevUpdatedAt\s*\}\s*\)/,
+    );
+    expect(unvalidatedBranch).not.toContain('saveMatchingAuthSnapshot(');
+    expect(unvalidatedBranch).toMatch(
+      /setQueryData\(\s*\[\s*['"]auth-me['"]\s*\],\s*next,\s*\{\s*updatedAt:\s*0\s*\}\s*\)/,
+    );
+  });
 });
