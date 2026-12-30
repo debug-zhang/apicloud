@@ -78,6 +78,8 @@ const OFFICIAL_OPENAI_SDK_UA_PREFIXES: &[&str] = &[
 const OFFICIAL_CODEX_APP_SERVER_PREFIXES: &[&str] = &[
     "codex_app_server/",
     "codex-app-server/",
+    "codex app server/",
+    "codex app server ",
 ];
 
 const OFFICIAL_CODEX_APP_SERVER_ORIGINATORS: &[&str] = &[
@@ -121,6 +123,28 @@ pub fn is_anthropic_crawler_or_agent_ua(user_agent: Option<&str>) -> bool {
             .any(|marker| ua.contains(marker))
 }
 
+/// Matches `word` inside a lowercase string when neither adjacent byte is ASCII alphanumeric.
+/// Ensures `"claude"` blocks `"codex claude"`, `"claude/1.0"`, `"codex_claude"`, and `"claude-desktop"`
+/// without false-positiving on unrelated words such as `"claudette"`.
+fn contains_ascii_word(haystack_lower: &str, word: &str) -> bool {
+    let h = haystack_lower.as_bytes();
+    let w = word.as_bytes();
+    if w.is_empty() || h.len() < w.len() {
+        return false;
+    }
+    for start in 0..=(h.len() - w.len()) {
+        if &h[start..start + w.len()] == w {
+            let before_ok = start == 0 || !h[start - 1].is_ascii_alphanumeric();
+            let after_ok =
+                start + w.len() == h.len() || !h[start + w.len()].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns true when the header matches any Anthropic / Claude crawler, agent, CLI, or SDK token.
 pub fn is_anthropic_claude_ua(user_agent: Option<&str>) -> bool {
     let ua = normalize_header(user_agent);
@@ -130,7 +154,8 @@ pub fn is_anthropic_claude_ua(user_agent: Option<&str>) -> bool {
             .any(|marker| ua.contains(marker))
             || ANTHROPIC_CLI_UA_MARKERS
                 .iter()
-                .any(|marker| ua.contains(marker)))
+                .any(|marker| ua.contains(marker))
+            || contains_ascii_word(&ua, "claude"))
 }
 
 /// Browser engine markers that block generic browsers, evaluated AFTER official Codex desktop/Electron prefixes (R2-233).
@@ -216,12 +241,25 @@ pub fn is_codex_official_client_with_policy(
     if ua.is_empty() || HARD_BLOCKED_CLIENT_MARKERS.iter().any(|m| ua.contains(m)) {
         return false;
     }
-    if OFFICIAL_CODEX_APP_SERVER_PREFIXES
+    let matched_app_server_prefix = OFFICIAL_CODEX_APP_SERVER_PREFIXES
         .iter()
-        .any(|p| ua.starts_with(p))
+        .copied()
+        .find(|p| ua.starts_with(p));
+    if matched_app_server_prefix.is_some()
         || OFFICIAL_CODEX_APP_SERVER_ORIGINATORS.contains(&normalize_header(originator).as_str())
     {
-        return allow_app_server_clients && looks_like_structured_client_ua(&ua);
+        let valid_ua = looks_like_structured_client_ua(&ua)
+            || matched_app_server_prefix.is_some_and(|p| {
+                ua.get(p.len()..).is_some_and(|rest| {
+                    let ver = if p.ends_with(' ') {
+                        rest.trim_start()
+                    } else {
+                        rest
+                    };
+                    ver.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                })
+            });
+        return allow_app_server_clients && valid_ua;
     }
     if OFFICIAL_CODEX_UA_PREFIXES.iter().any(|p| ua.starts_with(p)) {
         return true;
@@ -666,9 +704,9 @@ mod tests {
         assert!(!is_codex_official_originator(Some("Codex   ")));
         assert!(is_codex_official_originator(Some("Codex Desktop")));
         assert!(is_codex_official_originator(Some("  codex cli  ")));
-        // Anthropic/Claude hard block takes precedence over `"Codex "` originator prefix
-        // Note: `is_anthropic_claude_ua` matches explicit markers (`claude-code`/`claude-cli`/`claude_code`/`anthropic`/crawlers), not bare `"claude"`.
-        for blocked in ["Codex Claude-Code", "Codex Anthropic"] {
+        // Anthropic/Claude hard block takes precedence over official Codex UA and originator prefixes
+        // (`is_anthropic_claude_ua` matches explicit markers and word-boundary `"claude"` without matching `"claudette"`).
+        for blocked in ["Codex Claude", "Codex Claude-Code", "Codex Anthropic"] {
             assert!(!is_codex_official_client(
                 Some("codex_custom/1.2.3"),
                 Some(blocked)
@@ -678,6 +716,36 @@ mod tests {
                 InboundClientKind::Other
             );
         }
+        assert!(is_anthropic_claude_ua(Some("codex claude")));
+        assert!(is_anthropic_claude_ua(Some("claude/1.0")));
+        assert!(is_anthropic_claude_ua(Some("codex_claude")));
+        assert!(is_anthropic_claude_ua(Some("claude-desktop")));
+        assert!(!is_anthropic_claude_ua(Some("claudette/1.0")));
+        assert!(!is_codex_official_client_with_policy(
+            Some("codex_cli_rs/0.180.0"),
+            Some("codex claude"),
+            false
+        ));
+        assert!(!is_codex_official_client_with_policy(
+            Some("codex claude/1.0"),
+            None,
+            false
+        ));
+        assert!(!is_codex_official_client_with_policy(
+            Some("codex app server/1.0"),
+            None,
+            false
+        ));
+        assert!(is_codex_official_client_with_policy(
+            Some("codex app server/1.0"),
+            None,
+            true
+        ));
+        assert!(!is_codex_official_client_with_policy(
+            Some("codex app server/ 1.0"),
+            None,
+            true
+        ));
         assert!(is_codex_official_client(
             Some("codex_custom/1.2.3"),
             Some("Codex Desktop")
