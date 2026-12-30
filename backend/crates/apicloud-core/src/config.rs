@@ -853,7 +853,10 @@ mod tests {
         assert_eq!(lo.scheduler.sticky_session_ttl_seconds, 30);
         assert_eq!(lo.scheduler.sticky_session_max_waiting, 0);
         assert_eq!(lo.scheduler.sticky_session_wait_timeout_seconds, 0);
-        assert_eq!(lo.scheduler.sticky_escape_ttft_ms, 25_000.0);
+        assert_eq!(
+            lo.scheduler.sticky_escape_ttft_ms,
+            SchedulerSettings::default().sticky_escape_ttft_ms
+        );
         assert_eq!(lo.scheduler.sticky_escape_error_rate, 0.5);
         assert_eq!(lo.scheduler.response_id_ttl_seconds, 60);
         assert_eq!(lo.cooldowns.retry_after_max_seconds, 1);

@@ -188,7 +188,7 @@ describe('AdminSettingsLogsPage (settings mode)', () => {
     await user.click(screen.getByRole('switch', { name: '启用平滑加权调度' }));
     await user.click(screen.getByRole('switch', { name: '503 / 高报错账号自适应软降并发' }));
     await user.click(screen.getByRole('switch', { name: '开放未登录公共通道状态页' }));
-    await user.click(screen.getByRole('switch', { name: '仅允许 Codex CLI / OpenAI SDK 访问' }));
+    await user.click(screen.getByRole('switch', { name: '仅允许 Codex 官方客户端 / OpenAI SDK 访问' }));
     await user.click(screen.getByRole('switch', { name: '严格模式：全局仅允许 Codex 官方客户端' }));
     fireEvent.change(screen.getByLabelText(/推荐展示的核心监控模型/), {
       target: { value: 'gpt-6.3-astra, gpt-5.4; gpt-5.3-codex' },

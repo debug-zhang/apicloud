@@ -477,6 +477,7 @@ fn test_p1_5_429_capacity_shed_precedence_and_json_403_cf_ray_hardening() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BodyPatternKind {
     InvalidEncryptedContent,
+    AccountBoundHistoryPrefix,
     AccountDeactivatedWithCfRay,
     IpNotAuthorized,
     CfHtmlWithDeactivatedAndIp,
@@ -487,6 +488,7 @@ enum BodyPatternKind {
     CapacityPolicyUnavailable,
     QuotaRateLimitExceeded,
     QuotaInsufficientQuota,
+    Json403ContentPolicy,
     EngineOverloaded,
     ClientPolicyEchoingCapacityWord,
     PlainTextGeneric,
@@ -512,7 +514,7 @@ impl BodyPatternKind {
 }
 
 #[test]
-fn test_classify_upstream_error_560_cartesian_priority_matrix_and_7_invariants() {
+fn test_classify_upstream_error_640_cartesian_priority_matrix_and_7_invariants() {
     let statuses: [u16; 10] = [400, 401, 403, 404, 408, 422, 429, 500, 503, 524];
     let content_types: [Option<(&str, &str)>; 4] = [
         None,
@@ -521,11 +523,16 @@ fn test_classify_upstream_error_560_cartesian_priority_matrix_and_7_invariants()
         Some(("text/plain; charset=utf-8", "TEXT/PLAIN; CHARSET=UTF-8")),
     ];
     // (kind, canonical_body, mixed_case_body) — JSON keys stay lowercase while code/type/message/HTML vary in case.
-    let body_patterns: [(BodyPatternKind, &str, &str); 14] = [
+    let body_patterns: [(BodyPatternKind, &str, &str); 16] = [
         (
             BodyPatternKind::InvalidEncryptedContent,
             r#"{"error":{"code":"invalid_encrypted_content","message":"cannot verify"}}"#,
             r#"{"error":{"code":"Invalid_Encrypted_Content","message":"CANNOT VERIFY"}}"#,
+        ),
+        (
+            BodyPatternKind::AccountBoundHistoryPrefix,
+            r#"{"error":{"code":"invalid_request_error","message":"This request contains account-bound history or file references from another account."}}"#,
+            r#"{"error":{"code":"INVALID_REQUEST_ERROR","message":"THIS REQUEST CONTAINS ACCOUNT-BOUND HISTORY OR FILE REFERENCES FROM ANOTHER ACCOUNT."}}"#,
         ),
         (
             BodyPatternKind::AccountDeactivatedWithCfRay,
@@ -578,6 +585,11 @@ fn test_classify_upstream_error_560_cartesian_priority_matrix_and_7_invariants()
             r#"{"error":{"code":"INSUFFICIENT_QUOTA","type":"INSUFFICIENT_QUOTA","message":"QUOTA EXHAUSTED"}}"#,
         ),
         (
+            BodyPatternKind::Json403ContentPolicy,
+            r#"{"error":{"code":"cyber_policy","message":"blocked by cyber policy"}}"#,
+            r#"{"error":{"code":"CYBER_POLICY","message":"BLOCKED BY CYBER POLICY"}}"#,
+        ),
+        (
             BodyPatternKind::EngineOverloaded,
             r#"{"error":{"code":"engine_overloaded_error","type":"server_error","message":"engine overloaded","retry_after":8}}"#,
             r#"{"error":{"code":"ENGINE_OVERLOADED_ERROR","type":"SERVER_ERROR","message":"ENGINE OVERLOADED","retry_after":8}}"#,
@@ -620,11 +632,15 @@ fn test_classify_upstream_error_560_cartesian_priority_matrix_and_7_invariants()
                 match status {
                     // Invariant 1: HTTP 400 NEVER cools down, disables, or penalizes an account.
                     400 => {
-                        if kind == BodyPatternKind::InvalidEncryptedContent {
+                        if matches!(
+                            kind,
+                            BodyPatternKind::InvalidEncryptedContent
+                                | BodyPatternKind::AccountBoundHistoryPrefix
+                        ) {
                             assert_eq!(
                                 action,
                                 UpstreamErrorAction::InvalidEncryptedContent,
-                                "400 invalid_encrypted_content mismatch: ct={ct:?}"
+                                "400 invalid_encrypted_content / account-bound mismatch: ct={ct:?}, kind={kind:?}"
                             );
                         } else {
                             assert_eq!(
@@ -691,6 +707,12 @@ fn test_classify_upstream_error_560_cartesian_priority_matrix_and_7_invariants()
                             assert!(
                                 matches!(action, UpstreamErrorAction::UsageLimitOrQuota { .. }),
                                 "403 structured quota mismatch: ct={ct:?}, kind={kind:?}, got {action:?}"
+                            );
+                        } else if kind == BodyPatternKind::Json403ContentPolicy {
+                            assert_eq!(
+                                action,
+                                UpstreamErrorAction::ClientOrPolicyError,
+                                "403 structured JSON policy rejection must be ClientOrPolicyError: ct={ct:?}"
                             );
                         } else {
                             assert!(
@@ -762,7 +784,7 @@ fn test_classify_upstream_error_560_cartesian_priority_matrix_and_7_invariants()
         }
     }
 
-    assert_eq!(total_cells, 560, "Cartesian product must cover 10 x 4 x 14 = 560 cells");
+    assert_eq!(total_cells, 640, "Cartesian product must cover 10 x 4 x 16 = 640 cells");
 }
 
 #[test]

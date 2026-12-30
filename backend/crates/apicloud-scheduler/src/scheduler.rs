@@ -1766,6 +1766,7 @@ mod tests {
         let mut cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
         cfg.lb_top_k = 2;
         cfg.sticky_session_wait_timeout_seconds = 0; // disable wait queue for immediate spillover checks
+        cfg.sticky_escape_ttft_ms = 25_000.0; // pin explicit threshold so test is independent of default tuning
         let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
 
         // 1. Layer 1 response_account_id takes precedence over sticky_account_id

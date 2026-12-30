@@ -448,6 +448,9 @@ impl WsTestEnv {
 #[derive(Clone)]
 enum MockWsHandshake {
     Accept,
+    AcceptWithHeaders {
+        headers: Vec<(String, String)>,
+    },
     RejectHttp {
         status: u16,
         headers: Vec<(String, String)>,
@@ -511,6 +514,13 @@ enum MockWsTurn {
         burst_notify: Arc<Notify>,
         burst_done: Arc<Notify>,
         resp_id: String,
+    },
+    /// Send initial frames, optionally sleep (mock upstream latency), send tail frames, and hold socket open until notified.
+    SendFramesThenWait {
+        frames: Vec<Value>,
+        delay_ms: u64,
+        tail_frames: Vec<Value>,
+        hold_until: Option<Arc<Notify>>,
     },
 }
 
@@ -592,6 +602,21 @@ async fn mock_ws_handler(
             ms.connections_accepted.fetch_add(1, Ordering::SeqCst);
             ws.on_upgrade(move |socket| run_mock_ws_conn(ms, socket))
                 .into_response()
+        }
+        MockWsHandshake::AcceptWithHeaders { headers: resp_hdrs } => {
+            ms.connections_accepted.fetch_add(1, Ordering::SeqCst);
+            let mut resp = ws
+                .on_upgrade(move |socket| run_mock_ws_conn(ms, socket))
+                .into_response();
+            for (k, v) in resp_hdrs {
+                if let (Ok(hn), Ok(hv)) = (
+                    http::HeaderName::try_from(k),
+                    http::HeaderValue::try_from(v),
+                ) {
+                    resp.headers_mut().insert(hn, hv);
+                }
+            }
+            resp
         }
     }
 }
@@ -920,6 +945,30 @@ async fn run_mock_ws_conn(ms: MockWsState, mut socket: AxumWebSocket) {
                         });
                         let _ = socket.send(AxumWsMsg::Text(done.to_string().into())).await;
                         burst_done.notify_one();
+                    }
+                    MockWsTurn::SendFramesThenWait {
+                        frames,
+                        delay_ms,
+                        tail_frames,
+                        hold_until,
+                    } => {
+                        for f in frames {
+                            if socket.send(AxumWsMsg::Text(f.to_string().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        if delay_ms > 0 {
+                            // MOCK-LATENCY: simulate upstream buffering or slow Hop 1 before tail frame
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        }
+                        for f in tail_frames {
+                            if socket.send(AxumWsMsg::Text(f.to_string().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        if let Some(n) = hold_until {
+                            n.notified().await;
+                        }
                     }
                 }
             }
@@ -4642,5 +4691,425 @@ async fn test_wave2b_ws_high_reasoning_timeout_pre_output_eof_sync_settle_and_ca
         &[aid_eof1, aid_eof2, aid_cap1, aid_cap2, aid_pcap],
     )
     .await;
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Shift-Left v3 Comprehensive WS Regression Test:
+// 1. codex-computer-use WS 101 allowlist + 101 x-codex-turn-state provenance
+// 2. Per-hop EWMA TTFT isolation (Hop 1 450ms fail -> Hop 2 fast ok => ttft < 250ms)
+// 3. WS `response.metadata` `safety_buffering` survives past 5s first_output_timeout
+// 4. Real `account-bound history` strippable compaction retry & unstrippable raw frame passthrough
+// 5. Client Close mid-turn 3s drain timeout -> 499 non-SLA, no usage_logs, zero EWMA
+// 6. WS handshake JSON 403 `cyber_policy` -> 403 client non-SLA (not 503), zero cooldown/failover
+// =============================================================================
+#[tokio::test]
+async fn test_v3_ws_ewma_isolation_safety_buffering_account_bound_499_and_403_policy() {
+    let _lock = WS_TEST_MUTEX.lock().await;
+    let env = WsTestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        s.codex_client.first_output_timeout_seconds = 5;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let (up1_url, up1_mock) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_ws_v3_def1".into(),
+        delta: "def1".into(),
+        input_tokens: 10,
+        output_tokens: 5,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+    let (up2_url, up2_mock) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_ws_v3_def2".into(),
+        delta: "def2".into(),
+        input_tokens: 10,
+        output_tokens: 5,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+
+    let gid_ewma = env
+        .create_group("v3-ws-ewma", ModelAllowlist::default(), false, false)
+        .await;
+    let gid_misc = env
+        .create_group("v3-ws-misc", ModelAllowlist::default(), false, false)
+        .await;
+    let gid_p403 = env
+        .create_group("v3-ws-p403", ModelAllowlist::default(), false, false)
+        .await;
+    let tid = env
+        .create_team("V3WsTeam", "v3-ws-team", &[gid_ewma, gid_misc, gid_p403])
+        .await;
+    let uid = env.create_user("v3ws@corp.test", tid, 10).await;
+
+    let k_ewma = "sk-v3-ws-ewma-1111111111111111111";
+    let k_misc = "sk-v3-ws-misc-2222222222222222222";
+    let k_p403 = "sk-v3-ws-p403-3333333333333333333";
+    let kid_ewma = env.create_api_key(uid, gid_ewma, k_ewma).await;
+    let kid_misc = env.create_api_key(uid, gid_misc, k_misc).await;
+    let kid_p403 = env.create_api_key(uid, gid_p403, k_p403).await;
+
+    let aid_e1 = env
+        .create_account(
+            "v3-ws-e1",
+            "apikey",
+            json!({"api_key": "sk-e1", "base_url": up1_url}),
+            json!({}),
+            1,
+            5,
+            &[gid_ewma],
+        )
+        .await;
+    let aid_e2 = env
+        .create_account(
+            "v3-ws-e2",
+            "apikey",
+            json!({"api_key": "sk-e2", "base_url": up2_url}),
+            json!({}),
+            2,
+            5,
+            &[gid_ewma],
+        )
+        .await;
+    let aid_misc = env
+        .create_account(
+            "v3-ws-m1",
+            "apikey",
+            json!({"api_key": "sk-m1", "base_url": up1_url}),
+            json!({}),
+            1,
+            5,
+            &[gid_misc],
+        )
+        .await;
+    let aid_p403 = env
+        .create_account(
+            "v3-ws-p1",
+            "apikey",
+            json!({"api_key": "sk-p1", "base_url": up1_url}),
+            json!({}),
+            1,
+            5,
+            &[gid_p403],
+        )
+        .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    // 1. Per-hop EWMA TTFT isolation: Hop 1 delays 450ms then capacity_shed -> Hop 2 fast ok
+    up1_mock
+        .push_turn(MockWsTurn::SendFramesThenWait {
+            frames: vec![],
+            delay_ms: 450,
+            tail_frames: vec![json!({
+                "type": "error",
+                "error": { "code": "server_is_overloaded", "message": "busy" }
+            })],
+            hold_until: None,
+        })
+        .await;
+    up2_mock
+        .push_handshake(MockWsHandshake::AcceptWithHeaders {
+            headers: vec![("x-codex-turn-state".into(), "ts-ws-101".into())],
+        })
+        .await;
+    up2_mock
+        .push_turn(MockWsTurn::Normal {
+            resp_id: "resp_ws_v3_hop2".into(),
+            delta: "hop2-fast".into(),
+            input_tokens: 10,
+            output_tokens: 4,
+            delay_before_complete_ms: 0,
+            send_ping: false,
+            close_after_ms: None,
+        })
+        .await;
+    {
+        let mut ws = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", "codex-computer-use/0.180.0")
+            .header("originator", "codex-computer-use")
+            .header("Authorization", format!("Bearer {k_ewma}"))
+            .send()
+            .await
+            .expect("codex-computer-use WS 101 must be allowed")
+            .into_websocket()
+            .await
+            .unwrap();
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "ewma", "prompt_cache_key": "pk-ws-v3"})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        let frames = recv_ws_json_until_terminal(&mut ws).await;
+        assert!(
+            frames.iter().any(|f| f["response"]["id"] == "resp_ws_v3_hop2"),
+            "Expected hop2 completion, got {frames:?}"
+        );
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+    }
+    let e2_ttft = env.state.ewma.get(aid_e2).ttft_ms;
+    assert!(
+        e2_ttft < 300.0,
+        "WS Hop 2 EWMA TTFT must exclude Hop 1 450ms wait (got {e2_ttft}ms)"
+    );
+    assert!(
+        env.state
+            .caches
+            .turn_state_provenance
+            .iter()
+            .any(|(k, v)| k.0 == kid_ewma && v == aid_e2),
+        "WS 101 x-codex-turn-state must populate turn_state_provenance"
+    );
+
+    // 2. WS safety_buffering survives >5s timeout; 3. strippable & unstrippable account-bound history
+    let real_acct_bound_msg =
+        "This request contains account-bound history or file references from another account.";
+    up1_mock
+        .push_turn(MockWsTurn::SendFramesThenWait {
+            frames: vec![json!({
+                "type": "response.metadata",
+                "metadata": { "type": "safety_buffering" }
+            })],
+            delay_ms: 5_600,
+            tail_frames: vec![
+                json!({"type": "response.output_text.delta", "delta": "ws-sb-ok"}),
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_ws_sb", "model": "gpt-5.4", "usage": {"input_tokens": 6, "output_tokens": 2} }
+                }),
+            ],
+            hold_until: None,
+        })
+        .await;
+    up1_mock
+        .push_turn(MockWsTurn::PreOutputError {
+            frame: json!({
+                "type": "response.failed",
+                "response": { "error": { "code": "invalid_request_error", "message": real_acct_bound_msg } }
+            }),
+        })
+        .await;
+    up1_mock
+        .push_turn(MockWsTurn::Normal {
+            resp_id: "resp_ws_strip_ok".into(),
+            delta: "ws-healed".into(),
+            input_tokens: 6,
+            output_tokens: 2,
+            delay_before_complete_ms: 0,
+            send_ping: false,
+            close_after_ms: None,
+        })
+        .await;
+    up1_mock
+        .push_turn(MockWsTurn::PreOutputError {
+            frame: json!({
+                "type": "response.failed",
+                "response": { "error": { "code": "invalid_request_error", "message": real_acct_bound_msg } }
+            }),
+        })
+        .await;
+    {
+        let mut ws = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", "codex_cli_rs/0.180.0")
+            .header("Authorization", format!("Bearer {k_misc}"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+
+        // 2a. safety_buffering
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "sb"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f_sb = recv_ws_json_until_terminal_with_timeout(&mut ws, std::time::Duration::from_secs(12)).await;
+        assert!(f_sb.iter().any(|f| f["response"]["id"] == "resp_ws_sb"), "safety_buffering failed: {f_sb:?}");
+
+        // 2b. strippable account-bound history
+        ws.send(WreqWsMsg::text(
+            json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "previous_response_id": "resp_old_ws",
+                "input": [
+                    {"type": "compaction", "id": "cmp_ws", "encrypted_content": "enc_ws"},
+                    {"type": "message", "role": "user", "content": "hi"}
+                ]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let f_strip = recv_ws_json_until_terminal(&mut ws).await;
+        assert!(f_strip.iter().any(|f| f["response"]["id"] == "resp_ws_strip_ok"), "ws strip retry failed: {f_strip:?}");
+
+        // 2c. unstrippable account-bound history (file_id) -> raw frame forwarded, NO UPSTREAM_WS_INTERRUPTED
+        ws.send(WreqWsMsg::text(
+            json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_id": "file_ws_hard"}]
+                }]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let f_unstrip = recv_ws_json_until_terminal(&mut ws).await;
+        let f_unstrip_str = serde_json::to_string(&f_unstrip).unwrap();
+        assert!(
+            f_unstrip_str.contains("account-bound history"),
+            "WS unstrippable must forward original upstream error frame: {f_unstrip_str}"
+        );
+        assert!(
+            !f_unstrip_str.contains("UPSTREAM_WS_INTERRUPTED"),
+            "WS unstrippable must NEVER emit synthetic UPSTREAM_WS_INTERRUPTED: {f_unstrip_str}"
+        );
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+    }
+
+    // 4. Client Close mid-turn 3s drain timeout -> 499 non-SLA, NO usage_logs, zero EWMA
+    let hold_499 = Arc::new(Notify::new());
+    up1_mock
+        .push_turn(MockWsTurn::SendFramesThenWait {
+            frames: vec![
+                json!({"type": "response.created", "response": {"id": "resp_ws_499", "model": "gpt-5.4"}}),
+                json!({"type": "response.output_text.delta", "delta": "partial"}),
+            ],
+            delay_ms: 0,
+            tail_frames: vec![],
+            hold_until: Some(hold_499.clone()),
+        })
+        .await;
+    let uid_499 = env.create_user("v3ws499@corp.test", tid, 5).await;
+    let k_499 = "sk-v3-ws-499-44444444444444444444";
+    let kid_499 = env.create_api_key(uid_499, gid_misc, k_499).await;
+    {
+        let mut ws = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", "codex_cli_rs/0.180.0")
+            .header("Authorization", format!("Bearer {k_499}"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "cancel-499"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        // Wait until first delta arrives
+        loop {
+            if let Some(Ok(WreqWsMsg::Text(t))) = ws.next().await
+                && t.contains("partial")
+            {
+                break;
+            }
+        }
+        let t_close = std::time::Instant::now();
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+        // Poll until 499 error row appears (must finish in ~3s drain timeout)
+        let mut saw_499 = false;
+        for _ in 0..80 {
+            env.state.batcher.flush_now().await.unwrap();
+            let c: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM ops_error_logs WHERE user_id = $1 AND status_code = 499 AND error_phase = 'client' AND count_in_sla = FALSE",
+            )
+            .bind(uid_499)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+            if c >= 1 {
+                saw_499 = true;
+                break;
+            }
+            // POLL-LOOP: wait for WS 3s disconnect drain to record 499
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(saw_499, "WS client Close mid-turn must record 499 client non-SLA error");
+        assert!(t_close.elapsed() < std::time::Duration::from_secs(6));
+        let u499: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usage_logs WHERE user_id = $1")
+                .bind(uid_499)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert_eq!(u499, 0, "WS 499 incomplete disconnect must NOT write success usage_logs");
+        hold_499.notify_one();
+    }
+
+    // 5. WS handshake JSON 403 `cyber_policy` -> 403 ContentPolicy client non-SLA (not 503), zero cooldown/EWMA
+    up1_mock
+        .push_handshake(MockWsHandshake::RejectHttp {
+            status: 403,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: r#"{"error":{"code":"cyber_policy","message":"blocked by policy"}}"#.into(),
+        })
+        .await;
+    {
+        let mut ws = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", "codex_cli_rs/0.180.0")
+            .header("Authorization", format!("Bearer {k_p403}"))
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "policy403"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = recv_ws_json_until_terminal(&mut ws).await;
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+    }
+
+    env.state.batcher.flush_now().await.unwrap();
+    assert_eq!(env.state.ewma.get(aid_misc).stream_timeout_10m, 0);
+    assert_eq!(env.state.ewma.get(aid_misc).error_rate, 0.0);
+    assert_eq!(env.state.ewma.get(aid_p403).error_rate, 0.0);
+    let p403_row: (i32, String, String, bool) = sqlx::query_as(
+        "SELECT status_code, error_phase, error_category, count_in_sla FROM ops_error_logs WHERE account_id = $1",
+    )
+    .bind(aid_p403)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        p403_row,
+        (403, "client".to_string(), "content_policy".to_string(), false)
+    );
+    let unstrip_row: (i32, String, bool) = sqlx::query_as(
+        "SELECT status_code, error_phase, count_in_sla FROM ops_error_logs WHERE account_id = $1 AND status_code = 400",
+    )
+    .bind(aid_misc)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(unstrip_row, (400, "client".to_string(), false));
+
+    env.assert_ws_leases_zero(uid, &[kid_ewma, kid_misc, kid_p403], &[aid_e1, aid_e2, aid_misc, aid_p403])
+        .await;
+    env.assert_ws_leases_zero(uid_499, &[kid_499], &[aid_misc])
+        .await;
     env.shutdown().await;
 }

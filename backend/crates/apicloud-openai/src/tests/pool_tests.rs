@@ -659,3 +659,62 @@ fn test_evict_account_for_proxy_is_precisely_isolated() {
             .any(|r| r.key().account_id == 2 && r.key().proxy_id == Some(10))
     );
 }
+
+#[test]
+fn test_format_redacted_error_source_chain_boundary_over_400_chars() {
+    #[derive(Debug)]
+    struct ChainErr {
+        msg: String,
+        src: Option<Box<ChainErr>>,
+    }
+    impl std::fmt::Display for ChainErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.msg)
+        }
+    }
+    impl std::error::Error for ChainErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.src.as_deref().map(|s| s as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    // Place `socks5h://super_user:super_secret_pw@198.51.100.7:1080/x` so the `@host` sits PAST char 400
+    let pad = "a".repeat(380);
+    let err = ChainErr {
+        msg: pad,
+        src: Some(Box::new(ChainErr {
+            msg: "proxy connect socks5h://super_user:super_secret_pw@198.51.100.7:1080/path".into(),
+            src: None,
+        })),
+    };
+    let redacted = crate::pool::format_redacted_error_source_chain(&err);
+    assert!(
+        !redacted.contains("super_secret_pw") && !redacted.contains("super_user"),
+        "credential spanning 400-char boundary must NEVER leak plaintext: {redacted}"
+    );
+    assert!(redacted.chars().count() <= 400);
+
+    // Unified handle_transport_error records H2 fallback from `.source()` AND evicts only target (acc, proxy)
+    let pool = UpstreamClientPool::new();
+    let p10 = mk_test_proxy(10, "http", "127.0.0.1", 1080, None, None);
+    let _ = pool.acquire_oauth_client(1, Some(&p10)).unwrap();
+    let _ = pool.acquire_oauth_client(2, Some(&p10)).unwrap();
+    let h2_err = ChainErr {
+        msg: "client error (SendRequest)".into(),
+        src: Some(Box::new(ChainErr {
+            msg: "http2 protocol error: received GOAWAY".into(),
+            src: None,
+        })),
+    };
+    let (h2_recorded, safe_msg) = pool.handle_transport_error(1, Some(10), &h2_err, None);
+    assert!(h2_recorded, "must detect H2 error inside .source() chain");
+    assert!(safe_msg.contains("GOAWAY"));
+    assert!(
+        !pool.clients.iter().any(|r| r.key().account_id == 1 && r.key().proxy_id == Some(10)),
+        "affected (account=1, proxy=10) client must be evicted"
+    );
+    assert!(
+        pool.clients.iter().any(|r| r.key().account_id == 2 && r.key().proxy_id == Some(10)),
+        "sibling (account=2, proxy=10) client must remain untouched"
+    );
+}

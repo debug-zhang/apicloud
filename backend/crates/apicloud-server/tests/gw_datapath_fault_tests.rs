@@ -4913,7 +4913,8 @@ async fn test_http_sse_advanced_failover_exhaustion_nonstream_sse_retries_and_us
     // is deterministically visible before the next request (prevents dual-core CI runner races).
     env.state.reload_scheduler_snapshot().await;
 
-    // Non-stream SSE `invalid_encrypted_content` when input has NO encrypted_content (removed == 0) -> 502 UPSTREAM_ENCRYPTED_CONTENT_FAILED
+    // Non-stream SSE `invalid_encrypted_content` when input has NO encrypted_content (removed == 0)
+    // -> 400 INVALID_REQUEST_ERROR (client non-SLA, unified across HTTP/SSE/NonStream-SSE/WS)
     mock2
         .push(MockAction::Sse {
             headers: vec![],
@@ -4934,8 +4935,8 @@ async fn test_http_sse_advanced_failover_exhaustion_nonstream_sse_retries_and_us
         Some(json!({"model": "gpt-5.4", "stream": false, "input": "no encrypted field"})),
     )
     .await;
-    assert_eq!(st_enc0, StatusCode::BAD_GATEWAY, "{v_enc0}");
-    assert_eq!(v_enc0["error"]["code"], "UPSTREAM_ENCRYPTED_CONTENT_FAILED");
+    assert_eq!(st_enc0, StatusCode::BAD_REQUEST, "{v_enc0}");
+    assert_eq!(v_enc0["error"]["code"], "INVALID_REQUEST_ERROR");
 
     // Non-stream SSE `response.failed` WITH sticky session -> exercises `clear_sticky_session` + 502
     mock2
@@ -8370,10 +8371,21 @@ async fn test_wave2b_be02_be03_be05_be11_be15_be16_regressions() {
         ws_400_err_cnt, 1,
         "CR Minor-2: WS 400 ClientOrPolicyError must record ops_error_logs exactly once"
     );
+    let ws_400_row: (i32, String, bool) = sqlx::query_as(
+        "SELECT status_code, error_phase, count_in_sla FROM ops_error_logs LIMIT 1",
+    )
+    .fetch_one(&env_c.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        ws_400_row,
+        (400, "client".to_string(), false),
+        "WS 400 ClientOrPolicyError must be recorded as client non-SLA"
+    );
     assert_eq!(
         (ws_400_rc, ws_400_ec),
-        (1, 1),
-        "CR Minor-2: WS 400 ClientOrPolicyError must increment rollup error_count exactly once"
+        (0, 0),
+        "WS 400 ClientOrPolicyError must NOT pollute usage_rollups_hourly SLA error_count"
     );
 
     // C3. BE-16: images_edits timeout sets temp_unschedulable on acc1, fails over to acc2 (which uses
@@ -10415,8 +10427,7 @@ async fn test_wave2_post_complete_tail_drain_and_3s_client_disconnect_drain() {
     .unwrap();
     let t_b = std::time::Instant::now();
     drop(tcp);
-    // MOCK-LATENCY: brief delay for loopback TCP FIN delivery before sending probe chunks.
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    // Notify immediately; background drain reads until client-side BrokenPipe/EOF or 3s deadline.
     client_dropped.notify_one();
 
     env.state.bg_tasks.close();
@@ -10567,4 +10578,624 @@ event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{
     assert_eq!(usage_cnt, 1);
 
     env.state.batcher.shutdown().await;
+}
+
+// =============================================================================
+// Shift-Left v3 E2E Regression Suite:
+// - Real `account-bound history` prefix across HTTP 400 / SSE / NonStream-SSE
+//   (strippable compaction retry + unstrippable file_id -> 400 non-SLA, zero EWMA)
+// - JSON 403 policy rejections (cyber_policy / content_policy_violation / model_not_found)
+//   -> zero failover, zero cooldown, zero EWMA, non-SLA, exact ContentPolicy/ModelUnsupported
+// - Auto-Zstd 400 "failed to decompress" fallback & compact skip
+// - `codex-computer-use` & `codex_sdk_py` full HTTP ingress allowlist
+// - SSE `safety_buffering` metadata event commits 200 + keepalive past 5s timeout
+// - PostCompleteDrain trailing RST/error after `response.completed` stays 200 + usage_logs
+// - PostCompleteDrain split single-`\n` frame gets padded `\n\n` on finish()
+// =============================================================================
+#[tokio::test]
+async fn test_v3_account_bound_history_three_channels_and_json_403_policy_e2e() {
+    let _lock = TEST_MUTEX.lock().await;
+    let (codex_base, codex_mock) = spawn_mock_upstream(MockAction::Raw {
+        status: 500,
+        headers: vec![],
+        body: Bytes::from_static(b"unexpected"),
+        delay_ms: 0,
+    })
+    .await;
+    let (models_base, models_mock) = spawn_mock_upstream(MockAction::Raw {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(
+            br#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4","visibility":"list","description":"ok","context_window":128000,"input_modalities":["text"],"output_modalities":["text"],"supported_reasoning_levels":[{"effort":"medium","description":"m"}],"default_reasoning_level":"medium"}]}"#,
+        ),
+        delay_ms: 0,
+    })
+    .await;
+    let _ = models_mock;
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("{codex_base}/backend-api/codex/responses")),
+        codex_models_url: Some(format!("{models_base}/backend-api/codex/models")),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let gid = env
+        .create_group(
+            "v3-e2e-pool",
+            GroupOpts {
+                require_oauth_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("V3E2ETeam", "v3-e2e-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "v3-e2e@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            20,
+            None,
+        )
+        .await;
+    let raw_key = "sk-v3-e2e-1111111111111111111111";
+    env.create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let aid1 = env
+        .create_account(
+            "v3-acc-1",
+            "oauth",
+            json!({"access_token": "tok-v3-1", "refresh_token": "rt-v3-1", "chatgpt_account_id": "org-v3"}),
+            json!({}),
+            1,
+            10,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "v3-acc-2",
+            "oauth",
+            json!({"access_token": "tok-v3-2", "refresh_token": "rt-v3-2", "chatgpt_account_id": "org-v3"}),
+            json!({}),
+            2,
+            10,
+            None,
+            &[gid],
+        )
+        .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    let real_acct_bound_msg =
+        "This request contains account-bound history or file references from another account.";
+
+    // 1. SSE real `account-bound history` with unstrippable file_id -> 400 non-SLA, zero EWMA, no failover
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Bytes::from(format!(
+                "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"invalid_request_error\",\"message\":\"{real_acct_bound_msg}\"}}}}}}\n\n"
+            )),
+            delay_ms: 0,
+        })
+        .await;
+    let sse_unstrip_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::USER_AGENT, "codex-computer-use/0.180.0")
+        .header("originator", "codex-computer-use")
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "gpt-5.4",
+                "stream": true,
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_id": "file_abc123"}]
+                }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let sse_resp = env.app.clone().oneshot(sse_unstrip_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_body = axum::body::to_bytes(sse_resp.into_body(), 64 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&sse_body).contains("account-bound history"));
+
+    // 2. NonStream-SSE real `account-bound history` with unstrippable file_id -> 400 INVALID_REQUEST_ERROR (not 502)
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Bytes::from(format!(
+                "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"invalid_request_error\",\"message\":\"{real_acct_bound_msg}\"}}}}}}\n\n"
+            )),
+            delay_ms: 0,
+        })
+        .await;
+    let ns_unstrip_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::USER_AGENT, "codex_sdk_py/0.1.0")
+        .header("originator", "codex_sdk_py")
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "gpt-5.4",
+                "stream": false,
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_id": "file_ns_1"}]
+                }]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let ns_resp = env.app.clone().oneshot(ns_unstrip_req).await.unwrap();
+    assert_eq!(ns_resp.status(), StatusCode::BAD_REQUEST);
+    let ns_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ns_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(ns_json["error"]["code"], "INVALID_REQUEST_ERROR");
+
+    // 3. HTTP 403 `cyber_policy` -> 403 ContentPolicy, non-SLA, zero cooldown, zero failover to aid2
+    let hits_before_403 = codex_mock.hits.load(Ordering::SeqCst);
+    codex_mock
+        .push(MockAction::Raw {
+            status: 403,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"error":{"code":"cyber_policy","message":"blocked by cyber safety policy"}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    let p403_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::USER_AGENT, CODEX_UA)
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model": "gpt-5.4", "stream": false, "input": "policy test"}).to_string(),
+        ))
+        .unwrap();
+    let p403_resp = env.app.clone().oneshot(p403_req).await.unwrap();
+    assert_eq!(p403_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        codex_mock.hits.load(Ordering::SeqCst) - hits_before_403,
+        1,
+        "HTTP 403 cyber_policy must NOT fail over to aid2"
+    );
+
+    // 4. Auto-Zstd HTTP 400 "failed to decompress" fallback retries uncompressed & succeeds
+    codex_mock
+        .push(MockAction::Raw {
+            status: 400,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(br#"{"error":{"message":"failed to decompress zstd body"}}"#),
+            delay_ms: 0,
+        })
+        .await;
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"id":"resp_zstd_400_ok","model":"gpt-5.4","usage":{"input_tokens":10,"output_tokens":5}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    let big_input = "z".repeat(270 * 1024);
+    let zstd_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::USER_AGENT, CODEX_UA)
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model": "gpt-5.4", "stream": false, "input": big_input}).to_string(),
+        ))
+        .unwrap();
+    let zstd_resp = env.app.clone().oneshot(zstd_req).await.unwrap();
+    assert_eq!(zstd_resp.status(), StatusCode::OK);
+
+    // 5. /v1/models emits `x-models-etag` matching `etag`
+    let models_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/models")
+        .header(header::USER_AGENT, CODEX_UA)
+        .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+        .body(Body::empty())
+        .unwrap();
+    let models_resp = env.app.clone().oneshot(models_req).await.unwrap();
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let etag_hdr = models_resp.headers().get(header::ETAG).cloned();
+    let models_etag_hdr = models_resp.headers().get("x-models-etag").cloned();
+    assert!(etag_hdr.is_some());
+    assert_eq!(etag_hdr, models_etag_hdr, "/v1/models must emit matching x-models-etag");
+
+    // 6. Strippable real `account-bound history` compaction item retries & succeeds on HTTP 400
+    let before_http_strip = codex_mock.recorded_requests().await.len();
+    codex_mock
+        .push(MockAction::Raw {
+            status: 400,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from(format!(
+                r#"{{"error":{{"code":"invalid_request_error","message":"{real_acct_bound_msg}"}}}}"#
+            )),
+            delay_ms: 0,
+        })
+        .await;
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"id":"resp_strip_http_ok","model":"gpt-5.4","usage":{"input_tokens":8,"output_tokens":3}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    let http_strip_resp = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-5.4",
+                        "stream": false,
+                        "previous_response_id": "resp_prev_old",
+                        "input": [
+                            {"type": "compaction", "id": "cmp_1", "encrypted_content": "enc_blob"},
+                            {"type": "message", "role": "user", "content": "continue"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_strip_resp.status(), StatusCode::OK);
+    {
+        let reqs = codex_mock.recorded_requests().await;
+        let retry_body = String::from_utf8_lossy(&reqs[before_http_strip + 1].body);
+        assert!(
+            !retry_body.contains("enc_blob") && !retry_body.contains("resp_prev_old"),
+            "HTTP retry body must strip compaction encrypted_content and previous_response_id: {retry_body}"
+        );
+    }
+
+    // 7. Strippable real `account-bound history` compaction item retries & succeeds on SSE staging
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Bytes::from(format!(
+                "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"invalid_request_error\",\"message\":\"{real_acct_bound_msg}\"}}}}}}\n\n"
+            )),
+            delay_ms: 0,
+        })
+        .await;
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Bytes::from_static(
+                b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"sse-healed\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_strip_sse_ok\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":8,\"output_tokens\":3}}}\n\n",
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    let sse_strip_resp = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-5.4",
+                        "stream": true,
+                        "previous_response_id": "resp_prev_sse",
+                        "input": [
+                            {"type": "context_compaction", "id": "cmp_2", "encrypted_content": "enc_sse"},
+                            {"type": "message", "role": "user", "content": "continue"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_strip_resp.status(), StatusCode::OK);
+    let sse_strip_body = axum::body::to_bytes(sse_strip_resp.into_body(), 64 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&sse_strip_body).contains("sse-healed"));
+
+    // 8. NonStream-SSE strippable retry that STILL fails with invalid_encrypted_content -> 400 non-SLA (not 502)
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Bytes::from(format!(
+                "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"invalid_request_error\",\"message\":\"{real_acct_bound_msg}\"}}}}}}\n\n"
+            )),
+            delay_ms: 0,
+        })
+        .await;
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Bytes::from(format!(
+                "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"invalid_encrypted_content\",\"message\":\"{real_acct_bound_msg}\"}}}}}}\n\n"
+            )),
+            delay_ms: 0,
+        })
+        .await;
+    let ns_twice_resp = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-5.4",
+                        "stream": false,
+                        "previous_response_id": "resp_prev_ns2",
+                        "input": [
+                            {"type": "compaction", "id": "cmp_ns2", "encrypted_content": "enc_ns2"},
+                            {"type": "message", "role": "user", "content": "continue"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ns_twice_resp.status(), StatusCode::BAD_REQUEST);
+
+    env.state.bg_tasks.close();
+    tokio::time::timeout(std::time::Duration::from_secs(5), env.state.bg_tasks.wait())
+        .await
+        .unwrap();
+    env.state.batcher.flush_now().await.unwrap();
+
+    // Verify zero EWMA error penalty and zero cooldown on aid1, and zero SLA errors in rollup
+    assert_eq!(env.state.ewma.get(aid1).error_rate, 0.0, "aid1 must have 0.0 EWMA error_rate");
+    let _ = aid2;
+    let err_rows: Vec<(i32, String, String, bool)> = sqlx::query_as(
+        "SELECT status_code, error_phase, error_category, count_in_sla FROM ops_error_logs WHERE user_id = $1 ORDER BY created_at ASC",
+    )
+    .bind(uid)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        err_rows.len(),
+        4,
+        "Expected exactly 4 client non-SLA rows (SSE 400 + NS 400 + HTTP 403 + NS-retry 400): {err_rows:?}"
+    );
+    assert!(
+        err_rows.iter().all(|(_, phase, _, sla)| phase == "client" && !*sla),
+        "All unstrippable encrypted & 403 policy errors must be non-SLA client phase: {err_rows:?}"
+    );
+    assert!(
+        err_rows.iter().any(|(st, _, cat, _)| *st == 403 && cat == "content_policy"),
+        "HTTP 403 cyber_policy must be recorded as content_policy: {err_rows:?}"
+    );
+    let rollup_err: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(error_count), 0)::bigint FROM usage_rollups_hourly WHERE team_id = $1",
+    )
+    .bind(tid)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(rollup_err, 0, "Non-SLA client/policy errors must NOT pollute usage_rollups_hourly.error_count");
+
+    env.state.batcher.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_v3_sse_safety_buffering_and_post_complete_trailing_error_and_split_newline() {
+    let _lock = TEST_MUTEX.lock().await;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        // Conn 1: safety_buffering metadata -> silence 6s (> 5s first_output_timeout) -> delta + completed
+        let (mut sock1, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = tokio::io::AsyncReadExt::read(&mut sock1, &mut buf).await;
+        sock1
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let meta = "event: response.metadata\ndata: {\"type\":\"response.metadata\",\"metadata\":{\"type\":\"safety_buffering\"}}\n\n";
+        sock1
+            .write_all(format!("{:x}\r\n{meta}\r\n", meta.len()).as_bytes())
+            .await
+            .unwrap();
+        // MOCK-LATENCY: simulate upstream safety buffering longer than 5s first_output_timeout
+        tokio::time::sleep(std::time::Duration::from_millis(6_000)).await;
+        let done = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"safe-ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_sb_1\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n";
+        sock1
+            .write_all(format!("{:x}\r\n{done}\r\n0\r\n\r\n", done.len()).as_bytes())
+            .await
+            .unwrap();
+
+        // Conn 2: response.completed with split single `\n` (missing second `\n`), then abrupt close/RST after 30ms
+        let (mut sock2, _) = listener.accept().await.unwrap();
+        let _ = tokio::io::AsyncReadExt::read(&mut sock2, &mut buf).await;
+        sock2
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let split_done = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"tail-ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tail_1\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n";
+        sock2
+            .write_all(format!("{:x}\r\n{split_done}\r\n", split_done.len()).as_bytes())
+            .await
+            .unwrap();
+        // Truncate chunked stream abruptly without `0\r\n\r\n` so hyper surfaces UpstreamReadError during PostCompleteDrain
+        drop(sock2);
+    });
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("http://{addr}/backend-api/codex/responses")),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        s.codex_client.first_output_timeout_seconds = 5;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let gid = env
+        .create_group(
+            "v3-sb-pool",
+            GroupOpts {
+                require_oauth_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("V3SBTeam", "v3-sb-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "v3-sb@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let raw_key = "sk-v3-sb-2222222222222222222222";
+    env.create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let aid = env
+        .create_account(
+            "v3-sb-acc",
+            "oauth",
+            json!({"access_token": "tok-sb", "refresh_token": "rt-sb", "chatgpt_account_id": "org-sb"}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    // 1. safety_buffering survives past 5s timeout with 200 OK
+    let r1 = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-5.4", "stream": true, "input": "sb"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1 = axum::body::to_bytes(r1.into_body(), 64 * 1024).await.unwrap();
+    let s1 = String::from_utf8_lossy(&b1);
+    assert!(s1.contains("safe-ok") && s1.contains("response.completed"), "unexpected sb body: {s1}");
+
+    // 2. PostCompleteDrain trailing abrupt EOF + split single `\n` stays 200 completed with padded `\n\n`
+    let r2 = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-5.4", "stream": true, "input": "tail"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let b2 = axum::body::to_bytes(r2.into_body(), 64 * 1024).await.unwrap();
+    let s2 = String::from_utf8_lossy(&b2);
+    assert!(
+        s2.contains("tail-ok") && s2.contains("response.completed") && s2.ends_with("\n\n"),
+        "Split single-\\n response.completed must finish padded with \\n\\n: {s2:?}"
+    );
+    assert!(!s2.contains("UPSTREAM_STREAM_INTERRUPTED"));
+
+    env.state.bg_tasks.close();
+    tokio::time::timeout(std::time::Duration::from_secs(5), env.state.bg_tasks.wait())
+        .await
+        .unwrap();
+    env.state.batcher.flush_now().await.unwrap();
+    assert_eq!(env.state.ewma.get(aid).stream_timeout_10m, 0);
+    assert_eq!(env.state.ewma.get(aid).error_rate, 0.0);
+    let usage_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM usage_logs WHERE user_id = $1")
+            .bind(uid)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+    assert_eq!(usage_cnt, 2, "both safety_buffering and post-complete-truncated streams must write usage_logs");
+
+    env.state.batcher.shutdown().await;
+    srv.abort();
 }

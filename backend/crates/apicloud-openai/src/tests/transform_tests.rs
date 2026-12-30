@@ -846,8 +846,33 @@ fn test_has_unstrippable_account_bound_reference_matrix() {
                 }
             }
         }],
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "file_result",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_id": { "type": "string" }
+                    },
+                    "$defs": {
+                        "ref_item": {
+                            "type": "object",
+                            "properties": { "container_id": { "type": "string" } }
+                        }
+                    }
+                }
+            }
+        },
         "input": "call tool"
     })));
+
+    // Null/empty `previous_response_id` & `encrypted_content` must report removed == 0
+    let mut null_payload = json!({
+        "previous_response_id": null,
+        "input": [{ "type": "reasoning", "encrypted_content": "   ", "summary": [{ "type": "summary_text", "text": "ok" }] }]
+    });
+    assert_eq!(strip_invalid_encrypted_content_in_value(&mut null_payload), 0);
 
     // `container` as object without nested references -> false; with non-empty `file_ids` -> true
     assert!(!has_unstrippable_account_bound_reference(&json!({
