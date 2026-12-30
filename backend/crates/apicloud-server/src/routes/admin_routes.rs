@@ -2,12 +2,18 @@ use apicloud_core::config::{RegistrationPolicy, RuntimeSettings, SchedulerSettin
 use apicloud_core::crypto::{
     decrypt_secret, derive_hmac_subkey, encrypt_secret, hmac_sha256, mask_api_key,
 };
-use apicloud_core::domain::{AccountAuthType, AccountSnapshot, ModelAllowlist};
+use apicloud_core::domain::{AccountAuthType, AccountRuntimeStatus, AccountSnapshot, ModelAllowlist};
 use apicloud_core::error::AppError;
+use apicloud_core::quota_planner::{
+    AccountCapacityInput, GlobalPlanObservedSample, GroupQuotaPlanInput, QuotaPlannerStrategy,
+    UserDailyPoint, UserHistoryInput, WindowMode, compute_observed_raw_full_7d,
+    count_complete_iso_weeks, plan_group_quota,
+};
 use apicloud_core::validation::{
-    business_day_midnight_epoch, business_week_monday_midnight_epoch, effective_calendar_usage,
-    effective_rolling_5h_usage, normalize_and_validate_domain, reject_nul_bytes, safe_pagination,
-    validate_outbound_host_ssrf, validate_quota_limit, validate_upstream_base_url,
+    MAX_QUOTA_LIMIT_USD, business_day_midnight_epoch, business_week_monday_midnight_epoch,
+    effective_calendar_usage, effective_rolling_5h_usage, normalize_and_validate_domain,
+    reject_nul_bytes, safe_pagination, validate_outbound_host_ssrf, validate_quota_limit,
+    validate_upstream_base_url,
 };
 use apicloud_db::repos::{record_audit_log, update_account_codex_extra};
 use apicloud_openai::fingerprint::{
@@ -35,8 +41,9 @@ use apicloud_scheduler::quota_pause::evaluate_account_runtime;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::Json;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
@@ -58,7 +65,7 @@ use crate::routes::member_routes::{
     KNOWN_INBOUND_ENDPOINTS, PageQuery, normalize_opt_exact, normalize_opt_like,
     parse_range_days_strict,
 };
-use crate::state::{AppState, OAuthRefreshOutcome};
+use crate::state::{AppState, OAuthRefreshOutcome, QuotaPlannerUsageAggregate};
 
 fn map_pg_unique_or_db(e: sqlx::Error, conflict_code: &str, conflict_msg: &str) -> AppError {
     if let sqlx::Error::Database(ref db_err) = e
@@ -2925,6 +2932,7 @@ pub async fn update_group(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    state.quota_planner_l1.invalidate_all();
     state.trigger_scheduler_reload_and_broadcast();
     state.caches.invalidate_all_auth();
     state
@@ -3010,6 +3018,7 @@ pub async fn delete_group(
         let _ = delete_api_key_quota_cache(&state.redis, *kid).await;
     }
 
+    state.quota_planner_l1.invalidate_all();
     state.trigger_scheduler_reload_and_broadcast();
     state.caches.invalidate_all_auth();
     state
@@ -3078,6 +3087,1227 @@ pub async fn simulate_scheduler(
         "weights": cfg,
         "accounts": preview,
         "wait_queue_depths": wait_map,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecommendGroupQuotaReq {
+    pub lookback_days: Option<i32>,
+    pub strategy: Option<String>,
+    pub target_utilization: Option<f64>,
+    pub pool_capacity_7d_override: Option<Decimal>,
+    #[serde(default)]
+    pub skip_customized_users: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApplyGroupQuotaReq {
+    /// Positive value updates 1d limit; omitted or null preserves existing value (never clears to unlimited).
+    pub quota_limit_1d: Option<Decimal>,
+    /// Positive value updates 7d limit; omitted or null preserves existing value (never clears to unlimited).
+    pub quota_limit_7d: Option<Decimal>,
+    #[serde(default)]
+    pub sync_bound_teams_default_quota: bool,
+    #[serde(default)]
+    pub skip_customized_users: bool,
+    pub lookback_days: Option<i32>,
+    pub strategy: Option<String>,
+}
+
+fn parse_extra_rfc3339(val: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    val.and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn parse_extra_f64(val: Option<&serde_json::Value>) -> Option<f64> {
+    val.and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_i64().map(|n| n as f64))
+            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+    })
+    .filter(|n| n.is_finite())
+}
+
+struct AccountEvalMeta {
+    runtime_status: AccountRuntimeStatus,
+    healthy_for_group: bool,
+    usage_7d_percent: Option<f64>,
+    effective_pause_7d_threshold: f64,
+    window_minutes: i64,
+    window_start: DateTime<Utc>,
+    window_end: Option<DateTime<Utc>>,
+    snapshot_valid_for_estimation: bool,
+}
+
+fn evaluate_account_for_quota_planner(
+    a: &AccountSnapshot,
+    defaults: &apicloud_core::config::QuotaAutoPauseDefaults,
+    group_require_oauth_only: bool,
+    now: DateTime<Utc>,
+    now_bucket_end: DateTime<Utc>,
+) -> AccountEvalMeta {
+    let eval = evaluate_account_runtime(a, defaults, now);
+    let healthy_base = !matches!(
+        eval.status,
+        AccountRuntimeStatus::Error
+            | AccountRuntimeStatus::InactiveOrExpired
+            | AccountRuntimeStatus::Paused
+    );
+    let healthy_for_group =
+        healthy_base && (!group_require_oauth_only || a.auth_type.is_codex_oauth_like());
+
+    let eff_thr_7d = if a.auth_type.is_codex_oauth_like() {
+        parse_extra_f64(a.extra.get("auto_pause_7d_threshold"))
+            .unwrap_or(defaults.default_threshold_7d)
+    } else {
+        0.0
+    };
+    let window_minutes = a
+        .extra
+        .get("codex_7d_window_minutes")
+        .and_then(|v| v.as_i64())
+        .filter(|&m| m > 0 && m <= 60 * 24 * 30)
+        .unwrap_or(7 * 24 * 60);
+    let window_start = compute_account_7d_window_start(a, now);
+
+    let raw_7d = parse_extra_f64(a.extra.get("codex_7d_used_percent"));
+    let reset_7d = parse_extra_rfc3339(a.extra.get("codex_7d_reset_at"));
+    let updated_at = parse_extra_rfc3339(a.extra.get("codex_usage_updated_at"));
+
+    let not_past_reset = reset_7d.map(|r| r > now).unwrap_or(true);
+    let is_fresh = updated_at
+        .map(|u| (now - u).num_seconds() < defaults.stale_snapshot_seconds as i64)
+        .unwrap_or(false);
+    let is_frozen_at_ceiling = reset_7d.map(|r| r > now).unwrap_or(false)
+        && raw_7d
+            .map(|p| p >= 100.0 || (eff_thr_7d > 0.0 && p >= eff_thr_7d))
+            .unwrap_or(false);
+
+    let window_end = updated_at.map(|u| u.min(now_bucket_end));
+    let snapshot_valid_for_estimation = a.auth_type.is_codex_oauth_like()
+        && raw_7d.map(|p| p >= 5.0).unwrap_or(false)
+        && not_past_reset
+        && (is_fresh || is_frozen_at_ceiling)
+        && window_end.map(|end| end >= window_start).unwrap_or(false);
+
+    AccountEvalMeta {
+        runtime_status: eval.status,
+        healthy_for_group,
+        usage_7d_percent: eval.effective_7d_percent.or(raw_7d.filter(|_| snapshot_valid_for_estimation)),
+        effective_pause_7d_threshold: eff_thr_7d,
+        window_minutes,
+        window_start,
+        window_end,
+        snapshot_valid_for_estimation,
+    }
+}
+
+fn runtime_status_str(status: AccountRuntimeStatus) -> &'static str {
+    match status {
+        AccountRuntimeStatus::QuotaPaused => "quota_paused",
+        AccountRuntimeStatus::RateLimited => "rate_limited",
+        AccountRuntimeStatus::Overloaded => "overloaded",
+        AccountRuntimeStatus::Error => "error",
+        AccountRuntimeStatus::TempUnschedulable => "temp_unschedulable",
+        AccountRuntimeStatus::InactiveOrExpired => "inactive_or_expired",
+        AccountRuntimeStatus::Paused => "paused",
+        AccountRuntimeStatus::Active => "active",
+    }
+}
+
+fn business_date_midnight_utc(date: NaiveDate, tz: chrono_tz::Tz) -> DateTime<Utc> {
+    let naive = date
+        .and_hms_opt(0, 0, 0)
+        .expect("valid midnight NaiveDateTime");
+    tz.from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| tz.from_local_datetime(&naive).latest())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
+}
+
+/// Optimal uniform 1d/7d quota planner for a routing group based on last `N` days of usage.
+pub async fn recommend_group_quota(
+    State(state): State<AppState>,
+    user: AuthUser,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    AppPath(group_id): AppPath<i64>,
+    AppJson(req): AppJson<RecommendGroupQuotaReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+    if !check_ip_rate_limit(
+        &state.redis,
+        "quota_planner",
+        &format!("{}:{}", user.user_id, client_ip),
+        30,
+        60,
+    )
+    .await
+    .unwrap_or(true)
+    {
+        return Err(AppError::rate_limited(
+            "QUOTA_PLANNER_RATE_LIMITED",
+            "Too many quota recommendation requests; try again shortly",
+            Some(60),
+        )
+        .into());
+    }
+
+    let lookback_days = req.lookback_days.unwrap_or(14);
+    if !(1..=90).contains(&lookback_days) {
+        return Err(AppError::bad_request(
+            "INVALID_QUOTA_PLANNER_PARAMS",
+            "lookback_days must be between 1 and 90",
+        )
+        .into());
+    }
+
+    let strategy = match req.strategy.as_deref() {
+        None => QuotaPlannerStrategy::Balanced,
+        Some(raw) => QuotaPlannerStrategy::parse(raw).ok_or_else(|| {
+            AppError::bad_request(
+                "INVALID_QUOTA_PLANNER_PARAMS",
+                "strategy must be conservative, balanced, or aggressive",
+            )
+        })?,
+    };
+    let (default_eta, _, _) = strategy.defaults();
+    let target_utilization = match req.target_utilization {
+        None => default_eta,
+        Some(v) if v.is_finite() && (0.50..=1.00).contains(&v) => v,
+        Some(_) => {
+            return Err(AppError::bad_request(
+                "INVALID_QUOTA_PLANNER_PARAMS",
+                "target_utilization must be between 0.50 and 1.00",
+            )
+            .into());
+        }
+    };
+    let pool_override = match req.pool_capacity_7d_override {
+        None => None,
+        Some(ov) => {
+            let max_usd = Decimal::from(MAX_QUOTA_LIMIT_USD);
+            if ov <= Decimal::ZERO || ov > max_usd {
+                return Err(AppError::bad_request(
+                    "INVALID_QUOTA_PLANNER_PARAMS",
+                    "pool_capacity_7d_override must be greater than 0 and at most 10,000,000 USD",
+                )
+                .into());
+            }
+            Some(ov)
+        }
+    };
+
+    // 1. Live metadata queries (single sequential connection, millisecond-fast, never cached).
+    let group_row = sqlx::query(
+        r#"
+        SELECT id, name, status, rate_multiplier, peak_rate_enabled, require_oauth_only
+        FROM groups
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(group_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("GROUP_NOT_FOUND", "Group not found"))?;
+
+    let group_name: String = group_row.get("name");
+    let group_status: String = group_row.get("status");
+    let group_rate_mult: Decimal = group_row.get("rate_multiplier");
+    let group_peak_enabled: bool = group_row.get("peak_rate_enabled");
+    let group_require_oauth_only: bool = group_row.get("require_oauth_only");
+
+    let active_group_ids: HashSet<i64> = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM groups WHERE deleted_at IS NULL AND status = 'active'",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .into_iter()
+    .collect();
+
+    let team_rows = sqlx::query(
+        r#"
+        SELECT t.id, t.name, t.default_quota_1d, t.default_quota_7d,
+               (
+                   SELECT COUNT(DISTINCT gid)::bigint
+                   FROM (
+                       SELECT tg2.group_id AS gid
+                       FROM team_groups tg2
+                       JOIN groups g2 ON g2.id = tg2.group_id AND g2.deleted_at IS NULL AND g2.status = 'active'
+                       WHERE tg2.team_id = t.id
+                       UNION
+                       SELECT t.default_group_id AS gid
+                       FROM groups g3
+                       WHERE t.default_group_id IS NOT NULL
+                         AND g3.id = t.default_group_id
+                         AND g3.deleted_at IS NULL
+                         AND g3.status = 'active'
+                   ) bound_g
+               ) AS active_group_count,
+               (
+                   SELECT COUNT(*)::bigint
+                   FROM team_members tm
+                   JOIN users u ON u.id = tm.user_id
+                   WHERE tm.team_id = t.id
+                     AND tm.join_status = 'active'
+                     AND u.deleted_at IS NULL
+                     AND u.status = 'active'
+                     AND u.role != 'admin'
+               ) AS active_member_count
+        FROM teams t
+        WHERE t.deleted_at IS NULL
+          AND t.status = 'active'
+          AND (
+              (t.default_group_id IS NOT NULL AND t.default_group_id = $1)
+              OR EXISTS (
+                  SELECT 1 FROM team_groups tg
+                  WHERE tg.team_id = t.id AND tg.group_id = $1
+              )
+          )
+        ORDER BY t.id ASC
+        "#,
+    )
+    .bind(group_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let mut bound_team_ids: Vec<i64> = Vec::with_capacity(team_rows.len());
+    let mut bound_teams_json: Vec<serde_json::Value> = Vec::with_capacity(team_rows.len());
+    for r in &team_rows {
+        let tid: i64 = r.get("id");
+        let active_group_cnt: i64 = r.get("active_group_count");
+        bound_team_ids.push(tid);
+        bound_teams_json.push(json!({
+            "id": tid,
+            "name": r.get::<String, _>("name"),
+            "default_quota_1d": r.get::<Option<Decimal>, _>("default_quota_1d"),
+            "default_quota_7d": r.get::<Option<Decimal>, _>("default_quota_7d"),
+            "is_multi_group": active_group_cnt > 1,
+            "member_count": r.get::<i64, _>("active_member_count"),
+        }));
+    }
+
+    let bound_user_rows = if bound_team_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query(
+            r#"
+            SELECT u.id, u.email, u.username,
+                   u.quota_limit_1d, u.quota_limit_7d, u.quota_customized,
+                   tm.team_id, t.name AS team_name
+            FROM users u
+            JOIN team_members tm ON tm.user_id = u.id
+            JOIN teams t ON t.id = tm.team_id AND t.deleted_at IS NULL AND t.status = 'active'
+            WHERE tm.team_id = ANY($1)
+              AND tm.join_status = 'active'
+              AND u.deleted_at IS NULL
+              AND u.status = 'active'
+              AND u.role != 'admin'
+            ORDER BY u.id ASC
+            "#,
+        )
+        .bind(&bound_team_ids)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+    };
+
+    let admin_user_ids: HashSet<i64> = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM users WHERE role = 'admin' AND status = 'active' AND deleted_at IS NULL",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .into_iter()
+    .collect();
+
+    // 2. Live scheduler snapshot inspection for group accounts & candidate global plan-median accounts.
+    let now = Utc::now();
+    let now_bucket = now.timestamp().div_euclid(20);
+    let now_bucket_end_sec = (now_bucket + 1) * 20;
+    let now_bucket_end = DateTime::from_timestamp(now_bucket_end_sec, 0).unwrap_or(now);
+    let upper_ts = now_bucket_end + Duration::seconds(60);
+
+    let tz = state.cfg.timezone;
+    let today_biz_date = now.with_timezone(&tz).date_naive();
+    let today_start = business_date_midnight_utc(today_biz_date, tz);
+    let today_start_epoch = today_start.timestamp();
+
+    let snap = state.snapshots.load();
+    let settings = state.settings.load();
+    let group_accounts = snap
+        .by_group
+        .get(&group_id)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut group_account_metas: Vec<(Arc<AccountSnapshot>, AccountEvalMeta, Vec<i64>)> =
+        Vec::with_capacity(group_accounts.len());
+    // Collect ALL healthy OAuth plan_types in this group so global plan-median fallback
+    // still works if a group account's snapshot_valid_for_estimation=true has $0 local window cost.
+    let mut group_healthy_plans: HashSet<String> = HashSet::new();
+    let mut shared_account_ids: Vec<i64> = Vec::new();
+    let mut group_account_id_set: HashSet<i64> = HashSet::with_capacity(group_accounts.len());
+
+    for acc in &group_accounts {
+        group_account_id_set.insert(acc.id);
+        let meta = evaluate_account_for_quota_planner(
+            acc,
+            &settings.quota_auto_pause,
+            group_require_oauth_only,
+            now,
+            now_bucket_end,
+        );
+        let mut eff_groups: Vec<i64> = acc
+            .group_ids
+            .iter()
+            .copied()
+            .filter(|gid| active_group_ids.contains(gid) || *gid == group_id)
+            .collect();
+        if !eff_groups.contains(&group_id) {
+            eff_groups.push(group_id);
+        }
+        eff_groups.sort_unstable();
+        eff_groups.dedup();
+        if meta.healthy_for_group && eff_groups.len() > 1 {
+            shared_account_ids.push(acc.id);
+        }
+        if meta.healthy_for_group
+            && acc.auth_type.is_codex_oauth_like()
+            && let Some(plan) = acc
+                .plan_type()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        {
+            group_healthy_plans.insert(plan);
+        }
+        group_account_metas.push((acc.clone(), meta, eff_groups));
+    }
+
+    let mut global_candidate_metas: Vec<(Arc<AccountSnapshot>, AccountEvalMeta, String)> = Vec::new();
+    if !group_healthy_plans.is_empty() {
+        for acc in &snap.accounts {
+            if group_account_id_set.contains(&acc.id) || !acc.auth_type.is_codex_oauth_like() {
+                continue;
+            }
+            let Some(plan_norm) = acc
+                .plan_type()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| group_healthy_plans.contains(p))
+            else {
+                continue;
+            };
+            let meta = evaluate_account_for_quota_planner(
+                acc,
+                &settings.quota_auto_pause,
+                false,
+                now,
+                now_bucket_end,
+            );
+            if meta.healthy_for_group && meta.snapshot_valid_for_estimation {
+                global_candidate_metas.push((acc.clone(), meta, plan_norm));
+            }
+        }
+    }
+
+    // Build deterministic window query list + cache key signature.
+    let mut win_query_items: Vec<(i64, DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    for (acc, meta, _) in &group_account_metas {
+        if meta.healthy_for_group
+            && meta.snapshot_valid_for_estimation
+            && let Some(end) = meta.window_end
+        {
+            win_query_items.push((acc.id, meta.window_start, end));
+        }
+    }
+    for (acc, meta, _) in &global_candidate_metas {
+        if let Some(end) = meta.window_end {
+            win_query_items.push((acc.id, meta.window_start, end));
+        }
+    }
+    win_query_items.sort_by_key(|(id, _, _)| *id);
+    shared_account_ids.sort_unstable();
+    shared_account_ids.dedup();
+
+    use std::hash::{Hash, Hasher};
+    let mut sig_hasher = std::collections::hash_map::DefaultHasher::new();
+    win_query_items.len().hash(&mut sig_hasher);
+    for &(aid, ws, we) in &win_query_items {
+        aid.hash(&mut sig_hasher);
+        ws.timestamp().hash(&mut sig_hasher);
+        we.timestamp().min(now_bucket_end_sec).hash(&mut sig_hasher);
+    }
+    shared_account_ids.len().hash(&mut sig_hasher);
+    for &sid in &shared_account_ids {
+        sid.hash(&mut sig_hasher);
+    }
+    let accounts_sig = sig_hasher.finish();
+
+    let cache_key = if lookback_days == 1 {
+        format!("qp:{group_id}:1:b{now_bucket}:{accounts_sig:x}")
+    } else {
+        format!("qp:{group_id}:{lookback_days}:d{today_start_epoch}:{accounts_sig:x}")
+    };
+
+    // 3. Singleflight-protected 20s L1 cache for raw `usage_logs` aggregations (never caches failures).
+    let agg: Arc<QuotaPlannerUsageAggregate> = if let Some(cached) = state.quota_planner_l1.get(&cache_key) {
+        cached
+    } else {
+        if state.quota_planner_sf.len() > 256 {
+            state
+                .quota_planner_sf
+                .retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        let sf_lock = state
+            .quota_planner_sf
+            .entry(cache_key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _sf_guard = sf_lock.lock().await;
+        if let Some(cached) = state.quota_planner_l1.get(&cache_key) {
+            cached
+        } else {
+            let tz_name = tz.name();
+            let usage_since = if lookback_days == 1 {
+                now_bucket_end - Duration::hours(24)
+            } else {
+                let first_biz_date = today_biz_date - Duration::days(i64::from(lookback_days));
+                business_date_midnight_utc(first_biz_date, tz)
+            };
+
+            let group_usage_fut = async {
+                if lookback_days == 1 {
+                    let rows = sqlx::query(
+                        r#"
+                        SELECT l.user_id,
+                               COALESCE(SUM(l.actual_cost), 0) AS actual_cost,
+                               COALESCE(SUM(l.total_cost), 0) AS total_cost
+                        FROM usage_logs l
+                        WHERE l.group_id = $1
+                          AND l.created_at >= $2
+                          AND l.created_at <= $3
+                        GROUP BY l.user_id
+                        "#,
+                    )
+                    .bind(group_id)
+                    .bind(usage_since)
+                    .bind(upper_ts)
+                    .fetch_all(&state.db)
+                    .await?;
+
+                    let mut user_daily: HashMap<i64, Vec<UserDailyPoint>> = HashMap::new();
+                    let mut sum_actual = Decimal::ZERO;
+                    let mut sum_total = Decimal::ZERO;
+                    for r in rows {
+                        let uid: i64 = r.get("user_id");
+                        let ac: Decimal = r.get("actual_cost");
+                        let tc: Decimal = r.get("total_cost");
+                        sum_actual += ac;
+                        sum_total += tc;
+                        if let Some(v) = ac.to_f64()
+                            && v > 0.0
+                        {
+                            user_daily.insert(
+                                uid,
+                                vec![UserDailyPoint {
+                                    day: today_biz_date,
+                                    cost: v,
+                                }],
+                            );
+                        }
+                    }
+                    Ok::<_, sqlx::Error>((
+                        WindowMode::RollingFallback,
+                        1_i32,
+                        0_usize,
+                        usage_since,
+                        now_bucket_end,
+                        user_daily,
+                        sum_actual,
+                        sum_total,
+                    ))
+                } else {
+                    let first_biz_date = today_biz_date - Duration::days(i64::from(lookback_days));
+                    let last_full_biz_date = today_biz_date - Duration::days(1);
+                    let rows = sqlx::query(
+                        r#"
+                        SELECT l.user_id,
+                               (l.created_at >= $5) AS is_today,
+                               (l.created_at AT TIME ZONE $4)::date AS biz_day,
+                               COALESCE(SUM(l.actual_cost), 0) AS actual_cost,
+                               COALESCE(SUM(l.total_cost), 0) AS total_cost
+                        FROM usage_logs l
+                        WHERE l.group_id = $1
+                          AND l.created_at >= $2
+                          AND l.created_at <= $3
+                        GROUP BY l.user_id, (l.created_at >= $5), (l.created_at AT TIME ZONE $4)::date
+                        "#,
+                    )
+                    .bind(group_id)
+                    .bind(usage_since)
+                    .bind(upper_ts)
+                    .bind(tz_name)
+                    .bind(today_start)
+                    .fetch_all(&state.db)
+                    .await?;
+
+                    let mut full_user_daily: HashMap<i64, Vec<UserDailyPoint>> = HashMap::new();
+                    let mut full_actual = Decimal::ZERO;
+                    let mut full_total = Decimal::ZERO;
+
+                    let mut today_user_sum: HashMap<i64, f64> = HashMap::new();
+                    let mut today_actual = Decimal::ZERO;
+                    let mut today_total = Decimal::ZERO;
+
+                    for r in rows {
+                        let uid: i64 = r.get("user_id");
+                        let is_today: bool = r.get("is_today");
+                        let biz_day: NaiveDate = r.get("biz_day");
+                        let ac: Decimal = r.get("actual_cost");
+                        let tc: Decimal = r.get("total_cost");
+                        if is_today {
+                            today_actual += ac;
+                            today_total += tc;
+                            if let Some(v) = ac.to_f64()
+                                && v > 0.0
+                            {
+                                *today_user_sum.entry(uid).or_insert(0.0) += v;
+                            }
+                        } else if biz_day >= first_biz_date && biz_day <= last_full_biz_date {
+                            full_actual += ac;
+                            full_total += tc;
+                            if let Some(v) = ac.to_f64()
+                                && v > 0.0
+                            {
+                                full_user_daily
+                                    .entry(uid)
+                                    .or_default()
+                                    .push(UserDailyPoint {
+                                        day: biz_day,
+                                        cost: v,
+                                    });
+                            }
+                        }
+                    }
+
+                    if full_actual > Decimal::ZERO || today_actual <= Decimal::ZERO {
+                        let complete_weeks =
+                            count_complete_iso_weeks(first_biz_date, last_full_biz_date);
+                        Ok((
+                            WindowMode::FullDays,
+                            lookback_days,
+                            complete_weeks,
+                            usage_since,
+                            today_start,
+                            full_user_daily,
+                            full_actual,
+                            full_total,
+                        ))
+                    } else {
+                        let mut fallback_daily: HashMap<i64, Vec<UserDailyPoint>> = HashMap::new();
+                        for (uid, cost) in today_user_sum {
+                            if cost > 0.0 {
+                                fallback_daily.insert(
+                                    uid,
+                                    vec![UserDailyPoint {
+                                        day: today_biz_date,
+                                        cost,
+                                    }],
+                                );
+                            }
+                        }
+                        Ok((
+                            WindowMode::RollingFallback,
+                            1_i32,
+                            0_usize,
+                            today_start,
+                            now_bucket_end,
+                            fallback_daily,
+                            today_actual,
+                            today_total,
+                        ))
+                    }
+                }
+            };
+
+            let acc_window_fut = async {
+                if win_query_items.is_empty() {
+                    return Ok::<HashMap<i64, Decimal>, sqlx::Error>(HashMap::new());
+                }
+                let acc_ids: Vec<i64> = win_query_items.iter().map(|(id, _, _)| *id).collect();
+                let win_starts: Vec<DateTime<Utc>> =
+                    win_query_items.iter().map(|(_, s, _)| *s).collect();
+                let win_ends: Vec<DateTime<Utc>> =
+                    win_query_items.iter().map(|(_, _, e)| *e).collect();
+                let min_win_start = win_starts
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or_else(|| now - Duration::days(7));
+                let rows = sqlx::query(
+                    r#"
+                    WITH account_windows AS (
+                        SELECT * FROM UNNEST($1::bigint[], $2::timestamptz[], $3::timestamptz[])
+                            AS t(account_id, window_start, window_end)
+                    )
+                    SELECT l.account_id,
+                           COALESCE(SUM(l.total_cost), 0) AS total_cost
+                    FROM usage_logs l
+                    JOIN account_windows w ON w.account_id = l.account_id
+                    WHERE l.created_at >= $4
+                      AND l.created_at <= $5
+                      AND l.created_at >= w.window_start
+                      AND l.created_at <= w.window_end
+                    GROUP BY l.account_id
+                    "#,
+                )
+                .bind(&acc_ids)
+                .bind(&win_starts)
+                .bind(&win_ends)
+                .bind(min_win_start)
+                .bind(upper_ts)
+                .fetch_all(&state.db)
+                .await?;
+
+                let mut map = HashMap::with_capacity(rows.len());
+                for r in rows {
+                    map.insert(r.get::<i64, _>("account_id"), r.get::<Decimal, _>("total_cost"));
+                }
+                Ok(map)
+            };
+
+            let shared_fut = async {
+                if shared_account_ids.is_empty() {
+                    return Ok::<HashMap<i64, HashMap<i64, Decimal>>, sqlx::Error>(HashMap::new());
+                }
+                let rows = sqlx::query(
+                    r#"
+                    SELECT l.account_id,
+                           l.group_id,
+                           COALESCE(SUM(l.total_cost), 0) AS total_cost
+                    FROM usage_logs l
+                    WHERE l.account_id = ANY($1)
+                      AND l.created_at >= $2
+                      AND l.created_at <= $3
+                    GROUP BY l.account_id, l.group_id
+                    "#,
+                )
+                .bind(&shared_account_ids)
+                .bind(usage_since)
+                .bind(upper_ts)
+                .fetch_all(&state.db)
+                .await?;
+
+                let mut map: HashMap<i64, HashMap<i64, Decimal>> = HashMap::new();
+                for r in rows {
+                    let aid: i64 = r.get("account_id");
+                    let gid: i64 = r.get("group_id");
+                    let tc: Decimal = r.get("total_cost");
+                    map.entry(aid).or_default().insert(gid, tc);
+                }
+                Ok(map)
+            };
+
+            let (group_usage_res, account_window_total_cost, shared_account_group_cost) =
+                tokio::try_join!(group_usage_fut, acc_window_fut, shared_fut)
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+
+            let (
+                window_mode,
+                effective_lookback_days,
+                complete_iso_weeks_in_window,
+                window_start,
+                window_end,
+                user_daily_actual,
+                group_window_actual_cost,
+                group_window_total_cost,
+            ) = group_usage_res;
+
+            let built = Arc::new(QuotaPlannerUsageAggregate {
+                window_mode,
+                effective_lookback_days,
+                complete_iso_weeks_in_window,
+                window_start,
+                window_end,
+                user_daily_actual,
+                group_window_actual_cost,
+                group_window_total_cost,
+                account_window_total_cost,
+                shared_account_group_cost,
+            });
+            state.quota_planner_l1.insert(cache_key, built.clone());
+            built
+        }
+    };
+
+    // 4. Assemble planner inputs from live metadata + cached usage aggregations.
+    let base_mult_f64 = group_rate_mult.to_f64().unwrap_or(1.0);
+    let effective_group_multiplier = if group_peak_enabled
+        && agg.group_window_total_cost > Decimal::ZERO
+        && agg.group_window_actual_cost > Decimal::ZERO
+    {
+        let ratio = agg.group_window_actual_cost.to_f64().unwrap_or(0.0)
+            / agg.group_window_total_cost.to_f64().unwrap_or(1.0);
+        if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            base_mult_f64
+        }
+    } else {
+        base_mult_f64
+    };
+
+    let mut account_inputs: Vec<AccountCapacityInput> = Vec::with_capacity(group_account_metas.len());
+    for (acc, meta, eff_groups) in &group_account_metas {
+        let group_share = if eff_groups.len() <= 1 {
+            1.0
+        } else if let Some(by_g) = agg.shared_account_group_cost.get(&acc.id) {
+            let eff_total: f64 = eff_groups
+                .iter()
+                .map(|gid| {
+                    by_g.get(gid)
+                        .and_then(|d| d.to_f64())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0)
+                })
+                .sum();
+            if eff_total > 0.0 {
+                let this_g = by_g
+                    .get(&group_id)
+                    .and_then(|d| d.to_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.0);
+                (this_g / eff_total).clamp(0.0, 1.0)
+            } else {
+                1.0 / eff_groups.len() as f64
+            }
+        } else {
+            1.0 / eff_groups.len() as f64
+        };
+
+        let win_total_cost = agg
+            .account_window_total_cost
+            .get(&acc.id)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+
+        account_inputs.push(AccountCapacityInput {
+            account_id: acc.id,
+            name: acc.name.clone(),
+            auth_type: acc.auth_type.as_str().to_string(),
+            plan_type: acc.plan_type().map(ToString::to_string),
+            runtime_status: runtime_status_str(meta.runtime_status).to_string(),
+            healthy_for_group: meta.healthy_for_group,
+            is_oauth_like: acc.auth_type.is_codex_oauth_like(),
+            usage_7d_percent: meta.usage_7d_percent,
+            snapshot_valid_for_estimation: meta.snapshot_valid_for_estimation,
+            window_minutes: meta.window_minutes,
+            window_total_cost: win_total_cost,
+            effective_pause_7d_threshold: meta.effective_pause_7d_threshold,
+            group_share,
+            codex_7d_reset_at: acc
+                .extra
+                .get("codex_7d_reset_at")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+        });
+    }
+
+    let mut global_plan_samples: Vec<GlobalPlanObservedSample> = Vec::new();
+    for (acc, meta, plan_norm) in &global_candidate_metas {
+        let win_cost = agg
+            .account_window_total_cost
+            .get(&acc.id)
+            .and_then(|d| d.to_f64())
+            .unwrap_or(0.0);
+        if let Some(pct) = meta.usage_7d_percent
+            && let Some(raw_full) =
+                compute_observed_raw_full_7d(win_cost, pct, meta.window_minutes)
+        {
+            global_plan_samples.push(GlobalPlanObservedSample {
+                plan_type_norm: plan_norm.clone(),
+                raw_100_capacity: raw_full,
+            });
+        }
+    }
+
+    let mut bound_user_id_set: HashSet<i64> = HashSet::with_capacity(bound_user_rows.len());
+    let mut bound_users: Vec<UserHistoryInput> = Vec::with_capacity(bound_user_rows.len());
+    for r in &bound_user_rows {
+        let uid: i64 = r.get("id");
+        bound_user_id_set.insert(uid);
+        bound_users.push(UserHistoryInput {
+            user_id: uid,
+            email: r.get("email"),
+            username: r.get("username"),
+            team_id: r.get("team_id"),
+            team_name: r.get("team_name"),
+            quota_limit_1d: r.get("quota_limit_1d"),
+            quota_limit_7d: r.get("quota_limit_7d"),
+            quota_customized: r.get("quota_customized"),
+            daily_costs: agg.user_daily_actual.get(&uid).cloned().unwrap_or_default(),
+        });
+    }
+
+    let mut admin_daily_costs: Vec<UserDailyPoint> = Vec::new();
+    let mut other_hist_sum = 0.0_f64;
+    for (&uid, pts) in &agg.user_daily_actual {
+        if bound_user_id_set.contains(&uid) {
+            continue;
+        }
+        if admin_user_ids.contains(&uid) {
+            admin_daily_costs.extend_from_slice(pts);
+        } else {
+            other_hist_sum += pts.iter().map(|p| p.cost.max(0.0)).sum::<f64>();
+        }
+    }
+    let other_historical_cost = Decimal::try_from(other_hist_sum)
+        .unwrap_or(Decimal::ZERO)
+        .round_dp(4);
+
+    let plan = plan_group_quota(&GroupQuotaPlanInput {
+        lookback_days,
+        effective_lookback_days: agg.effective_lookback_days,
+        window_mode: agg.window_mode,
+        complete_iso_weeks_in_window: agg.complete_iso_weeks_in_window,
+        strategy,
+        target_utilization,
+        pool_capacity_7d_override: pool_override,
+        skip_customized_users: req.skip_customized_users,
+        effective_group_multiplier,
+        accounts: account_inputs,
+        global_plan_samples,
+        bound_users,
+        admin_daily_costs,
+        other_historical_cost,
+    });
+
+    let effective_mult_rounded = (effective_group_multiplier * 10_000.0).round() / 10_000.0;
+
+    Ok(Json(json!({
+        "group": {
+            "id": group_id,
+            "name": group_name,
+            "status": group_status,
+            "rate_multiplier": group_rate_mult,
+            "peak_rate_enabled": group_peak_enabled,
+            "require_oauth_only": group_require_oauth_only,
+            "effective_multiplier": effective_mult_rounded,
+        },
+        "params": {
+            "lookback_days": lookback_days,
+            "effective_lookback_days": agg.effective_lookback_days,
+            "strategy": strategy.as_str(),
+            "target_utilization": target_utilization,
+            "wake_up_prior": plan.wake_up_prior,
+            "max_oversubscription": plan.max_oversubscription,
+            "skip_customized_users": req.skip_customized_users,
+            "timezone": tz.name(),
+            "window_mode": agg.window_mode.as_str(),
+            "window_start": agg.window_start.to_rfc3339(),
+            "window_end": agg.window_end.to_rfc3339(),
+        },
+        "pool": plan.pool,
+        "recommendation": plan.recommendation,
+        "simulation": plan.simulation,
+        "bound_teams": bound_teams_json,
+    })))
+}
+
+/// Apply recommended (or admin-tuned) uniform 1d/7d quotas to bound active non-admin members
+/// (and optionally bound active teams' default 1d/7d quotas) using deadlock-safe lock order.
+pub async fn apply_group_quota_recommendation(
+    State(state): State<AppState>,
+    user: AuthUser,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+    AppPath(group_id): AppPath<i64>,
+    AppJson(req): AppJson<ApplyGroupQuotaReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    user.require_admin()?;
+
+    if req.quota_limit_1d.is_none() && req.quota_limit_7d.is_none() {
+        return Err(AppError::bad_request(
+            "INVALID_QUOTA_PLANNER_PARAMS",
+            "At least one of quota_limit_1d or quota_limit_7d must be provided",
+        )
+        .into());
+    }
+
+    let q1 = match req.quota_limit_1d {
+        None => None,
+        Some(v) => {
+            let validated = validate_quota_limit(Some(v))?;
+            if validated.map(|d| d <= Decimal::ZERO).unwrap_or(true) {
+                return Err(AppError::bad_request(
+                    "INVALID_QUOTA_PLANNER_PARAMS",
+                    "quota_limit_1d must be strictly greater than 0",
+                )
+                .into());
+            }
+            validated
+        }
+    };
+    let q7 = match req.quota_limit_7d {
+        None => None,
+        Some(v) => {
+            let validated = validate_quota_limit(Some(v))?;
+            if validated.map(|d| d <= Decimal::ZERO).unwrap_or(true) {
+                return Err(AppError::bad_request(
+                    "INVALID_QUOTA_PLANNER_PARAMS",
+                    "quota_limit_7d must be strictly greater than 0",
+                )
+                .into());
+            }
+            validated
+        }
+    };
+    if let (Some(d1), Some(d7)) = (q1, q7)
+        && d1 > d7
+    {
+        return Err(AppError::bad_request(
+            "INVALID_QUOTA_PLANNER_PARAMS",
+            "Daily quota limit cannot exceed weekly quota limit",
+        )
+        .into());
+    }
+
+    if let Some(days) = req.lookback_days
+        && !(1..=90).contains(&days)
+    {
+        return Err(AppError::bad_request(
+            "INVALID_QUOTA_PLANNER_PARAMS",
+            "lookback_days must be between 1 and 90",
+        )
+        .into());
+    }
+    let audit_strategy = match req.strategy.as_deref() {
+        None => None,
+        Some(raw) => Some(
+            QuotaPlannerStrategy::parse(raw)
+                .ok_or_else(|| {
+                    AppError::bad_request(
+                        "INVALID_QUOTA_PLANNER_PARAMS",
+                        "strategy must be conservative, balanced, or aggressive",
+                    )
+                })?
+                .as_str(),
+        ),
+    };
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Deadlock-safe lock order: groups (FOR SHARE) -> teams (ORDER BY id ASC) -> users (ORDER BY id ASC FOR UPDATE OF u)
+    let group_row = sqlx::query(
+        "SELECT id, name, status FROM groups WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+    )
+    .bind(group_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::not_found("GROUP_NOT_FOUND", "Group not found"))?;
+
+    let group_name: String = group_row.get("name");
+    let group_status: String = group_row.get("status");
+    if group_status != "active" {
+        return Err(AppError::conflict(
+            "GROUP_DISABLED",
+            "Target routing group is disabled and cannot be used for batch quota updates",
+        )
+        .into());
+    }
+
+    let bound_team_ids: Vec<i64> = if req.sync_bound_teams_default_quota {
+        sqlx::query_scalar(
+            r#"
+            SELECT t.id
+            FROM teams t
+            WHERE t.deleted_at IS NULL
+              AND t.status = 'active'
+              AND (
+                  (t.default_group_id IS NOT NULL AND t.default_group_id = $1)
+                  OR EXISTS (
+                      SELECT 1 FROM team_groups tg
+                      WHERE tg.team_id = t.id AND tg.group_id = $1
+                  )
+              )
+            ORDER BY t.id ASC
+            FOR UPDATE
+            "#,
+        )
+        .bind(group_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+    } else {
+        sqlx::query_scalar(
+            r#"
+            SELECT t.id
+            FROM teams t
+            WHERE t.deleted_at IS NULL
+              AND t.status = 'active'
+              AND (
+                  (t.default_group_id IS NOT NULL AND t.default_group_id = $1)
+                  OR EXISTS (
+                      SELECT 1 FROM team_groups tg
+                      WHERE tg.team_id = t.id AND tg.group_id = $1
+                  )
+              )
+            ORDER BY t.id ASC
+            FOR SHARE
+            "#,
+        )
+        .bind(group_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+    };
+
+    let mut updated_team_ids: Vec<i64> = Vec::new();
+    if req.sync_bound_teams_default_quota && !bound_team_ids.is_empty() {
+        updated_team_ids = sqlx::query_scalar(
+            r#"
+            UPDATE teams SET
+                default_quota_1d = COALESCE($2, default_quota_1d),
+                default_quota_7d = COALESCE($3, default_quota_7d),
+                updated_at = now()
+            WHERE id = ANY($1) AND deleted_at IS NULL
+            RETURNING id
+            "#,
+        )
+        .bind(&bound_team_ids)
+        .bind(q1)
+        .bind(q7)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    }
+
+    let locked_users: Vec<(i64, bool)> = if bound_team_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            r#"
+            SELECT u.id, u.quota_customized
+            FROM users u
+            JOIN team_members tm ON tm.user_id = u.id
+            WHERE tm.team_id = ANY($1)
+              AND tm.join_status = 'active'
+              AND u.deleted_at IS NULL
+              AND u.status = 'active'
+              AND u.role != 'admin'
+            ORDER BY u.id ASC
+            FOR UPDATE OF u
+            "#,
+        )
+        .bind(&bound_team_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+    };
+
+    let mut target_user_ids: Vec<i64> = Vec::with_capacity(locked_users.len());
+    let mut skipped_customized_count: usize = 0;
+    for (uid, is_customized) in locked_users {
+        if req.skip_customized_users && is_customized {
+            skipped_customized_count += 1;
+        } else {
+            target_user_ids.push(uid);
+        }
+    }
+
+    type UpdatedUserQuotaRow = (
+        i64,
+        Option<Decimal>,
+        Option<Decimal>,
+        Option<Decimal>,
+        Option<Decimal>,
+    );
+    let mark_customized = !req.sync_bound_teams_default_quota;
+    let updated_users: Vec<UpdatedUserQuotaRow> =
+        if target_user_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                r#"
+                UPDATE users SET
+                    quota_limit_1d = COALESCE($2, quota_limit_1d),
+                    quota_limit_7d = COALESCE($3, quota_limit_7d),
+                    initial_zero_lifted = TRUE,
+                    quota_customized = CASE WHEN $4 THEN TRUE ELSE quota_customized END,
+                    updated_at = now()
+                WHERE id = ANY($1) AND deleted_at IS NULL AND role != 'admin'
+                RETURNING id, quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total
+                "#,
+            )
+            .bind(&target_user_ids)
+            .bind(q1)
+            .bind(q7)
+            .bind(mark_customized)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+        };
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    for &(uid, l5, l1, l7, lt) in &updated_users {
+        state
+            .sync_user_quota_decimals_in_place(uid, l5, l1, l7, lt)
+            .await;
+    }
+
+    if !updated_users.is_empty() || !updated_team_ids.is_empty() {
+        state.caches.invalidate_all_auth();
+        state
+            .publish_invalidation_cluster(&InvalidationEvent::AuthAll)
+            .await;
+    }
+
+    let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+    audit_or_warn(
+        &state,
+        &user,
+        "group.apply_quota_recommendation",
+        "group",
+        Some(&group_id.to_string()),
+        json!({
+            "group_name": group_name,
+            "quota_limit_1d": q1,
+            "quota_limit_7d": q7,
+            "sync_bound_teams_default_quota": req.sync_bound_teams_default_quota,
+            "skip_customized_users": req.skip_customized_users,
+            "updated_user_count": updated_users.len(),
+            "skipped_customized_count": skipped_customized_count,
+            "updated_team_count": updated_team_ids.len(),
+            "updated_team_ids": updated_team_ids,
+            "lookback_days": req.lookback_days,
+            "strategy": audit_strategy,
+        }),
+        &ip,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "applied": true,
+        "updated_user_count": updated_users.len(),
+        "skipped_customized_count": skipped_customized_count,
+        "updated_team_count": updated_team_ids.len(),
+        "quota_limit_1d": q1,
+        "quota_limit_7d": q7,
     })))
 }
 
@@ -5051,6 +6281,7 @@ pub async fn update_account(
     }
     state.reload_scheduler_snapshot().await;
     state.account_usage_l1.invalidate_all();
+    state.quota_planner_l1.invalidate_all();
     state
         .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
         .await;
@@ -5224,6 +6455,7 @@ pub async fn delete_account(
         .await;
     state.reload_scheduler_snapshot().await;
     state.account_usage_l1.invalidate_all();
+    state.quota_planner_l1.invalidate_all();
     state
         .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
         .await;
@@ -5674,6 +6906,7 @@ pub async fn refresh_account_quota(
     // Synchronously reload local snapshot before invalidating usage L1 so immediate list_accounts never reads stale extra/window_start
     state.reload_scheduler_snapshot().await;
     state.account_usage_l1.invalidate_all();
+    state.quota_planner_l1.invalidate_all();
     state
         .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
         .await;
@@ -6160,6 +7393,7 @@ pub async fn consume_account_reset_credit(
         .await;
     state.reload_scheduler_snapshot().await;
     state.account_usage_l1.invalidate_all();
+    state.quota_planner_l1.invalidate_all();
     state
         .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
         .await;

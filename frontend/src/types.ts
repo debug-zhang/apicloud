@@ -501,3 +501,145 @@ export interface TeamOverviewResponse {
     actual_cost: string;
   };
 }
+
+export type QuotaPlannerStrategy = 'conservative' | 'balanced' | 'aggressive';
+
+export type CapacityEstimationSource =
+  | 'observed_7d'
+  | 'plan_median'
+  | 'unestimated'
+  | 'inactive_excluded';
+
+export interface GroupQuotaAccountBreakdown {
+  account_id: number;
+  name: string;
+  auth_type: string;
+  plan_type: string | null;
+  runtime_status: AccountRuntimeStatus;
+  usage_7d_percent: number | null;
+  effective_pause_7d_threshold: number;
+  group_share: number;
+  window_total_cost: string;
+  estimated_raw_full_7d: string | null;
+  usable_capacity_7d: string;
+  estimation_source: CapacityEstimationSource;
+  codex_7d_reset_at: string | null;
+}
+
+export interface GroupQuotaUserSimulation {
+  user_id: number;
+  email: string;
+  username: string;
+  team_id: number;
+  team_name: string;
+  current_limit_1d: string | null;
+  current_limit_7d: string | null;
+  quota_customized: boolean;
+  included_in_allocation: boolean;
+  history_cost_nd: string;
+  equivalent_7d_cost: string;
+  active_days: number;
+  peak_daily_cost: string;
+  effective_weight_7d: number;
+  hit_current_1d_limit: boolean;
+  hit_current_7d_limit: boolean;
+  simulated_cost_nd: string;
+  would_be_capped: boolean;
+  delta_7d_direction:
+    | 'increase'
+    | 'decrease'
+    | 'unchanged'
+    | 'from_unlimited'
+    | 'skipped_customized'
+    | 'none';
+}
+
+export interface GroupQuotaBoundTeam {
+  id: number;
+  name: string;
+  default_quota_1d: string | null;
+  default_quota_7d: string | null;
+  is_multi_group: boolean;
+  member_count: number;
+}
+
+export interface GroupQuotaRecommendationResponse {
+  group: {
+    id: number;
+    name: string;
+    status: 'active' | 'disabled' | string;
+    rate_multiplier: string;
+    peak_rate_enabled: boolean;
+    require_oauth_only: boolean;
+    effective_multiplier: number;
+  };
+  params: {
+    lookback_days: number;
+    effective_lookback_days: number;
+    strategy: QuotaPlannerStrategy;
+    target_utilization: number;
+    wake_up_prior: number;
+    max_oversubscription: number;
+    skip_customized_users: boolean;
+    timezone: string;
+    window_mode: 'full_days' | 'rolling_fallback';
+    window_start: string;
+    window_end: string;
+  };
+  pool: {
+    estimated_capacity_7d: string;
+    effective_capacity_7d: string;
+    manual_override_used: boolean;
+    admin_background_7d: string;
+    admin_background_1d: string;
+    skipped_customized_background_7d: string;
+    skipped_customized_background_1d: string;
+    other_historical_7d: string;
+    net_allocatable_7d: string;
+    net_allocatable_1d: string;
+    total_accounts: number;
+    healthy_accounts: number;
+    observed_accounts: number;
+    median_imputed_accounts: number;
+    unestimated_accounts: number;
+    accounts: GroupQuotaAccountBreakdown[];
+  };
+  recommendation: {
+    recommended_1d: string | null;
+    recommended_7d: string | null;
+    raw_1d: string | null;
+    raw_7d: string | null;
+    fair_share_1d: string | null;
+    fair_share_7d: string | null;
+    oversubscription_factor_7d: number;
+    effective_active_users_7d: number;
+    effective_active_users_1d: number;
+    daily_to_weekly_ratio: number;
+    confidence: 'high' | 'medium' | 'low';
+    warnings: string[];
+  };
+  simulation: {
+    bound_user_count: number;
+    target_user_count: number;
+    active_user_count: number;
+    customized_user_count: number;
+    hist_weekly_cost: string;
+    hist_pool_utilization: number | null;
+    fair_share_simulated_utilization: number | null;
+    recommended_backtest_utilization: number | null;
+    recommended_theoretical_utilization: number | null;
+    capped_user_count: number;
+    hit_current_limit_count: number;
+    users: GroupQuotaUserSimulation[];
+  };
+  bound_teams: GroupQuotaBoundTeam[];
+}
+
+export interface ApplyGroupQuotaResponse {
+  applied: boolean;
+  updated_user_count: number;
+  skipped_customized_count: number;
+  updated_team_count: number;
+  quota_limit_1d: string | null;
+  quota_limit_7d: string | null;
+}

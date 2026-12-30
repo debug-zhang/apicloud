@@ -490,6 +490,123 @@ describe('AdminKeysGroupsProxiesPage (groups mode)', () => {
     await queryClient.invalidateQueries({ queryKey: ['admin-groups'] });
     expect(await screen.findByText('1 / 1 个分组')).toBeInTheDocument();
   });
+
+  it('opens group quota planner modal from row action, applies recommendation, and invalidates admin-users/teams/groups caches', async () => {
+    const groups: GroupItem[] = [
+      createGroupItem({ id: 7, name: 'Codex-Pro', rate_multiplier: '1.0', account_count: 2, account_ids: [1, 2] }),
+    ];
+
+    installFetchMock([
+      { method: 'GET', path: '/api/v1/admin/groups', handler: { groups } },
+      { method: 'GET', path: '/api/v1/admin/accounts', handler: { accounts: [] } },
+      {
+        method: 'POST',
+        path: '/api/v1/admin/groups/7/quota-recommendation',
+        handler: {
+          group: {
+            id: 7,
+            name: 'Codex-Pro',
+            status: 'active',
+            rate_multiplier: '1.0',
+            peak_rate_enabled: false,
+            require_oauth_only: false,
+            effective_multiplier: 1.0,
+          },
+          params: {
+            lookback_days: 14,
+            effective_lookback_days: 14,
+            strategy: 'balanced',
+            target_utilization: 0.95,
+            wake_up_prior: 0.15,
+            max_oversubscription: 3.5,
+            skip_customized_users: false,
+            timezone: 'Asia/Shanghai',
+            window_mode: 'full_days',
+            window_start: '2026-12-16T00:00:00Z',
+            window_end: '2026-12-30T00:00:00Z',
+          },
+          pool: {
+            estimated_capacity_7d: '500.00',
+            effective_capacity_7d: '500.00',
+            manual_override_used: false,
+            admin_background_7d: '0.00',
+            admin_background_1d: '0.00',
+            skipped_customized_background_7d: '0.00',
+            skipped_customized_background_1d: '0.00',
+            other_historical_7d: '0.00',
+            net_allocatable_7d: '475.00',
+            net_allocatable_1d: '120.00',
+            total_accounts: 2,
+            healthy_accounts: 2,
+            observed_accounts: 2,
+            median_imputed_accounts: 0,
+            unestimated_accounts: 0,
+            accounts: [],
+          },
+          recommendation: {
+            recommended_1d: '60.00',
+            recommended_7d: '200.00',
+            raw_1d: '60.20',
+            raw_7d: '200.40',
+            fair_share_1d: '40.00',
+            fair_share_7d: '158.33',
+            oversubscription_factor_7d: 1.26,
+            effective_active_users_7d: 2.38,
+            effective_active_users_1d: 2.0,
+            daily_to_weekly_ratio: 0.3,
+            confidence: 'high',
+            warnings: [],
+          },
+          simulation: {
+            bound_user_count: 3,
+            target_user_count: 3,
+            active_user_count: 2,
+            customized_user_count: 0,
+            hist_weekly_cost: '320.00',
+            hist_pool_utilization: 0.64,
+            fair_share_simulated_utilization: 0.58,
+            recommended_backtest_utilization: 0.64,
+            recommended_theoretical_utilization: 0.95,
+            capped_user_count: 0,
+            hit_current_limit_count: 0,
+            users: [],
+          },
+          bound_teams: [],
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/v1/admin/groups/7/quota-recommendation/apply',
+        handler: {
+          applied: true,
+          updated_user_count: 3,
+          skipped_customized_count: 0,
+          updated_team_count: 0,
+          quota_limit_1d: '60',
+          quota_limit_7d: '200',
+        },
+      },
+    ]);
+
+    const { user, queryClient } = renderWithProviders(<AdminKeysGroupsProxiesPage mode="groups" />, {
+      token: 'admin-token',
+    });
+    const invSpy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    expect(await screen.findByText('Codex-Pro')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '智能配额测算 Codex-Pro' }));
+
+    expect(await screen.findByText('智能配额测算 — Codex-Pro')).toBeInTheDocument();
+    expect(await screen.findByText('$200')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '应用到绑定成员' }));
+    await user.click(await screen.findByRole('button', { name: '确认应用' }));
+
+    expect(await screen.findByText(/已为「Codex-Pro」更新 3 名活跃成员配额/)).toBeInTheDocument();
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: ['admin-users'] });
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: ['admin-teams'] });
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: ['admin-groups'] });
+  });
 });
 
 describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {

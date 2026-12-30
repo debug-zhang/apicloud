@@ -111,8 +111,12 @@ export default defineConfig({
           if (id.includes('/node_modules/lucide-react/')) {
             return 'icons';
           }
-          // Keep lazy-loaded CodexConfigModal out of initial ui-components shell (FE-11)
-          if (id.includes('/src/components/') && !id.includes('/src/components/CodexConfigModal')) {
+          // Keep lazy-loaded modals out of initial ui-components shell (FE-11)
+          if (
+            id.includes('/src/components/') &&
+            !id.includes('/src/components/CodexConfigModal') &&
+            !id.includes('/src/components/GroupQuotaPlannerModal')
+          ) {
             return 'ui-components';
           }
           return undefined;

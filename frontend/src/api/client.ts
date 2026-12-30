@@ -143,6 +143,8 @@ export const ERROR_CODE_ZH: Record<string, string> = {
   PROXY_PROBE_RATE_LIMITED: '代理探测过于频繁，请稍后再试',
   PROXY_CHANGE_CONFIRMATION_REQUIRED: '更换账号绑定代理可能触发上游风控，请勾选确认更换后再提交',
   QUOTA_REFRESH_RATE_LIMITED: '配额刷新过于频繁，请稍后再试',
+  QUOTA_PLANNER_RATE_LIMITED: '配额测算请求过于频繁，请稍后再试',
+  INVALID_QUOTA_PLANNER_PARAMS: '配额测算或下发参数无效，请检查统计天数、利用率或限额数值',
   RESET_CREDITS_RATE_LIMITED: '重置卡查询或消耗过于频繁，请稍后再试',
   NO_RESET_CREDITS_AVAILABLE: '当前账号暂无可用的速率限制重置卡',
   ACCOUNT_NOT_FOUND: '目标账号不存在或已被删除',

@@ -152,6 +152,28 @@ fn validate_loopback_test_url(field: &str, raw: &str) {
     );
 }
 
+/// Cached raw `usage_logs` aggregation snapshot for `recommend_group_quota` (20s TTL).
+/// NEVER caches live user quotas, team memberships, or scheduler account snapshots.
+#[derive(Debug, Clone)]
+pub struct QuotaPlannerUsageAggregate {
+    pub window_mode: apicloud_core::quota_planner::WindowMode,
+    pub effective_lookback_days: i32,
+    pub complete_iso_weeks_in_window: usize,
+    pub window_start: chrono::DateTime<chrono::Utc>,
+    pub window_end: chrono::DateTime<chrono::Utc>,
+    /// Per `user_id` aggregated daily `actual_cost` in the effective observation window.
+    pub user_daily_actual:
+        std::collections::HashMap<i64, Vec<apicloud_core::quota_planner::UserDailyPoint>>,
+    /// Total `actual_cost` and `total_cost` across the whole group in the effective observation window.
+    pub group_window_actual_cost: rust_decimal::Decimal,
+    pub group_window_total_cost: rust_decimal::Decimal,
+    /// Per-account raw `total_cost` within `[window_start, min(now_bucket_end, updated_at)]`.
+    pub account_window_total_cost: std::collections::HashMap<i64, rust_decimal::Decimal>,
+    /// Per-account recent-window raw `total_cost` split by `group_id` (for multi-group shared accounts).
+    pub shared_account_group_cost:
+        std::collections::HashMap<i64, std::collections::HashMap<i64, rust_decimal::Decimal>>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub node_id: String,
@@ -196,6 +218,10 @@ pub struct AppState {
     pub account_usage_sf: Arc<Mutex<()>>,
     /// Per-account singleflight lock for manual `refresh_account_quota` (R2-136)
     pub account_quota_refresh_sf: Arc<DashMap<i64, Arc<Mutex<()>>>>,
+    /// Short-TTL cache for raw `usage_logs` aggregations in `recommend_group_quota`
+    pub quota_planner_l1: Cache<String, Arc<QuotaPlannerUsageAggregate>>,
+    /// Singleflight locks for `quota_planner_l1`
+    pub quota_planner_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
     /// Loopback-only test upstream overrides (always default None/false in production).
     #[doc(hidden)]
     pub test_upstream_overrides: Arc<TestUpstreamOverrides>,
@@ -252,6 +278,7 @@ impl AppState {
                     let count = accounts.len();
                     let snap = SchedulerPoolSnapshot::build(accounts, proxies);
                     if self.snapshots.swap_if_latest(gen_id, snap) {
+                        self.quota_planner_l1.invalidate_all();
                         info!(accounts = count, generation = gen_id, "Scheduler snapshot reloaded");
                     }
                 }
@@ -838,6 +865,13 @@ impl AppState {
             .time_to_live(Duration::from_secs(20))
             .build()
     }
+
+    pub fn build_quota_planner_l1() -> Cache<String, Arc<QuotaPlannerUsageAggregate>> {
+        Cache::builder()
+            .max_capacity(128)
+            .time_to_live(Duration::from_secs(20))
+            .build()
+    }
 }
 
 #[cfg(test)]
@@ -871,6 +905,9 @@ mod unit_tests {
         map.insert(1_i64, serde_json::json!({"requests": 5}));
         au.insert((), Arc::new(map));
         assert_eq!(au.get(&()).unwrap().get(&1).unwrap()["requests"], 5);
+
+        let qp = AppState::build_quota_planner_l1();
+        assert!(qp.get("missing").is_none());
 
         let outcomes = [
             OAuthRefreshOutcome::Refreshed("tok".into()),

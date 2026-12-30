@@ -269,6 +269,8 @@ pub async fn init_app_state(
         account_usage_l1: AppState::build_account_usage_l1(),
         account_usage_sf: Arc::new(Mutex::new(())),
         account_quota_refresh_sf: Arc::new(DashMap::new()),
+        quota_planner_l1: AppState::build_quota_planner_l1(),
+        quota_planner_sf: Arc::new(DashMap::new()),
         test_upstream_overrides: Arc::new(TestUpstreamOverrides::default()),
     };
 
@@ -286,6 +288,7 @@ pub async fn init_app_state(
                         InvalidationEvent::Scheduler => {
                             st.reload_scheduler_snapshot().await;
                             st.account_usage_l1.invalidate_all();
+                            st.quota_planner_l1.invalidate_all();
                         }
                         InvalidationEvent::Settings => {
                             st.reload_runtime_settings().await;
@@ -316,6 +319,7 @@ pub async fn init_app_state(
                 tokio::spawn(async move {
                     st.reload_scheduler_snapshot().await;
                     st.account_usage_l1.invalidate_all();
+                    st.quota_planner_l1.invalidate_all();
                     st.reload_runtime_settings().await;
                     st.channel_monitor_l1.invalidate_all();
                     st.reload_pricing_overrides().await;
@@ -853,6 +857,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/groups/{id}",
             put(admin_routes::update_group).delete(admin_routes::delete_group),
+        )
+        .route(
+            "/api/v1/admin/groups/{id}/quota-recommendation",
+            post(admin_routes::recommend_group_quota),
+        )
+        .route(
+            "/api/v1/admin/groups/{id}/quota-recommendation/apply",
+            post(admin_routes::apply_group_quota_recommendation),
         )
         .route(
             "/api/v1/admin/scheduler/simulate",

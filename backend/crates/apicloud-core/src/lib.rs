@@ -6,4 +6,5 @@ pub mod crypto;
 pub mod domain;
 pub mod error;
 pub mod pricing;
+pub mod quota_planner;
 pub mod validation;

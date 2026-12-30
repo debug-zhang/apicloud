@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   Ban,
+  Calculator,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -24,6 +25,7 @@ import { ApiError, apiFetch, getStoredToken } from '../api/client';
 import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
+import { GroupQuotaPlannerModal } from '../components/GroupQuotaPlannerModal';
 import { ModalDialog } from '../components/ModalDialog';
 import { QuotaBar } from '../components/QuotaBar';
 import { RelativeTime } from '../components/RelativeTime';
@@ -55,7 +57,10 @@ function invalidateAllAdminCaches(qc: QueryClient) {
   void qc.invalidateQueries({ queryKey: ['admin-proxies'] });
   void qc.invalidateQueries({ queryKey: ['admin-accounts'] });
   void qc.invalidateQueries({ queryKey: ['admin-teams'] });
+  void qc.invalidateQueries({ queryKey: ['admin-users'] });
   void qc.invalidateQueries({ queryKey: ['admin-overview'] });
+  void qc.invalidateQueries({ queryKey: ['team-members'] });
+  void qc.invalidateQueries({ queryKey: ['team-overview'] });
 }
 
 function useConfirmAction(toast: ReturnType<typeof useToast>) {
@@ -403,6 +408,7 @@ function AdminGroupsView() {
   const [groupPage, setGroupPage] = useState(1);
 
   const [editGroup, setEditGroup] = useState<GroupItem | null>(null);
+  const [plannerGroup, setPlannerGroup] = useState<GroupItem | null>(null);
   const [egName, setEgName] = useState('');
   const [egDesc, setEgDesc] = useState('');
   const [egMult, setEgMult] = useState('1');
@@ -734,6 +740,15 @@ function AdminGroupsView() {
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
+                            onClick={() => setPlannerGroup(g)}
+                            aria-label={`智能配额测算 ${g.name}`}
+                            title="智能配额测算（1d / 7d）"
+                            className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--brand-primary)] hover:bg-[var(--bg-surface-alt)] cursor-pointer"
+                          >
+                            <Calculator className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => openEditGroupModal(g)}
                             aria-label={`编辑分组 ${g.name}`}
                             title="编辑分组与绑定账号"
@@ -1012,6 +1027,11 @@ function AdminGroupsView() {
             </>
           )}
         </ModalDialog>
+        <GroupQuotaPlannerModal
+          group={plannerGroup}
+          onClose={() => setPlannerGroup(null)}
+          onApplied={invalidateAll}
+        />
         {confirmDialogEl}
       </div>
   );

@@ -5193,3 +5193,1047 @@ async fn admin_account_reset_credits_and_7d_window_usage_flow() {
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn test_admin_group_quota_planner_recommendation_and_apply_lifecycle() {
+    use apicloud_core::validation::decimal_usd_to_micros;
+    use apicloud_redis::lua::{QuotaHydration, hydrate_quota_cache, user_quota_key};
+    use chrono::DateTime;
+    use sqlx::Row;
+
+    let h = AdminHarness::new().await;
+    let (admin_tok, admin_uid) = h.admin_login().await;
+
+    // Enable registration for example.com so we can create diverse test users
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            "/api/v1/admin/settings/registration",
+            Some(&admin_tok),
+            Some(json!({ "enabled": true, "allowed_email_domains": ["example.com"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Create groups: main active group, secondary active group, disabled group, empty active group
+    let (st, g_main) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/groups",
+            Some(&admin_tok),
+            Some(json!({ "name": "Planner-Main", "rate_multiplier": "1.0" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let grp_main = g_main["id"].as_i64().unwrap();
+
+    let (st, g_other) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/groups",
+            Some(&admin_tok),
+            Some(json!({ "name": "Planner-Other", "rate_multiplier": "1.0" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let grp_other = g_other["id"].as_i64().unwrap();
+
+    let (st, g_disabled) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/groups",
+            Some(&admin_tok),
+            Some(json!({ "name": "Planner-Disabled", "rate_multiplier": "1.0" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let grp_disabled = g_disabled["id"].as_i64().unwrap();
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/groups/{grp_disabled}"),
+            Some(&admin_tok),
+            Some(json!({ "status": "disabled" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, g_empty) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/groups",
+            Some(&admin_tok),
+            Some(json!({ "name": "Planner-Empty", "rate_multiplier": "1.0" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let grp_empty = g_empty["id"].as_i64().unwrap();
+
+    // 2. Create multi-group active team bound to grp_main + grp_other
+    let (st, t_res) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/teams",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "Planner Team",
+                "join_policy": "open",
+                "inherit_default_quota_on_open_join": true,
+                "default_quota_1d": "30",
+                "default_quota_7d": "100",
+                "default_group_id": grp_main,
+                "group_ids": [grp_main, grp_other]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create team: {t_res}");
+    let team_id = t_res["id"].as_i64().unwrap();
+
+    // 3. Create users: heavy (TL via register_member for auth token), plus idle, customized, disabled, pending, and unbound historical user
+    let pw = fixture_pw();
+    let (heavy_tok, heavy_uid) = h.register_member("heavy@example.com", &pw).await;
+    let insert_user = |email: &'static str, uname: &'static str| {
+        let db = h.state.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO users (email, username, password_hash, role, status) VALUES ($1, $2, 'hash', 'member', 'pending_team') RETURNING id",
+            )
+            .bind(email)
+            .bind(uname)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    let idle_uid = insert_user("idle@example.com", "idle").await;
+    let cust_uid = insert_user("cust@example.com", "cust").await;
+    let dis_uid = insert_user("disabled-u@example.com", "disabled-u").await;
+    let pend_uid = insert_user("pending-u@example.com", "pending-u").await;
+    let left_uid = insert_user("left-u@example.com", "left-u").await;
+
+    for uid in [heavy_uid, idle_uid, cust_uid, dis_uid] {
+        let (st, _) = h
+            .req(
+                Method::PUT,
+                &format!("/api/v1/admin/users/{uid}/team"),
+                Some(&admin_tok),
+                Some(json!({ "team_id": team_id })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    // Promote heavy_uid to team TL (still non-admin -> must get 403 ADMIN_REQUIRED)
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/teams/{team_id}/members/{heavy_uid}/role"),
+            Some(&admin_tok),
+            Some(json!({ "team_role": "tl" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Customize cust_uid (sets quota_customized = TRUE)
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/users/{cust_uid}/quota"),
+            Some(&admin_tok),
+            Some(json!({ "quota_limit_1d": "40", "quota_limit_7d": "150", "quota_limit_5h": "25" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Set distinct 5h/total/concurrency/rpm on heavy_uid to verify apply preserves non-1d/7d dimensions
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/users/{heavy_uid}/quota"),
+            Some(&admin_tok),
+            Some(json!({
+                "quota_limit_5h": "15",
+                "quota_limit_1d": "20",
+                "quota_limit_7d": "80",
+                "quota_limit_total": "9999",
+                "concurrency_limit": 9,
+                "rpm_limit": 77
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    // Reset heavy_uid quota_customized=false so skip_customized_users=true still includes heavy_uid
+    sqlx::query("UPDATE users SET quota_customized = FALSE WHERE id = $1")
+        .bind(heavy_uid)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+
+    // Disable dis_uid
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/users/{dis_uid}/quota"),
+            Some(&admin_tok),
+            Some(json!({ "status": "disabled", "quota_limit_7d": "55" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Insert pending membership for pend_uid
+    sqlx::query(
+        "INSERT INTO team_members (team_id, user_id, team_role, join_status) VALUES ($1, $2, 'member', 'pending') ON CONFLICT (user_id) DO UPDATE SET team_id = $1, join_status = 'pending'",
+    )
+    .bind(team_id)
+    .bind(pend_uid)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+
+    // Record original admin quota to ensure admin is never modified
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/users/{admin_uid}/quota"),
+            Some(&admin_tok),
+            Some(json!({ "quota_limit_1d": "500", "quota_limit_7d": "3000" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Verify non-admin (TL) is blocked with 403 ADMIN_REQUIRED
+    let (st, forb1) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation"),
+            Some(&heavy_tok),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "forb1: {forb1}");
+    assert_eq!(forb1["error"]["code"], "ADMIN_REQUIRED");
+
+    let (st, forb2) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation/apply"),
+            Some(&heavy_tok),
+            Some(json!({ "quota_limit_7d": "100" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(forb2["error"]["code"], "ADMIN_REQUIRED");
+
+    // 5. Verify 404 / 409 / 400 validation boundaries
+    let (st, nf) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/groups/999999/quota-recommendation",
+            Some(&admin_tok),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(nf["error"]["code"], "GROUP_NOT_FOUND");
+
+    let (st, dis_apply) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_disabled}/quota-recommendation/apply"),
+            Some(&admin_tok),
+            Some(json!({ "quota_limit_7d": "100" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(dis_apply["error"]["code"], "GROUP_DISABLED");
+
+    for bad_rec in [
+        json!({ "lookback_days": 0 }),
+        json!({ "lookback_days": 91 }),
+        json!({ "strategy": "turbo" }),
+        json!({ "target_utilization": 0.4 }),
+        json!({ "target_utilization": 1.1 }),
+        json!({ "pool_capacity_7d_override": "0" }),
+        json!({ "pool_capacity_7d_override": "-10" }),
+    ] {
+        let (st, body) = h
+            .req(
+                Method::POST,
+                &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation"),
+                Some(&admin_tok),
+                Some(bad_rec),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {body}");
+        assert_eq!(body["error"]["code"], "INVALID_QUOTA_PLANNER_PARAMS");
+    }
+
+    for bad_apply in [
+        json!({}),
+        json!({ "quota_limit_1d": "0" }),
+        json!({ "quota_limit_7d": "0" }),
+        json!({ "quota_limit_1d": "120", "quota_limit_7d": "100" }),
+        json!({ "quota_limit_7d": "100", "lookback_days": 0 }),
+        json!({ "quota_limit_7d": "100", "strategy": "invalid" }),
+    ] {
+        let (st, body) = h
+            .req(
+                Method::POST,
+                &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation/apply"),
+                Some(&admin_tok),
+                Some(bad_apply),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 apply: {body}");
+        assert_eq!(body["error"]["code"], "INVALID_QUOTA_PLANNER_PARAMS");
+    }
+
+    // 6. Seed diverse accounts for capacity estimation
+    let now = Utc::now();
+    let updated_recent = (now - Duration::minutes(5)).to_rfc3339();
+    let reset_future = (now + Duration::days(3)).to_rfc3339();
+    let reset_consumed_at = (now - Duration::days(1)).to_rfc3339();
+
+    let (st, a_obs) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "pro-observed",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-obs", "plan_type": "pro" },
+                "extra": {
+                    "auto_pause_7d_threshold": 80.0
+                },
+                "group_ids": [grp_main]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "a_obs: {a_obs}");
+    let acc_obs_id = a_obs["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_obs_id,
+        json!({
+            "plan_type": "pro",
+            "codex_7d_used_percent": 50.0,
+            "codex_7d_reset_at": reset_future,
+            "codex_usage_updated_at": updated_recent,
+            "codex_7d_window_minutes": 10080,
+            "codex_last_reset_consumed_at": reset_consumed_at
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Shared pro account with no 7d percent yet -> imputed by pro median ($200) * 100% * share
+    let (st, a_shared) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "pro-shared-new",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-sh", "plan_type": "PRO" },
+                "extra": {
+                    "auto_pause_7d_threshold": 0.0
+                },
+                "group_ids": [grp_main, grp_other, grp_disabled]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "a_shared: {a_shared}");
+    let acc_shared_id = a_shared["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_shared_id,
+        json!({ "plan_type": "PRO", "codex_7d_used_percent": 0.0 }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Plus account in grp_main with no sample -> imputed by global plus account in grp_other ($100 * 100% = $100)
+    let (st, a_plus_local) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "plus-new-local",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-pl", "plan_type": "plus" },
+                "extra": { "auto_pause_7d_threshold": 0.0 },
+                "group_ids": [grp_main]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "a_plus_local: {a_plus_local}");
+    let acc_plus_local_id = a_plus_local["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_plus_local_id,
+        json!({ "plan_type": "plus" }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (st, a_plus_global) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "plus-global-donor",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-pg", "plan_type": "plus" },
+                "extra": { "auto_pause_7d_threshold": 0.0 },
+                "group_ids": [grp_other]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "a_plus_global: {a_plus_global}");
+    let acc_plus_global_id = a_plus_global["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_plus_global_id,
+        json!({
+            "plan_type": "plus",
+            "codex_7d_used_percent": 50.0,
+            "codex_7d_reset_at": reset_future,
+            "codex_usage_updated_at": updated_recent
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    h.state.reload_scheduler_snapshot().await;
+
+    // API key account (unestimated, excluded when require_oauth_only=true) + disabled account
+    let (st, a_apikey) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "apikey-acct",
+                "auth_type": "apikey",
+                "credentials": { "api_key": "sk-test-apikey" },
+                "group_ids": [grp_main]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let _acc_apikey_id = a_apikey["id"].as_i64().unwrap();
+
+    let (st, a_dis) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "disabled-acct",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-dis", "plan_type": "pro" },
+                "group_ids": [grp_main]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_dis_id = a_dis["id"].as_i64().unwrap();
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/accounts/{acc_dis_id}"),
+            Some(&admin_tok),
+            Some(json!({ "status": "disabled" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 7. Insert deterministic usage_logs rows across past complete days
+    let insert_log = |uid: i64, acc_id: i64, gid: i64, cost: &str, created_at: DateTime<Utc>| {
+        let db = h.state.db.clone();
+        let req_id = format!("req-{}", uuid::Uuid::new_v4());
+        let dec = Decimal::from_str_exact(cost).unwrap();
+        async move {
+            sqlx::query(
+                r#"
+                INSERT INTO usage_logs (
+                    request_id, user_id, team_id, api_key_id, account_id, group_id,
+                    model, requested_model, upstream_model, inbound_endpoint, upstream_endpoint,
+                    input_tokens, output_tokens, total_cost, actual_cost, account_cost, created_at
+                ) VALUES (
+                    $1, $2, $3, 1, $4, $5,
+                    'gpt-5.4', 'gpt-5.4', 'gpt-5.4', '/v1/responses', '/v1/responses',
+                    1000, 500, $6, $6, $6, $7
+                )
+                "#,
+            )
+            .bind(req_id)
+            .bind(uid)
+            .bind(team_id)
+            .bind(acc_id)
+            .bind(gid)
+            .bind(dec)
+            .bind(created_at)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+
+    // Pre-reset log for acc_obs (2 days ago, BEFORE reset_consumed_at 1 day ago) -> MUST NOT inflate acc_obs 7d window!
+    insert_log(heavy_uid, acc_obs_id, grp_main, "999", now - Duration::days(2)).await;
+    // Post-reset log for acc_obs (12 hours ago, BEFORE updated_recent 5m ago) -> $100 at 50% => raw_full $200, usable(80%) $160
+    insert_log(heavy_uid, acc_obs_id, grp_main, "100", now - Duration::hours(12)).await;
+    // Global plus donor log (12 hours ago) -> $50 at 50% => raw_full $100
+    insert_log(heavy_uid, acc_plus_global_id, grp_other, "50", now - Duration::hours(12)).await;
+    // Shared pro account logs: $75 in grp_main + $25 in grp_other + $500 in grp_disabled (disabled group must NOT dilute active share!)
+    insert_log(heavy_uid, acc_shared_id, grp_main, "75", now - Duration::days(3)).await;
+    insert_log(heavy_uid, acc_shared_id, grp_other, "25", now - Duration::days(3)).await;
+    insert_log(heavy_uid, acc_shared_id, grp_disabled, "500", now - Duration::days(3)).await;
+    // Disabled admin historical usage must count as other_historical_7d, NOT active admin_background_7d (Minor #3)
+    let dis_admin_uid: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, username, password_hash, role, status) VALUES ('disabled-admin@example.com', 'dis-admin', 'hash', 'admin', 'disabled') RETURNING id",
+    )
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    // Customized user usage, active admin background usage, disabled admin + unbound left_uid historical usage (3-4 days ago)
+    insert_log(cust_uid, acc_shared_id, grp_main, "40", now - Duration::days(4)).await;
+    insert_log(admin_uid, acc_shared_id, grp_main, "28", now - Duration::days(4)).await;
+    insert_log(left_uid, acc_shared_id, grp_main, "14", now - Duration::days(4)).await;
+    insert_log(dis_admin_uid, acc_shared_id, grp_main, "14", now - Duration::days(4)).await;
+
+    // 8. Run recommendation on grp_main (lookback 14d, balanced)
+    let (st, rec) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation"),
+            Some(&admin_tok),
+            Some(json!({ "lookback_days": 14, "strategy": "balanced" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "recommend: {rec}");
+
+    // Exact pool capacity check (ignoring grp_disabled $500 log):
+    // acc_obs: $160; acc_shared: $200 * (75+40+28+14+14) / (171+25) = 200 * 171 / 196 = 174.4898; acc_plus_local: $100 => total $434.49
+    let expected_cap = 160.0 + (200.0 * 171.0 / 196.0) + 100.0;
+    let est_cap: f64 = rec["pool"]["estimated_capacity_7d"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (est_cap - expected_cap).abs() < 0.02,
+        "expected ${expected_cap:.2} estimated pool capacity, got {est_cap} ({rec})"
+    );
+    // Nit #3: apikey account breakdown must show effective_pause_7d_threshold == 0.0
+    let apikey_item = rec["pool"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "apikey-acct")
+        .unwrap();
+    assert_eq!(apikey_item["effective_pause_7d_threshold"], 0.0);
+
+    assert_eq!(rec["pool"]["observed_accounts"], 1);
+    assert_eq!(rec["pool"]["median_imputed_accounts"], 2);
+    assert_eq!(rec["pool"]["unestimated_accounts"], 1);
+    assert_eq!(rec["pool"]["healthy_accounts"], 4);
+    assert_eq!(rec["pool"]["total_accounts"], 5);
+    assert_eq!(
+        Decimal::from_str_exact(rec["pool"]["admin_background_7d"].as_str().unwrap()).unwrap(),
+        Decimal::from(14)
+    ); // Active admin $28 over 14d => $14/wk (disabled admin excluded!)
+    assert_eq!(
+        Decimal::from_str_exact(rec["pool"]["other_historical_7d"].as_str().unwrap()).unwrap(),
+        Decimal::from(14)
+    ); // left_uid $14 + disabled_admin $14 = $28 over 14d => $14/wk
+    assert_eq!(rec["simulation"]["bound_user_count"], 3); // heavy, idle, cust (excludes admin, disabled, pending, left)
+    assert_eq!(rec["bound_teams"][0]["is_multi_group"], true);
+
+    let r7: f64 = rec["recommendation"]["recommended_7d"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let r1: f64 = rec["recommendation"]["recommended_1d"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let fair7: f64 = rec["recommendation"]["fair_share_7d"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(r7 > fair7, "oversubscription should raise 7d above fair share ({r7} vs {fair7})");
+    assert!(r1 > 0.0 && r1 <= r7);
+
+    // 9. Verify manual override + skip_customized_users=true + lookback_days=1 + empty group
+    let (st, rec_ov) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation"),
+            Some(&admin_tok),
+            Some(json!({
+                "lookback_days": 14,
+                "strategy": "balanced",
+                "pool_capacity_7d_override": "1000",
+                "skip_customized_users": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rec_ov["pool"]["manual_override_used"], true);
+    assert_eq!(
+        Decimal::from_str_exact(rec_ov["pool"]["effective_capacity_7d"].as_str().unwrap()).unwrap(),
+        Decimal::from(1000)
+    );
+    assert_eq!(
+        Decimal::from_str_exact(
+            rec_ov["pool"]["skipped_customized_background_7d"].as_str().unwrap()
+        )
+        .unwrap(),
+        Decimal::from(20)
+    );
+    assert_eq!(rec_ov["simulation"]["target_user_count"], 2);
+
+    let (st, rec_1d) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation"),
+            Some(&admin_tok),
+            Some(json!({ "lookback_days": 1 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rec_1d["params"]["window_mode"], "rolling_fallback");
+    assert_eq!(rec_1d["params"]["effective_lookback_days"], 1);
+
+    let (st, rec_empty) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_empty}/quota-recommendation"),
+            Some(&admin_tok),
+            Some(json!({ "pool_capacity_7d_override": "500" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(rec_empty["recommendation"]["recommended_7d"].is_null());
+    assert!(rec_empty["recommendation"]["recommended_1d"].is_null());
+
+    // Toggle require_oauth_only=true -> apikey account moves from unestimated to inactive_excluded & cache invalidates
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/groups/{grp_main}"),
+            Some(&admin_tok),
+            Some(json!({ "require_oauth_only": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, rec_oauth) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation"),
+            Some(&admin_tok),
+            Some(json!({ "lookback_days": 14 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rec_oauth["pool"]["unestimated_accounts"], 0);
+    assert_eq!(rec_oauth["pool"]["healthy_accounts"], 3);
+
+    // 10. Hydrate Redis quota hash for heavy_uid with live usage, then test single-dimension apply
+    let ukey = user_quota_key(heavy_uid);
+    hydrate_quota_cache(
+        &h.state.redis,
+        &ukey,
+        &QuotaHydration {
+            limit_5h: decimal_usd_to_micros(Decimal::from(15)).unwrap(),
+            limit_1d: decimal_usd_to_micros(Decimal::from(20)).unwrap(),
+            limit_7d: decimal_usd_to_micros(Decimal::from(80)).unwrap(),
+            limit_total: decimal_usd_to_micros(Decimal::from(9999)).unwrap(),
+            usage_5h: 0,
+            usage_1d: decimal_usd_to_micros(Decimal::new(1234, 2)).unwrap(),
+            usage_7d: decimal_usd_to_micros(Decimal::new(4567, 2)).unwrap(),
+            usage_total: 0,
+            win_5h: 0,
+            win_1d: 0,
+            win_7d: 0,
+            reset_at: 0,
+        },
+        3600,
+    )
+    .await
+    .unwrap();
+
+    // Single-dimension apply (only 7d) + skip_customized_users=true + sync_teams=false
+    let (st, ap1) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation/apply"),
+            Some(&admin_tok),
+            Some(json!({
+                "quota_limit_7d": "220",
+                "skip_customized_users": true,
+                "sync_bound_teams_default_quota": false,
+                "lookback_days": 14,
+                "strategy": "balanced"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "apply1: {ap1}");
+    assert_eq!(ap1["applied"], true);
+    assert_eq!(ap1["updated_user_count"], 2); // heavy + idle
+    assert_eq!(ap1["skipped_customized_count"], 1); // cust skipped
+    assert_eq!(ap1["updated_team_count"], 0);
+
+    // Verify heavy_uid preserved 1d/5h/total/concurrency/rpm, updated 7d=220, set quota_customized=true
+    let heavy_row = sqlx::query(
+        "SELECT quota_limit_5h, quota_limit_1d, quota_limit_7d, quota_limit_total, concurrency_limit, rpm_limit, quota_customized FROM users WHERE id = $1",
+    )
+    .bind(heavy_uid)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(heavy_row.get::<Option<Decimal>, _>("quota_limit_5h"), Some(Decimal::from(15)));
+    assert_eq!(heavy_row.get::<Option<Decimal>, _>("quota_limit_1d"), Some(Decimal::from(20)));
+    assert_eq!(heavy_row.get::<Option<Decimal>, _>("quota_limit_7d"), Some(Decimal::from(220)));
+    assert_eq!(heavy_row.get::<Option<Decimal>, _>("quota_limit_total"), Some(Decimal::from(9999)));
+    assert_eq!(heavy_row.get::<i32, _>("concurrency_limit"), 9);
+    assert_eq!(heavy_row.get::<Option<i32>, _>("rpm_limit"), Some(77));
+    assert!(heavy_row.get::<bool, _>("quota_customized"));
+
+    // Verify Redis Hash updated lim_7d in-place AND preserved usage_1d / usage_7d!
+    let mut rconn = h.state.redis.manager();
+    let hash_map: std::collections::HashMap<String, i64> = redis::cmd("HGETALL")
+        .arg(&ukey)
+        .query_async(&mut rconn)
+        .await
+        .unwrap();
+    assert_eq!(
+        hash_map.get("limit_7d").copied(),
+        Some(decimal_usd_to_micros(Decimal::from(220)).unwrap())
+    );
+    assert_eq!(
+        hash_map.get("limit_1d").copied(),
+        Some(decimal_usd_to_micros(Decimal::from(20)).unwrap())
+    );
+    assert_eq!(
+        hash_map.get("usage_1d").copied(),
+        Some(decimal_usd_to_micros(Decimal::new(1234, 2)).unwrap())
+    );
+    assert_eq!(
+        hash_map.get("usage_7d").copied(),
+        Some(decimal_usd_to_micros(Decimal::new(4567, 2)).unwrap())
+    );
+
+    // Verify cust_uid was skipped, admin/disabled/pending untouched
+    let cust_q7: Option<Decimal> = sqlx::query_scalar("SELECT quota_limit_7d FROM users WHERE id = $1")
+        .bind(cust_uid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(cust_q7, Some(Decimal::from(150)));
+    let admin_q7: Option<Decimal> = sqlx::query_scalar("SELECT quota_limit_7d FROM users WHERE id = $1")
+        .bind(admin_uid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(admin_q7, Some(Decimal::from(3000)));
+    let dis_q7: Option<Decimal> = sqlx::query_scalar("SELECT quota_limit_7d FROM users WHERE id = $1")
+        .bind(dis_uid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(dis_q7, Some(Decimal::from(55)));
+    let pend_q7: Option<Decimal> = sqlx::query_scalar("SELECT quota_limit_7d FROM users WHERE id = $1")
+        .bind(pend_uid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(pend_q7, Some(Decimal::ZERO));
+
+    // Verify immediate re-recommend reflects updated live user quota even while L1 usage cache is warm!
+    let (st, rec_after) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation"),
+            Some(&admin_tok),
+            Some(json!({ "lookback_days": 14 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let heavy_sim = rec_after["simulation"]["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["user_id"] == heavy_uid)
+        .unwrap();
+    assert_eq!(
+        Decimal::from_str_exact(heavy_sim["current_limit_7d"].as_str().unwrap()).unwrap(),
+        Decimal::from(220)
+    );
+
+    // 11. Dual-dimension apply + sync_bound_teams_default_quota=true + skip_customized_users=false
+    sqlx::query("UPDATE users SET quota_customized = FALSE WHERE id = $1")
+        .bind(idle_uid)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let (st, ap2) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation/apply"),
+            Some(&admin_tok),
+            Some(json!({
+                "quota_limit_1d": "65",
+                "quota_limit_7d": "240",
+                "skip_customized_users": false,
+                "sync_bound_teams_default_quota": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "apply2: {ap2}");
+    assert_eq!(ap2["updated_user_count"], 3);
+    assert_eq!(ap2["updated_team_count"], 1);
+
+    let (t_q1, t_q7): (Option<Decimal>, Option<Decimal>) =
+        sqlx::query_as("SELECT default_quota_1d, default_quota_7d FROM teams WHERE id = $1")
+            .bind(team_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(t_q1, Some(Decimal::from(65)));
+    assert_eq!(t_q7, Some(Decimal::from(240)));
+
+    // idle_uid kept quota_customized=false, cust_uid kept quota_customized=true (R2-251)
+    let idle_cust: bool = sqlx::query_scalar("SELECT quota_customized FROM users WHERE id = $1")
+        .bind(idle_uid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    let cust_still: bool = sqlx::query_scalar("SELECT quota_customized FROM users WHERE id = $1")
+        .bind(cust_uid)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert!(!idle_cust);
+    assert!(cust_still);
+
+    // Verify audit_logs entry
+    let audit_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM audit_logs WHERE action = 'group.apply_quota_recommendation' AND target_id = $1",
+    )
+    .bind(grp_main.to_string())
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(audit_cnt, 2);
+
+    // 11b. Additional CR regressions:
+    // (a) Disabled group read-only recommendation returns 200 with status="disabled"
+    let (st, rec_dis) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_disabled}/quota-recommendation"),
+            Some(&admin_tok),
+            Some(json!({ "lookback_days": 14 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "disabled group read-only preview: {rec_dis}");
+    assert_eq!(rec_dis["group"]["status"], "disabled");
+
+    // (b) Major #1 + frozen ceiling snapshot + peak_rate_enabled effective multiplier + N=14 today-only rolling_fallback
+    let (st, g_edge) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/groups",
+            Some(&admin_tok),
+            Some(json!({ "name": "Planner-Edge", "rate_multiplier": "1.0" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let grp_edge = g_edge["id"].as_i64().unwrap();
+    sqlx::query("UPDATE groups SET peak_rate_enabled = TRUE WHERE id = $1")
+        .bind(grp_edge)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+
+    // Account 1 in grp_edge: `team` plan with valid snapshot (30%) but $0 local usage -> must impute from global `team` donor ($200)
+    let (st, a_team_zero) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "team-zero-local",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-tz", "plan_type": "team" },
+                "extra": { "auto_pause_7d_threshold": 0.0 },
+                "group_ids": [grp_edge]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_team_zero_id = a_team_zero["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_team_zero_id,
+        json!({
+            "plan_type": "team",
+            "codex_7d_used_percent": 30.0,
+            "codex_7d_reset_at": reset_future,
+            "codex_usage_updated_at": updated_recent
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Global `team` donor in grp_other: $60 at 30% => raw_full $200
+    let (st, a_team_donor) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "team-global-donor",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-td", "plan_type": "team" },
+                "extra": { "auto_pause_7d_threshold": 0.0 },
+                "group_ids": [grp_other]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_team_donor_id = a_team_donor["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_team_donor_id,
+        json!({
+            "plan_type": "team",
+            "codex_7d_used_percent": 30.0,
+            "codex_7d_reset_at": reset_future,
+            "codex_usage_updated_at": updated_recent
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Account 2 in grp_edge: frozen at auto-pause ceiling (85% >= 80%, stale 5h ago, reset_at > now) -> still valid observed_7d!
+    // $85 at 85% => raw_full $100, usable(80%) = $80
+    let stale_5h = (now - Duration::hours(5)).to_rfc3339();
+    let (st, a_frozen) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "frozen-ceiling-acct",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-fr", "plan_type": "enterprise" },
+                "extra": { "auto_pause_7d_threshold": 80.0 },
+                "group_ids": [grp_edge]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_frozen_id = a_frozen["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_frozen_id,
+        json!({
+            "plan_type": "enterprise",
+            "codex_7d_used_percent": 85.0,
+            "codex_7d_reset_at": reset_future,
+            "codex_usage_updated_at": stale_5h
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    h.state.reload_scheduler_snapshot().await;
+
+    // Insert donor log ($60) + frozen account log ($85 in grp_other 6h ago before stale_5h)
+    insert_log(heavy_uid, acc_team_donor_id, grp_other, "60", now - Duration::hours(12)).await;
+    insert_log(heavy_uid, acc_frozen_id, grp_other, "85", now - Duration::hours(6)).await;
+
+    // Insert TODAY-ONLY log in grp_edge with total_cost=$10, actual_cost=$15 (1.5x peak effective multiplier, rolling_fallback!)
+    // Pin timestamp >= business-tz today_start so test is deterministic even during 00:00-00:01 midnight window.
+    let today_start_epoch =
+        apicloud_core::validation::business_day_midnight_epoch(now, h.state.cfg.timezone);
+    let today_start_ts = DateTime::from_timestamp(today_start_epoch, 0).unwrap_or(now);
+    let edge_today_ts = Utc::now().max(today_start_ts + Duration::seconds(1));
+    sqlx::query(
+        r#"
+        INSERT INTO usage_logs (
+            request_id, user_id, team_id, api_key_id, account_id, group_id,
+            model, requested_model, upstream_model, inbound_endpoint, upstream_endpoint,
+            input_tokens, output_tokens, total_cost, actual_cost, account_cost, created_at
+        ) VALUES (
+            $1, $2, $3, 1, $4, $5,
+            'gpt-5.4', 'gpt-5.4', 'gpt-5.4', '/v1/responses', '/v1/responses',
+            1000, 500, 10, 15, 10, $6
+        )
+        "#,
+    )
+    .bind(format!("req-edge-{}", uuid::Uuid::new_v4()))
+    .bind(heavy_uid)
+    .bind(team_id)
+    .bind(acc_team_donor_id)
+    .bind(grp_edge)
+    .bind(edge_today_ts)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+
+    let (st, rec_edge) = h
+        .req(
+            Method::POST,
+            &format!("/api/v1/admin/groups/{grp_edge}/quota-recommendation"),
+            Some(&admin_tok),
+            Some(json!({ "lookback_days": 14 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "edge recommend: {rec_edge}");
+    assert_eq!(rec_edge["params"]["window_mode"], "rolling_fallback");
+    assert_eq!(rec_edge["params"]["effective_lookback_days"], 1);
+    assert_eq!(rec_edge["group"]["effective_multiplier"], 1.5);
+    // team-zero-local imputed $200 + frozen-ceiling observed $80 = $280 raw usable * 1.5x = $420.00!
+    assert_eq!(rec_edge["pool"]["observed_accounts"], 1);
+    assert_eq!(rec_edge["pool"]["median_imputed_accounts"], 1);
+    assert_eq!(
+        Decimal::from_str_exact(rec_edge["pool"]["estimated_capacity_7d"].as_str().unwrap()).unwrap(),
+        Decimal::from(420)
+    );
+
+    // 12. Rate-limit test: exhaust 30/60s budget on recommend endpoint -> 429 QUOTA_PLANNER_RATE_LIMITED
+    let mut hit_429 = false;
+    for _ in 0..35 {
+        let (st, body) = h
+            .req(
+                Method::POST,
+                &format!("/api/v1/admin/groups/{grp_main}/quota-recommendation"),
+                Some(&admin_tok),
+                Some(json!({ "lookback_days": 14 })),
+            )
+            .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(body["error"]["code"], "QUOTA_PLANNER_RATE_LIMITED");
+            hit_429 = true;
+            break;
+        }
+        assert_eq!(st, StatusCode::OK);
+    }
+    assert!(hit_429, "expected 429 QUOTA_PLANNER_RATE_LIMITED after 30 requests");
+}
