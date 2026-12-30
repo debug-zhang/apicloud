@@ -69,7 +69,7 @@ set -uo pipefail
           exit 1
         fi
         ;;
-      "~/"*)
+      [~]/*)
         if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
           NORM_HOME="$(trim_trailing_slashes "$HOME")"
           if [ "$NORM_HOME" = "/" ]; then
