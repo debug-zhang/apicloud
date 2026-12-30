@@ -1765,7 +1765,7 @@ class TestC10ShellPortabilityAndLint(_TempRepoMixin):
         self.write(
             self._SETUP_REL,
             self._valid_script(
-                "case \"foo in bar\" in\n"
+                "case \"${1:-} in bar\" in\n"
                 "  [~]/*) echo ok ;;\n"
                 "  *) : ;;\n"
                 "esac\n"
@@ -1776,7 +1776,7 @@ class TestC10ShellPortabilityAndLint(_TempRepoMixin):
         self.write(
             "scripts/bad_quoted_in_case.sh",
             "#!/usr/bin/env bash\n"
-            "case \"foo in bar\" in \"~/\"*) echo bad ;; esac\n",
+            "case \"${1:-} in bar\" in \"~/\"*) echo bad ;; esac\n",
         )
         errs = MOD.check_c10_shell_portability_and_lint(self.tmp_root)
         self.assertTrue(
