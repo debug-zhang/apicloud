@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 thread_local! {
     static COUNTING_ENABLED: Cell<bool> = const { Cell::new(false) };
     static THREAD_ALLOC_COUNT: AtomicUsize = const { AtomicUsize::new(0) };
+    static THREAD_ALLOC_BYTES: AtomicUsize = const { AtomicUsize::new(0) };
 }
 
 struct CountingAllocator;
@@ -20,6 +21,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
             if enabled.get() {
                 let _ = THREAD_ALLOC_COUNT.try_with(|c| {
                     c.fetch_add(1, Ordering::Relaxed);
+                });
+                let _ = THREAD_ALLOC_BYTES.try_with(|b| {
+                    b.fetch_add(layout.size(), Ordering::Relaxed);
                 });
             }
         });
@@ -36,6 +40,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
                 let _ = THREAD_ALLOC_COUNT.try_with(|c| {
                     c.fetch_add(1, Ordering::Relaxed);
                 });
+                let _ = THREAD_ALLOC_BYTES.try_with(|b| {
+                    b.fetch_add(new_size, Ordering::Relaxed);
+                });
             }
         });
         unsafe { System.realloc(ptr, layout, new_size) }
@@ -47,6 +54,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
                 let _ = THREAD_ALLOC_COUNT.try_with(|c| {
                     c.fetch_add(1, Ordering::Relaxed);
                 });
+                let _ = THREAD_ALLOC_BYTES.try_with(|b| {
+                    b.fetch_add(layout.size(), Ordering::Relaxed);
+                });
             }
         });
         unsafe { System.alloc_zeroed(layout) }
@@ -56,7 +66,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
-fn count_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
+fn count_allocs_and_bytes<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     struct ResetGuard;
     impl Drop for ResetGuard {
         fn drop(&mut self) {
@@ -65,11 +75,18 @@ fn count_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
     }
 
     THREAD_ALLOC_COUNT.with(|c| c.store(0, Ordering::SeqCst));
+    THREAD_ALLOC_BYTES.with(|b| b.store(0, Ordering::SeqCst));
     COUNTING_ENABLED.with(|e| e.set(true));
     let _guard = ResetGuard;
     let res = f();
     COUNTING_ENABLED.with(|e| e.set(false));
     let count = THREAD_ALLOC_COUNT.with(|c| c.load(Ordering::SeqCst));
+    let bytes = THREAD_ALLOC_BYTES.with(|b| b.load(Ordering::SeqCst));
+    (res, count, bytes)
+}
+
+fn count_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let (res, count, _bytes) = count_allocs_and_bytes(f);
     (res, count)
 }
 
@@ -98,6 +115,15 @@ fn build_realistic_delta_corpus(count: usize) -> (Vec<String>, Vec<Vec<u8>>) {
             delta.push_str(snippet);
         }
         delta.truncate(target_delta_len);
+        // Strip a dangling trailing escape backslash so every generated delta frame is strict JSON.
+        let trailing_backslashes = delta
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count();
+        if !trailing_backslashes.is_multiple_of(2) {
+            delta.pop();
+        }
 
         let ws_json = format!(
             "{{\"type\":\"{ev_type}\",\"sequence_number\":{i},\"item_id\":\"item_{i:04}\",\"output_index\":0,\"content_index\":0,\"delta\":\"{delta}\"}}"
@@ -124,14 +150,18 @@ fn build_realistic_delta_corpus(count: usize) -> (Vec<String>, Vec<Vec<u8>>) {
 
 #[test]
 fn test_counting_allocator_is_non_vacuous() {
-    let (boxed, allocs_box) = count_allocs(|| black_box(Box::new([7u8; 64])));
+    let (boxed, allocs_box, bytes_box) = count_allocs_and_bytes(|| black_box(Box::new([7u8; 64])));
     drop(boxed);
     assert!(
         allocs_box >= 1,
         "CountingAllocator must observe heap allocations (Box), got {allocs_box}"
     );
+    assert!(
+        bytes_box >= 64,
+        "CountingAllocator must observe heap allocation bytes (>= 64 for Box<[u8; 64]>), got {bytes_box}"
+    );
 
-    let (rewritten, allocs_rewrite) = count_allocs(|| {
+    let (rewritten, allocs_rewrite, bytes_rewrite) = count_allocs_and_bytes(|| {
         rewrite_capacity_shed_ws_frame(
             r#"{"type":"error","error":{"code":"server_is_overloaded","retry_after":12}}"#,
         )
@@ -140,6 +170,10 @@ fn test_counting_allocator_is_non_vacuous() {
     assert!(
         allocs_rewrite >= 1,
         "Capacity-shed JSON rewrite path must report positive allocations, got {allocs_rewrite}"
+    );
+    assert!(
+        bytes_rewrite > 0,
+        "Capacity-shed JSON rewrite path must report positive allocated bytes, got {bytes_rewrite}"
     );
 }
 
@@ -267,4 +301,94 @@ fn test_sse_capacity_shed_rewriter_coalesces_50_consecutive_deltas_into_single_s
     assert!(!mid_err.contains("server_is_overloaded"));
     assert!(!mid_err.contains("retry_after"));
     assert!(rewriter.is_at_boundary());
+}
+
+#[test]
+fn test_adversarial_4mib_non_sse_single_line_preview_bounded_alloc() {
+    let unit = "网关错误预览🚀多字节字符边界保护🔥".as_bytes();
+    assert!(
+        unit.len() > 4 && !unit.contains(&b'\n') && !unit.contains(&b'\r'),
+        "unit must be multi-byte single-line UTF-8"
+    );
+    let target_len = 4 * 1024 * 1024;
+    let mut payload_4mib = Vec::with_capacity(target_len + unit.len());
+    while payload_4mib.len() < target_len {
+        payload_4mib.extend_from_slice(unit);
+    }
+    assert!(
+        payload_4mib.len() >= target_len && payload_4mib.len() < 8 * 1024 * 1024,
+        "payload length {} must sit between 4 MiB and 8 MiB line cap",
+        payload_4mib.len()
+    );
+
+    let mut inspector = SseFrameInspector::new();
+    // Stage the 4 MiB non-SSE line into line_buf first so we isolate the `finish_line()` hotspot.
+    inspector.feed(black_box(&payload_4mib));
+
+    let ((), _allocs, alloc_bytes) = count_allocs_and_bytes(|| {
+        inspector.feed(black_box(b"\n"));
+    });
+    assert!(
+        alloc_bytes < 16 * 1024,
+        "finish_line() on a 4 MiB multi-byte non-SSE line must allocate < 16 KiB (prevent full String::from_utf8_lossy regression), got {alloc_bytes} bytes"
+    );
+
+    inspector.finish();
+    assert_eq!(
+        inspector.telemetry.non_event_preview.chars().count(),
+        512,
+        "non_event_preview must capture exactly 512 chars"
+    );
+    assert!(
+        !inspector.telemetry.non_event_preview.contains('\u{FFFD}'),
+        "non_event_preview must never emit U+FFFD replacement chars on multi-byte boundary truncation"
+    );
+}
+
+#[test]
+fn test_hotpath_zero_alloc_on_mixed_sse_with_keepalive_and_done() {
+    let (_ws_frames, sse_events) = build_realistic_delta_corpus(1_000);
+
+    let mut mixed_chunks: Vec<Vec<u8>> = Vec::with_capacity(110);
+    for group in sse_events.chunks(10) {
+        mixed_chunks.push(b": keepalive\n\n".to_vec());
+        let mut chunk = Vec::new();
+        for ev in group {
+            chunk.extend_from_slice(ev);
+        }
+        mixed_chunks.push(chunk);
+    }
+    mixed_chunks.push(b"data: [DONE]\n\n".to_vec());
+
+    let mut inspector = SseFrameInspector::new();
+    // Warm up the 3 distinct delta event type strings in `seen_event_types`.
+    for warmup in &sse_events[..3] {
+        inspector.feed(warmup);
+    }
+    assert!(inspector.saw_semantic_output);
+    assert_eq!(inspector.telemetry.seen_event_types.len(), 3);
+    let staged_before = inspector.telemetry.staged_event_count;
+
+    let ((), allocs, alloc_bytes) = count_allocs_and_bytes(|| {
+        for chunk in &mixed_chunks {
+            inspector.feed(black_box(chunk));
+        }
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "mixed keepalive + 1,000 deltas + [DONE] must perform 0 heap allocations in steady state, got {allocs} ({alloc_bytes} bytes)"
+    );
+    assert_eq!(
+        alloc_bytes, 0,
+        "mixed keepalive + 1,000 deltas + [DONE] must allocate 0 bytes in steady state, got {alloc_bytes}"
+    );
+    assert!(inspector.telemetry.saw_done_sentinel);
+    assert!(inspector.telemetry.non_event_preview.is_empty());
+    assert!(
+        inspector.telemetry.staged_event_count >= staged_before + 1_000,
+        "expected >= {} staged events, got {}",
+        staged_before + 1_000,
+        inspector.telemetry.staged_event_count
+    );
 }

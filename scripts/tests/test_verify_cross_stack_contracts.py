@@ -1640,5 +1640,153 @@ class TestC9CoverageAndModels(_TempRepoMixin):
         self.assertTrue(any("MIN_BE_LINES" in e for e in errs), errs)
 
 
+class TestC10ShellPortabilityAndLint(_TempRepoMixin):
+    _SETUP_REL = "backend/crates/apicloud-server/assets/codex-apicloud-setup.sh"
+
+    def _valid_script(self, body: str = "") -> str:
+        return (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "helper() {\n"
+            "  local x=\"\"\n"
+            "  x=\"$(echo ok)\"\n"
+            "  case \"${x}\" in\n"
+            "    [~]/*) printf '%s\\n' \"${x}\" ;;\n"
+            "    *) : ;;\n"
+            "  esac\n"
+            "}\n"
+            f"{body}\n"
+        )
+
+    def test_c10_passes_valid_bash32_script_and_skips_comments_and_heredocs(self) -> None:
+        self.write(
+            self._SETUP_REL,
+            self._valid_script(
+                "# local ignored=$(echo bad)\n"
+                "# declare -A ignored\n"
+                "cat <<'EOF'\n"
+                "local x=$(not bash)\n"
+                "declare -A map\n"
+                "mapfile -t arr\n"
+                "echo hi &>> /tmp/x\n"
+                "\"~/'*)\n"
+                "EOF\n"
+            ),
+        )
+        self.write("scripts/ok.sh", self._valid_script())
+        self.assertEqual(MOD.check_c10_shell_portability_and_lint(self.tmp_root), [])
+
+    def test_c10_detects_sc2088_quoted_tilde_in_case_pattern(self) -> None:
+        self.write(
+            self._SETUP_REL,
+            "#!/usr/bin/env bash\n"
+            "case \"$1\" in\n"
+            "  \"~/\"*) echo home ;;\n"
+            "esac\n",
+        )
+        errs = MOD.check_c10_shell_portability_and_lint(self.tmp_root)
+        self.assertTrue(any("SC2088" in e and self._SETUP_REL in e for e in errs), errs)
+
+        self.write(
+            "scripts/single_quote_tilde.sh",
+            "#!/usr/bin/env bash\n"
+            "case \"$1\" in\n"
+            "  '~/'*) echo home ;;\n"
+            "esac\n",
+        )
+        errs = MOD.check_c10_shell_portability_and_lint(self.tmp_root)
+        self.assertTrue(
+            any("SC2088" in e and "scripts/single_quote_tilde.sh" in e for e in errs),
+            errs,
+        )
+
+    def test_c10_detects_sc2155_local_command_subst(self) -> None:
+        self.write(self._SETUP_REL, self._valid_script())
+        self.write(
+            "scripts/bad_local.sh",
+            "#!/usr/bin/env bash\n"
+            "f() {\n"
+            "  local x=$(echo bad)\n"
+            "  printf '%s\\n' \"${x}\"\n"
+            "}\n",
+        )
+        errs = MOD.check_c10_shell_portability_and_lint(self.tmp_root)
+        self.assertTrue(any("SC2155" in e and "scripts/bad_local.sh:3" in e for e in errs), errs)
+
+    def test_c10_detects_bash32_forbidden_features(self) -> None:
+        self.write(self._SETUP_REL, self._valid_script())
+        self.write(
+            "scripts/bad_declare.sh",
+            "#!/usr/bin/env bash\ndeclare -A m\n",
+        )
+        self.write(
+            "scripts/bad_mapfile.sh",
+            "#!/usr/bin/env bash\nmapfile -t a < /dev/null\n",
+        )
+        self.write(
+            "scripts/bad_append.sh",
+            "#!/usr/bin/env bash\necho hi &>> /dev/null\n",
+        )
+        errs = MOD.check_c10_shell_portability_and_lint(self.tmp_root)
+        self.assertTrue(any("declare -A" in e and "bad_declare.sh" in e for e in errs), errs)
+        self.assertTrue(any("mapfile" in e and "bad_mapfile.sh" in e for e in errs), errs)
+        self.assertTrue(any("&>>" in e and "bad_append.sh" in e for e in errs), errs)
+
+    def test_c10_detects_bash_syntax_error(self) -> None:
+        self.write(self._SETUP_REL, self._valid_script())
+        self.write(
+            "scripts/syntax_err.sh",
+            "#!/usr/bin/env bash\nif [ 1 -eq 1 ]; then\n  echo missing_fi\n",
+        )
+        errs = MOD.check_c10_shell_portability_and_lint(self.tmp_root)
+        self.assertTrue(
+            any("bash -n syntax check failed" in e and "syntax_err.sh" in e for e in errs),
+            errs,
+        )
+
+    def test_c10_skips_backslash_escaped_heredoc_delimiter(self) -> None:
+        self.write(
+            self._SETUP_REL,
+            self._valid_script(
+                "cat <<\\EOF\n"
+                "local x=$(not bash)\n"
+                "declare -A map\n"
+                "mapfile -t arr\n"
+                "echo hi &>> /tmp/x\n"
+                "case \"$1\" in\n"
+                "  \"~/\"*) echo ignored ;;\n"
+                "esac\n"
+                "EOF\n"
+            ),
+        )
+        self.assertEqual(MOD.check_c10_shell_portability_and_lint(self.tmp_root), [])
+
+    def test_c10_case_in_keyword_ignores_quoted_in(self) -> None:
+        self.write(
+            self._SETUP_REL,
+            self._valid_script(
+                "case \"foo in bar\" in\n"
+                "  [~]/*) echo ok ;;\n"
+                "  *) : ;;\n"
+                "esac\n"
+            ),
+        )
+        self.assertEqual(MOD.check_c10_shell_portability_and_lint(self.tmp_root), [])
+
+        self.write(
+            "scripts/bad_quoted_in_case.sh",
+            "#!/usr/bin/env bash\n"
+            "case \"foo in bar\" in \"~/\"*) echo bad ;; esac\n",
+        )
+        errs = MOD.check_c10_shell_portability_and_lint(self.tmp_root)
+        self.assertTrue(
+            any("SC2088" in e and "scripts/bad_quoted_in_case.sh:2" in e for e in errs),
+            errs,
+        )
+
+    def test_c10_real_repo_scripts_pass(self) -> None:
+        self.assertEqual(MOD.check_c10_shell_portability_and_lint(REPO_ROOT), [])
+
+
 if __name__ == "__main__":
     unittest.main()

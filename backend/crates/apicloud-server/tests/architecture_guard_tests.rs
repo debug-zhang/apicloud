@@ -3087,6 +3087,7 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
         "set_account_error",
         "record_overload",
         "record_error",
+        "record_model_transient_failure",
         "record_stream_timeout",
         "record_forbidden_403",
         "trigger_scheduler_reload_and_broadcast",
@@ -3153,6 +3154,7 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
             UpstreamErrorAction::CapacityShed { .. } => {
                 let _ = state.ewma.record_overload(acc.id);
                 state.ewma.record_error(acc.id);
+                state.ewma.record_model_transient_failure(acc.id, "gpt-5");
                 let _ = state.ewma.record_stream_timeout(acc.id);
                 let _ = state.ewma.record_forbidden_403(acc.id);
                 let _ = set_account_overload(&state.db, acc.id, until).await;
@@ -4704,9 +4706,42 @@ fn check_g19_encrypted_strip_single_entry(gw_cleaned: &str) -> Vec<String> {
         .map(|(_, _, b)| b.as_str());
     match helper_body {
         Some(b) => {
-            if !b.contains("has_unstrippable_account_bound_reference(") {
+            let pre_pos = b.find("has_unstrippable_account_bound_reference(");
+            let strip_pos = b.find("strip_invalid_encrypted_content_in_value(");
+            match (pre_pos, strip_pos) {
+                (Some(pre), Some(strip)) => {
+                    if pre >= strip {
+                        violations.push(
+                            "try_strip_encrypted_for_retry must call `has_unstrippable_account_bound_reference(` strictly before `strip_invalid_encrypted_content_in_value(`"
+                                .to_string(),
+                        );
+                    }
+                }
+                (None, _) => {
+                    violations.push(
+                        "try_strip_encrypted_for_retry must check `has_unstrippable_account_bound_reference(`"
+                            .to_string(),
+                    );
+                }
+                (Some(_), None) => {
+                    violations.push(
+                        "try_strip_encrypted_for_retry must call `strip_invalid_encrypted_content_in_value(`"
+                            .to_string(),
+                    );
+                }
+            }
+            let compact: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+            let after_strip = strip_pos
+                .and_then(|_| compact.find("strip_invalid_encrypted_content_in_value("))
+                .map(|idx| &compact[idx..])
+                .unwrap_or(compact.as_str());
+            let has_empty_input_guard = after_strip
+                .find("get(\"input\")")
+                .zip(after_strip.find("is_empty()"))
+                .is_some_and(|(get_pos, empty_pos)| get_pos < empty_pos);
+            if !has_empty_input_guard {
                 violations.push(
-                    "try_strip_encrypted_for_retry must check `has_unstrippable_account_bound_reference(`"
+                    "try_strip_encrypted_for_retry must reject retrying when stripped `input` is empty (`get(\"input\")` + `is_empty()`)"
                         .to_string(),
                 );
             }
@@ -4768,6 +4803,33 @@ fn g19_invalid_encrypted_single_entry_and_client_4xx_non_sla() {
     assert!(
         bad.len() >= 5,
         "G19 self-check must catch missing guard, direct strip call, 502 encrypted failure, and missing non-SLA gates: {bad:?}"
+    );
+
+    let bad_order = check_g19_encrypted_strip_single_entry(
+        r#"fn try_strip_encrypted_for_retry(v: &mut Value) {
+               let r = strip_invalid_encrypted_content_in_value(v);
+               if v.get("input").and_then(Value::as_array).is_some_and(|a| a.is_empty()) { return false; }
+               r > 0 && !has_unstrippable_account_bound_reference(v)
+           }"#,
+    );
+    assert!(
+        bad_order
+            .iter()
+            .any(|v| v.contains("strictly before `strip_invalid_encrypted_content_in_value(`")),
+        "G19 self-check must catch strip-before-check ordering: {bad_order:?}"
+    );
+
+    let bad_empty_input = check_g19_encrypted_strip_single_entry(
+        r#"fn try_strip_encrypted_for_retry(v: &mut Value) {
+               if has_unstrippable_account_bound_reference(v) { return false; }
+               strip_invalid_encrypted_content_in_value(v) > 0
+           }"#,
+    );
+    assert!(
+        bad_empty_input
+            .iter()
+            .any(|v| v.contains("stripped `input` is empty")),
+        "G19 self-check must catch missing empty `input` guard: {bad_empty_input:?}"
     );
 
     let violations = check_g19_encrypted_strip_single_entry(&gw_cleaned);
@@ -4876,6 +4938,896 @@ fn g21_sticky_escape_tests_pin_explicit_threshold() {
     assert!(
         violations.is_empty(),
         "G21 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G22: H2 keepalive lower bounds (`interval >= 20s`, `timeout >= 15s`) and
+//      burst-collapse window + reset in `record_proxy_h2_error_at`
+// =============================================================================
+fn parse_duration_from_secs_after_setting(tail: &str) -> Option<u64> {
+    let mut s = tail.trim_start();
+    if let Some(rest) = s.strip_prefix('=') {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_prefix('(') {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_prefix("Some") {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('(')?;
+        s = rest.trim_start();
+    }
+    let rest = s.strip_prefix("Duration::from_secs")?;
+    let rest = rest.trim_start().strip_prefix('(')?;
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '_')
+        .filter(|c| *c != '_')
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn check_g22_h2_keepalive_and_burst_collapse(
+    rel: &str,
+    pool_cleaned: &str,
+) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let fns = extract_fn_bodies(pool_cleaned);
+
+    let mut interval_hits = 0usize;
+    let mut timeout_hits = 0usize;
+    match fns.iter().find(|(n, _, _)| n == "build_wreq_client") {
+        Some((_, _, body)) => {
+            for (field, min_secs, counter) in [
+                ("keep_alive_interval", 20u64, &mut interval_hits),
+                ("keep_alive_timeout", 15u64, &mut timeout_hits),
+            ] {
+                let mut offset = 0usize;
+                let bytes = body.as_bytes();
+                while let Some(pos) = body[offset..].find(field) {
+                    let abs = offset + pos;
+                    let end = abs + field.len();
+                    offset = end;
+                    let left_ok = abs == 0 || !is_ident_char(bytes[abs - 1]);
+                    let right_ok = end == bytes.len() || !is_ident_char(bytes[end]);
+                    if !left_ok || !right_ok {
+                        continue;
+                    }
+                    match parse_duration_from_secs_after_setting(&body[end..]) {
+                        Some(secs) => {
+                            *counter += 1;
+                            if secs < min_secs {
+                                violations.push(format!(
+                                    "{rel}: `build_wreq_client` sets `{field}` to {secs}s (must be >= {min_secs}s)"
+                                ));
+                            }
+                        }
+                        None => violations.push(format!(
+                            "{rel}: `build_wreq_client` sets `{field}` with non-literal duration (must use `Duration::from_secs(N)`)"
+                        )),
+                    }
+                }
+            }
+            if interval_hits < 2 || timeout_hits < 2 {
+                violations.push(format!(
+                    "{rel}: `build_wreq_client` must configure >= 2 pairs of `keep_alive_interval`/`keep_alive_timeout` (found interval={interval_hits}, timeout={timeout_hits})"
+                ));
+            }
+        }
+        None => violations.push(format!("{rel}: missing `build_wreq_client` function")),
+    }
+
+    match fns.iter().find(|(n, _, _)| n == "record_proxy_h2_error_at") {
+        Some((_, _, body)) => {
+            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            if !contains_word(body, "last_error_at")
+                || !body.contains("saturating_duration_since")
+            {
+                violations.push(format!(
+                    "{rel}: `record_proxy_h2_error_at` must collapse concurrent H2 error bursts using `last_error_at` and `saturating_duration_since`"
+                ));
+            }
+            let trip_branches = extract_if_branch_bodies(body, "entry.errors");
+            let trip_resets_last_error = trip_branches
+                .iter()
+                .any(|(_, b)| {
+                    let c: String = b.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    c.contains("fallback_until=Some(") && c.contains("last_error_at=None")
+                })
+                || compact
+                    .find("entry.errors>=threshold")
+                    .and_then(|idx| {
+                        let tail = &compact[idx..];
+                        let open = tail.find('{')?;
+                        let close = find_balanced_rust_delimiter(tail, open, b'{', b'}')?;
+                        Some(&tail[open + 1..close])
+                    })
+                    .is_some_and(|block| block.contains("last_error_at=None"));
+            if !trip_resets_last_error {
+                violations.push(format!(
+                    "{rel}: `record_proxy_h2_error_at` must reset `last_error_at = None` when tripping H1 fallback"
+                ));
+            }
+        }
+        None => violations.push(format!(
+            "{rel}: missing `record_proxy_h2_error_at` function"
+        )),
+    }
+
+    (interval_hits.min(timeout_hits), violations)
+}
+
+#[test]
+fn g22_h2_keepalive_bounds_and_burst_collapse() {
+    let pool_rel = "backend/crates/apicloud-openai/src/pool.rs";
+    let pool_raw = std::fs::read_to_string(repo_root().join(pool_rel)).expect("read pool.rs");
+    let pool_cleaned = strip_rust_comments(&extract_non_test_source(&pool_raw));
+
+    let bad_timeout_and_burst = r#"
+        fn build_wreq_client() {
+            h2.keep_alive_interval = Some(Duration::from_secs(30));
+            h2.keep_alive_timeout = Duration::from_secs(10);
+            let _ = Http2Options::builder()
+                .keep_alive_interval(Duration::from_secs(15))
+                .keep_alive_timeout(Duration::from_secs(20));
+        }
+        fn record_proxy_h2_error_at(&self, now: Instant) {
+            if entry.errors >= threshold {
+                entry.fallback_until = Some(now);
+                entry.errors = 0;
+            }
+        }
+    "#;
+    let (_, bad_hits) =
+        check_g22_h2_keepalive_and_burst_collapse("syn_pool.rs", bad_timeout_and_burst);
+    assert!(
+        bad_hits.iter().any(|v| v.contains("keep_alive_timeout") && v.contains("10s")),
+        "G22 self-check must catch 10s keep_alive_timeout: {bad_hits:?}"
+    );
+    assert!(
+        bad_hits.iter().any(|v| v.contains("keep_alive_interval") && v.contains("15s")),
+        "G22 self-check must catch 15s keep_alive_interval: {bad_hits:?}"
+    );
+    assert!(
+        bad_hits.iter().any(|v| v.contains("last_error_at") && v.contains("saturating_duration_since")),
+        "G22 self-check must catch missing burst-collapse window: {bad_hits:?}"
+    );
+    assert!(
+        bad_hits.iter().any(|v| v.contains("last_error_at = None")),
+        "G22 self-check must catch missing `last_error_at = None` reset on trip: {bad_hits:?}"
+    );
+
+    let (pair_count, violations) =
+        check_g22_h2_keepalive_and_burst_collapse(pool_rel, &pool_cleaned);
+    assert!(
+        pair_count >= 2,
+        "G22 non-vacuous guard: expected >= 2 keepalive pairs in {pool_rel}, found {pair_count}"
+    );
+    assert!(
+        violations.is_empty(),
+        "G22 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G23: Gateway transport/stream/capacity-shed 503 errors must carry explicit
+//      semantic ErrorCategory (never fall back to default generic/rate-limit)
+// =============================================================================
+fn check_g23_gateway_error_categories(
+    rel: &str,
+    gw_cleaned: &str,
+) -> (usize, usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut svc_unavail_calls = 0usize;
+    let mut transport_cat_calls = 0usize;
+
+    let needle = "AppError::service_unavailable(";
+    let mut off = 0usize;
+    while let Some(pos) = gw_cleaned[off..].find(needle) {
+        let abs = off + pos;
+        let open_paren = abs + needle.len() - 1;
+        off = abs + needle.len();
+        let Some(close_paren) =
+            find_balanced_rust_delimiter(gw_cleaned, open_paren, b'(', b')')
+        else {
+            continue;
+        };
+        svc_unavail_calls += 1;
+        let line_no = gw_cleaned[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        let args = split_top_level_rust_args(&gw_cleaned[open_paren + 1..close_paren]);
+        if args.len() >= 2 {
+            let phase_compact: String = args[0].chars().filter(|c| !c.is_whitespace()).collect();
+            if phase_compact == "ErrorPhase::Upstream" {
+                for (_, code) in extract_string_literals(args[1]) {
+                    let forbidden = matches!(
+                        code.as_str(),
+                        "UPSTREAM_TRANSPORT_ERROR"
+                            | "UPSTREAM_EMPTY_STREAM"
+                            | "UPSTREAM_CAPACITY_SHED"
+                    ) || code.starts_with("UPSTREAM_STREAM_");
+                    if forbidden {
+                        violations.push(format!(
+                            "{rel}:{line_no}: `{code}` must use `AppError::upstream_service_unavailable(..., ErrorCategory::*, ...)`, not `AppError::service_unavailable(ErrorPhase::Upstream, ...)`"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let up_needle = "AppError::upstream_service_unavailable(";
+    let mut up_off = 0usize;
+    while let Some(pos) = gw_cleaned[up_off..].find(up_needle) {
+        let abs = up_off + pos;
+        let open_paren = abs + up_needle.len() - 1;
+        up_off = abs + up_needle.len();
+        let Some(close_paren) =
+            find_balanced_rust_delimiter(gw_cleaned, open_paren, b'(', b')')
+        else {
+            continue;
+        };
+        let line_no = gw_cleaned[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        let args = split_top_level_rust_args(&gw_cleaned[open_paren + 1..close_paren]);
+        if args.len() >= 3
+            && extract_string_literals(args[0])
+                .iter()
+                .any(|(_, s)| s == "UPSTREAM_TRANSPORT_ERROR")
+        {
+            let cat_compact: String = args[2].chars().filter(|c| !c.is_whitespace()).collect();
+            if cat_compact == "ErrorCategory::TransportOrStream" {
+                transport_cat_calls += 1;
+            } else {
+                violations.push(format!(
+                    "{rel}:{line_no}: `UPSTREAM_TRANSPORT_ERROR` must pass `ErrorCategory::TransportOrStream`, got `{}`",
+                    args[2].trim()
+                ));
+            }
+        }
+    }
+
+    if transport_cat_calls < 2 {
+        violations.push(format!(
+            "{rel}: expected >= 2 `UPSTREAM_TRANSPORT_ERROR` calls via `AppError::upstream_service_unavailable` with `ErrorCategory::TransportOrStream`, found {transport_cat_calls}"
+        ));
+    }
+
+    (svc_unavail_calls, transport_cat_calls, violations)
+}
+
+#[test]
+fn g23_gateway_semantic_error_category_not_rate_limit() {
+    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
+    let gw_raw = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    let bad_src = r#"
+        fn f() {
+            let _ = AppError::service_unavailable(ErrorPhase::Upstream, "UPSTREAM_TRANSPORT_ERROR", "x", Some(5));
+            let _ = AppError::service_unavailable(ErrorPhase::Upstream, "UPSTREAM_EMPTY_STREAM", "x", Some(5));
+            let _ = AppError::service_unavailable(ErrorPhase::Upstream, "UPSTREAM_CAPACITY_SHED", "x", Some(5));
+            let _ = AppError::service_unavailable(ErrorPhase::Upstream, "UPSTREAM_STREAM_BROKEN", "x", Some(5));
+        }
+    "#;
+    let (bad_svc, _, bad_hits) = check_g23_gateway_error_categories("syn_gw.rs", bad_src);
+    assert_eq!(bad_svc, 4, "G23 self-check must scan all 4 calls");
+    assert!(
+        bad_hits.len() >= 5,
+        "G23 self-check must reject all 4 forbidden codes plus missing TransportOrStream calls: {bad_hits:?}"
+    );
+
+    let (svc_calls, transport_calls, violations) =
+        check_g23_gateway_error_categories(gw_rel, &gw_cleaned);
+    assert!(
+        svc_calls >= 5,
+        "G23 non-vacuous guard: expected >= 5 `AppError::service_unavailable(` calls in {gw_rel}, found {svc_calls}"
+    );
+    assert!(
+        transport_calls >= 2,
+        "G23 non-vacuous guard: expected >= 2 `UPSTREAM_TRANSPORT_ERROR` `TransportOrStream` calls in {gw_rel}, found {transport_calls}"
+    );
+    assert!(
+        violations.is_empty(),
+        "G23 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G24: `AccountDeactivated` must rely strictly on structured error code/type
+//      (all 24 literals), never free-text `err_msg` / `lower` / `body_text`
+// =============================================================================
+fn check_g24_account_deactivated_structured_only(
+    rel: &str,
+    src_cleaned: &str,
+) -> (usize, usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let fns = extract_fn_bodies(src_cleaned);
+    let mut branch_count = 0usize;
+
+    let forbidden_free_text = [
+        "err_msg.contains(",
+        "lower.contains(",
+        "body_text.contains(",
+        "msg.contains(",
+        "snippet.contains(",
+    ];
+
+    match fns.iter().find(|(n, _, _)| n == "classify_upstream_error") {
+        Some((_, _, body)) => {
+            let needle = "UpstreamErrorAction::AccountDeactivated";
+            let mut off = 0usize;
+            while let Some(pos) = body[off..].find(needle) {
+                let abs = off + pos;
+                off = abs + needle.len();
+                let prefix = &body[..abs];
+                let Some(if_pos) = prefix.rfind("if ") else {
+                    violations.push(format!(
+                        "{rel}: `UpstreamErrorAction::AccountDeactivated` must sit inside an explicit `if` branch"
+                    ));
+                    continue;
+                };
+                branch_count += 1;
+                let branch_tail = &body[if_pos..];
+                let Some(open_brace) = branch_tail.find('{') else {
+                    violations.push(format!(
+                        "{rel}: malformed `if` guard for `UpstreamErrorAction::AccountDeactivated`"
+                    ));
+                    continue;
+                };
+                let cond = &branch_tail[..open_brace];
+                let cond_compact: String = cond.chars().filter(|c| !c.is_whitespace()).collect();
+                for pat in forbidden_free_text {
+                    if cond_compact.contains(pat) {
+                        violations.push(format!(
+                            "{rel}: `AccountDeactivated` condition must never use free-text `{pat}`"
+                        ));
+                    }
+                }
+                if !cond.contains("is_openai_account_deactivated_code(") {
+                    violations.push(format!(
+                        "{rel}: `AccountDeactivated` condition must delegate to `is_openai_account_deactivated_code(`"
+                    ));
+                }
+                if let Some(close_brace) =
+                    find_balanced_rust_delimiter(branch_tail, open_brace, b'{', b'}')
+                {
+                    let arm_body_compact: String = branch_tail[open_brace + 1..close_brace]
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    for pat in forbidden_free_text {
+                        if arm_body_compact.contains(pat) {
+                            violations.push(format!(
+                                "{rel}: `AccountDeactivated` branch body must never use free-text `{pat}`"
+                            ));
+                        }
+                    }
+                }
+            }
+            if branch_count == 0 {
+                violations.push(format!(
+                    "{rel}: `classify_upstream_error` must contain an `UpstreamErrorAction::AccountDeactivated` branch"
+                ));
+            }
+        }
+        None => violations.push(format!("{rel}: missing `classify_upstream_error` function")),
+    }
+
+    let nouns = ["account", "workspace", "organization", "org"];
+    let adjs = ["deactivated", "disabled", "suspended"];
+    let mut expected = std::collections::BTreeSet::new();
+    for noun in nouns {
+        for adj in adjs {
+            expected.insert(format!("{noun}_{adj}"));
+            expected.insert(format!("{adj}_{noun}"));
+        }
+    }
+    debug_assert_eq!(expected.len(), 24);
+
+    let mut literal_count = 0usize;
+    match fns
+        .iter()
+        .find(|(n, _, _)| n == "is_openai_account_deactivated_code")
+    {
+        Some((_, _, body)) => {
+            let found: std::collections::BTreeSet<String> = extract_string_literals(body)
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect();
+            literal_count = found.len();
+            let missing: Vec<&String> = expected.difference(&found).collect();
+            if !missing.is_empty() {
+                violations.push(format!(
+                    "{rel}: `is_openai_account_deactivated_code` is missing {} expected literals: {:?}",
+                    missing.len(),
+                    missing
+                ));
+            }
+        }
+        None => violations.push(format!(
+            "{rel}: missing `is_openai_account_deactivated_code` function"
+        )),
+    }
+
+    (branch_count, literal_count, violations)
+}
+
+#[test]
+fn g24_account_deactivated_structured_code_only_no_free_text() {
+    let err_rel = "backend/crates/apicloud-openai/src/upstream_error.rs";
+    let err_raw =
+        std::fs::read_to_string(repo_root().join(err_rel)).expect("read upstream_error.rs");
+    let err_cleaned = strip_rust_comments(&extract_non_test_source(&err_raw));
+
+    let bad_src = r#"
+        fn is_openai_account_deactivated_code(code: &str) -> bool {
+            matches!(code, "account_deactivated")
+        }
+        fn classify_upstream_error(status: u16, err_msg: &str) -> UpstreamErrorAction {
+            if matches!(status, 401 | 403) && err_msg.contains("account_deactivated") {
+                return UpstreamErrorAction::AccountDeactivated { snippet: String::new() };
+            }
+            UpstreamErrorAction::ClientOrPolicyError
+        }
+    "#;
+    let (_, _, bad_hits) = check_g24_account_deactivated_structured_only("syn_err.rs", bad_src);
+    assert!(
+        bad_hits.iter().any(|v| v.contains("err_msg.contains(")),
+        "G24 self-check must reject free-text `err_msg.contains(`: {bad_hits:?}"
+    );
+    assert!(
+        bad_hits.iter().any(|v| v.contains("missing 23 expected literals")),
+        "G24 self-check must catch incomplete deactivation code list: {bad_hits:?}"
+    );
+
+    let (branch_count, literal_count, violations) =
+        check_g24_account_deactivated_structured_only(err_rel, &err_cleaned);
+    assert!(
+        branch_count >= 1,
+        "G24 non-vacuous guard: expected >= 1 `AccountDeactivated` branch in {err_rel}, found {branch_count}"
+    );
+    assert!(
+        literal_count >= 24,
+        "G24 non-vacuous guard: expected >= 24 deactivation literals in {err_rel}, found {literal_count}"
+    );
+    assert!(
+        violations.is_empty(),
+        "G24 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G25: `QuotaPersistDecision::PersistQuiet`, idle zero-usage reset suppression,
+//      and bounded `node_id`-keyed `*_DEBOUNCE` DashMaps
+// =============================================================================
+fn check_g25_quota_quiet_and_debouncers(rel: &str, gw_cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let fns = extract_fn_bodies(gw_cleaned);
+
+    // 1. Enum QuotaPersistDecision must include PersistQuiet
+    match gw_cleaned.find("enum QuotaPersistDecision") {
+        Some(pos) => {
+            let tail = &gw_cleaned[pos..];
+            match tail
+                .find('{')
+                .and_then(|o| find_balanced_rust_delimiter(tail, o, b'{', b'}').map(|c| &tail[o + 1..c]))
+            {
+                Some(body) if contains_word(body, "PersistQuiet") => {}
+                _ => violations.push(format!(
+                    "{rel}: `enum QuotaPersistDecision` must define `PersistQuiet`"
+                )),
+            }
+        }
+        None => violations.push(format!("{rel}: missing `enum QuotaPersistDecision`")),
+    }
+
+    // 2. `quota_reset_at_changed` must suppress idle zero-usage drift (`<= 0.0`)
+    match fns.iter().find(|(n, _, _)| n == "quota_reset_at_changed") {
+        Some((_, _, body)) => {
+            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            if !compact.contains("<=0.0") {
+                violations.push(format!(
+                    "{rel}: `quota_reset_at_changed` must suppress zero-usage drift via `<= 0.0`"
+                ));
+            }
+        }
+        None => violations.push(format!("{rel}: missing `quota_reset_at_changed` function")),
+    }
+
+    // 3. `should_persist_codex_quota_patch` must invoke `quota_reset_at_changed(`
+    match fns
+        .iter()
+        .find(|(n, _, _)| n == "should_persist_codex_quota_patch")
+    {
+        Some((_, _, body)) => {
+            if !body.contains("quota_reset_at_changed(") {
+                violations.push(format!(
+                    "{rel}: `should_persist_codex_quota_patch` must call `quota_reset_at_changed(`"
+                ));
+            }
+        }
+        None => violations.push(format!(
+            "{rel}: missing `should_persist_codex_quota_patch` function"
+        )),
+    }
+
+    // 4. Every module-level `static *_DEBOUNCE: LazyLock<DashMap<...>>` must key by String
+    //    (node_id) and enforce bounded capacity eviction.
+    let mut debouncers = Vec::new();
+    let mut off = 0usize;
+    while let Some(pos) = gw_cleaned[off..].find("static ") {
+        let abs = off + pos;
+        off = abs + "static ".len();
+        let bytes = gw_cleaned.as_bytes();
+        if abs > 0 && is_ident_char(bytes[abs - 1]) {
+            continue;
+        }
+        let after_static = &gw_cleaned[off..];
+        let name: String = after_static
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.ends_with("_DEBOUNCE") {
+            continue;
+        }
+        let rest_after_name = after_static.trim_start()[name.len()..].trim_start();
+        let Some(ty_part) = rest_after_name.strip_prefix(':') else {
+            continue;
+        };
+        let Some(dm_pos) = ty_part.find("DashMap<") else {
+            violations.push(format!(
+                "{rel}: `{name}` must use `LazyLock<DashMap<...>>`"
+            ));
+            continue;
+        };
+        if !ty_part[..dm_pos].contains("LazyLock") {
+            violations.push(format!(
+                "{rel}: `{name}` must be wrapped in `LazyLock<DashMap<...>>`"
+            ));
+            continue;
+        }
+        let open_angle = dm_pos + "DashMap".len();
+        let Some(close_angle) = find_balanced_rust_delimiter(ty_part, open_angle, b'<', b'>')
+        else {
+            violations.push(format!("{rel}: unterminated `DashMap<...>` for `{name}`"));
+            continue;
+        };
+        let dm_args = split_top_level_rust_args(&ty_part[open_angle + 1..close_angle]);
+        let key_ty = dm_args.first().copied().unwrap_or("").trim();
+        let first_key_elem = if key_ty.starts_with('(') && key_ty.ends_with(')') {
+            let inner = &key_ty[1..key_ty.len() - 1];
+            split_top_level_rust_args(inner)
+                .first()
+                .copied()
+                .unwrap_or("")
+                .trim()
+        } else {
+            key_ty
+        };
+        let first_elem_compact: String = first_key_elem
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '&')
+            .collect();
+        if first_elem_compact != "String" {
+            violations.push(format!(
+                "{rel}: `{name}` key first element must be `String` (node_id) to avoid cross-node collisions, found `{key_ty}`"
+            ));
+        }
+
+        let has_bounded_eviction = fns.iter().any(|(_, _, body)| {
+            if !contains_word(body, &name) {
+                return false;
+            }
+            let c: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
+            let has_len_cap = c.contains(&format!("{name}.len()>"))
+                || c.contains(&format!("{name}.len()>="));
+            let has_evict = c.contains(&format!("{name}.retain("))
+                || c.contains(&format!("{name}.remove("))
+                || c.contains(&format!("{name}.clear("));
+            has_len_cap && has_evict
+        });
+        if !has_bounded_eviction {
+            violations.push(format!(
+                "{rel}: `{name}` lacks bounded capacity eviction (`.len() >=/> ...` + `.retain`/`.remove`/`.clear`)"
+            ));
+        }
+
+        debouncers.push(name);
+    }
+
+    if !debouncers.iter().any(|n| n == "CODEX_QUOTA_PERSIST_DEBOUNCE") {
+        violations.push(format!(
+            "{rel}: missing `CODEX_QUOTA_PERSIST_DEBOUNCE`"
+        ));
+    }
+    if !debouncers.iter().any(|n| n == "LOCAL_429_LOG_DEBOUNCE") {
+        violations.push(format!("{rel}: missing `LOCAL_429_LOG_DEBOUNCE`"));
+    }
+
+    (debouncers.len(), violations)
+}
+
+#[test]
+fn g25_quota_quiet_refresh_and_bounded_node_id_debouncers() {
+    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
+    let gw_raw = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    let bad_src = r#"
+        enum QuotaPersistDecision { Skip, PersistDebounced, PersistImmediate }
+        fn quota_reset_at_changed() -> bool {
+            true
+        }
+        fn should_persist_codex_quota_patch() -> QuotaPersistDecision {
+            QuotaPersistDecision::Skip
+        }
+        static FOO_DEBOUNCE: LazyLock<DashMap<(usize, i64), Instant>> = LazyLock::new(DashMap::new);
+        static BAR_DEBOUNCE: LazyLock<DashMap<(String, i64), Instant>> = LazyLock::new(DashMap::new);
+        fn use_debouncers() {
+            FOO_DEBOUNCE.insert((1, 2), Instant::now());
+            BAR_DEBOUNCE.insert(("n1".into(), 2), Instant::now());
+        }
+    "#;
+    let (bad_count, bad_hits) = check_g25_quota_quiet_and_debouncers("syn_gw.rs", bad_src);
+    assert_eq!(bad_count, 2);
+    assert!(
+        bad_hits.iter().any(|v| v.contains("PersistQuiet")),
+        "G25 self-check must catch missing PersistQuiet: {bad_hits:?}"
+    );
+    assert!(
+        bad_hits.iter().any(|v| v.contains("<= 0.0")),
+        "G25 self-check must catch missing zero-usage drift suppression: {bad_hits:?}"
+    );
+    assert!(
+        bad_hits.iter().any(|v| v.contains("quota_reset_at_changed(")),
+        "G25 self-check must catch missing call to quota_reset_at_changed: {bad_hits:?}"
+    );
+    assert!(
+        bad_hits.iter().any(|v| v.contains("FOO_DEBOUNCE") && v.contains("String")),
+        "G25 self-check must catch non-String node_id key: {bad_hits:?}"
+    );
+    assert!(
+        bad_hits.iter().any(|v| v.contains("BAR_DEBOUNCE") && v.contains("bounded capacity eviction")),
+        "G25 self-check must catch unbounded debouncer map: {bad_hits:?}"
+    );
+
+    let (debouncer_count, violations) = check_g25_quota_quiet_and_debouncers(gw_rel, &gw_cleaned);
+    assert!(
+        debouncer_count >= 2,
+        "G25 non-vacuous guard: expected >= 2 `*_DEBOUNCE` maps in {gw_rel}, found {debouncer_count}"
+    );
+    assert!(
+        violations.is_empty(),
+        "G25 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G26: WS stale residual terminal frame dedup completeness (all 6 events) &
+//      `client_gate.rs` originator prefix lock
+// =============================================================================
+fn check_g26_ws_terminal_dedup(rel: &str, gw_cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut dedup_sites = 0usize;
+    let mut covered_events = std::collections::BTreeSet::new();
+    let mut seen_ifs = std::collections::BTreeSet::new();
+
+    let needle = "last_completed_response_id";
+    let mut off = 0usize;
+    while let Some(pos) = gw_cleaned[off..].find(needle) {
+        let abs = off + pos;
+        let end = abs + needle.len();
+        off = end;
+        let bytes = gw_cleaned.as_bytes();
+        if (abs > 0 && is_ident_char(bytes[abs - 1]))
+            || (end < bytes.len() && is_ident_char(bytes[end]))
+        {
+            continue;
+        }
+        // Skip declaration (`let mut last_completed_response_id`) and assignment (`last_completed_response_id = ...`)
+        let line_start = gw_cleaned[..abs].rfind('\n').map_or(0, |i| i + 1);
+        let before_on_line = gw_cleaned[line_start..abs].trim();
+        let after_trim = gw_cleaned[end..].trim_start();
+        if before_on_line.starts_with("let ")
+            || (after_trim.starts_with('=') && !after_trim.starts_with("=="))
+        {
+            continue;
+        }
+        // Deduplicate multiple references within the same `if ... { ... }` block
+        let Some(if_pos) = gw_cleaned[..abs].rfind("if ") else {
+            continue;
+        };
+        let tail = &gw_cleaned[if_pos..];
+        let Some(open_brace) = tail.find('{') else {
+            continue;
+        };
+        if if_pos + open_brace < abs {
+            continue;
+        }
+        let cond = &tail[..open_brace];
+        if !cond.contains("ev_t") {
+            continue;
+        }
+        if !seen_ifs.insert(if_pos) {
+            continue;
+        }
+        dedup_sites += 1;
+        for (_, lit) in extract_string_literals(cond) {
+            if lit.starts_with("response.") {
+                covered_events.insert(lit);
+            }
+        }
+    }
+
+    let required_events = [
+        "response.completed",
+        "response.done",
+        "response.incomplete",
+        "response.cancelled",
+        "response.canceled",
+        "response.failed",
+    ];
+    for ev in required_events {
+        if !covered_events.contains(ev) {
+            violations.push(format!(
+                "{rel}: WS stale residual terminal dedup via `last_completed_response_id` is missing `{ev}`"
+            ));
+        }
+    }
+    if dedup_sites < 2 {
+        violations.push(format!(
+            "{rel}: expected >= 2 WS residual terminal dedup `if` guards using `last_completed_response_id`, found {dedup_sites}"
+        ));
+    }
+
+    (dedup_sites, violations)
+}
+
+fn check_g26_client_gate_originator(rel: &str, cg_cleaned: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let fns = extract_fn_bodies(cg_cleaned);
+
+    match fns
+        .iter()
+        .find(|(n, _, _)| n == "is_codex_official_originator")
+    {
+        Some((_, _, body)) => {
+            let mut off = 0usize;
+            while let Some(pos) = body[off..].find("starts_with(") {
+                let abs = off + pos;
+                let open_paren = abs + "starts_with".len();
+                off = open_paren + 1;
+                if let Some(close_paren) =
+                    find_balanced_rust_delimiter(body, open_paren, b'(', b')')
+                {
+                    let args = &body[open_paren + 1..close_paren];
+                    if extract_string_literals(args)
+                        .iter()
+                        .any(|(_, s)| s == "codex ")
+                    {
+                        violations.push(format!(
+                            "{rel}: `is_codex_official_originator` must never allow bare `starts_with(\"codex \")`"
+                        ));
+                    }
+                }
+            }
+            let lits: std::collections::BTreeSet<String> = extract_string_literals(body)
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect();
+            for required in ["claude", "anthropic"] {
+                if !lits.contains(required) {
+                    violations.push(format!(
+                        "{rel}: `is_codex_official_originator` must explicitly reject `{required}`"
+                    ));
+                }
+            }
+            if !body.contains("OFFICIAL_CODEX_APP_SERVER_ORIGINATORS") {
+                violations.push(format!(
+                    "{rel}: `is_codex_official_originator` must check `OFFICIAL_CODEX_APP_SERVER_ORIGINATORS` exclusion"
+                ));
+            }
+        }
+        None => violations.push(format!(
+            "{rel}: missing `is_codex_official_originator` function"
+        )),
+    }
+
+    match cg_cleaned.find("const OFFICIAL_CODEX_APP_SERVER_ORIGINATORS") {
+        Some(pos) => {
+            let tail = &cg_cleaned[pos..];
+            match tail.find(';').map(|s| &tail[..s]) {
+                Some(decl) => {
+                    let has_spaced = extract_string_literals(decl)
+                        .iter()
+                        .any(|(_, s)| s == "codex app server");
+                    if !has_spaced {
+                        violations.push(format!(
+                            "{rel}: `OFFICIAL_CODEX_APP_SERVER_ORIGINATORS` must include `\"codex app server\"`"
+                        ));
+                    }
+                }
+                None => violations.push(format!(
+                    "{rel}: unterminated `OFFICIAL_CODEX_APP_SERVER_ORIGINATORS` declaration"
+                )),
+            }
+        }
+        None => violations.push(format!(
+            "{rel}: missing `OFFICIAL_CODEX_APP_SERVER_ORIGINATORS` constant"
+        )),
+    }
+
+    violations
+}
+
+#[test]
+fn g26_ws_terminal_dedup_completeness_and_client_gate_prefix_lock() {
+    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
+    let gw_raw = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    let cg_rel = "backend/crates/apicloud-core/src/client_gate.rs";
+    let cg_raw = std::fs::read_to_string(repo_root().join(cg_rel)).expect("read client_gate.rs");
+    let cg_cleaned = strip_rust_comments(&extract_non_test_source(&cg_raw));
+
+    let bad_ws = r#"
+        fn ws_loop() {
+            if matches!(ev_t, "response.completed" | "response.done" | "response.incomplete" | "response.cancelled")
+                && last_completed_response_id.is_some()
+                && ev_resp_id == last_completed_response_id.as_deref()
+            {
+                continue;
+            }
+        }
+    "#;
+    let (_, bad_ws_hits) = check_g26_ws_terminal_dedup("syn_gw.rs", bad_ws);
+    assert!(
+        bad_ws_hits.iter().any(|v| v.contains("response.canceled"))
+            && bad_ws_hits.iter().any(|v| v.contains("response.failed")),
+        "G26 self-check must catch missing response.canceled / response.failed: {bad_ws_hits:?}"
+    );
+
+    let bad_cg = r#"
+        const OFFICIAL_CODEX_APP_SERVER_ORIGINATORS: &[&str] = &["codex_app_server"];
+        pub fn is_codex_official_originator(originator: Option<&str>) -> bool {
+            let v = originator.unwrap_or("");
+            v.starts_with("codex ")
+        }
+    "#;
+    let bad_cg_hits = check_g26_client_gate_originator("syn_cg.rs", bad_cg);
+    assert!(
+        bad_cg_hits.iter().any(|v| v.contains("starts_with(\"codex \")")),
+        "G26 self-check must catch bare starts_with(\"codex \"): {bad_cg_hits:?}"
+    );
+    assert!(
+        bad_cg_hits.iter().any(|v| v.contains("`claude`"))
+            && bad_cg_hits.iter().any(|v| v.contains("`anthropic`")),
+        "G26 self-check must catch missing claude/anthropic reject checks: {bad_cg_hits:?}"
+    );
+    assert!(
+        bad_cg_hits.iter().any(|v| v.contains("codex app server")),
+        "G26 self-check must catch missing \"codex app server\": {bad_cg_hits:?}"
+    );
+
+    let (dedup_sites, mut violations) = check_g26_ws_terminal_dedup(gw_rel, &gw_cleaned);
+    assert!(
+        dedup_sites >= 2,
+        "G26 non-vacuous guard: expected >= 2 WS terminal dedup sites in {gw_rel}, found {dedup_sites}"
+    );
+    violations.extend(check_g26_client_gate_originator(cg_rel, &cg_cleaned));
+    assert!(
+        violations.is_empty(),
+        "G26 violations:\n{}",
         violations.join("\n")
     );
 }

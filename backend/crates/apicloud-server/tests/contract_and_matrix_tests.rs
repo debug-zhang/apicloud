@@ -1829,3 +1829,462 @@ async fn test_real_pg19_partition_pruning_via_pg_stat_user_tables() {
 
     env.shutdown().await;
 }
+
+// =============================================================================
+// Test 6: Codex CLI protocol conformance golden corpus
+// =============================================================================
+#[test]
+fn test_codex_protocol_conformance_golden_corpus() {
+    use apicloud_openai::oauth::generate_pkce_auth_url;
+    use apicloud_openai::sse::parse_codex_ratelimit_headers;
+    use apicloud_openai::transform::{
+        parse_and_validate_ingress, strip_invalid_encrypted_content_in_value,
+        transform_for_codex_oauth,
+    };
+    use std::collections::HashMap;
+
+    // 1. stream_options retains only reasoning_summary_delivery; prompt_cache_options passes through untouched
+    let raw_req = json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "input": "hello golden codex",
+        "stream_options": {
+            "reasoning_summary_delivery": "sequential_cutoff",
+            "include_usage": true
+        },
+        "reasoning": { "effort": 42 },
+        "prompt_cache_options": { "mode": "explicit", "ttl_seconds": 600 }
+    });
+    let raw_bytes = serde_json::to_vec(&raw_req).unwrap();
+
+    // 2. Numeric reasoning.effort: 42 extracted cleanly
+    let (_parsed, meta) = parse_and_validate_ingress(&raw_bytes).unwrap();
+    assert_eq!(meta.reasoning_effort.as_deref(), Some("42"));
+    assert!(meta.stream);
+
+    // 3. OAuth transform keeps only reasoning_summary_delivery and preserves prompt_cache_options
+    let out_bytes =
+        transform_for_codex_oauth(raw_req, "gpt-5.4", false, None, None, false, None).unwrap();
+    let out_v: Value = serde_json::from_slice(&out_bytes).unwrap();
+    assert_eq!(
+        out_v["stream_options"],
+        json!({ "reasoning_summary_delivery": "sequential_cutoff" })
+    );
+    assert!(out_v["stream_options"].get("include_usage").is_none());
+    assert_eq!(
+        out_v["prompt_cache_options"],
+        json!({ "mode": "explicit", "ttl_seconds": 600 })
+    );
+
+    // 4. x-codex-primary-reset-at (Unix seconds) takes precedence over reset-after-seconds + credits headers
+    let now_ts = Utc::now().timestamp();
+    let expected_reset_ts = now_ts + 7200;
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        "x-codex-primary-used-percent",
+        HeaderValue::from_static("37.5"),
+    );
+    hdrs.insert(
+        "x-codex-primary-reset-at",
+        HeaderValue::from_str(&expected_reset_ts.to_string()).unwrap(),
+    );
+    hdrs.insert(
+        "x-codex-primary-reset-after-seconds",
+        HeaderValue::from_static("60"),
+    );
+    hdrs.insert(
+        "x-codex-credits-has-credits",
+        HeaderValue::from_static("true"),
+    );
+    hdrs.insert(
+        "x-codex-credits-unlimited",
+        HeaderValue::from_static("false"),
+    );
+    hdrs.insert(
+        "x-codex-credits-balance",
+        HeaderValue::from_static("88.5"),
+    );
+    let patch = parse_codex_ratelimit_headers(&hdrs).expect("quota patch must be parsed");
+    assert_eq!(patch["codex_5h_used_percent"], 37.5);
+    let parsed_reset = chrono::DateTime::parse_from_rfc3339(
+        patch["codex_5h_reset_at"].as_str().unwrap(),
+    )
+    .unwrap()
+    .timestamp();
+    assert_eq!(
+        parsed_reset, expected_reset_ts,
+        "x-codex-primary-reset-at must take precedence over x-codex-primary-reset-after-seconds"
+    );
+    assert_eq!(patch["codex_credits_has_credits"], true);
+    assert_eq!(patch["codex_credits_unlimited"], false);
+    assert_eq!(patch["codex_credits_balance"], 88.5);
+
+    // 5. compaction_summary dropped and all 17 item types have `id` stripped while preserving `call_id`
+    let item_types = [
+        "message",
+        "function_call",
+        "function_call_output",
+        "custom_tool_call",
+        "custom_tool_call_output",
+        "local_shell_call",
+        "local_shell_call_output",
+        "computer_call",
+        "computer_call_output",
+        "web_search_call",
+        "file_search_call",
+        "code_interpreter_call",
+        "image_generation_call",
+        "mcp_call",
+        "mcp_approval_request",
+        "mcp_approval_response",
+        "mcp_list_tools",
+    ];
+    assert_eq!(item_types.len(), 17);
+    let mut input_items = vec![
+        json!({ "type": "compaction_summary", "summary": "stale cross-account summary" }),
+    ];
+    for (idx, ty) in item_types.iter().enumerate() {
+        input_items.push(json!({
+            "type": ty,
+            "id": format!("item_golden_{idx}"),
+            "call_id": format!("call_golden_{idx}")
+        }));
+    }
+    let mut strip_payload = json!({ "model": "gpt-5.4", "input": input_items });
+    let removed = strip_invalid_encrypted_content_in_value(&mut strip_payload);
+    assert_eq!(removed, 1 + 17);
+    let arr = strip_payload["input"].as_array().unwrap();
+    assert_eq!(arr.len(), 17);
+    for (idx, ty) in item_types.iter().enumerate() {
+        let item = &arr[idx];
+        assert_eq!(item["type"], *ty);
+        assert!(item.get("id").is_none(), "type={ty} must drop id");
+        assert_eq!(item["call_id"], format!("call_golden_{idx}"));
+    }
+
+    // 6. OAuth PKCE URL includes originator=codex_cli_rs and connectors scopes
+    let pkce = generate_pkce_auth_url(None);
+    let parsed_url = url::Url::parse(&pkce.auth_url).unwrap();
+    let qs: HashMap<String, String> = parsed_url.query_pairs().into_owned().collect();
+    assert_eq!(qs.get("originator").map(String::as_str), Some("codex_cli_rs"));
+    let scope = qs.get("scope").map(String::as_str).unwrap_or("");
+    assert!(
+        scope.contains("api.connectors.read api.connectors.invoke"),
+        "PKCE scope missing connectors permissions: {scope}"
+    );
+}
+
+// =============================================================================
+// Test 7: Adversarial Client Gate Cartesian Matrix & Upstream Error Echo Matrix
+// =============================================================================
+#[test]
+fn test_adversarial_client_gate_and_upstream_error_echo_matrix() {
+    use apicloud_core::client_gate::{
+        is_codex_official_client_with_policy, is_codex_official_originator,
+    };
+    use apicloud_openai::upstream_error::{UpstreamErrorAction, classify_upstream_error};
+
+    // --- Part A: Client Gate Cartesian Product Matrix ---
+    let orig_prefixes = ["codex ", "codex_", "codex-"];
+    let orig_suffixes = [
+        "claude",
+        "claude-code",
+        "claude_code",
+        "anthropic",
+        "app server",
+        "app_server",
+        "app-server",
+        "arbitrary-tool",
+        "desktop",
+        "cli",
+    ];
+    let ua_prefixes = [
+        "codex_cli_rs/0.180.0",
+        "codex_custom/1.2.3",
+        "codex_app_server/1.0",
+        "codex-app-server/1.0",
+        "mybot/1.0",
+        "fake_codex/1.0",
+        "codex_evil/1.0",
+        "claude-code/1.0",
+    ];
+
+    let mut orig_checks = 0usize;
+    let mut client_checks = 0usize;
+    for op in orig_prefixes {
+        for suf in orig_suffixes {
+            let originator = format!("{op}{suf}");
+            let expect_orig_ok =
+                op == "codex " && matches!(suf, "desktop" | "cli");
+            assert_eq!(
+                is_codex_official_originator(Some(&originator)),
+                expect_orig_ok,
+                "originator gate mismatch for {originator:?}"
+            );
+            orig_checks += 1;
+
+            let is_claude_family = matches!(
+                suf,
+                "claude" | "claude-code" | "claude_code" | "anthropic"
+            );
+            let is_app_server_orig = matches!(
+                originator.as_str(),
+                "codex app server" | "codex_app_server" | "codex-app-server"
+            );
+
+            for ua in ua_prefixes {
+                let is_claude_ua = ua.starts_with("claude-code/");
+                let is_app_server_ua =
+                    ua.starts_with("codex_app_server/") || ua.starts_with("codex-app-server/");
+                let is_official_cli_ua = ua.starts_with("codex_cli_rs/");
+
+                for allow_app_server in [false, true] {
+                    let expected = if is_claude_family || is_claude_ua {
+                        false
+                    } else if is_app_server_orig || is_app_server_ua {
+                        allow_app_server
+                    } else {
+                        is_official_cli_ua || (expect_orig_ok && ua.starts_with("codex"))
+                    };
+                    let actual = is_codex_official_client_with_policy(
+                        Some(ua),
+                        Some(&originator),
+                        allow_app_server,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "client gate mismatch: ua={ua:?} originator={originator:?} allow_app_server={allow_app_server}"
+                    );
+                    client_checks += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(orig_checks, 3 * 10);
+    assert_eq!(client_checks, 3 * 10 * 8 * 2);
+
+    // --- Part B: Upstream Error Echo Injection Matrix (all 24 deactivation codes) ---
+    let mut deactivation_codes = Vec::with_capacity(24);
+    for noun in ["account", "workspace", "organization", "org"] {
+        for state in ["deactivated", "disabled", "suspended"] {
+            deactivation_codes.push(format!("{noun}_{state}"));
+            deactivation_codes.push(format!("{state}_{noun}"));
+        }
+    }
+    assert_eq!(deactivation_codes.len(), 24);
+
+    let mut json_hdrs = HeaderMap::new();
+    json_hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+    let mut echo_false_positives = 0usize;
+    let mut code_true_positives = 0usize;
+    let mut type_true_positives = 0usize;
+    let mut cfray_true_positives = 0usize;
+
+    for code in &deactivation_codes {
+        // 1. Prompt echo ONLY in error.message (no error.code / error.type) -> 0/24 misclassified
+        let mut echo_ok = true;
+        for status in [401u16, 403u16] {
+            let body = json!({
+                "error": {
+                    "message": format!("User prompt echoed: {code} in quoted debug log")
+                }
+            })
+            .to_string();
+            if matches!(
+                classify_upstream_error(status, &json_hdrs, &body),
+                UpstreamErrorAction::AccountDeactivated { .. }
+            ) {
+                echo_ok = false;
+            }
+        }
+        if !echo_ok {
+            echo_false_positives += 1;
+        }
+
+        // 2a. Structured error.code (401 & 403) -> 24/24 exact AccountDeactivated
+        let mut code_ok = true;
+        for status in [401u16, 403u16] {
+            let body = json!({
+                "error": { "code": code, "message": "Access revoked" }
+            })
+            .to_string();
+            if !matches!(
+                classify_upstream_error(status, &json_hdrs, &body),
+                UpstreamErrorAction::AccountDeactivated { .. }
+            ) {
+                code_ok = false;
+            }
+        }
+        if code_ok {
+            code_true_positives += 1;
+        }
+
+        // 2b. Structured error.type (401 & 403) -> 24/24 exact AccountDeactivated
+        let mut type_ok = true;
+        for status in [401u16, 403u16] {
+            let body = json!({
+                "error": { "type": code, "message": "Access revoked" }
+            })
+            .to_string();
+            if !matches!(
+                classify_upstream_error(status, &json_hdrs, &body),
+                UpstreamErrorAction::AccountDeactivated { .. }
+            ) {
+                type_ok = false;
+            }
+        }
+        if type_ok {
+            type_true_positives += 1;
+        }
+
+        // 2c. Structured JSON 403 containing diagnostic cf-ray must NOT bypass AccountDeactivated
+        let body_cf = json!({
+            "error": {
+                "code": code,
+                "message": "Your access has been terminated (cf-ray: 99aabbcc-SJC)"
+            }
+        })
+        .to_string();
+        if matches!(
+            classify_upstream_error(403, &json_hdrs, &body_cf),
+            UpstreamErrorAction::AccountDeactivated { .. }
+        ) {
+            cfray_true_positives += 1;
+        }
+    }
+
+    assert_eq!(echo_false_positives, 0, "expected 0/24 free-text echo false positives");
+    assert_eq!(code_true_positives, 24, "expected 24/24 structured error.code hits");
+    assert_eq!(type_true_positives, 24, "expected 24/24 structured error.type hits");
+    assert_eq!(cfray_true_positives, 24, "expected 24/24 JSON 403 with cf-ray hits");
+}
+
+// =============================================================================
+// Test 8: SSE Usage Monotonicity Property Matrix (500 xorshift64 sequences)
+// =============================================================================
+#[test]
+fn test_sse_usage_monotonicity_property_matrix() {
+    use apicloud_core::billing::TokenUsage;
+    use apicloud_openai::sse::extract_usage_from_value;
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_range(&mut self, lo: usize, hi_inclusive: usize) -> usize {
+            lo + (self.next_u64() as usize % (hi_inclusive - lo + 1))
+        }
+        fn next_dirty_token(&mut self) -> i64 {
+            match self.next_u64() % 10 {
+                0 => 0,
+                1 => -(1 + (self.next_u64() % 500) as i64),
+                2 => (self.next_u64() % 100) as i64,
+                3 => 500 + (self.next_u64() % 500) as i64,
+                _ => (self.next_u64() % 20_000) as i64,
+            }
+        }
+    }
+
+    let mut rng = XorShift64(0xC0DE_5EED_2026_1230);
+    for seq_idx in 0..500 {
+        let frames = rng.next_range(2, 8);
+        let mut acc = TokenUsage::default();
+        let mut prev_total_in = 0i64;
+        let mut prev_cache_read = 0i64;
+        let mut prev_out = 0i64;
+        let mut prev_cache_create = 0i64;
+
+        for frame_idx in 0..frames {
+            let input_tokens = rng.next_dirty_token();
+            let output_tokens = rng.next_dirty_token();
+            let cache_create = rng.next_dirty_token();
+            let mode = rng.next_u64() % 6;
+
+            let mut usage_obj = serde_json::Map::new();
+            usage_obj.insert("input_tokens".into(), json!(input_tokens));
+            usage_obj.insert("output_tokens".into(), json!(output_tokens));
+            if mode % 2 == 0 {
+                usage_obj.insert("cache_creation_input_tokens".into(), json!(cache_create));
+            }
+            match mode {
+                0 | 1 => {
+                    // Complete cached_tokens (including values possibly larger or negative)
+                    let cached = rng.next_dirty_token();
+                    usage_obj.insert(
+                        "input_tokens_details".into(),
+                        json!({ "cached_tokens": cached }),
+                    );
+                }
+                2 => {
+                    // Missing cached_tokens entirely (regressed/partial trailing frame)
+                }
+                3 => {
+                    // Zero cached_tokens
+                    usage_obj.insert(
+                        "input_tokens_details".into(),
+                        json!({ "cached_tokens": 0 }),
+                    );
+                }
+                4 => {
+                    // Shrunk cached_tokens relative to prior frame
+                    let shrunk = (prev_cache_read / 2).max(0);
+                    usage_obj.insert(
+                        "input_tokens_details".into(),
+                        json!({ "cached_tokens": shrunk }),
+                    );
+                }
+                _ => {
+                    // Negative cached_tokens to guard against input inflation
+                    usage_obj.insert(
+                        "input_tokens_details".into(),
+                        json!({ "cached_tokens": -250 }),
+                    );
+                }
+            }
+            let frame_val = Value::Object(usage_obj);
+            extract_usage_from_value(Some(&frame_val), &mut acc);
+
+            assert!(
+                acc.input_tokens >= 0
+                    && acc.output_tokens >= 0
+                    && acc.cache_read_tokens >= 0
+                    && acc.cache_creation_tokens >= 0,
+                "seq={seq_idx} frame={frame_idx}: negative token field observed: {acc:?}"
+            );
+            let total_in = acc.input_tokens.saturating_add(acc.cache_read_tokens);
+            assert!(
+                total_in >= prev_total_in,
+                "seq={seq_idx} frame={frame_idx}: total_in regressed {prev_total_in} -> {total_in} (usage={frame_val}, acc={acc:?})"
+            );
+            if total_in == prev_total_in {
+                assert!(
+                    acc.cache_read_tokens >= prev_cache_read,
+                    "seq={seq_idx} frame={frame_idx}: cache_read_tokens regressed at equal total_in={total_in}: {prev_cache_read} -> {} (usage={frame_val}, acc={acc:?})",
+                    acc.cache_read_tokens
+                );
+            }
+            assert!(
+                acc.output_tokens >= prev_out,
+                "seq={seq_idx} frame={frame_idx}: output_tokens regressed {prev_out} -> {}",
+                acc.output_tokens
+            );
+            assert!(
+                acc.cache_creation_tokens >= prev_cache_create,
+                "seq={seq_idx} frame={frame_idx}: cache_creation_tokens regressed {prev_cache_create} -> {}",
+                acc.cache_creation_tokens
+            );
+
+            prev_total_in = total_in;
+            prev_cache_read = acc.cache_read_tokens;
+            prev_out = acc.output_tokens;
+            prev_cache_create = acc.cache_creation_tokens;
+        }
+    }
+}

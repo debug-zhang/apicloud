@@ -2486,4 +2486,181 @@ mod tests {
         let _ = cleanup_account_redis_keys(&redis, aid1).await;
         let _ = cleanup_account_redis_keys(&redis, aid2).await;
     }
+
+    #[tokio::test]
+    async fn test_scheduler_headroom_and_model_circuit_property_invariants() {
+        struct XorShift64(u64);
+        impl XorShift64 {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn next_f64_unit(&mut self) -> f64 {
+                (self.next_u64() as f64) / (u64::MAX as f64)
+            }
+        }
+
+        let (mock_url, _) =
+            spawn_mock_resp_server(false, "*2\r\n$9\r\nPOOL_FULL\r\n$1\r\n0\r\n").await;
+        let redis = Arc::new(RedisPool::connect(&mock_url).await.unwrap());
+
+        let mut rng = XorShift64(0x5C4E_D001_2026_1230);
+        let now = Utc::now();
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+
+        for round in 0..200 {
+            let w_headroom = 0.5 + rng.next_f64_unit() * 99.5;
+            let cfg = SchedulerSettings {
+                weight_priority: rng.next_f64_unit() * 100.0,
+                weight_load: rng.next_f64_unit() * 100.0,
+                weight_queue: rng.next_f64_unit() * 100.0,
+                weight_error_rate: rng.next_f64_unit() * 100.0,
+                weight_ttft: rng.next_f64_unit() * 100.0,
+                weight_reset: rng.next_f64_unit() * 100.0,
+                weight_quota_headroom: w_headroom,
+                weight_upstream_cost: rng.next_f64_unit() * 100.0,
+                sticky_escape_ttft_ms: 25_000.0,
+                ..apicloud_core::config::RuntimeSettings::default().scheduler
+            };
+            let ewma = Arc::new(EwmaTracker::new());
+
+            // Shared baseline priority/concurrency/rate_multiplier so only quota headroom differs
+            let prio = 1 + (rng.next_u64() % 5) as i32;
+            let mut a_u7_20 = (*mk_acc(1, prio)).clone();
+            a_u7_20.extra = serde_json::json!({
+                "codex_usage_updated_at": now.to_rfc3339(),
+                "codex_7d_used_percent": 20.0
+            });
+            let a_missing = (*mk_acc(2, prio)).clone();
+            let mut a_u7_80 = (*mk_acc(3, prio)).clone();
+            a_u7_80.extra = serde_json::json!({
+                "codex_usage_updated_at": now.to_rfc3339(),
+                "codex_7d_used_percent": 80.0
+            });
+            let mut a_u7_20_u5_95 = (*mk_acc(4, prio)).clone();
+            a_u7_20_u5_95.extra = serde_json::json!({
+                "codex_usage_updated_at": now.to_rfc3339(),
+                "codex_7d_used_percent": 20.0,
+                "codex_5h_used_percent": 95.0
+            });
+            let mut a_missing_u5_95 = (*mk_acc(5, prio)).clone();
+            a_missing_u5_95.extra = serde_json::json!({
+                "codex_usage_updated_at": now.to_rfc3339(),
+                "codex_5h_used_percent": 95.0
+            });
+
+            // Reference baseline with weight_quota_headroom = 0 to isolate exact headroom contribution
+            let mut cfg_zero = cfg.clone();
+            cfg_zero.weight_quota_headroom = 0.0;
+            let pool = vec![
+                Arc::new(a_u7_20),
+                Arc::new(a_missing),
+                Arc::new(a_u7_80),
+                Arc::new(a_u7_20_u5_95),
+                Arc::new(a_missing_u5_95),
+            ];
+            let scored = compute_pool_scores_with_waits(
+                &pool,
+                &HashMap::new(),
+                &HashMap::new(),
+                &ewma,
+                &cfg,
+                &quota_cfg,
+                now,
+            );
+            let baseline = compute_pool_scores_with_waits(
+                &pool,
+                &HashMap::new(),
+                &HashMap::new(),
+                &ewma,
+                &cfg_zero,
+                &quota_cfg,
+                now,
+            );
+            let s_20 = scored[0].base_score;
+            let s_miss = scored[1].base_score;
+            let s_80 = scored[2].base_score;
+            let s_20_95 = scored[3].base_score;
+            let s_miss_95 = scored[4].base_score;
+
+            // Missing 7d snapshot (0.5) strictly beats u7=80% (0.2) and strictly loses to u7=20% (0.8)
+            assert!(
+                s_20 > s_miss && s_miss > s_80,
+                "round={round} (w_h={w_headroom}): expected s_20 ({s_20}) > s_miss ({s_miss}) > s_80 ({s_80})"
+            );
+
+            // u5=95% (<10% remaining) strictly halves the quota_headroom contribution
+            let c_20 = s_20 - baseline[0].base_score;
+            let c_20_95 = s_20_95 - baseline[3].base_score;
+            let c_miss = s_miss - baseline[1].base_score;
+            let c_miss_95 = s_miss_95 - baseline[4].base_score;
+            assert!(
+                (c_20_95 - 0.5 * c_20).abs() < 1e-9,
+                "round={round}: expected c_20_95 ({c_20_95}) == 0.5 * c_20 ({c_20})"
+            );
+            assert!(
+                (c_miss_95 - 0.5 * c_miss).abs() < 1e-9,
+                "round={round}: expected c_miss_95 ({c_miss_95}) == 0.5 * c_miss ({c_miss})"
+            );
+
+            // Model-scoped transient circuit breaker invariants on random pool size 2..=6
+            let pool_size = 2 + (rng.next_u64() as usize % 5);
+            let eligible: Vec<Arc<AccountSnapshot>> = (1..=pool_size as i64)
+                .map(|id| mk_acc(id, 1 + (rng.next_u64() % 4) as i32))
+                .collect();
+            let store = Arc::new(SnapshotStore::new());
+            let sched = AccountScheduler::new(
+                store,
+                ewma.clone(),
+                redis.clone(),
+                Arc::new(GatewayCaches::new()),
+            );
+
+            // Trip a random non-empty PROPER subset of accounts for "gpt-5.4"
+            let trip_count = 1 + (rng.next_u64() as usize % (pool_size - 1));
+            let mut order: Vec<i64> = (1..=pool_size as i64).collect();
+            for i in (1..order.len()).rev() {
+                let j = rng.next_u64() as usize % (i + 1);
+                order.swap(i, j);
+            }
+            let tripped_subset: HashSet<i64> = order.iter().copied().take(trip_count).collect();
+            for &aid in &tripped_subset {
+                ewma.record_model_transient_failure(aid, "gpt-5.4");
+                ewma.record_model_transient_failure(aid, "GPT-5.4");
+            }
+
+            // 1. Any proper subset tripped: NEVER selected for "gpt-5.4"
+            let (filtered, fail_open) =
+                sched.apply_model_transient_filter(eligible.clone(), "gpt-5.4");
+            assert!(!fail_open, "round={round}: proper subset must not fail open");
+            assert_eq!(filtered.len(), pool_size - trip_count);
+            for acc in &filtered {
+                assert!(
+                    !tripped_subset.contains(&acc.id),
+                    "round={round}: tripped account {} leaked into filtered pool",
+                    acc.id
+                );
+            }
+
+            // 2. Other model ("gpt-5.4-mini") is completely unaffected
+            let (other_filtered, other_fail_open) =
+                sched.apply_model_transient_filter(eligible.clone(), "gpt-5.4-mini");
+            assert!(!other_fail_open, "round={round}: unrelated model must not fail open");
+            assert_eq!(other_filtered.len(), pool_size);
+
+            // 3. Whole pool tripped: 100% Fail-Open returns full eligible pool
+            for &aid in &order[trip_count..] {
+                ewma.record_model_transient_failure(aid, "gpt-5.4");
+                ewma.record_model_transient_failure(aid, "gpt-5.4");
+            }
+            let (open_filtered, open_flag) =
+                sched.apply_model_transient_filter(eligible.clone(), "gpt-5.4");
+            assert!(open_flag, "round={round}: fully tripped pool must fail open");
+            assert_eq!(open_filtered.len(), pool_size);
+        }
+    }
 }

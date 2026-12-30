@@ -2253,3 +2253,372 @@ async fn test_quota_header_write_amplification_and_concurrent_oauth_cas_protecti
     q_handle.abort();
     cas_handle.abort();
 }
+
+// =============================================================================
+// Test 5: Zero-used Quota Reset Drift Suppression, Quiet Refresh (310s),
+//         and Zero Scheduler Broadcast Storm over Real Redis Pub/Sub
+// =============================================================================
+
+#[tokio::test]
+async fn test_quota_zero_used_reset_drift_zero_broadcast_storm() {
+    let _lock = PERF_INV_TEST_MUTEX.lock().await;
+    let cfg = Arc::new(test_bootstrap_config());
+    let state = init_app_state(cfg.clone(), Arc::new(|_| {}), false)
+        .await
+        .unwrap();
+    reset_db_and_redis(&state, &cfg).await;
+
+    // G15: deterministic scheduling
+    {
+        let mut s = (**state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        s.quota_auto_pause.default_threshold_5h = 90.0;
+        s.quota_auto_pause.default_threshold_7d = 85.0;
+        state.settings.store(Arc::new(s));
+    }
+
+    // Real Redis Pub/Sub subscriber counting `{"kind":"scheduler"}` broadcasts on `apicloud:invalidate`
+    let scheduler_bcasts = Arc::new(AtomicUsize::new(0));
+    let sentinel_seen = Arc::new(AtomicUsize::new(0));
+    let redis_client = redis::Client::open(cfg.redis_url.clone()).unwrap();
+    let mut pubsub = redis_client.get_async_pubsub().await.unwrap();
+    pubsub
+        .subscribe(apicloud_redis::cache::INVALIDATE_CHANNEL)
+        .await
+        .unwrap();
+    let mut pubsub_stream = pubsub.into_on_message();
+    let bcasts_c = scheduler_bcasts.clone();
+    let sentinel_c = sentinel_seen.clone();
+    let sub_task = tokio::spawn(async move {
+        while let Some(msg) = pubsub_stream.next().await {
+            if let Ok(payload) = msg.get_payload::<String>()
+                && let Ok(v) = serde_json::from_str::<Value>(&payload)
+            {
+                match v.get("kind").and_then(Value::as_str) {
+                    Some("scheduler") => {
+                        bcasts_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Some("probe_sentinel") => {
+                        sentinel_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    // Wait deterministically until Redis registers our subscriber (no blind sleep)
+    let mut sub_ready = false;
+    for _ in 0..100 {
+        let mut conn = state.redis.manager();
+        let res: Vec<redis::Value> = redis::cmd("PUBSUB")
+            .arg("NUMSUB")
+            .arg(apicloud_redis::cache::INVALIDATE_CHANNEL)
+            .query_async(&mut conn)
+            .await
+            .unwrap_or_default();
+        if matches!(res.get(1), Some(redis::Value::Int(n)) if *n >= 1) {
+            sub_ready = true;
+            break;
+        }
+        // POLL-LOOP: wait for Redis SUBSCRIBE registration
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sub_ready, "Redis Pub/Sub subscriber failed to register");
+
+    let flush_pubsub_barrier = |redis: Arc<apicloud_redis::client::RedisPool>,
+                                sent: Arc<AtomicUsize>| async move {
+        let target = sent.load(Ordering::SeqCst) + 1;
+        let mut conn = redis.manager();
+        let _: i64 = redis::cmd("PUBLISH")
+            .arg(apicloud_redis::cache::INVALIDATE_CHANNEL)
+            .arg(r#"{"kind":"probe_sentinel"}"#)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let mut seen = false;
+        for _ in 0..100 {
+            if sent.load(Ordering::SeqCst) >= target {
+                seen = true;
+                break;
+            }
+            // POLL-LOOP: wait for Pub/Sub FIFO sentinel delivery
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(seen, "timed out waiting for Pub/Sub sentinel barrier");
+    };
+
+    // Mock upstream returning configurable primary_used_percent with real beta zero-used reset drift headers
+    let primary_pct = Arc::new(Mutex::new("0.0".to_string()));
+    let secondary_reset_at = Utc::now().timestamp() + 86_400;
+    let pct_c = primary_pct.clone();
+    let mock_up = Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let pct_c = pct_c.clone();
+            async move {
+                let p5 = pct_c.lock().await.clone();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-codex-primary-used-percent", p5)
+                    .header("x-codex-primary-reset-after-seconds", "0")
+                    .header("x-codex-secondary-used-percent", "0.0")
+                    .header(
+                        "x-codex-secondary-reset-at",
+                        secondary_reset_at.to_string(),
+                    )
+                    .body(Body::from(
+                        json!({
+                            "id": "resp_drift",
+                            "object": "response",
+                            "model": "gpt-5.4",
+                            "status": "completed",
+                            "output": [],
+                            "usage": {"input_tokens": 10, "output_tokens": 5}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap()
+            }
+        }),
+    );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_handle = tokio::spawn(async move {
+        let _ = axum::serve(up_listener, mock_up).await;
+    });
+
+    let (gid, _, _) = seed_group_team_user_key(
+        &state,
+        "drift-pool",
+        "drift@corp.test",
+        "sk-perf-drift-11111111111",
+    )
+    .await;
+    let aid =
+        seed_apikey_account(&state, "acc-drift", &format!("http://{up_addr}"), 1, &[gid]).await;
+    state.reload_scheduler_snapshot().await;
+
+    let (srv_addr, srv_handle) = spawn_server(state.clone()).await;
+    let base_url = format!("http://{srv_addr}");
+    let client = http_client();
+
+    let send_req = |idx: usize| {
+        let c = client.clone();
+        let u = format!("{base_url}/v1/responses");
+        async move {
+            let r = tokio::time::timeout(
+                Duration::from_secs(5),
+                c.post(&u)
+                    .header("User-Agent", CODEX_UA)
+                    .bearer_auth("sk-perf-drift-11111111111")
+                    .json(&json!({"model": "gpt-5.4", "stream": false, "input": format!("d-{idx}")}))
+                    .send(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+    };
+
+    // 1. First request persists initial 0.0/0.0 quota sample and emits initial scheduler broadcast
+    send_req(0).await;
+    let mut persisted_initial = false;
+    for _ in 0..80 {
+        let extra: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        if extra["codex_5h_used_percent"].as_f64() == Some(0.0)
+            && extra["codex_usage_updated_at"].as_str().is_some()
+        {
+            persisted_initial = true;
+            break;
+        }
+        // POLL-LOOP: wait for initial async quota persistence
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(persisted_initial, "initial 0.0% quota sample must persist");
+    // Record timestamp strictly AFTER DB persistence confirms the background debounce entry is written.
+    let first_write_inst = Instant::now();
+    let mut saw_initial_bcast = false;
+    for _ in 0..80 {
+        if scheduler_bcasts.load(Ordering::SeqCst) >= 1 {
+            saw_initial_bcast = true;
+            break;
+        }
+        // POLL-LOOP: wait for initial scheduler broadcast
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_initial_bcast,
+        "initial quota persistence must emit scheduler broadcast"
+    );
+    state.reload_scheduler_snapshot().await;
+    flush_pubsub_barrier(state.redis.clone(), sentinel_seen.clone()).await;
+    scheduler_bcasts.store(0, Ordering::SeqCst);
+
+    // 2. Rewind codex_usage_updated_at and codex_5h_reset_at by 45s and reload snapshot.
+    // Wait past the 5s debounce window first so the 10-request zero-write proof genuinely
+    // verifies zero-used reset-drift suppression (QuotaPersistDecision::Skip), not debounce masking.
+    let ts_45s = (Utc::now() - chrono::Duration::seconds(45)).to_rfc3339();
+    sqlx::query(
+        "UPDATE accounts SET extra = jsonb_set(jsonb_set(extra, '{codex_usage_updated_at}', to_jsonb($2::text), true), '{codex_5h_reset_at}', to_jsonb($2::text), true) WHERE id = $1",
+    )
+    .bind(aid)
+    .bind(&ts_45s)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let base_row_45: (Value, chrono::DateTime<Utc>) =
+        sqlx::query_as("SELECT extra, updated_at FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    state.reload_scheduler_snapshot().await;
+
+    for _ in 0..140 {
+        if first_write_inst.elapsed() >= Duration::from_millis(5_150) {
+            break;
+        }
+        // POLL-LOOP: advance past the 5s CODEX_QUOTA_PERSIST_DEBOUNCE window
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(first_write_inst.elapsed() >= Duration::from_secs(5));
+
+    // Fire 10 identical requests with 45s reset drift -> 0 DB writes, 0 scheduler broadcasts
+    for i in 1..=10 {
+        send_req(i).await;
+    }
+    flush_pubsub_barrier(state.redis.clone(), sentinel_seen.clone()).await;
+    let after_10: (Value, chrono::DateTime<Utc>) =
+        sqlx::query_as("SELECT extra, updated_at FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        after_10.0["codex_usage_updated_at"], base_row_45.0["codex_usage_updated_at"],
+        "10 identical zero-used drifted requests (45s) must cause 0 DB writes"
+    );
+    assert_eq!(
+        after_10.1, base_row_45.1,
+        "accounts.updated_at must not advance on zero-used 45s reset drift"
+    );
+    assert_eq!(
+        scheduler_bcasts.load(Ordering::SeqCst),
+        0,
+        "10 identical zero-used drifted requests (45s) must emit 0 scheduler broadcasts"
+    );
+
+    // 3. Rewind codex_usage_updated_at and codex_5h_reset_at by 310s and reload snapshot.
+    // Request triggers PersistQuiet: PG codex_usage_updated_at updates, scheduler broadcasts STILL 0!
+    let ts_310s = (Utc::now() - chrono::Duration::seconds(310)).to_rfc3339();
+    sqlx::query(
+        "UPDATE accounts SET extra = jsonb_set(jsonb_set(extra, '{codex_usage_updated_at}', to_jsonb($2::text), true), '{codex_5h_reset_at}', to_jsonb($2::text), true) WHERE id = $1",
+    )
+    .bind(aid)
+    .bind(&ts_310s)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    state.reload_scheduler_snapshot().await;
+
+    send_req(11).await;
+    let mut quiet_persisted = false;
+    for _ in 0..80 {
+        let extra: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        if extra["codex_usage_updated_at"].as_str() != Some(ts_310s.as_str()) {
+            quiet_persisted = true;
+            break;
+        }
+        // POLL-LOOP: wait for PersistQuiet DB timestamp refresh
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        quiet_persisted,
+        "310s stale zero-used quota sample must silently update codex_usage_updated_at (PersistQuiet)"
+    );
+    // Record timestamp strictly AFTER PersistQuiet DB write completes so the 5s debounce wait is exact.
+    let quiet_write_inst = Instant::now();
+    flush_pubsub_barrier(state.redis.clone(), sentinel_seen.clone()).await;
+    // Covers both any trailing in-flight spawn from step 2 and step 3's PersistQuiet refresh.
+    assert_eq!(
+        scheduler_bcasts.load(Ordering::SeqCst),
+        0,
+        "zero-used drift (step 2 trailing spawns) and PersistQuiet refresh (310s) must emit 0 scheduler broadcasts"
+    );
+
+    // 4. Advance past 5s debounce, then upstream reports 5.0% -> writes DB AND emits scheduler broadcast (>= 1)
+    for _ in 0..140 {
+        if quiet_write_inst.elapsed() >= Duration::from_millis(5_150) {
+            break;
+        }
+        // POLL-LOOP: advance past 5s debounce after PersistQuiet write
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        quiet_write_inst.elapsed() >= Duration::from_secs(5),
+        "must advance past 5s CODEX_QUOTA_PERSIST_DEBOUNCE window before sending 5.0% delta"
+    );
+    *primary_pct.lock().await = "5.0".into();
+    send_req(12).await;
+    let mut wrote_5 = false;
+    for _ in 0..80 {
+        let extra: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        if extra["codex_5h_used_percent"].as_f64() == Some(5.0)
+            && scheduler_bcasts.load(Ordering::SeqCst) >= 1
+        {
+            wrote_5 = true;
+            break;
+        }
+        // POLL-LOOP: wait for 5.0% persistence and scheduler broadcast
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        wrote_5,
+        "5.0% quota delta must write PG and trigger scheduler broadcast"
+    );
+
+    // 5. Immediately report threshold-crossing 92.0% (>= 90.0%) -> bypasses debounce, writes DB and broadcasts again!
+    let bcasts_before_92 = scheduler_bcasts.load(Ordering::SeqCst);
+    *primary_pct.lock().await = "92.0".into();
+    send_req(13).await;
+    let mut wrote_92 = false;
+    for _ in 0..80 {
+        let extra: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        if extra["codex_5h_used_percent"].as_f64() == Some(92.0)
+            && scheduler_bcasts.load(Ordering::SeqCst) > bcasts_before_92
+        {
+            wrote_92 = true;
+            break;
+        }
+        // POLL-LOOP: wait for threshold-crossing 92.0% immediate write and broadcast
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        wrote_92,
+        "92.0% threshold-crossing quota must write PG immediately and trigger scheduler broadcast"
+    );
+
+    sub_task.abort();
+    state.shutdown_token.cancel();
+    srv_handle.abort();
+    up_handle.abort();
+}

@@ -10,6 +10,8 @@ Checks:
   C6  Built frontend dist security & optional pre-compression check (--check-frontend-dist <dir> [--require-precompressed])
   C7  Text maxLength & 5 core control-plane DTOs bidirectional contract (AccountItem, ProxyItem, ErrorLogItem, TeamMemberItem, GroupItem)
   C8  ErrorCategory exhaustive mapping & InvalidationEvent publish/consume/serde lifecycle contract
+  C9  Coverage thresholds, raw fetch guard & Codex model presets alignment
+  C10 Shell script portability (Bash 3.2 / bash -n / SC2088 / SC2155) & optional ShellCheck static guard
 
 Usage:
   python3 scripts/verify-cross-stack-contracts.py
@@ -21,6 +23,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
+import subprocess
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -4122,6 +4126,599 @@ def check_c9_coverage_and_codex_models_alignment(root: Optional[Path] = None) ->
 
 
 # ---------------------------------------------------------------------------
+# C10: Shell script portability & ShellCheck static guard
+# ---------------------------------------------------------------------------
+
+_C10_SC2088_RE = re.compile(r"""(?:"~/|'~/)""")
+_C10_DECLARE_ASSOC_RE = re.compile(r"\bdeclare\b(?:\s+-[A-Za-z]+)*\s+-[A-Za-z]*A[A-Za-z]*\b")
+_C10_READARRAY_RE = re.compile(r"\b(?:readarray|mapfile)\b")
+_C10_AMP_APPEND_RE = re.compile(r"&>>")
+
+
+def _scan_sh_line(line: str) -> Tuple[str, str, List[Tuple[str, bool]]]:
+    """Scan one shell line outside heredoc body.
+
+    Returns:
+      (code_no_comment, code_no_quotes, heredoc_openers)
+    where heredoc_openers is a list of (delimiter, strip_leading_tabs).
+    """
+    n = len(line)
+    in_single = False
+    in_double = False
+    escape = False
+    arith_depth = 0
+
+    no_comment: List[str] = []
+    no_quotes: List[str] = []
+    heredocs: List[Tuple[str, bool]] = []
+
+    i = 0
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+
+        if escape:
+            no_comment.append(ch)
+            if not in_single and not in_double:
+                no_quotes.append(ch)
+            escape = False
+            i += 1
+            continue
+
+        if in_single:
+            no_comment.append(ch)
+            if ch == "'":
+                in_single = False
+                no_quotes.append(" ")
+            i += 1
+            continue
+
+        if in_double:
+            no_comment.append(ch)
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+                no_quotes.append(" ")
+            i += 1
+            continue
+
+        # Unquoted context
+        if ch == "\\":
+            escape = True
+            no_comment.append(ch)
+            no_quotes.append(ch)
+            i += 1
+            continue
+
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;|&()<>"):
+            break
+
+        if ch == "'":
+            in_single = True
+            no_comment.append(ch)
+            no_quotes.append(" ")
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            no_comment.append(ch)
+            no_quotes.append(" ")
+            i += 1
+            continue
+
+        if ch == "(" and nxt == "(":
+            arith_depth += 1
+            no_comment.append("((")
+            no_quotes.append("((")
+            i += 2
+            continue
+
+        if ch == ")" and nxt == ")" and arith_depth > 0:
+            arith_depth -= 1
+            no_comment.append("))")
+            no_quotes.append("))")
+            i += 2
+            continue
+
+        # Detect unquoted heredoc redirection `<<` or `<<-` (skip `<<<` and arithmetic shifts)
+        if ch == "<" and nxt == "<" and arith_depth == 0:
+            prev = line[i - 1] if i > 0 else ""
+            third = line[i + 2] if i + 2 < n else ""
+            if prev != "<" and third != "<":
+                j = i + 2
+                strip_tabs = False
+                if j < n and line[j] == "-":
+                    strip_tabs = True
+                    j += 1
+                while j < n and line[j] in " \t":
+                    j += 1
+                delim = ""
+                if j < n and line[j] in ("'", '"'):
+                    q = line[j]
+                    k = j + 1
+                    while k < n and line[k] != q:
+                        k += 1
+                    if k < n and k > j + 1:
+                        delim = line[j + 1 : k]
+                elif j < n and (line[j] == "\\" or line[j].isalpha() or line[j] == "_"):
+                    k = j
+                    buf: List[str] = []
+                    while k < n:
+                        c = line[k]
+                        if c == "\\":
+                            if k + 1 < n and (line[k + 1].isalnum() or line[k + 1] in "_.-"):
+                                buf.append(line[k + 1])
+                                k += 2
+                                continue
+                            break
+                        if c.isalnum() or c in "_.-":
+                            buf.append(c)
+                            k += 1
+                            continue
+                        break
+                    if buf:
+                        delim = "".join(buf)
+                if delim:
+                    heredocs.append((delim, strip_tabs))
+
+        no_comment.append(ch)
+        no_quotes.append(ch)
+        i += 1
+
+    return "".join(no_comment), "".join(no_quotes), heredocs
+
+
+def _split_sh_unquoted_commands(code: str) -> List[str]:
+    """Split a comment-stripped shell line on unquoted `;`, `&&`, `||`, `|`, `{`, `}`."""
+    parts: List[str] = []
+    cur: List[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if escape:
+            cur.append(ch)
+            escape = False
+            i += 1
+            continue
+        if in_single:
+            cur.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            cur.append(ch)
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\":
+            escape = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in (";", "{", "}"):
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        if ch == "&" and nxt == "&":
+            parts.append("".join(cur))
+            cur = []
+            i += 2
+            continue
+        if ch == "|" and nxt == "|":
+            parts.append("".join(cur))
+            cur = []
+            i += 2
+            continue
+        if ch == "|":
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def _contains_active_cmd_subst(text: str) -> bool:
+    """Return True if `text` contains `$(` or backtick outside single quotes / escapes."""
+    in_single = False
+    in_double = False
+    escape = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escape = True
+                i += 1
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if (ch == "$" and nxt == "(") or ch == "`":
+                return True
+            i += 1
+            continue
+        if ch == "\\":
+            escape = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if (ch == "$" and nxt == "(") or ch == "`":
+            return True
+        i += 1
+    return False
+
+
+def _line_has_sc2155(code_no_comment: str) -> bool:
+    for seg in _split_sh_unquoted_commands(code_no_comment):
+        s = seg.lstrip()
+        m = re.match(r"^(?:(?:then|do|else)\s+)?local(?:\s+-[A-Za-z]+)*\s+(.*)$", s)
+        if not m:
+            continue
+        rest = m.group(1)
+        if re.search(r"[A-Za-z_][A-Za-z0-9_]*\+?=.*", rest) and _contains_active_cmd_subst(rest):
+            return True
+    return False
+
+
+def _find_unquoted_char(text: str, target: str, start: int = 0) -> int:
+    in_single = False
+    in_double = False
+    escape = False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\":
+            escape = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == target:
+            return i
+        i += 1
+    return -1
+
+
+def _find_unquoted_in_keyword(text: str, start: int) -> int:
+    """Return index immediately after the first unquoted standalone `in` keyword, or -1."""
+    in_single = False
+    in_double = False
+    escape = False
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\":
+            escape = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "i" and i + 1 < n and text[i + 1] == "n":
+            prev_ok = i == start or text[i - 1] in " \t"
+            nxt_ok = i + 2 == n or text[i + 2] in " \t"
+            if prev_ok and nxt_ok:
+                return i + 2
+        i += 1
+    return -1
+
+
+def _check_case_sc2088(code_no_comment: str, case_stack: List[bool]) -> bool:
+    """Update `case_stack` for one comment-stripped line and return True if SC2088 hits."""
+    hit = False
+    i = 0
+    n = len(code_no_comment)
+    in_single = False
+    in_double = False
+    escape = False
+    at_cmd_start = True
+
+    while i < n:
+        # Skip whitespace
+        if not in_single and not in_double and not escape and code_no_comment[i] in " \t":
+            i += 1
+            continue
+
+        # Expecting a case pattern arm before unquoted `)`
+        if case_stack and case_stack[-1] and not in_single and not in_double and not escape:
+            close_p = _find_unquoted_char(code_no_comment, ")", i)
+            if close_p == -1:
+                segment = code_no_comment[i:]
+                if segment.strip().startswith("esac") and re.match(r"^esac(?:\s|$|[;|&)])", segment.strip()):
+                    case_stack.pop()
+                    return hit
+                if _C10_SC2088_RE.search(segment):
+                    hit = True
+                return hit
+            pattern_part = code_no_comment[i:close_p]
+            if _C10_SC2088_RE.search(pattern_part):
+                hit = True
+            case_stack[-1] = False
+            i = close_p + 1
+            at_cmd_start = True
+            continue
+
+        ch = code_no_comment[i]
+        nxt = code_no_comment[i + 1] if i + 1 < n else ""
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\":
+            escape = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            at_cmd_start = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            at_cmd_start = False
+            i += 1
+            continue
+
+        # Case arm terminators `;;&`, `;&`, `;;`
+        if case_stack and not case_stack[-1]:
+            if code_no_comment[i : i + 3] == ";;&":
+                case_stack[-1] = True
+                i += 3
+                at_cmd_start = True
+                continue
+            if code_no_comment[i : i + 2] in (";;", ";&"):
+                case_stack[-1] = True
+                i += 2
+                at_cmd_start = True
+                continue
+
+        if ch in (";", "{", "}", "("):
+            at_cmd_start = True
+            i += 1
+            continue
+        if (ch == "&" and nxt == "&") or (ch == "|" and nxt == "|"):
+            at_cmd_start = True
+            i += 2
+            continue
+        if ch == "|":
+            at_cmd_start = True
+            i += 1
+            continue
+
+        if at_cmd_start and (ch.isalpha() or ch == "_"):
+            j = i
+            while j < n and (code_no_comment[j].isalnum() or code_no_comment[j] == "_"):
+                j += 1
+            word = code_no_comment[i:j]
+            if word == "case" and (j == n or code_no_comment[j] in " \t"):
+                # Locate matching unquoted `in` keyword on this line
+                in_end = _find_unquoted_in_keyword(code_no_comment, j)
+                if in_end != -1:
+                    case_stack.append(True)
+                    i = in_end
+                    at_cmd_start = True
+                    continue
+            elif word == "esac" and case_stack and (j == n or code_no_comment[j] in " \t;|&);"):
+                case_stack.pop()
+                i = j
+                at_cmd_start = True
+                continue
+            elif word in ("do", "then", "else", "elif"):
+                at_cmd_start = True
+                i = j
+                continue
+            else:
+                at_cmd_start = False
+                i = j
+                continue
+
+        at_cmd_start = False
+        i += 1
+
+    return hit
+
+
+def check_c10_shell_portability_and_lint(root: Optional[Path] = None) -> List[str]:
+    base = root if root is not None else ROOT
+    errors: List[str] = []
+
+    target_paths: List[Path] = []
+    seen: Set[Path] = set()
+
+    setup_path = base / "backend/crates/apicloud-server/assets/codex-apicloud-setup.sh"
+    if not setup_path.is_file():
+        errors.append(
+            "C10 backend/crates/apicloud-server/assets/codex-apicloud-setup.sh: missing required shell script"
+        )
+    else:
+        resolved = setup_path.resolve()
+        seen.add(resolved)
+        target_paths.append(setup_path)
+
+    scripts_dir = base / "scripts"
+    if scripts_dir.is_dir():
+        for sp in sorted(scripts_dir.glob("*.sh")):
+            if sp.is_file():
+                resolved = sp.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    target_paths.append(sp)
+
+    shellcheck_bin = shutil.which("shellcheck")
+
+    for path in target_paths:
+        rel = path.relative_to(base).as_posix()
+
+        # 1. Bash syntax check
+        syntax = subprocess.run(
+            ["/bin/bash", "-n", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if syntax.returncode != 0:
+            detail = (syntax.stderr or syntax.stdout).strip().splitlines()
+            first_line = detail[0] if detail else f"exit {syntax.returncode}"
+            errors.append(f"C10 {rel}: /bin/bash -n syntax check failed: {first_line}")
+
+        # 2. Builtin portability / ShellCheck high-risk rules (comments & heredoc bodies skipped)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        heredoc_queue: List[Tuple[str, bool]] = []
+        case_stack: List[bool] = []
+
+        for lineno, raw_line in enumerate(lines, 1):
+            if heredoc_queue:
+                delim, strip_tabs = heredoc_queue[0]
+                candidate = raw_line.lstrip("\t") if strip_tabs else raw_line
+                if candidate == delim:
+                    heredoc_queue.pop(0)
+                continue
+
+            if raw_line.lstrip().startswith("#"):
+                continue
+
+            code_no_comment, code_no_quotes, new_heredocs = _scan_sh_line(raw_line)
+            if _check_case_sc2088(code_no_comment, case_stack):
+                errors.append(
+                    f"C10 {rel}:{lineno}: SC2088 quoted tilde path in case pattern (use [~]/*) instead of \"~/\" or '~/')"
+                )
+            if _line_has_sc2155(code_no_comment):
+                errors.append(
+                    f"C10 {rel}:{lineno}: SC2155 declare and assign separately to avoid masking return values"
+                )
+            if _C10_DECLARE_ASSOC_RE.search(code_no_quotes):
+                errors.append(
+                    f"C10 {rel}:{lineno}: Bash 3.2 incompatible 'declare -A' (associative arrays require Bash 4+)"
+                )
+            if _C10_READARRAY_RE.search(code_no_quotes):
+                errors.append(
+                    f"C10 {rel}:{lineno}: Bash 3.2 incompatible 'readarray'/'mapfile' (requires Bash 4+)"
+                )
+            if _C10_AMP_APPEND_RE.search(code_no_quotes):
+                errors.append(
+                    f"C10 {rel}:{lineno}: Bash 3.2 incompatible '&>>' redirection (use '>>file 2>&1')"
+                )
+
+            if new_heredocs:
+                heredoc_queue.extend(new_heredocs)
+
+        # 3. Optional real ShellCheck execution when installed
+        if shellcheck_bin:
+            sc = subprocess.run(
+                [shellcheck_bin, "-S", "warning", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if sc.returncode != 0:
+                sc_out = (sc.stdout or sc.stderr).strip()
+                errors.append(f"C10 {rel}: shellcheck -S warning failed:\n{sc_out}")
+
+    return errors
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -4165,6 +4762,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ("C7 Text maxLength & core control-plane DTOs contract", check_c7_text_limits_and_core_dtos),
         ("C8 ErrorCategory, InvalidationEvent & policy codes contract", check_c8_error_category_and_invalidation_events),
         ("C9 Coverage thresholds, raw fetch & codex models alignment", check_c9_coverage_and_codex_models_alignment),
+        ("C10 Shell script portability & ShellCheck static guard", check_c10_shell_portability_and_lint),
     ]
 
     total_errors = 0
