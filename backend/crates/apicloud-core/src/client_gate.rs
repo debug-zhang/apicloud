@@ -83,6 +83,7 @@ const OFFICIAL_CODEX_APP_SERVER_PREFIXES: &[&str] = &[
 const OFFICIAL_CODEX_APP_SERVER_ORIGINATORS: &[&str] = &[
     "codex_app_server",
     "codex-app-server",
+    "codex app server",
 ];
 
 /// Anthropic crawler & hosted browser agent User-Agent tokens (MITNC-1.0 / robots.txt / SAIL).
@@ -166,10 +167,18 @@ fn extract_codex_ua_trailer_name(ua_lower: &str) -> Option<&str> {
 
 pub fn is_codex_official_originator(originator: Option<&str>) -> bool {
     let v = normalize_header(originator);
-    if v.is_empty() {
+    if v.is_empty()
+        || v.contains("claude")
+        || v.contains("anthropic")
+        || OFFICIAL_CODEX_APP_SERVER_ORIGINATORS.contains(&v.as_str())
+    {
         return false;
     }
     OFFICIAL_CODEX_ORIGINATORS.contains(&v.as_str())
+        || matches!(
+            v.as_str(),
+            "codex cli" | "codex desktop" | "codex app" | "codex tui" | "codex vscode" | "codex exec"
+        )
 }
 
 fn looks_like_structured_client_ua(ua_lower: &str) -> bool {
@@ -653,6 +662,26 @@ mod tests {
         assert!(!is_codex_official_originator(Some("")));
         assert!(!is_codex_official_originator(Some("   ")));
         assert!(!is_codex_official_originator(Some("unknown_originator")));
+        assert!(!is_codex_official_originator(Some("Codex")));
+        assert!(!is_codex_official_originator(Some("Codex   ")));
+        assert!(is_codex_official_originator(Some("Codex Desktop")));
+        assert!(is_codex_official_originator(Some("  codex cli  ")));
+        // Anthropic/Claude hard block takes precedence over `"Codex "` originator prefix
+        // Note: `is_anthropic_claude_ua` matches explicit markers (`claude-code`/`claude-cli`/`claude_code`/`anthropic`/crawlers), not bare `"claude"`.
+        for blocked in ["Codex Claude-Code", "Codex Anthropic"] {
+            assert!(!is_codex_official_client(
+                Some("codex_custom/1.2.3"),
+                Some(blocked)
+            ));
+            assert_eq!(
+                classify_inbound_client(Some("codex_custom/1.2.3"), Some(blocked), false),
+                InboundClientKind::Other
+            );
+        }
+        assert!(is_codex_official_client(
+            Some("codex_custom/1.2.3"),
+            Some("Codex Desktop")
+        ));
 
         for pref in OFFICIAL_CODEX_UA_PREFIXES {
             let ua = format!("{pref}1.2.3");
@@ -854,6 +883,48 @@ mod tests {
         assert_eq!(
             enforce_gateway_client_allowlist(Some("codex_app_server/1.0"), None, false, &policy).unwrap(),
             InboundClientKind::CodexOfficial
+        );
+        // Spaced `codex app server` originator respects allow_app_server_clients
+        assert!(is_codex_official_client_with_policy(
+            Some("codex_custom/1.0"),
+            Some("codex app server"),
+            true
+        ));
+        assert!(!is_codex_official_client_with_policy(
+            Some("codex_custom/1.0"),
+            Some("codex app server"),
+            false
+        ));
+        policy.allow_app_server_clients = false;
+        assert_eq!(
+            enforce_gateway_client_allowlist(
+                Some("codex_custom/1.0"),
+                Some("codex app server"),
+                false,
+                &policy
+            )
+            .unwrap_err()
+            .status_code(),
+            403
+        );
+        // Arbitrary / Claude-bearing `codex ` originators must be rejected
+        assert!(!is_codex_official_originator(Some("Codex Claude")));
+        assert!(!is_codex_official_originator(Some("codex anthropic")));
+        assert!(!is_codex_official_originator(Some("codex arbitrary-tool")));
+        assert!(!is_codex_official_client(
+            Some("codex_custom/1.2.3"),
+            Some("Codex Claude")
+        ));
+        assert_eq!(
+            enforce_gateway_client_allowlist(
+                Some("codex_custom/1.2.3"),
+                Some("Codex Claude"),
+                false,
+                &policy
+            )
+            .unwrap_err()
+            .status_code(),
+            403
         );
 
         // Gate 2: Global enforce_codex_cli_only=true affects all OAuth-like types (Oauth, CodexPat, SetupToken)

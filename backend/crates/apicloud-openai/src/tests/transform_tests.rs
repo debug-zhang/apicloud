@@ -35,6 +35,23 @@ fn test_parse_unique_json_object_and_ingress_meta_all_branches() {
     assert!(!meta2.stream);
     assert_eq!(meta2.reasoning_effort.as_deref(), Some("medium"));
 
+    // 2b. Numeric positive integer reasoning.effort / reasoning_effort supported; 0/negative/float ignored
+    let (_, num_nested) =
+        parse_and_validate_ingress(br#"{"model":"gpt-5.4","reasoning":{"effort":4}}"#).unwrap();
+    assert_eq!(num_nested.reasoning_effort.as_deref(), Some("4"));
+    let (_, num_top) =
+        parse_and_validate_ingress(br#"{"model":"gpt-5.4","reasoning_effort":2}"#).unwrap();
+    assert_eq!(num_top.reasoning_effort.as_deref(), Some("2"));
+    for ignored in [
+        br#"{"model":"gpt-5.4","reasoning":{"effort":0}}"# as &[u8],
+        br#"{"model":"gpt-5.4","reasoning":{"effort":-1}}"#,
+        br#"{"model":"gpt-5.4","reasoning":{"effort":1.5}}"#,
+        br#"{"model":"gpt-5.4","reasoning_effort":0}"#,
+    ] {
+        let (_, m) = parse_and_validate_ingress(ignored).unwrap();
+        assert_eq!(m.reasoning_effort, None, "payload={:?}", std::str::from_utf8(ignored));
+    }
+
     // 3. F-046 / R2-004 / R2-031 / R2-243: Duplicate top-level key rejected with DUPLICATE_JSON_KEY (sanitized message)
     let dup = br#"{"model":"gpt-5.4-mini","model":"forbidden-model"}"#;
     let err = parse_and_validate_ingress(dup).unwrap_err();
@@ -262,12 +279,45 @@ fn test_transform_for_codex_oauth_full_branch_matrix() {
     let compact_keep = json!({
         "model": "gpt-5.4",
         "instructions": "Summarize concisely",
+        "stream_options": { "reasoning_summary_delivery": "sequential_cutoff" },
         "input": []
     });
     let ck = transform_for_codex_oauth(compact_keep, "gpt-5.4", true, None, None, false, None)
         .unwrap();
     let ckv: Value = serde_json::from_slice(&ck).unwrap();
     assert_eq!(ckv["instructions"], "Summarize concisely");
+    assert!(ckv.get("stream_options").is_none());
+
+    // 5. stream_options whitelist retains only non-empty `reasoning_summary_delivery` on non-compact requests
+    let so_keep = json!({
+        "model": "gpt-5.4",
+        "input": "hi",
+        "stream_options": {
+            "reasoning_summary_delivery": "sequential_cutoff",
+            "include_usage": true,
+            "extra_field": "drop_me"
+        }
+    });
+    let so_bytes =
+        transform_for_codex_oauth(so_keep, "gpt-5.4", false, None, None, false, None).unwrap();
+    let so_v: Value = serde_json::from_slice(&so_bytes).unwrap();
+    assert_eq!(
+        so_v["stream_options"],
+        json!({ "reasoning_summary_delivery": "sequential_cutoff" })
+    );
+
+    // Blank / non-string `reasoning_summary_delivery` removes `stream_options` completely
+    for bad_so in [
+        json!({ "reasoning_summary_delivery": "   " }),
+        json!({ "reasoning_summary_delivery": "" }),
+        json!({ "reasoning_summary_delivery": 123 }),
+        json!("not-an-object"),
+    ] {
+        let req = json!({ "model": "gpt-5.4", "input": "hi", "stream_options": bad_so });
+        let out = transform_for_codex_oauth(req, "gpt-5.4", false, None, None, false, None).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert!(v.get("stream_options").is_none(), "bad_so={bad_so}");
+    }
 }
 
 #[test]
@@ -313,6 +363,64 @@ fn test_strip_invalid_encrypted_content_recursive_and_selective() {
     assert!(arr[4].get("id").is_none()); // fc_456 removed
     assert!(arr[5].get("id").is_none()); // rs_789 removed
     assert_eq!(arr[6]["id"], "keep_custom_id"); // non-OpenAI prefix preserved
+}
+
+#[test]
+fn test_strip_compaction_summary_and_all_item_ids_preserving_call_id() {
+    let mut input = vec![
+        json!({ "type": "compaction", "encrypted_content": "enc_c1" }),
+        json!({ "type": "context_compaction", "encrypted_content": "enc_c2" }),
+        json!({ "type": "compaction_summary", "summary": "old summary without encrypted_content" }),
+        json!({ "type": "compaction", "note": "plain without encrypted_content kept" }),
+    ];
+    let item_types = [
+        "message",
+        "function_call",
+        "function_call_output",
+        "custom_tool_call",
+        "custom_tool_call_output",
+        "local_shell_call",
+        "local_shell_call_output",
+        "computer_call",
+        "computer_call_output",
+        "web_search_call",
+        "file_search_call",
+        "code_interpreter_call",
+        "image_generation_call",
+        "mcp_call",
+        "mcp_approval_request",
+        "mcp_approval_response",
+        "mcp_list_tools",
+    ];
+    for (idx, ty) in item_types.iter().enumerate() {
+        input.push(json!({
+            "type": ty,
+            "id": format!("custom_opaque_{idx}"),
+            "call_id": format!("call_keep_{idx}")
+        }));
+    }
+
+    let mut payload = json!({ "model": "gpt-5.4", "input": input });
+    let removed = strip_invalid_encrypted_content_in_value(&mut payload);
+    assert_eq!(
+        removed,
+        3 + item_types.len(),
+        "must drop 3 compaction items and count all stripped item ids"
+    );
+
+    let arr = payload["input"].as_array().unwrap();
+    assert_eq!(arr.len(), 1 + item_types.len());
+    assert_eq!(arr[0]["type"], "compaction");
+    for (idx, ty) in item_types.iter().enumerate() {
+        let item = &arr[1 + idx];
+        assert_eq!(item["type"], *ty);
+        assert!(item.get("id").is_none(), "item type {ty} must have `id` stripped");
+        assert_eq!(
+            item["call_id"],
+            format!("call_keep_{idx}"),
+            "item type {ty} must strictly preserve `call_id`"
+        );
+    }
 }
 
 #[test]
@@ -899,4 +1007,13 @@ fn test_has_unstrippable_account_bound_reference_matrix() {
             "expected unstrippable reference detected for {positive}"
         );
     }
+
+    // Stripping only an account-bound item `id` (no encrypted_content/compaction) increments removed count
+    // while strictly preserving `call_id`.
+    let mut fc_only = json!({
+        "input": [{ "type": "function_call", "id": "fc_bound_1", "call_id": "call_keep_1", "name": "ls" }]
+    });
+    assert_eq!(strip_invalid_encrypted_content_in_value(&mut fc_only), 1);
+    assert!(fc_only["input"][0].get("id").is_none());
+    assert_eq!(fc_only["input"][0]["call_id"], "call_keep_1");
 }

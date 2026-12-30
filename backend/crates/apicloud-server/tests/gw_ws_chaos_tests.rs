@@ -820,11 +820,17 @@ async fn run_mock_ws_conn(ms: MockWsState, mut socket: AxumWebSocket) {
                         let _ = socket.send(AxumWsMsg::Text(frame.to_string().into())).await;
                     }
                     MockWsTurn::BinaryAndCustomTerminal { terminal_type } => {
+                        static CUSTOM_TERM_SEQ: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let term_id = format!(
+                            "resp_custom_term_{}",
+                            CUSTOM_TERM_SEQ.fetch_add(1, Ordering::Relaxed)
+                        );
                         let _ = socket.send(AxumWsMsg::Binary(b"\x01\x02\x03".to_vec().into())).await;
                         let term = json!({
                             "type": terminal_type,
                             "response": {
-                                "id": "resp_custom_term",
+                                "id": term_id,
                                 "usage": {"input_tokens": 200, "output_tokens": 40}
                             }
                         });
@@ -1912,7 +1918,10 @@ async fn test_ws_bidirectional_close_upstream_faults_and_failover() {
             json!({
                 "type": "response.create",
                 "model": "gpt-5.4",
-                "input": [{"type": "reasoning", "encrypted_content": "bad_blob", "summary": []}]
+                "input": [
+                    {"type": "reasoning", "encrypted_content": "bad_blob", "summary": []},
+                    {"type": "message", "role": "user", "content": "hi"}
+                ]
             })
             .to_string(),
         ))
@@ -3053,6 +3062,7 @@ async fn test_ws_oauth_fingerprint_lite_and_401_refresh_matrix() {
         .await
         .unwrap();
         st.ws_pool.evict_all();
+        st.ewma.reset_account(aid1);
         st.reload_scheduler_snapshot().await;
     };
 
@@ -3420,6 +3430,7 @@ async fn test_ws_midturn_ping_explicit_close_capacity_content_part_reused_redial
         .await
         .unwrap();
         st.ws_pool.evict_all();
+        st.ewma.reset_account(aid1);
         st.reload_scheduler_snapshot().await;
     };
 
@@ -4937,12 +4948,11 @@ async fn test_v3_ws_ewma_isolation_safety_buffering_account_bound_499_and_403_po
         let f_sb = recv_ws_json_until_terminal_with_timeout(&mut ws, std::time::Duration::from_secs(12)).await;
         assert!(f_sb.iter().any(|f| f["response"]["id"] == "resp_ws_sb"), "safety_buffering failed: {f_sb:?}");
 
-        // 2b. strippable account-bound history
+        // 2b. strippable account-bound history (no previous_response_id)
         ws.send(WreqWsMsg::text(
             json!({
                 "type": "response.create",
                 "model": "gpt-5.4",
-                "previous_response_id": "resp_old_ws",
                 "input": [
                     {"type": "compaction", "id": "cmp_ws", "encrypted_content": "enc_ws"},
                     {"type": "message", "role": "user", "content": "hi"}
@@ -5111,5 +5121,143 @@ async fn test_v3_ws_ewma_isolation_safety_buffering_account_bound_499_and_403_po
         .await;
     env.assert_ws_leases_zero(uid_499, &[kid_499], &[aid_misc])
         .await;
+    env.shutdown().await;
+}
+
+// =============================================================================
+// Wave 2B WS E2E:
+// - Stale residual `response.completed` matching `last_completed_response_id`
+//   is ignored on next turn when `turn_resp_id` is still None.
+// - `response.metadata` `/headers/x-codex-turn-state` populates `turn_state_provenance`.
+// =============================================================================
+#[tokio::test]
+async fn test_wave2b_ws_stale_terminal_dedup_and_metadata_turn_state_e2e() {
+    let _lock = WS_TEST_MUTEX.lock().await;
+    let env = WsTestEnv::setup().await;
+    let (up_url, up_mock) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_unused".into(),
+        delta: "unused".into(),
+        input_tokens: 1,
+        output_tokens: 1,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+
+    let gid = env
+        .create_group("wave2b-ws-dedup", ModelAllowlist::default(), false, false)
+        .await;
+    let tid = env
+        .create_team("Wave2BWsTeam", "wave2b-ws-team", &[gid])
+        .await;
+    let uid = env.create_user("wave2bws@corp.test", tid, 10).await;
+    let raw_key = "sk-wave2b-ws-33333333333333333";
+    let kid = env.create_api_key(uid, gid, raw_key).await;
+    let aid = env
+        .create_account(
+            "wave2b-ws-acc",
+            "apikey",
+            json!({"api_key": "sk-w2b-ws", "base_url": up_url}),
+            json!({}),
+            1,
+            5,
+            &[gid],
+        )
+        .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    // Turn 1: emits response.metadata with /headers/x-codex-turn-state, completes with resp_turn_1
+    up_mock
+        .push_turn(MockWsTurn::SendFramesThenWait {
+            frames: vec![
+                json!({
+                    "type": "response.metadata",
+                    "headers": { "x-codex-turn-state": "ts-meta-1" }
+                }),
+                json!({"type": "response.output_text.delta", "delta": "turn1-ok"}),
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_turn_1", "model": "gpt-5.4", "usage": {"input_tokens": 5, "output_tokens": 2} }
+                }),
+            ],
+            delay_ms: 0,
+            tail_frames: vec![],
+            hold_until: None,
+        })
+        .await;
+    // Turn 2: stale residual response.completed + response.cancelled(resp_turn_1) arrive BEFORE turn 2's response.created(resp_turn_2)!
+    up_mock
+        .push_turn(MockWsTurn::SendFramesThenWait {
+            frames: vec![
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_turn_1", "model": "gpt-5.4", "usage": {"input_tokens": 5, "output_tokens": 2} }
+                }),
+                json!({
+                    "type": "response.cancelled",
+                    "response": { "id": "resp_turn_1", "model": "gpt-5.4" }
+                }),
+                json!({
+                    "type": "response.created",
+                    "response": { "id": "resp_turn_2", "model": "gpt-5.4" }
+                }),
+                json!({"type": "response.output_text.delta", "delta": "turn2-real"}),
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_turn_2", "model": "gpt-5.4", "usage": {"input_tokens": 7, "output_tokens": 3} }
+                }),
+            ],
+            delay_ms: 0,
+            tail_frames: vec![],
+            hold_until: None,
+        })
+        .await;
+
+    let mut ws = ws_client()
+        .websocket(&env.ws_url)
+        .header("User-Agent", "codex_cli_rs/0.180.0")
+        .header("Authorization", format!("Bearer {raw_key}"))
+        .header("session_id", "ws-meta-sess-1")
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+
+    ws.send(WreqWsMsg::text(
+        json!({"type": "response.create", "model": "gpt-5.4", "input": "turn1"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let f1 = recv_ws_json_until_terminal(&mut ws).await;
+    assert!(
+        f1.iter().any(|f| f["response"]["id"] == "resp_turn_1"),
+        "turn 1 must complete with resp_turn_1: {f1:?}"
+    );
+    assert!(
+        env.state
+            .caches
+            .turn_state_provenance
+            .iter()
+            .any(|(k, v)| k.0 == kid && v == aid),
+        "response.metadata /headers/x-codex-turn-state must populate turn_state_provenance"
+    );
+
+    ws.send(WreqWsMsg::text(
+        json!({"type": "response.create", "model": "gpt-5.4", "input": "turn2"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let f2 = recv_ws_json_until_terminal(&mut ws).await;
+    let f2_str = serde_json::to_string(&f2).unwrap();
+    assert!(
+        f2.iter().any(|f| f["response"]["id"] == "resp_turn_2") && f2_str.contains("turn2-real"),
+        "stale residual resp_turn_1 frame must be ignored so turn 2 completes with resp_turn_2: {f2:?}"
+    );
+    let _ = ws.close(CloseCode::NORMAL, "").await;
+
+    env.assert_ws_leases_zero(uid, &[kid], &[aid]).await;
     env.shutdown().await;
 }

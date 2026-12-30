@@ -198,6 +198,38 @@ pub fn is_invalid_encrypted_or_account_bound_error(
         || msg_l.starts_with("this request contains account-bound history or file references")
 }
 
+/// Matches all 24 structured OpenAI account/workspace/organization/org deactivation codes
+/// across forward and reverse word orders (`{account,workspace,organization,org} × {deactivated,disabled,suspended}`).
+pub fn is_openai_account_deactivated_code(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "account_deactivated"
+            | "deactivated_account"
+            | "account_disabled"
+            | "disabled_account"
+            | "account_suspended"
+            | "suspended_account"
+            | "workspace_deactivated"
+            | "deactivated_workspace"
+            | "workspace_disabled"
+            | "disabled_workspace"
+            | "workspace_suspended"
+            | "suspended_workspace"
+            | "organization_deactivated"
+            | "deactivated_organization"
+            | "organization_disabled"
+            | "disabled_organization"
+            | "organization_suspended"
+            | "suspended_organization"
+            | "org_deactivated"
+            | "deactivated_org"
+            | "org_disabled"
+            | "disabled_org"
+            | "org_suspended"
+            | "suspended_org"
+    )
+}
+
 pub fn classify_upstream_error(
     status: u16,
     headers: &HeaderMap,
@@ -271,26 +303,11 @@ pub fn classify_upstream_error(
         return UpstreamErrorAction::InvalidEncryptedContent;
     }
 
-    // 2. Explicit account deactivation / ban
+    // 2. Explicit account deactivation / ban (structured `error.code` / `error.type` only;
+    // never match free-text `err_msg` so echoed user prompts cannot trigger false permanent bans).
     if matches!(status, 401 | 403)
-        && (matches!(
-            err_code.as_str(),
-            "account_deactivated"
-                | "deactivated_workspace"
-                | "workspace_deactivated"
-                | "account_suspended"
-                | "organization_suspended"
-                | "org_deactivated"
-        ) || err_msg.contains("account_deactivated")
-            || err_msg.contains("deactivated_workspace")
-            || err_msg.contains("workspace_deactivated")
-            || err_msg.contains("account_suspended")
-            || err_msg.contains("organization_suspended")
-            || err_msg.contains("org_deactivated")
-            || err_msg.contains("account has been deactivated")
-            || err_msg.contains("account is deactivated")
-            || err_msg.contains("account has been suspended")
-            || err_msg.contains("organization has been deactivated"))
+        && (is_openai_account_deactivated_code(&err_code)
+            || is_openai_account_deactivated_code(&err_type))
     {
         return UpstreamErrorAction::AccountDeactivated { snippet };
     }

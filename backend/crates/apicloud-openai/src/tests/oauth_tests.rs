@@ -70,12 +70,13 @@ fn test_generate_pkce_auth_url_verifier_challenge_and_redirect_variants() {
         assert_eq!(qs.get("redirect_uri").map(String::as_str), Some(p.redirect_uri.as_str()));
         assert_eq!(
             qs.get("scope").map(String::as_str),
-            Some("openid profile email offline_access")
+            Some("openid profile email offline_access api.connectors.read api.connectors.invoke")
         );
         assert_eq!(qs.get("code_challenge_method").map(String::as_str), Some("S256"));
         assert_eq!(qs.get("state").map(String::as_str), Some(p.state.as_str()));
         assert_eq!(qs.get("id_token_add_organizations").map(String::as_str), Some("true"));
         assert_eq!(qs.get("codex_cli_simplified_flow").map(String::as_str), Some("true"));
+        assert_eq!(qs.get("originator").map(String::as_str), Some("codex_cli_rs"));
 
         // Verify RFC 7636 S256 challenge matches verifier
         let expected_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(p.code_verifier.as_bytes()));

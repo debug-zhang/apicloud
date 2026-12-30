@@ -2252,15 +2252,32 @@ async fn test_non_stream_and_sse_billing_chat_passthrough_and_batcher() {
         &[("user-agent", CODEX_UA), ("authorization", &auth)],
         Some(json!({
             "model": "gpt-5.4",
-            "input": [{"type": "reasoning", "encrypted_content": "deadbeef", "summary": []}]
+            "input": [
+                {"type": "reasoning", "encrypted_content": "deadbeef", "summary": []},
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{heal_v}");
     let healed_req = mock.recorded_requests().await.pop().unwrap().json();
+    let healed_input = healed_req["input"]
+        .as_array()
+        .expect("Retried body must retain input array");
+    assert_eq!(
+        healed_input.len(),
+        1,
+        "Hollow reasoning item must be removed, leaving only the user message: {healed_input:?}"
+    );
+    assert_eq!(healed_input[0]["type"], "message");
     assert!(
-        healed_req["input"][0].get("encrypted_content").is_none(),
-        "Retried body must have encrypted_content stripped"
+        healed_input
+            .iter()
+            .all(|item| item.get("encrypted_content").is_none())
+            && !serde_json::to_string(&healed_req["input"])
+                .unwrap()
+                .contains("deadbeef"),
+        "Retried body must have encrypted_content stripped across all input items: {healed_input:?}"
     );
 
     // Wait briefly for async SSE settlement & codex ratelimit header persistence, then flush batcher
@@ -3596,7 +3613,10 @@ async fn test_midstream_abort_client_disconnect_and_nonstream_disconnect_billing
             json!({
                 "model": "gpt-5.4",
                 "stream": true,
-                "input": [{"type": "reasoning", "encrypted_content": "opaque", "summary": []}]
+                "input": [
+                    {"type": "reasoning", "encrypted_content": "opaque", "summary": []},
+                    {"type": "message", "role": "user", "content": "hi"}
+                ]
             })
             .to_string(),
         ),
@@ -4879,7 +4899,10 @@ async fn test_http_sse_advanced_failover_exhaustion_nonstream_sse_retries_and_us
         Some(json!({
             "model": "gpt-5.4",
             "stream": false,
-            "input": [{"type": "reasoning", "encrypted_content": "abc", "summary": []}]
+            "input": [
+                {"type": "reasoning", "encrypted_content": "abc", "summary": []},
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
         })),
     )
     .await;
@@ -8936,15 +8959,19 @@ async fn test_phase2_gateway_hardening_slow_reasoning_capacity_shed_headers_and_
     // Assert Scenario D: UPSTREAM_TRANSPORT_ERROR redacts raw transport error string
     assert_eq!(res_d.0, StatusCode::SERVICE_UNAVAILABLE);
     env.state.batcher.flush_now().await.unwrap();
-    let err_msgs: Vec<(String, String)> = sqlx::query_as(
-        "SELECT user_safe_message, internal_message FROM ops_error_logs WHERE account_id = $1 AND status_code = 503 AND count_in_sla = FALSE",
+    let err_msgs: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT user_safe_message, internal_message, error_category FROM ops_error_logs WHERE account_id = $1 AND status_code = 503 AND count_in_sla = FALSE",
     )
     .bind(aid_dead)
     .fetch_all(&env.state.db)
     .await
     .unwrap();
     assert!(!err_msgs.is_empty(), "Expected UPSTREAM_TRANSPORT_ERROR hop log");
-    for (safe_msg, internal_msg) in err_msgs {
+    for (safe_msg, internal_msg, error_category) in err_msgs {
+        assert_eq!(
+            error_category, "transport_or_stream",
+            "UPSTREAM_TRANSPORT_ERROR must classify as transport_or_stream, got {error_category}"
+        );
         assert!(
             !safe_msg.contains(&dead_port.to_string())
                 && !internal_msg.contains(&dead_port.to_string()),
@@ -10867,7 +10894,6 @@ async fn test_v3_account_bound_history_three_channels_and_json_403_policy_e2e() 
                     json!({
                         "model": "gpt-5.4",
                         "stream": false,
-                        "previous_response_id": "resp_prev_old",
                         "input": [
                             {"type": "compaction", "id": "cmp_1", "encrypted_content": "enc_blob"},
                             {"type": "message", "role": "user", "content": "continue"}
@@ -10924,7 +10950,6 @@ async fn test_v3_account_bound_history_three_channels_and_json_403_policy_e2e() 
                     json!({
                         "model": "gpt-5.4",
                         "stream": true,
-                        "previous_response_id": "resp_prev_sse",
                         "input": [
                             {"type": "context_compaction", "id": "cmp_2", "encrypted_content": "enc_sse"},
                             {"type": "message", "role": "user", "content": "continue"}
@@ -10975,7 +11000,6 @@ async fn test_v3_account_bound_history_three_channels_and_json_403_policy_e2e() 
                     json!({
                         "model": "gpt-5.4",
                         "stream": false,
-                        "previous_response_id": "resp_prev_ns2",
                         "input": [
                             {"type": "compaction", "id": "cmp_ns2", "encrypted_content": "enc_ns2"},
                             {"type": "message", "role": "user", "content": "continue"}
@@ -11198,4 +11222,299 @@ async fn test_v3_sse_safety_buffering_and_post_complete_trailing_error_and_split
 
     env.state.batcher.shutdown().await;
     srv.abort();
+}
+
+// =============================================================================
+// Wave 2B E2E:
+// - Pre-commit HTTP 200 pure empty SSE & non-SSE plain text failover -> 502 UPSTREAM_EMPTY_STREAM
+// - Local RPM 429 admission rejection -> debounced non-SLA row in ops_error_logs (NULL account/proxy/upstream_status)
+// - Domain B (account_id, model) transient failure circuit wiring (trip on 5xx/empty, clear on success)
+// =============================================================================
+#[tokio::test]
+async fn test_wave2b_empty_stream_local_429_and_model_circuit_e2e() {
+    let _lock = TEST_MUTEX.lock().await;
+    let (codex_base, codex_mock) = spawn_mock_upstream(MockAction::Raw {
+        status: 500,
+        headers: vec![],
+        body: Bytes::from_static(b"unexpected"),
+        delay_ms: 0,
+    })
+    .await;
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("{codex_base}/backend-api/codex/responses")),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let gid = env
+        .create_group(
+            "wave2b-empty-pool",
+            GroupOpts {
+                require_oauth_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("Wave2BTeam", "wave2b-team", &[gid]).await;
+    // User for empty-stream & circuit-breaker checks
+    let uid = env
+        .create_user(
+            "wave2b@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let raw_key = "sk-wave2b-empty-1111111111111111";
+    env.create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    // Separate user with rpm_limit = 1 for deterministic local 429 observability check
+    let uid_rpm = env
+        .create_user(
+            "wave2b-rpm@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            Some(1),
+        )
+        .await;
+    let raw_key_rpm = "sk-wave2b-rpm-22222222222222222";
+    let kid_rpm = env
+        .create_api_key(
+            uid_rpm,
+            gid,
+            raw_key_rpm,
+            "active",
+            None,
+            None,
+            json!([]),
+            json!([]),
+        )
+        .await;
+
+    let aid1 = env
+        .create_account(
+            "wave2b-acc-1",
+            "oauth",
+            json!({"access_token": "tok-w2b-1", "refresh_token": "rt-w2b-1", "chatgpt_account_id": "org-w2b-1"}),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "wave2b-acc-2",
+            "oauth",
+            json!({"access_token": "tok-w2b-2", "refresh_token": "rt-w2b-2", "chatgpt_account_id": "org-w2b-2"}),
+            json!({}),
+            2,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    // 1. Both accounts return HTTP 200 pure empty stream / non-SSE text -> 502 UPSTREAM_EMPTY_STREAM
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Bytes::new(),
+            delay_ms: 0,
+        })
+        .await;
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: Bytes::from_static(b"plain non-sse socks5h://u:topsecret@10.0.0.1:1080 error"),
+            delay_ms: 0,
+        })
+        .await;
+    let empty_resp = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-5.4", "stream": true, "input": "empty"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), StatusCode::BAD_GATEWAY);
+    let empty_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(empty_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(empty_json["error"]["code"], "UPSTREAM_EMPTY_STREAM");
+
+    // 2. Clear temp cooldown on aid1/aid2, verify Domain B (account, model) trips on 2nd transient failure
+    //    and clears cleanly on success.
+    sqlx::query("UPDATE accounts SET temp_unschedulable_until = NULL WHERE id = ANY($1)")
+        .bind(vec![aid1, aid2])
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+    assert!(!env.state.ewma.is_model_temporarily_tripped(aid1, "gpt-5.4"));
+    // Second transient failure on aid1 / gpt-5.4 (first came from empty stream above) trips circuit
+    // and fails over cleanly to aid2 which returns 200 OK (clearing aid2's streak).
+    codex_mock
+        .push(MockAction::Raw {
+            status: 500,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(br#"{"error":{"message":"upstream boom"}}"#),
+            delay_ms: 0,
+        })
+        .await;
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"id":"resp_failover_ok","model":"gpt-5.4","usage":{"input_tokens":5,"output_tokens":2}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    let err_500 = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-5.4", "stream": false, "input": "boom"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_500.status(), StatusCode::OK);
+    assert!(
+        env.state.ewma.is_model_temporarily_tripped(aid1, "gpt-5.4"),
+        "2nd transient failure on (aid1, gpt-5.4) must trip model-scoped circuit"
+    );
+    assert!(
+        !env.state.ewma.is_model_temporarily_tripped(aid1, "gpt-5.3-codex"),
+        "unrelated model on aid1 must stay un-tripped"
+    );
+    assert!(
+        !env.state.ewma.is_model_temporarily_tripped(aid2, "gpt-5.4"),
+        "clean 200 OK on aid2 must clear aid2's transient failure streak"
+    );
+
+    // 3. Deterministic local RPM 429 logs exactly 1 debounced non-SLA row with NULL account/proxy/upstream_status
+    codex_mock
+        .push(MockAction::Raw {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from_static(
+                br#"{"id":"resp_rpm_ok","model":"gpt-5.4","usage":{"input_tokens":5,"output_tokens":2}}"#,
+            ),
+            delay_ms: 0,
+        })
+        .await;
+    let rpm_ok = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key_rpm}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-5.4", "stream": false, "input": "first"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rpm_ok.status(), StatusCode::OK);
+    // Clean success on aid2/gpt-5.4 clears any prior empty-stream transient streak on aid2
+    assert!(!env.state.ewma.is_model_temporarily_tripped(aid2, "gpt-5.4"));
+
+    for _ in 0..2 {
+        let rpm_429 = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/responses")
+                    .header(header::USER_AGENT, CODEX_UA)
+                    .header(header::AUTHORIZATION, format!("Bearer {raw_key_rpm}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"model": "gpt-5.4", "stream": false, "input": "second"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rpm_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    env.state.bg_tasks.close();
+    tokio::time::timeout(std::time::Duration::from_secs(5), env.state.bg_tasks.wait())
+        .await
+        .unwrap();
+    env.state.batcher.flush_now().await.unwrap();
+
+    type RpmRow = (i32, Option<i64>, Option<i64>, Option<i32>, bool);
+    let rpm_rows: Vec<RpmRow> = sqlx::query_as(
+        "SELECT status_code, account_id, proxy_id, upstream_status_code, count_in_sla FROM ops_error_logs WHERE api_key_id = $1 AND status_code = 429",
+    )
+    .bind(kid_rpm)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        rpm_rows,
+        vec![(429, None, None, None, false)],
+        "local 429 bursts within 10s must emit exactly 1 debounced non-SLA ops_error_logs row"
+    );
+
+    let empty_sla_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM ops_error_logs WHERE user_id = $1 AND status_code = 502 AND count_in_sla = TRUE",
+    )
+    .bind(uid)
+    .fetch_one(&env.state.db)
+    .await
+    .unwrap();
+    assert_eq!(empty_sla_rows, 1, "all-empty-stream must record terminal 502 SLA fault");
+
+    env.shutdown().await;
 }

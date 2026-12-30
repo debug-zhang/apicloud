@@ -1796,7 +1796,7 @@ fn test_validate_connection_http_status_matrix_and_headers() {
             );
             assert_eq!(
                 req.headers.get("user-agent").map(String::as_str),
-                Some("codex_cli_rs/0.1.0")
+                Some("codex_cli_rs/0.180.0")
             );
             assert_eq!(
                 req.headers.get("originator").map(String::as_str),

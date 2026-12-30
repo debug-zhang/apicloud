@@ -201,29 +201,79 @@ fn test_classify_upstream_error_full_status_code_matrix() {
         UpstreamErrorAction::ClientOrPolicyError
     );
 
-    // --- Rule 2: AccountDeactivated (401/403) ---
-    for (status, body) in [
-        (401, r#"{"error":{"code":"account_deactivated","message":"x"}}"#),
-        (403, r#"{"error":{"message":"This account has been deactivated"}}"#),
-        (401, r#"{"error":{"message":"Account is deactivated"}}"#),
-        (403, r#"{"error":{"message":"Your account has been suspended"}}"#),
-        (403, r#"{"error":{"message":"Organization has been deactivated"}}"#),
-        (401, "account_deactivated"),
-        (403, r#"{"error":{"code":"deactivated_workspace","message":"ws gone"}}"#),
-        (403, r#"{"error":{"code":"workspace_deactivated","message":"ws gone"}}"#),
-        (401, r#"{"error":{"code":"account_suspended","message":"suspended"}}"#),
-        (403, r#"{"error":{"code":"organization_suspended","message":"org suspended"}}"#),
-        (403, r#"{"error":{"code":"org_deactivated","message":"org off"}}"#),
-        (403, r#"{"error":{"message":"Error: deactivated_workspace detected"}}"#),
+    // --- Rule 2: AccountDeactivated (401/403 structured error.code / error.type ONLY; all 24 codes) ---
+    let all_24_codes = [
+        "account_deactivated",
+        "deactivated_account",
+        "account_disabled",
+        "disabled_account",
+        "account_suspended",
+        "suspended_account",
+        "workspace_deactivated",
+        "deactivated_workspace",
+        "workspace_disabled",
+        "disabled_workspace",
+        "workspace_suspended",
+        "suspended_workspace",
+        "organization_deactivated",
+        "deactivated_organization",
+        "organization_disabled",
+        "disabled_organization",
+        "organization_suspended",
+        "suspended_organization",
+        "org_deactivated",
+        "deactivated_org",
+        "org_disabled",
+        "disabled_org",
+        "org_suspended",
+        "suspended_org",
+    ];
+    assert_eq!(all_24_codes.len(), 24);
+    for code in all_24_codes {
+        let upper = code.to_ascii_uppercase();
+        for status in [401u16, 403u16] {
+            for body in [
+                format!(r#"{{"error":{{"code":"{code}","message":"x"}}}}"#),
+                format!(r#"{{"error":{{"type":"{upper}","message":"x"}}}}"#),
+            ] {
+                assert!(
+                    matches!(
+                        classify_upstream_error(status, &empty, &body),
+                        UpstreamErrorAction::AccountDeactivated { .. }
+                    ),
+                    "expected AccountDeactivated for status={status}, code={code}, body={body}"
+                );
+            }
+        }
+    }
+    // Regression: free-text error.message echoing user prompt containing `account_deactivated`
+    // MUST NEVER trigger AccountDeactivated!
+    for msg in [
+        "User prompt echoed: account_deactivated",
+        "This account has been deactivated",
+        "Error: deactivated_workspace detected",
+        "Organization has been deactivated",
     ] {
+        let body = format!(r#"{{"error":{{"code":"permission_denied","message":"{msg}"}}}}"#);
         assert!(
             matches!(
-                classify_upstream_error(status, &empty, body),
-                UpstreamErrorAction::AccountDeactivated { .. }
+                classify_upstream_error(403, &empty, &body),
+                UpstreamErrorAction::ForbiddenAccount { cooldown_secs: 300, .. }
             ),
-            "expected AccountDeactivated for status={status}, body={body}"
+            "403 free-text err_msg must NOT trigger AccountDeactivated: {msg}"
+        );
+        assert!(
+            matches!(
+                classify_upstream_error(401, &empty, &body),
+                UpstreamErrorAction::OAuthTokenInvalid { .. }
+            ),
+            "401 free-text err_msg must NOT trigger AccountDeactivated: {msg}"
         );
     }
+    assert!(matches!(
+        classify_upstream_error(401, &empty, "account_deactivated"),
+        UpstreamErrorAction::OAuthTokenInvalid { .. }
+    ));
 
     // --- Rule 3: IpNotAuthorized (401/403) ---
     for (status, body) in [
@@ -651,19 +701,19 @@ fn test_classify_upstream_error_640_cartesian_priority_matrix_and_7_invariants()
                         }
                     }
 
-                    // Invariant 4 (401): Deactivation > IP restriction > OAuthTokenInvalid.
+                    // Invariant 4 (401): Structured deactivation > IP restriction > OAuthTokenInvalid.
                     401 => match kind {
-                        BodyPatternKind::AccountDeactivatedWithCfRay
-                        | BodyPatternKind::CfHtmlWithDeactivatedAndIp => {
+                        BodyPatternKind::AccountDeactivatedWithCfRay => {
                             assert!(
                                 matches!(action, UpstreamErrorAction::AccountDeactivated { .. }),
                                 "401 deactivation mismatch: ct={ct:?}, kind={kind:?}, got {action:?}"
                             );
                         }
-                        BodyPatternKind::IpNotAuthorized => {
+                        BodyPatternKind::IpNotAuthorized
+                        | BodyPatternKind::CfHtmlWithDeactivatedAndIp => {
                             assert!(
                                 matches!(action, UpstreamErrorAction::IpNotAuthorized { cooldown_secs: 600, .. }),
-                                "401 IP restriction mismatch: ct={ct:?}, got {action:?}"
+                                "401 IP restriction mismatch: ct={ct:?}, kind={kind:?}, got {action:?}"
                             );
                         }
                         _ => {

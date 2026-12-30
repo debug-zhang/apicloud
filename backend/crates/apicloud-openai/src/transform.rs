@@ -112,9 +112,18 @@ pub fn parse_and_validate_ingress(body: &[u8]) -> AppResult<(Value, IngressReque
         .map(ToString::to_string);
     let reasoning_effort = val
         .pointer("/reasoning/effort")
-        .and_then(|v| v.as_str())
-        .or_else(|| obj.get("reasoning_effort").and_then(|v| v.as_str()))
-        .map(ToString::to_string);
+        .and_then(|v| {
+            v.as_str()
+                .map(ToString::to_string)
+                .or_else(|| v.as_u64().filter(|&n| n > 0).map(|n| n.to_string()))
+        })
+        .or_else(|| {
+            obj.get("reasoning_effort").and_then(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| v.as_u64().filter(|&n| n > 0).map(|n| n.to_string()))
+            })
+        });
     let service_tier = obj
         .get("service_tier")
         .and_then(|v| v.as_str())
@@ -194,11 +203,33 @@ pub fn transform_for_codex_oauth(
         "prompt_cache_retention",
         "prompt_cache_breakpoint",
         "safety_identifier",
-        "stream_options",
         "truncation",
         "stop_sequences",
     ] {
         obj.remove(key);
+    }
+
+    // Preserve only `reasoning_summary_delivery` inside `stream_options` for non-compact Codex calls;
+    // strip `include_usage` and all other non-Codex fields, and remove `stream_options` on `/compact`.
+    if is_compact {
+        obj.remove("stream_options");
+    } else if let Some(so) = obj.get("stream_options") {
+        let kept = so
+            .as_object()
+            .and_then(|m| m.get("reasoning_summary_delivery"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        if let Some(delivery) = kept {
+            let mut whitelist = Map::new();
+            whitelist.insert(
+                "reasoning_summary_delivery".to_string(),
+                Value::String(delivery),
+            );
+            obj.insert("stream_options".to_string(), Value::Object(whitelist));
+        } else {
+            obj.remove("stream_options");
+        }
     }
 
     // R2-119: Skip injecting bulky default Codex `instructions` on `/compact` requests.
@@ -335,18 +366,22 @@ pub fn strip_invalid_encrypted_content_in_value(val: &mut Value) -> usize {
                 {
                     *removed += 1;
                 }
-                // Drop encrypted compaction items wholesale before recursing so no empty shell remains.
+                // Drop encrypted compaction items and `compaction_summary` wholesale before recursing
+                // so no empty shell or account-bound compaction state remains.
                 if let Some(Value::Array(arr)) = map.get_mut("input") {
                     let before = arr.len();
                     arr.retain(|item| {
                         let Some(io) = item.as_object() else {
                             return true;
                         };
+                        let item_type = io.get("type").and_then(|v| v.as_str());
                         let is_compaction = matches!(
-                            io.get("type").and_then(|v| v.as_str()),
-                            Some("compaction" | "context_compaction")
+                            item_type,
+                            Some("compaction" | "context_compaction" | "compaction_summary")
                         );
-                        !(is_compaction && io.contains_key("encrypted_content"))
+                        !(is_compaction
+                            && (io.contains_key("encrypted_content")
+                                || item_type == Some("compaction_summary")))
                     });
                     *removed += before.saturating_sub(arr.len());
                 }
@@ -367,11 +402,8 @@ pub fn strip_invalid_encrypted_content_in_value(val: &mut Value) -> usize {
                         let Some(io) = item.as_object_mut() else {
                             return true;
                         };
-                        let is_reasoning = io
-                            .get("type")
-                            .and_then(|v| v.as_str())
-                            == Some("reasoning");
-                        if is_reasoning {
+                        let item_type = io.get("type").and_then(|v| v.as_str());
+                        if item_type == Some("reasoning") {
                             let has_summary = io
                                 .get("summary")
                                 .and_then(|v| v.as_array())
@@ -384,12 +416,39 @@ pub fn strip_invalid_encrypted_content_in_value(val: &mut Value) -> usize {
                                 return false;
                             }
                             io.remove("id");
+                        } else if matches!(
+                            item_type,
+                            Some(
+                                "message"
+                                    | "function_call"
+                                    | "function_call_output"
+                                    | "custom_tool_call"
+                                    | "custom_tool_call_output"
+                                    | "local_shell_call"
+                                    | "local_shell_call_output"
+                                    | "computer_call"
+                                    | "computer_call_output"
+                                    | "web_search_call"
+                                    | "file_search_call"
+                                    | "code_interpreter_call"
+                                    | "image_generation_call"
+                                    | "mcp_call"
+                                    | "mcp_approval_request"
+                                    | "mcp_approval_response"
+                                    | "mcp_list_tools"
+                            )
+                        ) {
+                            // Strip account-bound item `id` while strictly preserving `call_id`.
+                            if io.remove("id").is_some() {
+                                *removed += 1;
+                            }
                         } else if let Some(id_str) = io.get("id").and_then(|v| v.as_str())
                             && (id_str.starts_with("rs_")
                                 || id_str.starts_with("msg_")
                                 || id_str.starts_with("fc_"))
+                            && io.remove("id").is_some()
                         {
-                            io.remove("id");
+                            *removed += 1;
                         }
                         true
                     });

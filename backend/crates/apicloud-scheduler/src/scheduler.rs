@@ -258,6 +258,29 @@ impl AccountScheduler {
         (eligible, codex_cli_only_filtered, skipped_summary)
     }
 
+    /// Filter out accounts temporarily tripped for `model` with fail-open fallback:
+    /// when a non-empty eligible pool would become empty, return the unfiltered pool
+    /// so transient per-model jitter never causes an artificial whole-pool 503.
+    fn apply_model_transient_filter(
+        &self,
+        eligible: Vec<Arc<AccountSnapshot>>,
+        model: &str,
+    ) -> (Vec<Arc<AccountSnapshot>>, bool) {
+        if eligible.is_empty() {
+            return (eligible, false);
+        }
+        let filtered: Vec<Arc<AccountSnapshot>> = eligible
+            .iter()
+            .filter(|a| !self.ewma.is_model_temporarily_tripped(a.id, model))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            (eligible, true)
+        } else {
+            (filtered, false)
+        }
+    }
+
     /// Evaluate Sticky Escape for a pinned account (BE-02).
     /// - Hard degradation (`overload_streak >= 2` or `error_rate > sticky_escape_error_rate`) escapes unconditionally.
     /// - Pure TTFT escape (`overload_streak < 2 && error_rate <= threshold`) requires a meaningfully healthier
@@ -305,7 +328,7 @@ impl AccountScheduler {
         let mut now = Utc::now();
         let mut now_sec = now.timestamp();
 
-        let (mut eligible, codex_cli_only_filtered, skipped_summary) =
+        let (eligible, codex_cli_only_filtered, skipped_summary) =
             Self::filter_eligible(&snap, req, quota_cfg, now);
 
         debug!(
@@ -337,6 +360,18 @@ impl AccountScheduler {
                 ),
                 Some(5),
             ));
+        }
+
+        let (mut eligible, model_transient_fail_open) =
+            self.apply_model_transient_filter(eligible, &req.model);
+        if model_transient_fail_open {
+            debug!(
+                req_id = %req.req_id,
+                group_id = req.group_id,
+                model = %req.model,
+                candidates = eligible.len(),
+                "All eligible accounts tripped by model transient circuit breaker; failing open"
+            );
         }
 
         // Phase 1: Sticky target (Layer 1 response_id -> fallback Layer 3 session_hash, R2-190)
@@ -426,6 +461,18 @@ impl AccountScheduler {
                     ),
                     Some(5),
                 ));
+            }
+            let (filtered_after_wait, fail_open_after_wait) =
+                self.apply_model_transient_filter(eligible, &req.model);
+            eligible = filtered_after_wait;
+            if fail_open_after_wait {
+                debug!(
+                    req_id = %req.req_id,
+                    group_id = req.group_id,
+                    model = %req.model,
+                    candidates = eligible.len(),
+                    "Post-wait pool fully tripped by model transient circuit breaker; failing open"
+                );
             }
         }
 
@@ -602,6 +649,16 @@ impl AccountScheduler {
                 break;
             }
             if wait_guard.is_some() {
+                if self.ewma.is_model_temporarily_tripped(live_acc.id, &req.model) {
+                    let (live_eligible, _, _) =
+                        Self::filter_eligible(&live_snap, req, quota_cfg, now);
+                    let (_, fail_open) =
+                        self.apply_model_transient_filter(live_eligible, &req.model);
+                    if !fail_open {
+                        escaped_during_wait = true;
+                        break;
+                    }
+                }
                 let ewma = self.ewma.get(live_acc.id);
                 let hard_escape = sched_cfg.sticky_escape_enabled
                     && (ewma.overload_streak >= 2
@@ -614,6 +671,8 @@ impl AccountScheduler {
                     && {
                         let (live_eligible, _, _) =
                             Self::filter_eligible(&live_snap, req, quota_cfg, now);
+                        let (live_eligible, _) =
+                            self.apply_model_transient_filter(live_eligible, &req.model);
                         self.should_sticky_escape(live_acc.id, &ewma, &live_eligible, sched_cfg)
                     };
                 if hard_escape || ttft_escape {
@@ -973,8 +1032,18 @@ pub fn compute_pool_scores_with_waits(
         let queue_factor = 1.0 / (1.0 + wait_len);
 
         let eval = evaluate_account_runtime(acc, quota_cfg, now);
-        let u7 = eval.effective_7d_percent.unwrap_or(0.0);
-        let quota_headroom = (1.0 - (u7 / 100.0)).clamp(0.0, 1.0);
+        let base_headroom = eval
+            .effective_7d_percent
+            .map(|u7| (1.0 - (u7 / 100.0)).clamp(0.0, 1.0))
+            .unwrap_or(0.5);
+        let quota_headroom = if eval
+            .effective_5h_percent
+            .is_some_and(|u5| (1.0 - (u5 / 100.0)) < 0.10)
+        {
+            base_headroom * 0.5
+        } else {
+            base_headroom
+        };
         // R2-070: Expired reset_at (rem_secs <= 0) yields 0.0 instead of falsely scoring maximum urgency 1.0
         let reset_factor = acc
             .extra
@@ -1532,6 +1601,84 @@ mod tests {
             assert!(item.probability.is_finite() && (0.0..=1.0).contains(&item.probability));
         }
         assert!((ext.iter().map(|i| i.probability).sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_compute_pool_scores_quota_headroom_missing_neutral_and_5h_penalty() {
+        let now = Utc::now();
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+        let ewma = EwmaTracker::new();
+        let headroom_only_cfg = SchedulerSettings {
+            weight_priority: 0.0,
+            weight_load: 0.0,
+            weight_queue: 0.0,
+            weight_error_rate: 0.0,
+            weight_ttft: 0.0,
+            weight_reset: 0.0,
+            weight_quota_headroom: 10.0,
+            weight_upstream_cost: 0.0,
+            ..apicloud_core::config::RuntimeSettings::default().scheduler
+        };
+
+        // Account 1: 7d used 20% -> headroom 0.8 -> score 8.0
+        let mut a_low_7d = (*mk_acc(1, 1)).clone();
+        a_low_7d.extra = serde_json::json!({
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_7d_used_percent": 20.0
+        });
+        // Account 2: missing 7d snapshot -> neutral headroom 0.5 -> score 5.0
+        let a_missing = (*mk_acc(2, 1)).clone();
+        // Account 3: 7d used 80% -> headroom 0.2 -> score 2.0
+        let mut a_high_7d = (*mk_acc(3, 1)).clone();
+        a_high_7d.extra = serde_json::json!({
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_7d_used_percent": 80.0
+        });
+        // Account 4: 7d used 20% (base 0.8) + 5h used 95% (<10% left) -> halved headroom 0.4 -> score 4.0
+        let mut a_low_5h = (*mk_acc(4, 1)).clone();
+        a_low_5h.extra = serde_json::json!({
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_7d_used_percent": 20.0,
+            "codex_5h_used_percent": 95.0
+        });
+        // Account 5: missing 7d (base 0.5) + 5h used 95% -> halved headroom 0.25 -> score 2.5
+        let mut a_missing_low_5h = (*mk_acc(5, 1)).clone();
+        a_missing_low_5h.extra = serde_json::json!({
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_5h_used_percent": 95.0
+        });
+        // Account 6: 7d used 20% + 5h used 80% (>=10% left) -> unchanged headroom 0.8 -> score 8.0
+        let mut a_ok_5h = (*mk_acc(6, 1)).clone();
+        a_ok_5h.extra = serde_json::json!({
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_7d_used_percent": 20.0,
+            "codex_5h_used_percent": 80.0
+        });
+
+        let accounts = vec![
+            Arc::new(a_low_7d),
+            Arc::new(a_missing),
+            Arc::new(a_high_7d),
+            Arc::new(a_low_5h),
+            Arc::new(a_missing_low_5h),
+            Arc::new(a_ok_5h),
+        ];
+        let scored = compute_pool_scores_with_waits(
+            &accounts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &ewma,
+            &headroom_only_cfg,
+            &quota_cfg,
+            now,
+        );
+        assert!((scored[0].base_score - 8.0).abs() < 1e-9);
+        assert!((scored[1].base_score - 5.0).abs() < 1e-9);
+        assert!((scored[2].base_score - 2.0).abs() < 1e-9);
+        assert!(scored[1].base_score < scored[0].base_score && scored[1].base_score > scored[2].base_score);
+        assert!((scored[3].base_score - 4.0).abs() < 1e-9);
+        assert!((scored[4].base_score - 2.5).abs() < 1e-9);
+        assert!((scored[5].base_score - 8.0).abs() < 1e-9);
     }
 
     #[tokio::test]
@@ -2254,6 +2401,88 @@ mod tests {
 
         drop(holder);
         wait_until_redis_slots_zero(&redis, &[aid1, aid2]).await;
+        let _ = cleanup_account_redis_keys(&redis, aid1).await;
+        let _ = cleanup_account_redis_keys(&redis, aid2).await;
+    }
+
+    #[tokio::test]
+    async fn test_select_and_acquire_model_transient_bypass_and_fail_open() {
+        let redis = connect_test_redis().await;
+        let aid1 = next_unique_aid();
+        let aid2 = next_unique_aid();
+        let _ = cleanup_account_redis_keys(&redis, aid1).await;
+        let _ = cleanup_account_redis_keys(&redis, aid2).await;
+
+        let mut a1 = (*mk_acc(aid1, 1)).clone();
+        a1.concurrency = 2;
+        let mut a2 = (*mk_acc(aid2, 2)).clone();
+        a2.concurrency = 2;
+
+        let store = Arc::new(SnapshotStore::new());
+        store.swap(SchedulerPoolSnapshot::build(vec![a1.clone(), a2.clone()], HashMap::new()));
+        let ewma = Arc::new(EwmaTracker::new());
+        let caches = Arc::new(GatewayCaches::new());
+        let sched = AccountScheduler::new(store.clone(), ewma.clone(), redis.clone(), caches);
+        let mut cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
+        cfg.sticky_session_wait_timeout_seconds = 0;
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+
+        // Trip aid1 specifically for gpt-5.4 (2 consecutive transient failures)
+        ewma.record_model_transient_failure(aid1, "gpt-5.4");
+        ewma.record_model_transient_failure(aid1, "GPT-5.4");
+
+        // Requests for gpt-5.4 must bypass aid1 even when sticky_account_id pins aid1
+        for i in 0..5 {
+            let mut req = base_req(1, unique_req(&format!("mt-bypass-{i}")));
+            req.model = "gpt-5.4".into();
+            req.sticky_account_id = Some(aid1);
+            let got = sched.select_and_acquire(&req, &cfg, &quota_cfg).await.unwrap();
+            assert_eq!(got.account.id, aid2, "tripped (aid1, gpt-5.4) must be bypassed");
+            drop(got);
+            wait_until_redis_slots_zero(&redis, &[aid2]).await;
+        }
+
+        // Requests for a DIFFERENT model still hit sticky aid1 normally
+        let mut req_other_model = base_req(1, unique_req("mt-other-model"));
+        req_other_model.model = "gpt-5.4-mini".into();
+        req_other_model.sticky_account_id = Some(aid1);
+        let got_other = sched
+            .select_and_acquire(&req_other_model, &cfg, &quota_cfg)
+            .await
+            .unwrap();
+        assert_eq!(got_other.account.id, aid1);
+        assert!(got_other.via_sticky);
+        drop(got_other);
+        wait_until_redis_slots_zero(&redis, &[aid1]).await;
+
+        // Trip aid2 as well -> entire pool tripped for gpt-5.4 -> MUST fail open (no 503!)
+        ewma.record_model_transient_failure(aid2, "gpt-5.4");
+        ewma.record_model_transient_failure(aid2, "gpt-5.4");
+        let mut req_fail_open = base_req(1, unique_req("mt-fail-open"));
+        req_fail_open.model = "gpt-5.4".into();
+        let got_open = sched
+            .select_and_acquire(&req_fail_open, &cfg, &quota_cfg)
+            .await
+            .unwrap();
+        let open_id = got_open.account.id;
+        assert!(open_id == aid1 || open_id == aid2);
+        drop(got_open);
+        wait_until_redis_slots_zero(&redis, &[open_id]).await;
+
+        // Success clears aid1's trip so sticky gpt-5.4 routes back to aid1
+        ewma.record_model_success(aid1, "gpt-5.4");
+        let mut req_recovered = base_req(1, unique_req("mt-recovered"));
+        req_recovered.model = "gpt-5.4".into();
+        req_recovered.sticky_account_id = Some(aid1);
+        let got_rec = sched
+            .select_and_acquire(&req_recovered, &cfg, &quota_cfg)
+            .await
+            .unwrap();
+        assert_eq!(got_rec.account.id, aid1);
+        assert!(got_rec.via_sticky);
+        drop(got_rec);
+        wait_until_redis_slots_zero(&redis, &[aid1]).await;
+
         let _ = cleanup_account_redis_keys(&redis, aid1).await;
         let _ = cleanup_account_redis_keys(&redis, aid2).await;
     }

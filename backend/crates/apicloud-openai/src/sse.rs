@@ -64,6 +64,10 @@ pub struct SseTelemetry {
     pub staged_event_count: u32,
     /// Accumulated streamed output bytes for fallback output token estimation if upstream drops before terminal usage.
     pub streamed_output_bytes: usize,
+    /// True when the upstream SSE stream emitted a `data: [DONE]` sentinel.
+    pub saw_done_sentinel: bool,
+    /// Preview of non-SSE plain text received before any `data:` event (char-safe, max 512 chars).
+    pub non_event_preview: String,
 }
 
 const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB per-line cap (R2-036)
@@ -103,7 +107,9 @@ pub struct SseFrameInspector {
     discarding_oversized_line: bool,
     oversized_tail: Vec<u8>,
     saw_first_line: bool,
+    saw_any_data_line: bool,
     pending_cr: bool,
+    non_event_preview_chars: usize,
     pub telemetry: SseTelemetry,
     pub saw_semantic_output: bool,
 }
@@ -122,7 +128,9 @@ impl SseFrameInspector {
             discarding_oversized_line: false,
             oversized_tail: Vec::new(),
             saw_first_line: false,
+            saw_any_data_line: false,
             pending_cr: false,
+            non_event_preview_chars: 0,
             telemetry: SseTelemetry::default(),
             saw_semantic_output: false,
         }
@@ -210,6 +218,7 @@ impl SseFrameInspector {
                 // Blank line dispatches accumulated multi-line `data:` event
                 true
             } else if let Some(rest) = line.strip_prefix(b"data:") {
+                self.saw_any_data_line = true;
                 // WHATWG EventSource: strip single optional leading ASCII space after `data:`
                 let data = rest.strip_prefix(b" ").unwrap_or(rest);
                 if !self.event_data.is_empty() && self.event_data.len() < MAX_SSE_EVENT_BYTES {
@@ -218,14 +227,59 @@ impl SseFrameInspector {
                 if self.event_data.len().saturating_add(data.len()) <= MAX_SSE_EVENT_BYTES {
                     self.event_data.extend_from_slice(data);
                 }
-                // Fast dispatch when a single complete JSON object line is received (common OpenAI SSE case)
+                // Fast dispatch when a single complete JSON object line or `[DONE]` sentinel is received
                 // without waiting for a trailing blank line in case upstream omits `\n\n` before EOF.
                 let trimmed = trim_ascii_start(&self.event_data);
-                trimmed.starts_with(b"{")
-                    && trimmed.ends_with(b"}")
-                    && trimmed.len() >= 2
-                    && looks_like_complete_json_object(trimmed)
+                trimmed == b"[DONE]"
+                    || (trimmed.starts_with(b"{")
+                        && trimmed.ends_with(b"}")
+                        && trimmed.len() >= 2
+                        && looks_like_complete_json_object(trimmed))
             } else {
+                // Capture bounded plain-text preview only for non-SSE streams before any `data:` event.
+                if !self.saw_any_data_line
+                    && self.telemetry.staged_event_count == 0
+                    && !line.starts_with(b"event:")
+                    && !line.starts_with(b"id:")
+                    && !line.starts_with(b"retry:")
+                    && !line.starts_with(b":")
+                {
+                    let existing_chars = self.non_event_preview_chars;
+                    if existing_chars < 512 {
+                        let rem_budget = 512 - existing_chars;
+                        let trimmed_bytes = line.trim_ascii();
+                        if !trimmed_bytes.is_empty() {
+                            // Bound UTF-8 decoding to at most `rem * 4` bytes and back off to a
+                            // valid UTF-8 character boundary so huge non-SSE lines never decode
+                            // megabytes or emit trailing replacement characters.
+                            let max_bytes = rem_budget.saturating_mul(4);
+                            let slice = if trimmed_bytes.len() > max_bytes {
+                                let mut end = max_bytes;
+                                // Back off over UTF-8 continuation bytes so truncation never splits a char.
+                                while end > 0 && (trimmed_bytes[end] & 0b1100_0000) == 0b1000_0000 {
+                                    end -= 1;
+                                }
+                                &trimmed_bytes[..end]
+                            } else {
+                                trimmed_bytes
+                            };
+                            let text = String::from_utf8_lossy(slice);
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                let mut rem = rem_budget;
+                                if !self.telemetry.non_event_preview.is_empty() && rem > 1 {
+                                    self.telemetry.non_event_preview.push(' ');
+                                    self.non_event_preview_chars += 1;
+                                    rem -= 1;
+                                }
+                                for ch in trimmed.chars().take(rem) {
+                                    self.telemetry.non_event_preview.push(ch);
+                                    self.non_event_preview_chars += 1;
+                                }
+                            }
+                        }
+                    }
+                }
                 false
             }
         };
@@ -335,7 +389,11 @@ impl SseFrameInspector {
         raw_payload: &[u8],
     ) {
         let payload = trim_ascii_start(raw_payload);
-        if payload.is_empty() || payload == b"[DONE]" {
+        if payload == b"[DONE]" {
+            telemetry.saw_done_sentinel = true;
+            return;
+        }
+        if payload.is_empty() {
             return;
         }
 
@@ -1145,11 +1203,22 @@ pub fn extract_usage_from_value(usage_val: Option<&Value>, out: &mut TokenUsage)
         .unwrap_or(0)
         .max(0);
 
-    let non_cached_input = input.saturating_sub(cache_read).max(0);
-    out.input_tokens = non_cached_input;
-    out.output_tokens = output;
-    out.cache_read_tokens = cache_read;
-    out.cache_creation_tokens = cache_create;
+    // Preserve prior non-zero usage so trailing empty or regressed `response.incomplete` /
+    // `response.failed` shells never wipe out previously observed input or cached token counts.
+    let existing_input_total = out.input_tokens.saturating_add(out.cache_read_tokens);
+    if input > existing_input_total {
+        out.input_tokens = input.saturating_sub(cache_read).max(0);
+        out.cache_read_tokens = cache_read;
+    } else if input > 0 && input == existing_input_total {
+        let eff_cache = out.cache_read_tokens.max(cache_read);
+        out.input_tokens = input.saturating_sub(eff_cache).max(0);
+        out.cache_read_tokens = eff_cache;
+    } else if cache_read > 0 && existing_input_total == 0 {
+        out.input_tokens = 0;
+        out.cache_read_tokens = cache_read;
+    }
+    out.output_tokens = out.output_tokens.max(output);
+    out.cache_creation_tokens = out.cache_creation_tokens.max(cache_create);
 }
 
 /// First-Output Staging buffer with hard byte cap (`MAX_FIRST_OUTPUT_STAGE_BYTES`, R2-040).
@@ -1181,20 +1250,34 @@ impl FirstOutputStage {
     }
 }
 
-/// Extract Codex 5h/7d rate-limit headers into JSON patch for `accounts.extra` (R2-033).
+/// Extract Codex 5h/7d rate-limit and credits headers into JSON patch for `accounts.extra` (R2-033).
 pub fn parse_codex_ratelimit_headers(headers: &http::HeaderMap) -> Option<Value> {
     let p_used = header_f64(headers, "x-codex-primary-used-percent");
+    let p_reset_at = header_i64(headers, "x-codex-primary-reset-at");
     let p_reset = header_i64(headers, "x-codex-primary-reset-after-seconds");
     let p_win = header_i64(headers, "x-codex-primary-window-minutes");
     let s_used = header_f64(headers, "x-codex-secondary-used-percent");
+    let s_reset_at = header_i64(headers, "x-codex-secondary-reset-at");
     let s_reset = header_i64(headers, "x-codex-secondary-reset-after-seconds");
     let s_win = header_i64(headers, "x-codex-secondary-window-minutes");
 
-    if p_used.is_none() && s_used.is_none() {
+    let credits_has = header_bool(headers, "x-codex-credits-has-credits");
+    let credits_unlimited = header_bool(headers, "x-codex-credits-unlimited");
+    let credits_balance = header_f64(headers, "x-codex-credits-balance");
+
+    if p_used.is_none()
+        && s_used.is_none()
+        && credits_has.is_none()
+        && credits_unlimited.is_none()
+        && credits_balance.is_none()
+    {
         return None;
     }
 
     let now = chrono::Utc::now();
+    let now_ts = now.timestamp();
+    let min_reset_at = now_ts.saturating_sub(86_400);
+    let max_reset_at = now_ts.saturating_add(86_400 * 365);
     let mut map = serde_json::Map::new();
     map.insert(
         "codex_usage_updated_at".into(),
@@ -1202,10 +1285,14 @@ pub fn parse_codex_ratelimit_headers(headers: &http::HeaderMap) -> Option<Value>
     );
 
     // R2-033: Primary window defaults to 5h (300m), secondary window defaults to 7d (10080m)
-    // when `window-minutes` header is omitted; filter NaN/Inf and clamp reset_after safely.
-    for (idx, (used, reset_after, win_min)) in [(p_used, p_reset, p_win), (s_used, s_reset, s_win)]
-        .into_iter()
-        .enumerate()
+    // when `window-minutes` header is omitted; filter NaN/Inf, prefer valid `reset-at` Unix seconds,
+    // and fall back to clamped `reset-after-seconds`.
+    for (idx, (used, reset_at, reset_after, win_min)) in [
+        (p_used, p_reset_at, p_reset, p_win),
+        (s_used, s_reset_at, s_reset, s_win),
+    ]
+    .into_iter()
+    .enumerate()
     {
         if let Some(u) = used {
             let clamped_u = u.clamp(0.0, 100.0);
@@ -1213,9 +1300,15 @@ pub fn parse_codex_ratelimit_headers(headers: &http::HeaderMap) -> Option<Value>
             let mins = win_min
                 .map(|m| m.clamp(1, 60 * 24 * 365))
                 .unwrap_or(default_mins);
-            let reset_ts = reset_after
-                .and_then(|s| TimeDelta::try_seconds(s.clamp(0, 86_400 * 365)))
-                .map(|d| (now + d).to_rfc3339());
+            let reset_ts = reset_at
+                .filter(|&ts| ts >= min_reset_at && ts <= max_reset_at)
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|dt| dt.to_rfc3339())
+                .or_else(|| {
+                    reset_after
+                        .and_then(|s| TimeDelta::try_seconds(s.clamp(0, 86_400 * 365)))
+                        .map(|d| (now + d).to_rfc3339())
+                });
             if mins <= 360 {
                 map.insert("codex_5h_used_percent".into(), serde_json::json!(clamped_u));
                 if let Some(r) = reset_ts {
@@ -1231,7 +1324,28 @@ pub fn parse_codex_ratelimit_headers(headers: &http::HeaderMap) -> Option<Value>
         }
     }
 
+    if let Some(v) = credits_has {
+        map.insert("codex_credits_has_credits".into(), Value::Bool(v));
+    }
+    if let Some(v) = credits_unlimited {
+        map.insert("codex_credits_unlimited".into(), Value::Bool(v));
+    }
+    if let Some(v) = credits_balance {
+        map.insert("codex_credits_balance".into(), serde_json::json!(v));
+    }
+
     Some(Value::Object(map))
+}
+
+fn header_bool(headers: &http::HeaderMap, name: &str) -> Option<bool> {
+    let s = headers.get(name)?.to_str().ok()?.trim();
+    if s.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if s.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn header_f64(headers: &http::HeaderMap, name: &str) -> Option<f64> {

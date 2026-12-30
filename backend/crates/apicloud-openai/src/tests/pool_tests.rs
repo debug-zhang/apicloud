@@ -64,11 +64,12 @@ fn test_pool_builds_all_protocols_special_credentials_and_h1_fallback_modes() {
         h2_fallback_ttl_seconds: 600,
         ..Default::default()
     };
-    pool.record_proxy_h2_error(1, &cfg);
+    let t0 = Instant::now();
+    pool.record_proxy_h2_error_at(1, &cfg, t0);
     assert!(!pool.is_proxy_in_h1_fallback(Some(1)));
     assert!(!pool.is_proxy_in_h1_fallback(None));
     tracing::subscriber::with_default(crate::test_support::EnabledTracingSubscriber, || {
-        pool.record_proxy_h2_error(1, &cfg);
+        pool.record_proxy_h2_error_at(1, &cfg, t0 + Duration::from_secs(4));
     });
     assert!(pool.is_proxy_in_h1_fallback(Some(1)));
 
@@ -152,21 +153,21 @@ fn test_evict_account_evict_proxy_and_h2_window_expiry() {
         h2_fallback_ttl_seconds: 60,
         ..Default::default()
     };
-    pool.record_proxy_h2_error(30, &cfg2);
-    if let Some(mut st) = pool.h2_fallbacks.get_mut(&30) {
-        st.window_start = Instant::now() - Duration::from_secs(30);
-    }
-    pool.record_proxy_h2_error(30, &cfg2);
-    assert!(!pool.is_proxy_in_h1_fallback(Some(30)));
+    let t_base = Instant::now();
+    pool.record_proxy_h2_error_at(30, &cfg2, t_base);
+    let t_after_win = t_base + Duration::from_secs(30);
+    pool.record_proxy_h2_error_at(30, &cfg2, t_after_win);
+    assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(30, t_after_win), None);
     assert_eq!(pool.h2_fallbacks.get(&30).unwrap().errors, 1);
 
-    // Fallback TTL expiration returns false from is_proxy_in_h1_fallback
-    pool.record_proxy_h2_error(30, &cfg2);
-    assert!(pool.is_proxy_in_h1_fallback(Some(30)));
-    if let Some(mut st) = pool.h2_fallbacks.get_mut(&30) {
-        st.fallback_until = Some(Instant::now() - Duration::from_secs(1));
-    }
-    assert!(!pool.is_proxy_in_h1_fallback(Some(30)));
+    // Second error >= 3s later trips fallback; TTL expiration returns None
+    let t_trip = t_after_win + Duration::from_secs(4);
+    pool.record_proxy_h2_error_at(30, &cfg2, t_trip);
+    assert!(pool.proxy_h1_fallback_remaining_secs_at(30, t_trip).is_some());
+    assert_eq!(
+        pool.proxy_h1_fallback_remaining_secs_at(30, t_trip + Duration::from_secs(61)),
+        None
+    );
 }
 
 #[tokio::test]
@@ -220,6 +221,7 @@ async fn test_spawn_evictor_prunes_idle_clients_and_expired_h2_fallbacks() {
         H2FallbackState {
             window_start: Instant::now() - Duration::from_secs(7200),
             errors: 1,
+            last_error_at: None,
             fallback_until: None,
         },
     );
@@ -228,6 +230,7 @@ async fn test_spawn_evictor_prunes_idle_clients_and_expired_h2_fallbacks() {
         H2FallbackState {
             window_start: Instant::now(),
             errors: 3,
+            last_error_at: Some(Instant::now()),
             fallback_until: Some(Instant::now() + Duration::from_secs(600)),
         },
     );
@@ -537,6 +540,10 @@ fn test_shared_is_h2_protocol_error_message_strict_boundaries_and_pool_recording
     let h2_wrapped = OuterErr("error sending request", InnerErr("http2 error: received GOAWAY"));
     assert!(pool.record_proxy_h2_transport_error(Some(501), &h2_wrapped, Some(&cfg)));
     assert_eq!(pool.proxy_h1_fallback_remaining_secs(501), None);
+    // Advance past 3s burst-collapse window before recording the second H2 error
+    if let Some(mut st) = pool.h2_fallbacks.get_mut(&501) {
+        st.last_error_at = Some(Instant::now() - Duration::from_secs(4));
+    }
     assert!(pool.record_proxy_h2_transport_error(Some(501), &h2_wrapped, Some(&cfg)));
     assert!(pool.proxy_h1_fallback_remaining_secs(501).is_some());
 

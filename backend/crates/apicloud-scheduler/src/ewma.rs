@@ -1,5 +1,6 @@
 use dashmap::DashMap;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const ALPHA: f64 = 0.2;
@@ -8,6 +9,26 @@ const OVERLOAD_RELAX_WINDOW: Duration = Duration::from_secs(600);
 const STREAM_TIMEOUT_WINDOW: Duration = Duration::from_secs(600);
 const FORBIDDEN_403_WINDOW: Duration = Duration::from_secs(10_800);
 const MAX_WINDOW_EVENTS: usize = 64;
+
+/// Streak TTL for per-`(account_id, model)` transient fault tracking (30 min).
+pub const MODEL_TRANSIENT_STREAK_TTL: Duration = Duration::from_secs(30 * 60);
+/// Cooldown duration triggered on the 2nd consecutive transient failure within TTL.
+pub const MODEL_TRANSIENT_COOLDOWN_STREAK_2: Duration = Duration::from_secs(10);
+/// Cooldown duration triggered on the 3rd+ consecutive transient failure within TTL.
+pub const MODEL_TRANSIENT_COOLDOWN_STREAK_3: Duration = Duration::from_secs(45);
+/// Hard cap for in-memory `(account_id, model)` transient state table.
+const MAX_MODEL_TRANSIENTS: usize = 4096;
+
+#[derive(Debug, Clone, Copy)]
+struct AccountModelTransientState {
+    streak: u32,
+    last_failure: Instant,
+    cooldown_until: Option<Instant>,
+}
+
+fn normalize_model_key(model: &str) -> String {
+    model.trim().to_ascii_lowercase()
+}
 
 #[derive(Debug, Clone)]
 pub struct AccountEwma {
@@ -116,6 +137,8 @@ fn prune_rpm_window(q: &mut VecDeque<Instant>, now: Instant) {
 #[derive(Default)]
 pub struct EwmaTracker {
     map: DashMap<i64, AccountEwma>,
+    model_transients: DashMap<(i64, String), AccountModelTransientState>,
+    pruning_model_transients: AtomicBool,
 }
 
 impl EwmaTracker {
@@ -226,6 +249,128 @@ impl EwmaTracker {
 
     pub fn reset_account(&self, account_id: i64) {
         self.map.remove(&account_id);
+        self.model_transients
+            .retain(|(aid, _), _| *aid != account_id);
+    }
+
+    /// Record a transient model-scoped failure for `(account_id, model)`.
+    /// Empty/whitespace models are ignored; consecutive failures within
+    /// `MODEL_TRANSIENT_STREAK_TTL` (30m) escalate cooldown: 1st none, 2nd 10s, 3rd+ 45s.
+    pub fn record_model_transient_failure(&self, account_id: i64, model: &str) {
+        self.record_model_transient_failure_at(account_id, model, Instant::now());
+    }
+
+    pub(crate) fn record_model_transient_failure_at(
+        &self,
+        account_id: i64,
+        model: &str,
+        now: Instant,
+    ) {
+        let norm = normalize_model_key(model);
+        if norm.is_empty() {
+            return;
+        }
+        {
+            let mut entry = self
+                .model_transients
+                .entry((account_id, norm))
+                .or_insert(AccountModelTransientState {
+                    streak: 0,
+                    last_failure: now,
+                    cooldown_until: None,
+                });
+            if now.saturating_duration_since(entry.last_failure) > MODEL_TRANSIENT_STREAK_TTL {
+                entry.streak = 0;
+                entry.cooldown_until = None;
+            }
+            entry.streak = entry.streak.saturating_add(1);
+            entry.last_failure = now;
+            entry.cooldown_until = match entry.streak {
+                0 | 1 => None,
+                2 => now.checked_add(MODEL_TRANSIENT_COOLDOWN_STREAK_2),
+                _ => now.checked_add(MODEL_TRANSIENT_COOLDOWN_STREAK_3),
+            };
+        }
+        self.prune_model_transients_if_needed(now);
+    }
+
+    /// Clear transient failure state for `(account_id, model)` after a clean success.
+    pub fn record_model_success(&self, account_id: i64, model: &str) {
+        if self.model_transients.is_empty() {
+            return;
+        }
+        let norm = normalize_model_key(model);
+        if norm.is_empty() {
+            return;
+        }
+        self.model_transients.remove(&(account_id, norm));
+    }
+
+    /// Returns `true` only while `(account_id, model)` is inside an active transient cooldown window.
+    pub fn is_model_temporarily_tripped(&self, account_id: i64, model: &str) -> bool {
+        self.is_model_temporarily_tripped_at(account_id, model, Instant::now())
+    }
+
+    pub(crate) fn is_model_temporarily_tripped_at(
+        &self,
+        account_id: i64,
+        model: &str,
+        now: Instant,
+    ) -> bool {
+        if self.model_transients.is_empty() {
+            return false;
+        }
+        let norm = normalize_model_key(model);
+        if norm.is_empty() {
+            return false;
+        }
+        self.model_transients
+            .get(&(account_id, norm))
+            .is_some_and(|st| st.cooldown_until.is_some_and(|u| now < u))
+    }
+
+    fn prune_model_transients_if_needed(&self, now: Instant) {
+        if self.model_transients.len() <= MAX_MODEL_TRANSIENTS {
+            return;
+        }
+        // Avoid concurrent O(N log N) full-table sorts when hitting the cap under burst load.
+        if self
+            .pruning_model_transients
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetGuard<'a>(&'a AtomicBool);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetGuard(&self.pruning_model_transients);
+
+        // Pass 1: drop entries whose cooldown already expired or whose streak exceeded 30m TTL.
+        self.model_transients.retain(|_, st| {
+            let stale = now.saturating_duration_since(st.last_failure) > MODEL_TRANSIENT_STREAK_TTL;
+            let cooldown_expired = st.cooldown_until.is_some_and(|u| now >= u);
+            !stale && !cooldown_expired
+        });
+        let cur_len = self.model_transients.len();
+        if cur_len <= MAX_MODEL_TRANSIENTS {
+            return;
+        }
+        // Pass 2: evict oldest entries by `last_failure` to strictly bound memory usage.
+        let overflow = cur_len - MAX_MODEL_TRANSIENTS;
+        let mut entries: Vec<((i64, String), Instant)> = self
+            .model_transients
+            .iter()
+            .map(|r| (r.key().clone(), r.value().last_failure))
+            .collect();
+        entries.sort_by_key(|(_, ts)| *ts);
+        for (key, ts) in entries.into_iter().take(overflow) {
+            self.model_transients
+                .remove_if(&key, |_, st| st.last_failure == ts);
+        }
     }
 
     /// Read-only shared lock lookup eliminating 3xN write-lock contention during scheduling (R2-068).
@@ -556,5 +701,115 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn test_model_transient_streak_ttl_normalization_and_resets() {
+        let tracker = EwmaTracker::new();
+        let t0 = Instant::now();
+
+        // Empty / whitespace model names are ignored
+        tracker.record_model_transient_failure_at(1, "   ", t0);
+        tracker.record_model_transient_failure_at(1, "", t0);
+        assert!(!tracker.is_model_temporarily_tripped_at(1, "", t0));
+        assert!(!tracker.is_model_temporarily_tripped_at(1, "   ", t0));
+
+        // 1st failure does not trip cooldown
+        tracker.record_model_transient_failure_at(1, " GPT-5.4 ", t0);
+        assert!(!tracker.is_model_temporarily_tripped_at(1, "gpt-5.4", t0));
+
+        // 2nd failure within 30m trips 10s cooldown; case/whitespace normalized
+        let t1 = t0 + Duration::from_secs(600);
+        tracker.record_model_transient_failure_at(1, "gpt-5.4", t1);
+        assert!(tracker.is_model_temporarily_tripped_at(1, "  GPT-5.4\n", t1));
+        assert!(tracker.is_model_temporarily_tripped_at(
+            1,
+            "gpt-5.4",
+            t1 + Duration::from_secs(9)
+        ));
+        assert!(!tracker.is_model_temporarily_tripped_at(
+            1,
+            "gpt-5.4",
+            t1 + Duration::from_secs(10)
+        ));
+        // Different model and different account stay unaffected
+        assert!(!tracker.is_model_temporarily_tripped_at(1, "gpt-5.4-mini", t1));
+        assert!(!tracker.is_model_temporarily_tripped_at(2, "gpt-5.4", t1));
+
+        // 3rd failure within 30m of last failure trips 45s cooldown
+        let t2 = t1 + Duration::from_secs(1200);
+        tracker.record_model_transient_failure_at(1, "gpt-5.4", t2);
+        assert!(tracker.is_model_temporarily_tripped_at(
+            1,
+            "gpt-5.4",
+            t2 + Duration::from_secs(44)
+        ));
+        assert!(!tracker.is_model_temporarily_tripped_at(
+            1,
+            "gpt-5.4",
+            t2 + Duration::from_secs(45)
+        ));
+
+        // Failure strictly after > 30m TTL resets streak back to 1 (no cooldown)
+        let t3 = t2 + MODEL_TRANSIENT_STREAK_TTL + Duration::from_secs(1);
+        tracker.record_model_transient_failure_at(1, "gpt-5.4", t3);
+        assert!(!tracker.is_model_temporarily_tripped_at(1, "gpt-5.4", t3));
+
+        // Boundary: at exactly +30m TTL, streak continues to 2 (10s cooldown)
+        let t4 = t3 + MODEL_TRANSIENT_STREAK_TTL;
+        tracker.record_model_transient_failure_at(1, "gpt-5.4", t4);
+        assert!(tracker.is_model_temporarily_tripped_at(
+            1,
+            "gpt-5.4",
+            t4 + Duration::from_secs(9)
+        ));
+
+        // record_model_success clears only that normalized (account_id, model)
+        tracker.record_model_transient_failure_at(1, "gpt-5.4-mini", t4);
+        tracker.record_model_transient_failure_at(1, "gpt-5.4-mini", t4);
+        tracker.record_model_transient_failure_at(2, "gpt-5.4", t4);
+        tracker.record_model_transient_failure_at(2, "gpt-5.4", t4);
+        tracker.record_model_success(1, "  GPT-5.4 ");
+        assert!(!tracker.is_model_temporarily_tripped_at(1, "gpt-5.4", t4));
+        assert!(tracker.is_model_temporarily_tripped_at(1, "gpt-5.4-mini", t4));
+        assert!(tracker.is_model_temporarily_tripped_at(2, "gpt-5.4", t4));
+
+        // reset_account clears all models for that account without touching others
+        tracker.reset_account(1);
+        assert!(!tracker.is_model_temporarily_tripped_at(1, "gpt-5.4-mini", t4));
+        assert!(tracker.is_model_temporarily_tripped_at(2, "gpt-5.4", t4));
+    }
+
+    #[test]
+    fn test_model_transient_bounded_eviction() {
+        let tracker = EwmaTracker::new();
+        let t0 = Instant::now();
+
+        // Populate 200 stale entries (> 30m old) and 100 expired-cooldown entries
+        for i in 0..200i64 {
+            tracker.record_model_transient_failure_at(i, "stale-model", t0);
+        }
+        let t_mid = t0 + MODEL_TRANSIENT_STREAK_TTL - Duration::from_secs(60);
+        for i in 0..100i64 {
+            tracker.record_model_transient_failure_at(i, "expired-cd", t_mid);
+            tracker.record_model_transient_failure_at(i, "expired-cd", t_mid);
+        }
+
+        // Now add fresh active entries past MAX_MODEL_TRANSIENTS
+        let t_now = t0 + MODEL_TRANSIENT_STREAK_TTL + Duration::from_secs(30);
+        for i in 0..(MAX_MODEL_TRANSIENTS as i64) {
+            tracker.record_model_transient_failure_at(10_000 + i, "fresh-model", t_now);
+        }
+        assert_eq!(tracker.model_transients.len(), MAX_MODEL_TRANSIENTS);
+        assert!(!tracker.model_transients.contains_key(&(0, "stale-model".into())));
+        assert!(!tracker.model_transients.contains_key(&(0, "expired-cd".into())));
+
+        // Adding more fresh entries triggers oldest-first fallback eviction
+        let t_later = t_now + Duration::from_secs(1);
+        for i in 0..50i64 {
+            tracker.record_model_transient_failure_at(20_000 + i, "newer-model", t_later);
+        }
+        assert_eq!(tracker.model_transients.len(), MAX_MODEL_TRANSIENTS);
+        assert!(tracker.model_transients.contains_key(&(20_049, "newer-model".into())));
     }
 }

@@ -109,10 +109,12 @@ const AUTO_ZSTD_MIN_BYTES: usize = 256 * 1024;
 
 const SAFE_CODEX_RESPONSE_HEADERS: &[&str] = &[
     "x-codex-turn-state",
+    "x-codex-websocket-max-message-bytes",
     "x-models-etag",
     "x-model-etag",
     "x-reasoning-included",
     "openai-model",
+    "x-openai-model",
 ];
 
 fn forward_safe_codex_response_headers(src: &HeaderMap, dst: &mut HeaderMap) {
@@ -149,14 +151,21 @@ fn should_commit_sse_on_stage_timeout(
 }
 
 fn try_strip_encrypted_for_retry(working_val: &mut Value, err_lower: &str) -> bool {
-    let mut candidate = working_val.clone();
-    let removed = strip_invalid_encrypted_content_in_value(&mut candidate);
     if err_lower.contains("account-bound history")
-        && has_unstrippable_account_bound_reference(&candidate)
+        && has_unstrippable_account_bound_reference(working_val)
     {
         return false;
     }
-    if removed > 0 {
+    let mut candidate = working_val.clone();
+    let removed = strip_invalid_encrypted_content_in_value(&mut candidate);
+    if candidate
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.is_empty())
+    {
+        return false;
+    }
+    if removed > 0 && !has_unstrippable_account_bound_reference(&candidate) {
         *working_val = candidate;
         return true;
     }
@@ -293,6 +302,7 @@ fn classify_client_4xx_category(status: u16, raw_body: &str) -> ErrorCategory {
     }
     let lower = raw_body.to_ascii_lowercase();
     if lower.contains("context_length_exceeded")
+        || lower.contains("context_too_large")
         || lower.contains("maximum context length")
         || lower.contains("context window")
     {
@@ -354,7 +364,7 @@ fn classify_in_stream_client_4xx(
         return Some(ErrorCategory::InvalidRequest);
     }
     match code_l.as_str() {
-        "context_length_exceeded" => return Some(ErrorCategory::ContextLimit),
+        "context_length_exceeded" | "context_too_large" => return Some(ErrorCategory::ContextLimit),
         "model_not_found" => return Some(ErrorCategory::ModelUnsupported),
         "invalid_request_error"
         | "invalid_prompt"
@@ -395,6 +405,7 @@ fn classify_in_stream_client_4xx(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuotaPersistDecision {
     Skip,
+    PersistQuiet,
     PersistDebounced,
     PersistImmediate,
 }
@@ -414,26 +425,45 @@ fn parse_json_rfc3339(val: Option<&Value>) -> Option<chrono::DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn quota_reset_at_changed(old_val: Option<&Value>, new_val: Option<&Value>) -> bool {
+fn quota_reset_at_changed(
+    old_val: Option<&Value>,
+    new_val: Option<&Value>,
+    old_used: Option<f64>,
+    new_used: Option<f64>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
     let Some(new_str) = new_val.and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
         return false;
     };
+    let parsed_new = chrono::DateTime::parse_from_rfc3339(new_str)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc));
+    // Upstream sends `used=0.0, reset-after=0` when a window is idle, making `reset_at` drift
+    // forward with `now` on every request; suppress spurious reset-change reloads in that state.
+    if old_used.unwrap_or(0.0) <= 0.0
+        && new_used.unwrap_or(0.0) <= 0.0
+        && parsed_new.is_some_and(|new_dt| new_dt <= now + Duration::seconds(60))
+    {
+        return false;
+    }
     let Some(old_str) = old_val.and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
         return true;
     };
     match (
         chrono::DateTime::parse_from_rfc3339(old_str).ok(),
-        chrono::DateTime::parse_from_rfc3339(new_str).ok(),
+        parsed_new,
     ) {
         // Upstream sends relative reset-after-seconds, so repeated samples within the same window
         // naturally jitter by ~1-2s; treat > 30s shift as a genuine window reset/change.
-        (Some(old_dt), Some(new_dt)) => (new_dt - old_dt).num_seconds().abs() > 30,
+        (Some(old_dt), Some(new_dt)) => {
+            (new_dt - old_dt.with_timezone(&Utc)).num_seconds().abs() > 30
+        }
         _ => old_str != new_str,
     }
 }
 
 /// Throttle `x-codex-*` quota header persistence & cluster snapshot reloads so unchanged headers
-/// do not trigger per-request PG writes and Pub/Sub reload storms (LIVE P1-1).
+/// do not trigger per-request PG writes and Pub/Sub reload storms (LIVE P1-1 / P1-4).
 fn should_persist_codex_quota_patch(
     acc_extra: &Value,
     patch: &Value,
@@ -489,9 +519,15 @@ fn should_persist_codex_quota_patch(
     let reset_changed = quota_reset_at_changed(
         acc_extra.get("codex_5h_reset_at"),
         patch.get("codex_5h_reset_at"),
+        old_5h,
+        new_5h,
+        now,
     ) || quota_reset_at_changed(
         acc_extra.get("codex_7d_reset_at"),
         patch.get("codex_7d_reset_at"),
+        old_7d,
+        new_7d,
+        now,
     );
     let near_threshold = new_5h.is_some_and(|n| n >= eff_thr_5h - 1.0)
         || (new_5h.is_some() && old_5h.is_some_and(|o| o >= eff_thr_5h - 1.0))
@@ -503,12 +539,13 @@ fn should_persist_codex_quota_patch(
             .or_else(|| acc_extra.get("codex_quota_updated_at")),
     );
     let stale_refresh_due = last_updated
-        .map(|ts| (now - ts).num_seconds() >= 60)
+        .map(|ts| (now - ts).num_seconds() >= 300)
         .unwrap_or(true);
 
-    if first_sample || delta_5h || delta_7d || reset_changed || near_threshold || stale_refresh_due
-    {
+    if first_sample || delta_5h || delta_7d || reset_changed || near_threshold {
         QuotaPersistDecision::PersistDebounced
+    } else if stale_refresh_due {
+        QuotaPersistDecision::PersistQuiet
     } else {
         QuotaPersistDecision::Skip
     }
@@ -516,6 +553,112 @@ fn should_persist_codex_quota_patch(
 
 static CODEX_QUOTA_PERSIST_DEBOUNCE: LazyLock<DashMap<(String, i64), Instant>> =
     LazyLock::new(DashMap::new);
+
+static LOCAL_429_LOG_DEBOUNCE: LazyLock<DashMap<(String, i64, String), Instant>> =
+    LazyLock::new(DashMap::new);
+
+const LOCAL_429_DEBOUNCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+const LOCAL_429_DEBOUNCE_MAX_ENTRIES: usize = 4096;
+
+fn allow_local_429_log_debounce(
+    node_id: &str,
+    api_key_id: i64,
+    code: &str,
+    now_inst: Instant,
+) -> bool {
+    let key = (node_id.to_string(), api_key_id, code.to_string());
+    if !LOCAL_429_LOG_DEBOUNCE.contains_key(&key)
+        && LOCAL_429_LOG_DEBOUNCE.len() >= LOCAL_429_DEBOUNCE_MAX_ENTRIES
+    {
+        LOCAL_429_LOG_DEBOUNCE
+            .retain(|_, ts| now_inst.saturating_duration_since(*ts) < LOCAL_429_DEBOUNCE_WINDOW);
+        if LOCAL_429_LOG_DEBOUNCE.len() >= LOCAL_429_DEBOUNCE_MAX_ENTRIES
+            && let Some(oldest_key) = LOCAL_429_LOG_DEBOUNCE
+                .iter()
+                .min_by_key(|entry| *entry.value())
+                .map(|entry| entry.key().clone())
+        {
+            LOCAL_429_LOG_DEBOUNCE.remove(&oldest_key);
+        }
+    }
+    let mut allowed = false;
+    LOCAL_429_LOG_DEBOUNCE
+        .entry(key)
+        .and_modify(|last| {
+            if now_inst.saturating_duration_since(*last) >= LOCAL_429_DEBOUNCE_WINDOW {
+                *last = now_inst;
+                allowed = true;
+            }
+        })
+        .or_insert_with(|| {
+            allowed = true;
+            now_inst
+        });
+    allowed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_local_429_if_needed(
+    state: &AppState,
+    req_id: &str,
+    snap: &ApiKeyAuthSnapshot,
+    model: Option<&str>,
+    endpoint: &str,
+    err: &AppError,
+    started: Instant,
+    client_ip: &str,
+    headers: &HeaderMap,
+) {
+    if err.status_code() != 429 {
+        return;
+    }
+    let code = match err {
+        AppError::Api { code, .. } => code.as_str(),
+        _ => "RATE_LIMITED",
+    };
+    if allow_local_429_log_debounce(&state.node_id, snap.api_key_id, code, Instant::now()) {
+        record_gateway_error_inner(
+            state,
+            req_id,
+            snap,
+            None,
+            None,
+            model,
+            endpoint,
+            err,
+            None,
+            started,
+            client_ip,
+            headers,
+            false,
+        );
+    }
+}
+
+fn sanitize_non_event_preview(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    apicloud_openai::pool::redact_transport_error_for_log(trimmed)
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn record_turn_state_provenance(
+    state: &AppState,
+    api_key_id: i64,
+    sticky_hash: Option<&str>,
+    account_id: i64,
+) {
+    if let Some(sid) = sticky_hash {
+        state
+            .caches
+            .turn_state_provenance
+            .insert((api_key_id, sid.to_string()), account_id);
+    }
+}
 
 fn allow_codex_quota_persist_debounce(
     node_id: &str,
@@ -529,7 +672,7 @@ fn allow_codex_quota_persist_debounce(
             CODEX_QUOTA_PERSIST_DEBOUNCE.insert((node_id.to_string(), account_id), now_inst);
             return true;
         }
-        QuotaPersistDecision::PersistDebounced => {}
+        QuotaPersistDecision::PersistQuiet | QuotaPersistDecision::PersistDebounced => {}
     }
     if CODEX_QUOTA_PERSIST_DEBOUNCE.len() > 4096 {
         CODEX_QUOTA_PERSIST_DEBOUNCE.retain(|_, ts| {
@@ -1120,6 +1263,22 @@ async fn admit_with_rehydration(
                 ));
             }
             AdmitOutcome::Rejected { code, detail } => {
+                if code.contains("CONCURRENCY") || code.contains("RPM") {
+                    warn!(
+                        req_id = %req_id,
+                        user_id = snap.user_id,
+                        api_key_id = snap.api_key_id,
+                        group_id = snap.group.id,
+                        code = %code,
+                        detail = %detail,
+                        "Redis Lua admission rejected request"
+                    );
+                    return Err(AppError::rate_limited(
+                        code,
+                        "Concurrency or RPM limit exceeded",
+                        Some(2),
+                    ));
+                }
                 debug!(
                     req_id = %req_id,
                     user_id = snap.user_id,
@@ -1129,13 +1288,6 @@ async fn admit_with_rehydration(
                     detail = %detail,
                     "Redis Lua admission rejected request"
                 );
-                if code.contains("CONCURRENCY") || code.contains("RPM") {
-                    return Err(AppError::rate_limited(
-                        code,
-                        "Concurrency or RPM limit exceeded",
-                        Some(2),
-                    ));
-                }
                 return Err(AppError::quota_exceeded(
                     code,
                     "Quota limit exceeded or not allocated (0 USD); contact your administrator",
@@ -1584,6 +1736,7 @@ const CODEX_HTTP_PASSTHROUGH_HEADERS: &[&str] = &[
     "x-codex-exclude",
     "x-codex-exclude-stream-fields",
     "x-codex-parent-thread-id",
+    "x-codex-guardian",
     "x-openai-subagent",
     "x-openai-memgen-request",
     "x-oai-attestation",
@@ -1608,6 +1761,7 @@ const CODEX_WS_PASSTHROUGH_HEADERS: &[&str] = &[
     "x-codex-exclude",
     "x-codex-exclude-stream-fields",
     "x-codex-parent-thread-id",
+    "x-codex-guardian",
     "x-openai-subagent",
     "x-openai-memgen-request",
     "x-oai-attestation",
@@ -1622,6 +1776,7 @@ enum SseAbortReason {
     FirstOutputTimeout,
     IdleTimeout,
     UpstreamReadError,
+    EmptyStream,
 }
 
 /// Normalize SSE post-commit `IdleTimeout` after a clean terminal `response.completed` so a slow
@@ -1768,7 +1923,7 @@ async fn handle_responses_inner(
         "Gateway HTTP request admitted for routing"
     );
 
-    let (mut guard, sticky_aid, mut resp_aid) = admit_with_rehydration(
+    let (mut guard, sticky_aid, mut resp_aid) = match admit_with_rehydration(
         &state,
         &snap,
         &req_id,
@@ -1776,7 +1931,24 @@ async fn handle_responses_inner(
         sticky_hash.clone(),
         meta.previous_response_id.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            record_local_429_if_needed(
+                &state,
+                &req_id,
+                &snap,
+                Some(&meta.model),
+                inbound_endpoint,
+                &e,
+                started,
+                &client_ip,
+                &headers,
+            );
+            return Err(e.into());
+        }
+    };
 
     let mut excluded: HashSet<i64> = HashSet::new();
     let mut refreshed_oauth_accounts: HashSet<i64> = HashSet::new();
@@ -1795,6 +1967,7 @@ async fn handle_responses_inner(
     let mut last_attempt_was_timeout = false;
     let mut skip_retry_backoff_once = false;
     let mut dispatched_hops: u32 = 0;
+    let mut empty_stream_hops: u32 = 0;
     let mut all_hops_capacity_shed = true;
     let failover_wall_budget =
         compute_failover_wall_budget(settings.codex_client.first_output_timeout_seconds);
@@ -1810,6 +1983,11 @@ async fn handle_responses_inner(
                         "Upstream temporarily shed request capacity",
                         ErrorCategory::CapacityShed,
                         None,
+                    )
+                } else if dispatched_hops > 0 && empty_stream_hops == dispatched_hops {
+                    AppError::bad_gateway(
+                        "UPSTREAM_EMPTY_STREAM",
+                        "Upstream returned empty SSE stream without any events",
                     )
                 } else if last_attempt_was_timeout {
                     AppError::gateway_timeout(
@@ -1884,6 +2062,11 @@ async fn handle_responses_inner(
                         "Upstream temporarily shed request capacity",
                         ErrorCategory::CapacityShed,
                         None,
+                    )
+                } else if attempt > 0 && dispatched_hops > 0 && empty_stream_hops == dispatched_hops {
+                    AppError::bad_gateway(
+                        "UPSTREAM_EMPTY_STREAM",
+                        "Upstream returned empty SSE stream without any events",
                     )
                 } else {
                     err
@@ -2069,6 +2252,9 @@ async fn handle_responses_inner(
                 last_fail_proxy_id = failed_px_id;
                 if is_timeout {
                     let timeout_cnt = state.ewma.record_stream_timeout(acc.id);
+                    state
+                        .ewma
+                        .record_model_transient_failure(acc.id, &upstream_model);
                     if timeout_cnt >= 3 {
                         let _ = set_account_temp_unschedulable(
                             &state.db,
@@ -2149,15 +2335,18 @@ async fn handle_responses_inner(
                     )
                     .await;
                     state.ewma.record_error(acc.id);
+                    state
+                        .ewma
+                        .record_model_transient_failure(acc.id, &upstream_model);
                     let hop_msg = if is_proxy_auth {
                         "Upstream proxy authentication failed"
                     } else {
                         "Upstream transport connection failed"
                     };
-                    let hop_err = AppError::service_unavailable(
-                        ErrorPhase::Upstream,
+                    let hop_err = AppError::upstream_service_unavailable(
                         "UPSTREAM_TRANSPORT_ERROR",
                         hop_msg,
+                        ErrorCategory::TransportOrStream,
                         Some(cd_secs),
                     );
                     record_gateway_retry_error(
@@ -2213,6 +2402,7 @@ async fn handle_responses_inner(
                 &settings.quota_auto_pause,
                 Utc::now(),
             );
+            let should_broadcast = decision != QuotaPersistDecision::PersistQuiet;
             if allow_codex_quota_persist_debounce(&state.node_id, acc.id, decision, Instant::now())
             {
                 let st_patch = state.clone();
@@ -2221,6 +2411,7 @@ async fn handle_responses_inner(
                     if update_account_codex_extra(&st_patch.db, aid, patch, None)
                         .await
                         .is_ok()
+                        && should_broadcast
                     {
                         st_patch.trigger_scheduler_reload_and_broadcast();
                     }
@@ -2609,6 +2800,9 @@ async fn handle_responses_inner(
                     dispatched_hops = dispatched_hops.saturating_add(1);
                     all_hops_capacity_shed = false;
                     let _ = state.ewma.record_overload(acc.id);
+                    state
+                        .ewma
+                        .record_model_transient_failure(acc.id, &upstream_model);
                     let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
                         settings.cooldowns.overload_529_default_seconds,
                         settings.cooldowns.retry_after_max_seconds,
@@ -2651,6 +2845,11 @@ async fn handle_responses_inner(
                 UpstreamErrorAction::ClientOrPolicyError
                     | UpstreamErrorAction::InvalidEncryptedContent
             );
+            if !is_client_policy && code_u16 >= 500 {
+                state
+                    .ewma
+                    .record_model_transient_failure(acc.id, &upstream_model);
+            }
             let safe_msg = sanitize_upstream_error_message(&err_text, code_u16);
             let category = classify_client_4xx_category(code_u16, &err_text);
             let app_err = AppError::Api {
@@ -2709,6 +2908,7 @@ async fn handle_responses_inner(
             let mut hop2_commit_deadline_capped = false;
             let mut stage_exit = SseStageExit::Ready;
             let mut stage_eof = false;
+            let mut stage_is_pure_empty = false;
 
             let use_slow_reasoning_commit =
                 is_high_reasoning && first_output_timeout >= std::time::Duration::from_secs(20);
@@ -2907,8 +3107,23 @@ async fn handle_responses_inner(
                     && !inspector.telemetry.completed
                     && !inspector.telemetry.failed
                 {
-                    // Empty SSE stream without output or completion -> treat as transient failure and failover!
-                    warn!(account_id = acc.id, "Upstream SSE ended prematurely with empty output");
+                    // Empty SSE stream (or 200 non-SSE plain text) without output or completion
+                    // -> treat as transient upstream failure and failover!
+                    stage_is_pure_empty = inspector.telemetry.staged_event_count == 0
+                        && !inspector.telemetry.saw_done_sentinel
+                        && !inspector.saw_semantic_output;
+                    if stage_is_pure_empty {
+                        let safe_preview =
+                            sanitize_non_event_preview(&inspector.telemetry.non_event_preview);
+                        warn!(
+                            req_id = %req_id,
+                            account_id = acc.id,
+                            preview = %safe_preview,
+                            "Upstream HTTP 200 returned empty SSE stream or non-SSE body during staging"
+                        );
+                    } else {
+                        warn!(account_id = acc.id, "Upstream SSE ended prematurely with empty output");
+                    }
                     stage_exit = SseStageExit::EmptyEof;
                 } else {
                     stage_exit = SseStageExit::Ready;
@@ -3024,6 +3239,9 @@ async fn handle_responses_inner(
                     last_fail_proxy_id = used_proxy_id;
                     last_fail_status = Some(200);
                     let timeout_cnt = state.ewma.record_stream_timeout(acc.id);
+                    state
+                        .ewma
+                        .record_model_transient_failure(acc.id, &upstream_model);
                     if timeout_cnt >= 3 {
                         let _ = set_account_temp_unschedulable(
                             &state.db,
@@ -3108,6 +3326,9 @@ async fn handle_responses_inner(
                         &headers,
                     );
                     state.ewma.record_error(acc.id);
+                    state
+                        .ewma
+                        .record_model_transient_failure(acc.id, &upstream_model);
                     let _ = set_account_temp_unschedulable(
                         &state.db,
                         acc.id,
@@ -3121,17 +3342,27 @@ async fn handle_responses_inner(
                 }
                 SseStageExit::EmptyEof => {
                     dispatched_hops = dispatched_hops.saturating_add(1);
+                    if stage_is_pure_empty {
+                        empty_stream_hops = empty_stream_hops.saturating_add(1);
+                    }
                     all_hops_capacity_shed = false;
                     last_attempt_was_timeout = false;
                     last_fail_account_id = Some(acc.id);
                     last_fail_proxy_id = used_proxy_id;
                     last_fail_status = Some(200);
-                    let hop_err = AppError::upstream_service_unavailable(
-                        "UPSTREAM_SSE_EMPTY_EOF",
-                        "Upstream SSE stream ended prematurely with empty output",
-                        ErrorCategory::TransportOrStream,
-                        Some(30),
-                    );
+                    let hop_err = if stage_is_pure_empty {
+                        AppError::bad_gateway(
+                            "UPSTREAM_EMPTY_STREAM",
+                            "Upstream returned empty SSE stream without any events",
+                        )
+                    } else {
+                        AppError::upstream_service_unavailable(
+                            "UPSTREAM_SSE_EMPTY_EOF",
+                            "Upstream SSE stream ended prematurely with empty output",
+                            ErrorCategory::TransportOrStream,
+                            Some(30),
+                        )
+                    };
                     record_gateway_retry_error(
                         &state,
                         &req_id,
@@ -3147,6 +3378,9 @@ async fn handle_responses_inner(
                         &headers,
                     );
                     state.ewma.record_error(acc.id);
+                    state
+                        .ewma
+                        .record_model_transient_failure(acc.id, &upstream_model);
                     let _ = set_account_temp_unschedulable(
                         &state.db,
                         acc.id,
@@ -3163,6 +3397,9 @@ async fn handle_responses_inner(
                     all_hops_capacity_shed = false;
                     last_attempt_was_timeout = false;
                     let _ = state.ewma.record_overload(acc.id);
+                    state
+                        .ewma
+                        .record_model_transient_failure(acc.id, &upstream_model);
                     let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
                         settings.cooldowns.overload_529_default_seconds,
                         settings.cooldowns.retry_after_max_seconds,
@@ -3208,13 +3445,8 @@ async fn handle_responses_inner(
                 SseStageExit::Ready | SseStageExit::SlowReasoningCommit => {}
             }
 
-            if let Some(sid) = sticky_hash.as_deref()
-                && up_headers.contains_key("x-codex-turn-state")
-            {
-                state
-                    .caches
-                    .turn_state_provenance
-                    .insert((snap.api_key_id, sid.to_string()), acc.id);
+            if up_headers.contains_key("x-codex-turn-state") {
+                record_turn_state_provenance(&state, snap.api_key_id, sticky_hash.as_deref(), acc.id);
             }
 
             let is_slow_reasoning_commit =
@@ -3523,11 +3755,51 @@ async fn handle_responses_inner(
                     || inspector.telemetry.in_stream_capacity_shed
                     || inspector.telemetry.in_stream_overload
                     || inspector.telemetry.failed;
+                if !is_in_stream_fault
+                    && abort_reason == SseAbortReason::None
+                    && inspector.telemetry.staged_event_count == 0
+                    && !inspector.telemetry.saw_done_sentinel
+                    && !inspector.saw_semantic_output
+                {
+                    abort_reason = SseAbortReason::EmptyStream;
+                }
                 let effective_abort_reason = normalize_post_commit_sse_abort(
                     abort_reason,
                     inspector.telemetry.completed,
                     is_in_stream_fault,
                 );
+                let empty_stream_preview = if effective_abort_reason == SseAbortReason::EmptyStream {
+                    let preview =
+                        sanitize_non_event_preview(&inspector.telemetry.non_event_preview);
+                    warn!(
+                        req_id = %req_id_bg,
+                        account_id = acc_bg.id,
+                        preview = %preview,
+                        "Upstream SSE ended with empty stream post-commit"
+                    );
+                    preview
+                } else {
+                    if effective_abort_reason == SseAbortReason::None
+                        && !is_in_stream_fault
+                        && !inspector.telemetry.completed
+                        && !inspector.telemetry.incomplete
+                        && !inspector.telemetry.saw_done_sentinel
+                        && !inspector
+                            .telemetry
+                            .seen_event_types
+                            .iter()
+                            .any(|t| t == "response.cancelled" || t == "response.canceled")
+                    {
+                        warn!(
+                            req_id = %req_id_bg,
+                            account_id = acc_bg.id,
+                            staged_events = inspector.telemetry.staged_event_count,
+                            seen_event_types = ?inspector.telemetry.seen_event_types,
+                            "Upstream SSE ended without terminal event"
+                        );
+                    }
+                    String::new()
+                };
                 let is_effective_post_commit_timeout = !is_in_stream_fault
                     && matches!(
                         effective_abort_reason,
@@ -3667,6 +3939,9 @@ async fn handle_responses_inner(
                 } else if inspector.telemetry.in_stream_overload {
                     let settings_now = state_bg.settings.load();
                     let _ = state_bg.ewma.record_overload(acc_bg.id);
+                    state_bg
+                        .ewma
+                        .record_model_transient_failure(acc_bg.id, &upstream_model_bg);
                     let backoff = state_bg.ewma.get(acc_bg.id).overload_backoff_seconds(
                         settings_now.cooldowns.overload_529_default_seconds,
                         settings_now.cooldowns.retry_after_max_seconds,
@@ -3699,6 +3974,9 @@ async fn handle_responses_inner(
                     // NOT penalize healthy account EWMA or evict sticky session.
                 } else if is_effective_post_commit_timeout {
                     let timeout_cnt = state_bg.ewma.record_stream_timeout(acc_bg.id);
+                    state_bg
+                        .ewma
+                        .record_model_transient_failure(acc_bg.id, &upstream_model_bg);
                     if timeout_cnt >= 3 {
                         let _ = set_account_temp_unschedulable(
                             &state_bg.db,
@@ -3721,8 +3999,12 @@ async fn handle_responses_inner(
                     }
                 } else if inspector.telemetry.failed
                     || effective_abort_reason == SseAbortReason::UpstreamReadError
+                    || effective_abort_reason == SseAbortReason::EmptyStream
                 {
                     state_bg.ewma.record_error(acc_bg.id);
+                    state_bg
+                        .ewma
+                        .record_model_transient_failure(acc_bg.id, &upstream_model_bg);
                     guard.skip_sticky_update();
                     if let Some(sh) = sticky_bg.as_deref() {
                         let _ = clear_sticky_session(
@@ -3740,10 +4022,19 @@ async fn handle_responses_inner(
                     // BE-02: Decouple account health EWMA latency from high-reasoning thinking time;
                     // `usage_logs.first_token_ms` still faithfully records true semantic TTFT.
                     state_bg.ewma.record_success(acc_bg.id, header_latency_ms_bg);
+                    state_bg
+                        .ewma
+                        .record_model_success(acc_bg.id, &upstream_model_bg);
                 } else if let Some(ft) = attempt_first_token_ms {
                     state_bg.ewma.record_success(acc_bg.id, ft);
+                    state_bg
+                        .ewma
+                        .record_model_success(acc_bg.id, &upstream_model_bg);
                 } else {
                     state_bg.ewma.record_success_no_ttft(acc_bg.id);
+                    state_bg
+                        .ewma
+                        .record_model_success(acc_bg.id, &upstream_model_bg);
                 }
 
                 // R2-029 / R2-227: Prefer upstream-reported model & service_tier for accurate billing.
@@ -3837,6 +4128,17 @@ async fn handle_responses_inner(
                             ),
                             true,
                         )
+                    } else if !is_in_stream_fault
+                        && effective_abort_reason == SseAbortReason::EmptyStream
+                    {
+                        let empty_msg = if empty_stream_preview.is_empty() {
+                            "Upstream returned empty SSE stream without any events".to_string()
+                        } else {
+                            format!(
+                                "Upstream returned empty SSE stream (preview: {empty_stream_preview})"
+                            )
+                        };
+                        (AppError::bad_gateway("UPSTREAM_EMPTY_STREAM", empty_msg), true)
                     } else {
                         let err_msg = inspector.telemetry.error_message.clone().unwrap_or_else(
                             || "Upstream SSE stream failed post-commit".to_string(),
@@ -3978,6 +4280,9 @@ async fn handle_responses_inner(
                     );
                     if is_read_timeout {
                         let timeout_cnt = state_ns.ewma.record_stream_timeout(acc_ns.id);
+                        state_ns
+                            .ewma
+                            .record_model_transient_failure(acc_ns.id, &upstream_model_ns);
                         if timeout_cnt >= 3 {
                             let _ = set_account_temp_unschedulable(
                                 &state_ns.db,
@@ -3998,6 +4303,10 @@ async fn handle_responses_inner(
                             )
                             .await;
                         }
+                    } else {
+                        state_ns
+                            .ewma
+                            .record_model_transient_failure(acc_ns.id, &upstream_model_ns);
                     }
                     record_gateway_error(
                         &state_ns,
@@ -4089,6 +4398,9 @@ async fn handle_responses_inner(
                             )
                         } else {
                             state_ns.ewma.record_error(acc_ns.id);
+                            state_ns
+                                .ewma
+                                .record_model_transient_failure(acc_ns.id, &upstream_model_ns);
                             guard.skip_sticky_update();
                             if let Some(sh) = sticky_ns.as_deref() {
                                 let _ = clear_sticky_session(
@@ -4171,6 +4483,9 @@ async fn handle_responses_inner(
                                 "Upstream returned non-JSON or malformed response body",
                             );
                             state_ns.ewma.record_error(acc_ns.id);
+                            state_ns
+                                .ewma
+                                .record_model_transient_failure(acc_ns.id, &upstream_model_ns);
                             record_gateway_error(
                                 &state_ns,
                                 &req_id_ns,
@@ -4206,15 +4521,18 @@ async fn handle_responses_inner(
             let dur_ms = started.elapsed().as_millis() as i32;
             // R2-239 / R2-261: Non-streaming requests do not produce TTFT; don't pollute EWMA TTFT or ttft_sum_ms.
             state_ns.ewma.record_success_no_ttft(acc_ns.id);
+            state_ns
+                .ewma
+                .record_model_success(acc_ns.id, &upstream_model_ns);
 
             // R2-201: Record x-codex-turn-state provenance on non-streaming / compact responses too.
-            if let Some(sid) = sticky_ns.as_deref()
-                && up_hdrs_ns.contains_key("x-codex-turn-state")
-            {
-                state_ns
-                    .caches
-                    .turn_state_provenance
-                    .insert((snap_ns.api_key_id, sid.to_string()), acc_ns.id);
+            if up_hdrs_ns.contains_key("x-codex-turn-state") {
+                record_turn_state_provenance(
+                    &state_ns,
+                    snap_ns.api_key_id,
+                    sticky_ns.as_deref(),
+                    acc_ns.id,
+                );
             }
 
             if let Some(rid) = &resp_id_opt {
@@ -4410,6 +4728,9 @@ async fn handle_responses_inner(
                 last_fail_proxy_id = used_proxy_id;
                 last_fail_status = Some(200);
                 let _ = state.ewma.record_overload(acc.id);
+                state
+                    .ewma
+                    .record_model_transient_failure(acc.id, &upstream_model);
                 let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
                     settings.cooldowns.overload_529_default_seconds,
                     settings.cooldowns.retry_after_max_seconds,
@@ -4466,6 +4787,11 @@ async fn handle_responses_inner(
             "Upstream temporarily shed request capacity",
             ErrorCategory::CapacityShed,
             None,
+        )
+    } else if dispatched_hops > 0 && empty_stream_hops == dispatched_hops {
+        AppError::bad_gateway(
+            "UPSTREAM_EMPTY_STREAM",
+            "Upstream returned empty SSE stream without any events",
         )
     } else {
         AppError::service_unavailable(
@@ -4680,16 +5006,12 @@ fn record_ws_handshake_headers(
     if up_headers.is_empty() {
         return;
     }
-    if let Some(sid) = turn_sticky_hash
-        && up_headers.contains_key("x-codex-turn-state")
-    {
-        state
-            .caches
-            .turn_state_provenance
-            .insert((api_key_id, sid.to_string()), acc.id);
+    if up_headers.contains_key("x-codex-turn-state") {
+        record_turn_state_provenance(state, api_key_id, turn_sticky_hash, acc.id);
     }
     if let Some(patch) = parse_codex_ratelimit_headers(up_headers) {
         let decision = should_persist_codex_quota_patch(&acc.extra, &patch, quota_cfg, Utc::now());
+        let should_broadcast = decision != QuotaPersistDecision::PersistQuiet;
         if allow_codex_quota_persist_debounce(&state.node_id, acc.id, decision, Instant::now()) {
             let st_patch = state.clone();
             let aid = acc.id;
@@ -4697,6 +5019,7 @@ fn record_ws_handshake_headers(
                 if update_account_codex_extra(&st_patch.db, aid, patch, None)
                     .await
                     .is_ok()
+                    && should_broadcast
                 {
                     st_patch.trigger_scheduler_reload_and_broadcast();
                 }
@@ -4912,6 +5235,7 @@ async fn run_ws_session(
 ) {
     let mut lease_ticker = tokio::time::interval(std::time::Duration::from_secs(20));
     lease_ticker.tick().await;
+    let mut last_completed_response_id: Option<String> = None;
 
     'session: loop {
         tokio::select! {
@@ -5105,6 +5429,17 @@ async fn run_ws_session(
                         {
                             Ok(x) => x,
                             Err(e) => {
+                                record_local_429_if_needed(
+                                    &state,
+                                    &turn_req_id,
+                                    &snap,
+                                    Some(&model),
+                                    "/v1/responses",
+                                    &e,
+                                    turn_started,
+                                    &client_ip,
+                                    &inbound_headers,
+                                );
                                 if !send_client_ws_bounded(
                                     &mut client_ws,
                                     AxumWsMsg::Text(json!({"type":"error","error":{"code":"ADMISSION_REJECTED","message": e.user_safe_message()}}).to_string().into()),
@@ -5980,6 +6315,9 @@ async fn run_ws_session(
                                 )
                                 .await;
                                 state.ewma.record_error(acc.id);
+                                state
+                                    .ewma
+                                    .record_model_transient_failure(acc.id, &upstream_ws_model);
                                 let send_err = AppError::service_unavailable(
                                     ErrorPhase::Upstream,
                                     "UPSTREAM_WS_SEND_ERROR",
@@ -6260,6 +6598,18 @@ async fn run_ws_session(
                                                     match ev_t {
                                                         "response.metadata" => {
                                                             is_metadata_event = true;
+                                                            if ev
+                                                                .pointer("/headers/x-codex-turn-state")
+                                                                .and_then(Value::as_str)
+                                                                .is_some_and(|s| !s.trim().is_empty())
+                                                            {
+                                                                record_turn_state_provenance(
+                                                                    &state,
+                                                                    snap.api_key_id,
+                                                                    turn_sticky_hash.as_deref(),
+                                                                    acc.id,
+                                                                );
+                                                            }
                                                             if is_safety_buffering_metadata_event(&ev)
                                                                 && !ws_saw_safety_buffering
                                                             {
@@ -6297,6 +6647,32 @@ async fn run_ws_session(
                                                         | "response.incomplete"
                                                         | "response.cancelled"
                                                         | "response.canceled" => {
+                                                            let ev_resp_id = ev
+                                                                .pointer("/response/id")
+                                                                .and_then(|x| x.as_str());
+                                                            if matches!(
+                                                                ev_t,
+                                                                "response.completed"
+                                                                    | "response.done"
+                                                                    | "response.incomplete"
+                                                                    | "response.cancelled"
+                                                                    | "response.canceled"
+                                                            ) && turn_resp_id.is_none()
+                                                                && last_completed_response_id
+                                                                    .is_some()
+                                                                && ev_resp_id
+                                                                    == last_completed_response_id
+                                                                        .as_deref()
+                                                            {
+                                                                debug!(
+                                                                    req_id = %turn_req_id,
+                                                                    account_id = acc.id,
+                                                                    ev_type = ev_t,
+                                                                    response_id = ?ev_resp_id,
+                                                                    "Ignoring stale residual terminal WS frame from previous turn"
+                                                                );
+                                                                continue;
+                                                            }
                                                             is_semantic_frame = true;
                                                             is_terminal = true;
                                                             turn_terminal_non_error = true;
@@ -6304,9 +6680,7 @@ async fn run_ws_session(
                                                                 turn_completed = true;
                                                             }
                                                             if turn_resp_id.is_none() {
-                                                                turn_resp_id = ev
-                                                                    .pointer("/response/id")
-                                                                    .and_then(|x| x.as_str())
+                                                                turn_resp_id = ev_resp_id
                                                                     .map(ToString::to_string);
                                                             }
                                                             if let Some(m) = ev.pointer("/response/model").and_then(|x| x.as_str()) {
@@ -6321,6 +6695,29 @@ async fn run_ws_session(
                                                             );
                                                         }
                                                         "response.failed" | "error" => {
+                                                            let ev_resp_id = ev
+                                                                .pointer("/response/id")
+                                                                .and_then(|x| x.as_str());
+                                                            if ev_t == "response.failed"
+                                                                && turn_resp_id.is_none()
+                                                                && last_completed_response_id
+                                                                    .is_some()
+                                                                && ev_resp_id
+                                                                    == last_completed_response_id
+                                                                        .as_deref()
+                                                            {
+                                                                debug!(
+                                                                    req_id = %turn_req_id,
+                                                                    account_id = acc.id,
+                                                                    response_id = ?ev_resp_id,
+                                                                    "Ignoring stale residual response.failed WS frame from previous turn"
+                                                                );
+                                                                continue;
+                                                            }
+                                                            if turn_resp_id.is_none() {
+                                                                turn_resp_id = ev_resp_id
+                                                                    .map(ToString::to_string);
+                                                            }
                                                             is_terminal = true;
                                                             turn_failed = true;
                                                             if let Some(u) = ev.pointer("/response/usage").or_else(|| ev.get("usage")) {
@@ -6716,6 +7113,9 @@ async fn run_ws_session(
                                 } else if ws_need_timeout_failover {
                                     ws_all_hops_capacity_shed = false;
                                     let timeout_cnt = state.ewma.record_stream_timeout(acc.id);
+                                    state
+                                        .ewma
+                                        .record_model_transient_failure(acc.id, &upstream_ws_model);
                                     if timeout_cnt >= 3 {
                                         let _ = set_account_temp_unschedulable(
                                             &state.db,
@@ -6777,6 +7177,9 @@ async fn run_ws_session(
                                         &inbound_headers,
                                     );
                                     state.ewma.record_error(acc.id);
+                                    state
+                                        .ewma
+                                        .record_model_transient_failure(acc.id, &upstream_ws_model);
                                     let _ = set_account_temp_unschedulable(
                                         &state.db,
                                         acc.id,
@@ -6789,6 +7192,9 @@ async fn run_ws_session(
                                 } else {
                                     ws_all_hops_capacity_shed = false;
                                     let _ = state.ewma.record_overload(acc.id);
+                                    state
+                                        .ewma
+                                        .record_model_transient_failure(acc.id, &upstream_ws_model);
                                     let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
                                         settings.cooldowns.overload_529_default_seconds,
                                         settings.cooldowns.retry_after_max_seconds,
@@ -6908,6 +7314,9 @@ async fn run_ws_session(
                                 // preserve sticky session so prompt cache locality stays intact (P1-4).
                             } else if ws_need_overload_failover {
                                 let _ = state.ewma.record_overload(acc.id);
+                                state
+                                    .ewma
+                                    .record_model_transient_failure(acc.id, &upstream_ws_model);
                                 let backoff = state.ewma.get(acc.id).overload_backoff_seconds(
                                     settings.cooldowns.overload_529_default_seconds,
                                     settings.cooldowns.retry_after_max_seconds,
@@ -6963,6 +7372,9 @@ async fn run_ws_session(
                                 // NOT penalize healthy account EWMA or evict sticky session.
                             } else if ws_post_commit_idle_timeout {
                                 let timeout_cnt = state.ewma.record_stream_timeout(acc.id);
+                                state
+                                    .ewma
+                                    .record_model_transient_failure(acc.id, &upstream_ws_model);
                                 if timeout_cnt >= 3 {
                                     let _ = set_account_temp_unschedulable(
                                         &state.db,
@@ -6986,6 +7398,9 @@ async fn run_ws_session(
                             } else if turn_failed {
                                 if !is_prev_resp_not_found_terminal {
                                     state.ewma.record_error(acc.id);
+                                    state
+                                        .ewma
+                                        .record_model_transient_failure(acc.id, &upstream_ws_model);
                                     guard.skip_sticky_update();
                                     if let Some(sh) = turn_sticky_hash.as_deref() {
                                         let _ = clear_sticky_session(
@@ -7004,10 +7419,25 @@ async fn run_ws_session(
                                 } else {
                                     state.ewma.record_success_no_ttft(acc.id);
                                 }
+                                state
+                                    .ewma
+                                    .record_model_success(acc.id, &upstream_ws_model);
                             } else if let Some(ft) = attempt_first_ms {
                                 state.ewma.record_success(acc.id, ft);
+                                state
+                                    .ewma
+                                    .record_model_success(acc.id, &upstream_ws_model);
                             } else {
                                 state.ewma.record_success_no_ttft(acc.id);
+                                state
+                                    .ewma
+                                    .record_model_success(acc.id, &upstream_ws_model);
+                            }
+
+                            if (turn_completed || turn_terminal_non_error || turn_failed)
+                                && let Some(rid) = turn_resp_id.as_deref()
+                            {
+                                last_completed_response_id = Some(rid.to_string());
                             }
 
                             let effective_tier = turn_upstream_tier
@@ -8090,8 +8520,32 @@ pub async fn alpha_search(
     let est_micros = decimal_usd_to_micros(snap.group.web_search_price_per_call)
         .unwrap_or(10_000)
         .max(10_000);
-    let (mut guard, sticky_aid, _) =
-        admit_with_rehydration(&state, &snap, &req_id, est_micros, None, None).await?;
+    let (mut guard, sticky_aid, _) = match admit_with_rehydration(
+        &state,
+        &snap,
+        &req_id,
+        est_micros,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            record_local_429_if_needed(
+                &state,
+                &req_id,
+                &snap,
+                Some("codex-alpha-search"),
+                "/v1/alpha/search",
+                &e,
+                started,
+                &client_ip,
+                &headers,
+            );
+            return Err(e.into());
+        }
+    };
     let is_codex_client = matches!(client_kind, InboundClientKind::CodexOfficial);
 
     let mut excluded: HashSet<i64> = HashSet::new();
@@ -8233,6 +8687,9 @@ pub async fn alpha_search(
                 last_fail_acc = Some(acc.id);
                 last_fail_px = px_id;
                 state.ewma.record_error(acc.id);
+                state
+                    .ewma
+                    .record_model_transient_failure(acc.id, "codex-alpha-search");
                 let hop_err = if is_timeout {
                     AppError::gateway_timeout(
                         "ALPHA_SEARCH_TIMEOUT",
@@ -8569,6 +9026,9 @@ pub async fn alpha_search(
                 .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
             let call_cost_micros = decimal_usd_to_micros(actual_cost).unwrap_or(0);
             state_bg.ewma.record_success_no_ttft(acc_bg.id);
+            state_bg
+                .ewma
+                .record_model_success(acc_bg.id, "codex-alpha-search");
 
             let ev = UsageSettlementEvent {
                 id: Uuid::now_v7(),
@@ -8986,8 +9446,32 @@ async fn proxy_apikey_json_endpoint(
         10_000
     };
 
-    let (mut guard, sticky_aid, _) =
-        admit_with_rehydration(&state, &snap, &req_id, est_cost_micros, None, None).await?;
+    let (mut guard, sticky_aid, _) = match admit_with_rehydration(
+        &state,
+        &snap,
+        &req_id,
+        est_cost_micros,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => {
+            record_local_429_if_needed(
+                &state,
+                &req_id,
+                &snap,
+                Some(&model),
+                inbound_ep,
+                &e,
+                started,
+                &client_ip,
+                &headers,
+            );
+            return Err(e.into());
+        }
+    };
     let settings = state.settings.load();
     let mut excluded: HashSet<i64> = HashSet::new();
     let ct = headers
@@ -9132,6 +9616,9 @@ async fn proxy_apikey_json_endpoint(
                 let cd_secs = settings.cooldowns.reachability_cooldown_seconds;
                 max_retry_after = Some(max_retry_after.unwrap_or(0).max(cd_secs));
                 state.ewma.record_error(acc.id);
+                state
+                    .ewma
+                    .record_model_transient_failure(acc.id, &upstream_model);
                 let (reason, hop_err) = if is_timeout {
                     (
                         "upstream_timeout".to_string(),
@@ -9160,10 +9647,10 @@ async fn proxy_apikey_json_endpoint(
                             "transport: {}",
                             err_str.chars().take(120).collect::<String>()
                         ),
-                        AppError::service_unavailable(
-                            ErrorPhase::Upstream,
+                        AppError::upstream_service_unavailable(
                             "UPSTREAM_TRANSPORT_ERROR",
                             hop_msg,
+                            ErrorCategory::TransportOrStream,
                             Some(cd_secs),
                         ),
                     )
@@ -9477,6 +9964,9 @@ async fn proxy_apikey_json_endpoint(
                 .and_then(|v| v.to_str().ok())
                 .map(ToString::to_string);
             state_bg.ewma.record_success_no_ttft(acc_bg.id);
+            state_bg
+                .ewma
+                .record_model_success(acc_bg.id, &upstream_model_bg);
 
             if require_image_gen {
                 // R2-227: Bill strictly by actual produced images in `data[]` (0 if `data: []`)!
@@ -11241,15 +11731,73 @@ mod unit_tests {
             QuotaPersistDecision::PersistImmediate
         );
 
-        // 6. Stale >= 60s -> PersistDebounced (supports legacy `codex_quota_updated_at` key too)
-        let stale_existing = json!({
+        // 6. Stale < 300s -> Skip; >= 300s -> PersistQuiet (quiet persistence, no reload broadcast)
+        let stale_recent = json!({
             "codex_5h_used_percent": 10.0,
             "codex_7d_used_percent": 20.0,
+            "codex_5h_reset_at": reset_base,
             "codex_quota_updated_at": (now - Duration::seconds(65)).to_rfc3339(),
         });
         assert_eq!(
+            should_persist_codex_quota_patch(&stale_recent, &patch_same, &defaults, now),
+            QuotaPersistDecision::Skip
+        );
+        let stale_existing = json!({
+            "codex_5h_used_percent": 10.0,
+            "codex_7d_used_percent": 20.0,
+            "codex_5h_reset_at": reset_base,
+            "codex_quota_updated_at": (now - Duration::seconds(305)).to_rfc3339(),
+        });
+        assert_eq!(
             should_persist_codex_quota_patch(&stale_existing, &patch_same, &defaults, now),
+            QuotaPersistDecision::PersistQuiet
+        );
+
+        // 6b. Idle `used=0.0` window whose `reset_at` drifts forward with `now` (+45s) MUST NOT
+        //     trigger reset_changed or broadcast reload; jumping `used` from 0.0 -> 2.0 DOES trigger.
+        let idle_existing = json!({
+            "codex_5h_used_percent": 0.0,
+            "codex_7d_used_percent": 10.0,
+            "codex_5h_reset_at": (now - Duration::seconds(45)).to_rfc3339(),
+            "codex_7d_reset_at": reset_base,
+            "codex_usage_updated_at": (now - Duration::seconds(20)).to_rfc3339(),
+        });
+        let idle_drifted = json!({
+            "codex_5h_used_percent": 0.0,
+            "codex_7d_used_percent": 10.0,
+            "codex_5h_reset_at": now.to_rfc3339(),
+            "codex_7d_reset_at": reset_base,
+        });
+        assert!(!quota_reset_at_changed(
+            idle_existing.get("codex_5h_reset_at"),
+            idle_drifted.get("codex_5h_reset_at"),
+            Some(0.0),
+            Some(0.0),
+            now,
+        ));
+        assert_eq!(
+            should_persist_codex_quota_patch(&idle_existing, &idle_drifted, &defaults, now),
+            QuotaPersistDecision::Skip
+        );
+        let idle_to_active = json!({
+            "codex_5h_used_percent": 2.0,
+            "codex_7d_used_percent": 10.0,
+            "codex_5h_reset_at": now.to_rfc3339(),
+            "codex_7d_reset_at": reset_base,
+        });
+        assert_eq!(
+            should_persist_codex_quota_patch(&idle_existing, &idle_to_active, &defaults, now),
             QuotaPersistDecision::PersistDebounced
+        );
+        let idle_to_pause = json!({
+            "codex_5h_used_percent": 92.0,
+            "codex_7d_used_percent": 10.0,
+            "codex_5h_reset_at": now.to_rfc3339(),
+            "codex_7d_reset_at": reset_base,
+        });
+        assert_eq!(
+            should_persist_codex_quota_patch(&idle_existing, &idle_to_pause, &defaults, now),
+            QuotaPersistDecision::PersistImmediate
         );
 
         // 7. 5s per-account debounce keyed by unique node_id blocks same-second repeats,
@@ -11293,6 +11841,65 @@ mod unit_tests {
             QuotaPersistDecision::PersistDebounced,
             t0 + std::time::Duration::from_secs(8)
         ));
+        assert!(!allow_codex_quota_persist_debounce(
+            node_a,
+            777,
+            QuotaPersistDecision::PersistQuiet,
+            t0 + std::time::Duration::from_secs(9)
+        ));
+        assert!(allow_codex_quota_persist_debounce(
+            node_a,
+            777,
+            QuotaPersistDecision::PersistQuiet,
+            t0 + std::time::Duration::from_secs(14)
+        ));
+    }
+
+    #[test]
+    fn test_local_429_log_debounce_and_non_event_preview() {
+        let t0 = Instant::now();
+        let node_a = "node-429-a";
+        let node_b = "node-429-b";
+        assert!(allow_local_429_log_debounce(
+            node_a,
+            101,
+            "USER_CONCURRENCY_EXCEEDED",
+            t0
+        ));
+        assert!(!allow_local_429_log_debounce(
+            node_a,
+            101,
+            "USER_CONCURRENCY_EXCEEDED",
+            t0 + std::time::Duration::from_secs(5)
+        ));
+        // Distinct error code or node_id is isolated
+        assert!(allow_local_429_log_debounce(
+            node_a,
+            101,
+            "USER_RPM_EXCEEDED",
+            t0 + std::time::Duration::from_secs(5)
+        ));
+        assert!(allow_local_429_log_debounce(
+            node_b,
+            101,
+            "USER_CONCURRENCY_EXCEEDED",
+            t0 + std::time::Duration::from_secs(5)
+        ));
+        assert!(allow_local_429_log_debounce(
+            node_a,
+            101,
+            "USER_CONCURRENCY_EXCEEDED",
+            t0 + std::time::Duration::from_secs(10)
+        ));
+
+        let long_raw = format!(
+            "socks5h://u:secret@10.0.0.1:1080 {}",
+            "中".repeat(250)
+        );
+        let preview = sanitize_non_event_preview(&long_raw);
+        assert!(!preview.contains("secret"));
+        assert!(preview.contains("<redacted>"));
+        assert_eq!(preview.chars().count(), 200);
     }
 
     #[test]
@@ -11341,6 +11948,15 @@ mod unit_tests {
         ));
         assert!(!should_emit_post_commit_sse_timeout_error_frame(
             SseAbortReason::UpstreamReadError,
+            false,
+            false
+        ));
+        assert_eq!(
+            normalize_post_commit_sse_abort(SseAbortReason::EmptyStream, false, false),
+            SseAbortReason::EmptyStream
+        );
+        assert!(!should_emit_post_commit_sse_timeout_error_frame(
+            SseAbortReason::EmptyStream,
             false,
             false
         ));
@@ -11504,26 +12120,39 @@ mod unit_tests {
         // 3. forward_safe_codex_response_headers allowlist + drops sensitive/quota/empty headers
         let mut src = HeaderMap::new();
         src.insert("x-codex-turn-state", HeaderValue::from_static("ts-1"));
+        src.insert(
+            "x-codex-websocket-max-message-bytes",
+            HeaderValue::from_static("1048576"),
+        );
         src.insert("x-models-etag", HeaderValue::from_static("etag-1"));
         src.insert("x-model-etag", HeaderValue::from_static("etag-2"));
         src.insert("x-reasoning-included", HeaderValue::from_static("true"));
         src.insert("openai-model", HeaderValue::from_static("gpt-5"));
+        src.insert("x-openai-model", HeaderValue::from_static("gpt-5.4"));
         src.insert("set-cookie", HeaderValue::from_static("sid=secret"));
         src.insert("x-codex-primary-used-percent", HeaderValue::from_static("42"));
         src.insert("x-codex-secondary-used-percent", HeaderValue::from_static("10"));
         src.insert("x-codex-credits-balance", HeaderValue::from_static("99"));
         let mut dst = HeaderMap::new();
         forward_safe_codex_response_headers(&src, &mut dst);
-        assert_eq!(dst.len(), 5);
+        assert_eq!(dst.len(), 7);
         assert_eq!(dst.get("x-codex-turn-state").and_then(|v| v.to_str().ok()), Some("ts-1"));
+        assert_eq!(
+            dst.get("x-codex-websocket-max-message-bytes")
+                .and_then(|v| v.to_str().ok()),
+            Some("1048576")
+        );
         assert_eq!(dst.get("x-models-etag").and_then(|v| v.to_str().ok()), Some("etag-1"));
         assert_eq!(dst.get("x-model-etag").and_then(|v| v.to_str().ok()), Some("etag-2"));
         assert_eq!(dst.get("x-reasoning-included").and_then(|v| v.to_str().ok()), Some("true"));
         assert_eq!(dst.get("openai-model").and_then(|v| v.to_str().ok()), Some("gpt-5"));
+        assert_eq!(dst.get("x-openai-model").and_then(|v| v.to_str().ok()), Some("gpt-5.4"));
         assert!(dst.get("set-cookie").is_none());
         assert!(dst.get("x-codex-primary-used-percent").is_none());
         assert!(dst.get("x-codex-secondary-used-percent").is_none());
         assert!(dst.get("x-codex-credits-balance").is_none());
+        assert!(CODEX_HTTP_PASSTHROUGH_HEADERS.contains(&"x-codex-guardian"));
+        assert!(CODEX_WS_PASSTHROUGH_HEADERS.contains(&"x-codex-guardian"));
 
         // Blank/whitespace-only allowlisted value is skipped; later non-blank duplicate wins
         let mut src_blank = HeaderMap::new();
@@ -11566,6 +12195,14 @@ mod unit_tests {
                 "HTTP 403 policy code {code} must classify as ContentPolicy"
             );
         }
+        assert_eq!(
+            classify_client_4xx_category(400, r#"{"error":{"code":"context_too_large"}}"#),
+            ErrorCategory::ContextLimit
+        );
+        assert_eq!(
+            classify_in_stream_client_4xx(Some("context_too_large"), None, None),
+            Some(ErrorCategory::ContextLimit)
+        );
 
         // 5. classify_in_stream_client_4xx extended policy & audio/budget codes
         for code in [
@@ -11597,8 +12234,9 @@ mod unit_tests {
             );
         }
 
-        // 6. account-bound history strip guard: unstrippable file_id skips retry;
-        //    previous_response_id + encrypted_content strips cleanly and allows retry.
+        // 6. account-bound history strip guard: check unstrippable references (incl.
+        //    previous_response_id) BEFORE stripping, reject empty `input` after strip,
+        //    and strip cleanly when only encrypted_content/compaction items remain.
         let mut with_file_id = json!({
             "model": "gpt-5",
             "previous_response_id": "resp_1",
@@ -11617,7 +12255,7 @@ mod unit_tests {
             Some("resp_1")
         );
 
-        let mut strippable_only = json!({
+        let mut with_prev_resp = json!({
             "model": "gpt-5",
             "previous_response_id": "resp_2",
             "input": [
@@ -11625,11 +12263,45 @@ mod unit_tests {
                 {"role": "user", "content": "hi"}
             ]
         });
+        assert!(!try_strip_encrypted_for_retry(
+            &mut with_prev_resp,
+            "cannot verify account-bound history across accounts"
+        ));
+        assert_eq!(
+            with_prev_resp.get("previous_response_id").and_then(Value::as_str),
+            Some("resp_2")
+        );
+
+        let mut would_empty_input = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "reasoning", "id": "rs_only", "encrypted_content": "enc"}
+            ]
+        });
+        assert!(!try_strip_encrypted_for_retry(
+            &mut would_empty_input,
+            "invalid_encrypted_content"
+        ));
+        assert_eq!(
+            would_empty_input.get("input").and_then(Value::as_array).map(|a| a.len()),
+            Some(1)
+        );
+
+        let mut strippable_only = json!({
+            "model": "gpt-5",
+            "input": [
+                {"type": "reasoning", "id": "rs_3", "encrypted_content": "enc"},
+                {"role": "user", "content": "hi"}
+            ]
+        });
         assert!(try_strip_encrypted_for_retry(
             &mut strippable_only,
             "cannot verify account-bound history across accounts"
         ));
-        assert!(strippable_only.get("previous_response_id").is_none());
+        assert_eq!(
+            strippable_only.get("input").and_then(Value::as_array).map(|a| a.len()),
+            Some(1)
+        );
 
         // 7. Short disconnect drain constant is 3s (not 15s)
         assert_eq!(

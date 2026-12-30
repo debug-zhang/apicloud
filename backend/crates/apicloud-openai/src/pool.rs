@@ -143,6 +143,7 @@ impl Drop for InFlightClientGuard {
 struct H2FallbackState {
     window_start: Instant,
     errors: u32,
+    last_error_at: Option<Instant>,
     fallback_until: Option<Instant>,
 }
 
@@ -401,6 +402,7 @@ impl UpstreamClientPool {
                 .or_insert_with(|| H2FallbackState {
                     window_start: now,
                     errors: 0,
+                    last_error_at: None,
                     fallback_until: None,
                 });
             // Ignore late/concurrent H2 errors while the proxy is already in active H1 fallback
@@ -408,11 +410,22 @@ impl UpstreamClientPool {
             if entry.fallback_until.is_some_and(|until| now < until) {
                 return;
             }
-            if entry.errors == 0 || now.duration_since(entry.window_start) > window {
+            if entry.errors == 0 || now.saturating_duration_since(entry.window_start) > window {
                 entry.window_start = now;
                 entry.errors = 0;
+                entry.last_error_at = None;
+            }
+            // Collapse concurrent same-source H2 error bursts within 3s into a single event
+            // so one transient H2 drop across N in-flight requests never trips fallback immediately.
+            if entry.errors > 0
+                && entry
+                    .last_error_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_secs(3))
+            {
+                return;
             }
             entry.errors = entry.errors.saturating_add(1);
+            entry.last_error_at = Some(now);
             if entry.errors >= threshold {
                 if let Some(until) = now.checked_add(ttl) {
                     entry.fallback_until = Some(until);
@@ -421,6 +434,7 @@ impl UpstreamClientPool {
                 // requires a fresh `threshold` errors instead of re-tripping on the first error.
                 entry.errors = 0;
                 entry.window_start = now;
+                entry.last_error_at = None;
                 tripped = true;
             }
         }
@@ -565,14 +579,14 @@ fn build_wreq_client(
         UpstreamProtocolMode::OAuthFirefoxH2 => {
             let mut emu = Emulation::Firefox136.into_emulation();
             if let Some(h2) = emu.http2_options.as_mut() {
-                h2.keep_alive_interval = Some(Duration::from_secs(10));
-                h2.keep_alive_timeout = Duration::from_secs(10);
+                h2.keep_alive_interval = Some(Duration::from_secs(30));
+                h2.keep_alive_timeout = Duration::from_secs(20);
                 h2.keep_alive_while_idle = true;
             } else {
                 emu.http2_options = Some(
                     Http2Options::builder()
-                        .keep_alive_interval(Duration::from_secs(10))
-                        .keep_alive_timeout(Duration::from_secs(10))
+                        .keep_alive_interval(Duration::from_secs(30))
+                        .keep_alive_timeout(Duration::from_secs(20))
                         .keep_alive_while_idle(true)
                         .build(),
                 );
@@ -584,8 +598,8 @@ fn build_wreq_client(
         }
         UpstreamProtocolMode::ApiKeyH2 => {
             let h2 = Http2Options::builder()
-                .keep_alive_interval(Duration::from_secs(10))
-                .keep_alive_timeout(Duration::from_secs(10))
+                .keep_alive_interval(Duration::from_secs(30))
+                .keep_alive_timeout(Duration::from_secs(20))
                 .keep_alive_while_idle(true)
                 .build();
             builder = builder.http2_options(h2);
@@ -798,10 +812,10 @@ mod tests {
         assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(77, t_recover), None);
         assert_eq!(pool.h2_fallbacks.get(&77).unwrap().errors, 1);
 
-        // A second fresh error trips fallback again
-        pool.record_proxy_h2_error_at(77, &cfg, t_recover + Duration::from_secs(1));
+        // A second fresh error (>= 3s later) trips fallback again
+        pool.record_proxy_h2_error_at(77, &cfg, t_recover + Duration::from_secs(4));
         assert_eq!(
-            pool.proxy_h1_fallback_remaining_secs_at(77, t_recover + Duration::from_secs(1)),
+            pool.proxy_h1_fallback_remaining_secs_at(77, t_recover + Duration::from_secs(4)),
             Some(30)
         );
 
@@ -814,10 +828,11 @@ mod tests {
             ..Default::default()
         };
         pool.record_proxy_h2_error_at(88, &cfg_short_window, t0);
-        pool.record_proxy_h2_error_at(88, &cfg_short_window, t0);
-        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(88, t0), Some(50));
+        let t4 = t0 + Duration::from_secs(4);
+        pool.record_proxy_h2_error_at(88, &cfg_short_window, t4);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(88, t4), Some(50));
 
-        // After TTL expires at t=50s: error 1 at t=55s starts a fresh 60s window
+        // After TTL expires at t=54s: error 1 at t=55s starts a fresh 60s window
         let t55 = t0 + Duration::from_secs(55);
         pool.record_proxy_h2_error_at(88, &cfg_short_window, t55);
         assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(88, t55), None);
@@ -827,6 +842,43 @@ mod tests {
         let t61 = t0 + Duration::from_secs(61);
         pool.record_proxy_h2_error_at(88, &cfg_short_window, t61);
         assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(88, t61), Some(50));
+    }
+
+    #[test]
+    fn test_h2_burst_collapse_within_3s() {
+        let pool = UpstreamClientPool::new();
+        let cfg = TransportCooldownSettings {
+            h2_fallback_error_threshold: 2,
+            h2_fallback_window_seconds: 60,
+            h2_fallback_ttl_seconds: 30,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+
+        // First error records errors=1
+        pool.record_proxy_h2_error_at(99, &cfg, t0);
+        assert_eq!(pool.h2_fallbacks.get(&99).unwrap().errors, 1);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(99, t0), None);
+
+        // Burst errors within 3s (same instant, +500ms, +2999ms) collapse into the first event
+        for delta_ms in [0u64, 500, 2_999] {
+            let t = t0 + Duration::from_millis(delta_ms);
+            pool.record_proxy_h2_error_at(99, &cfg, t);
+            assert_eq!(
+                pool.h2_fallbacks.get(&99).unwrap().errors,
+                1,
+                "burst error at +{delta_ms}ms must collapse"
+            );
+            assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(99, t), None);
+        }
+
+        // At exact 3s boundary, a fresh error increments and trips fallback, resetting last_error_at
+        let t3 = t0 + Duration::from_secs(3);
+        pool.record_proxy_h2_error_at(99, &cfg, t3);
+        assert_eq!(pool.proxy_h1_fallback_remaining_secs_at(99, t3), Some(30));
+        let st = pool.h2_fallbacks.get(&99).unwrap();
+        assert_eq!(st.errors, 0);
+        assert_eq!(st.last_error_at, None);
     }
 
     #[tokio::test]

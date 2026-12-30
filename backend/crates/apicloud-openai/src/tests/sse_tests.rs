@@ -392,6 +392,115 @@ fn test_extract_usage_embeddings_total_tokens_and_clamping() {
 }
 
 #[test]
+fn test_extract_usage_cumulative_merge_preserves_nonzero_tokens() {
+    let mut u = TokenUsage::default();
+    // Initial non-zero usage frame
+    extract_usage_from_value(
+        Some(&json!({
+            "input_tokens": 1000,
+            "output_tokens": 150,
+            "input_tokens_details": { "cached_tokens": 700 },
+            "cache_creation_input_tokens": 40
+        })),
+        &mut u,
+    );
+    assert_eq!(u.input_tokens, 300);
+    assert_eq!(u.cache_read_tokens, 700);
+    assert_eq!(u.output_tokens, 150);
+    assert_eq!(u.cache_creation_tokens, 40);
+
+    // Trailing empty shell (e.g., response.incomplete / response.failed) MUST NOT wipe prior tokens
+    extract_usage_from_value(
+        Some(&json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "input_tokens_details": { "cached_tokens": 0 },
+            "cache_creation_input_tokens": 0
+        })),
+        &mut u,
+    );
+    assert_eq!(u.input_tokens, 300);
+    assert_eq!(u.cache_read_tokens, 700);
+    assert_eq!(u.output_tokens, 150);
+    assert_eq!(u.cache_creation_tokens, 40);
+
+    // Lower output/cache_create in subsequent frame must not regress via max()
+    extract_usage_from_value(
+        Some(&json!({
+            "input_tokens": 0,
+            "output_tokens": 20,
+            "input_tokens_details": { "cached_tokens": 50 },
+            "cache_creation_input_tokens": 10
+        })),
+        &mut u,
+    );
+    assert_eq!(u.input_tokens, 300);
+    assert_eq!(u.cache_read_tokens, 700);
+    assert_eq!(u.output_tokens, 150);
+    assert_eq!(u.cache_creation_tokens, 40);
+
+    // Higher output/cache_create updates monotonically
+    extract_usage_from_value(
+        Some(&json!({
+            "input_tokens": 0,
+            "output_tokens": 220,
+            "cache_creation_input_tokens": 60
+        })),
+        &mut u,
+    );
+    assert_eq!(u.input_tokens, 300);
+    assert_eq!(u.cache_read_tokens, 700);
+    assert_eq!(u.output_tokens, 220);
+    assert_eq!(u.cache_creation_tokens, 60);
+
+    // Fresh TokenUsage with input==0 && cache_read>0 initializes cache_read safely
+    let mut only_cached = TokenUsage::default();
+    extract_usage_from_value(
+        Some(&json!({
+            "input_tokens": 0,
+            "input_tokens_details": { "cached_tokens": 88 }
+        })),
+        &mut only_cached,
+    );
+    assert_eq!(only_cached.input_tokens, 0);
+    assert_eq!(only_cached.cache_read_tokens, 88);
+}
+
+#[test]
+fn test_sse_telemetry_done_sentinel_and_non_event_preview() {
+    // 1. `data: [DONE]` sets saw_done_sentinel even without trailing blank line
+    let mut done_insp = SseFrameInspector::new();
+    done_insp.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\ndata: [DONE]\n");
+    done_insp.finish();
+    assert!(done_insp.telemetry.saw_done_sentinel);
+    assert!(done_insp.telemetry.non_event_preview.is_empty());
+
+    // 2. Plain text before any `data:` event populates char-safe preview (capped at 512 chars),
+    //    ignoring SSE control lines (`event:`, `id:`, `retry:`, `:`)
+    let mut txt_insp = SseFrameInspector::new();
+    let long_utf8 = "上游异常🔥".repeat(120); // > 512 chars with multi-byte UTF-8
+    let payload = format!(": keepalive\nevent: notice\nid: 1\nretry: 5000\n{long_utf8}\n");
+    txt_insp.feed(payload.as_bytes());
+    txt_insp.finish();
+    assert!(!txt_insp.telemetry.saw_done_sentinel);
+    assert_eq!(txt_insp.telemetry.staged_event_count, 0);
+    assert_eq!(txt_insp.telemetry.non_event_preview.chars().count(), 512);
+    assert!(txt_insp.telemetry.non_event_preview.starts_with("上游异常🔥"));
+    assert!(
+        txt_insp
+            .telemetry
+            .non_event_preview
+            .is_char_boundary(txt_insp.telemetry.non_event_preview.len())
+    );
+
+    // 3. Text after a `data:` event does NOT overwrite/append non_event_preview
+    let mut mixed_insp = SseFrameInspector::new();
+    mixed_insp.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"r2\"}}\n\ntrailing noise\n");
+    mixed_insp.finish();
+    assert!(mixed_insp.telemetry.non_event_preview.is_empty());
+}
+
+#[test]
 fn test_first_output_stage_cap_and_commit() {
     let mut stage = FirstOutputStage::default();
     assert!(!stage.committed);
@@ -437,6 +546,56 @@ fn test_parse_codex_ratelimit_headers_all_branches_and_edge_values() {
     nan_hdr.insert("x-codex-primary-used-percent", HeaderValue::from_static("NaN"));
     nan_hdr.insert("x-codex-secondary-used-percent", HeaderValue::from_static("inf"));
     assert!(parse_codex_ratelimit_headers(&nan_hdr).is_none());
+
+    // `reset-at` Unix seconds takes precedence over `reset-after-seconds` when in valid range
+    let now_ts = chrono::Utc::now().timestamp();
+    let p_exact = now_ts + 3600;
+    let s_exact = now_ts + 86_400 * 3;
+    let mut reset_hdr = HeaderMap::new();
+    reset_hdr.insert("x-codex-primary-used-percent", HeaderValue::from_static("10"));
+    reset_hdr.insert(
+        "x-codex-primary-reset-at",
+        HeaderValue::from_str(&p_exact.to_string()).unwrap(),
+    );
+    reset_hdr.insert("x-codex-primary-reset-after-seconds", HeaderValue::from_static("10"));
+    reset_hdr.insert("x-codex-secondary-used-percent", HeaderValue::from_static("20"));
+    reset_hdr.insert(
+        "x-codex-secondary-reset-at",
+        HeaderValue::from_str(&s_exact.to_string()).unwrap(),
+    );
+    reset_hdr.insert("x-codex-credits-has-credits", HeaderValue::from_static("true"));
+    reset_hdr.insert("x-codex-credits-unlimited", HeaderValue::from_static("false"));
+    reset_hdr.insert("x-codex-credits-balance", HeaderValue::from_static("123.45"));
+
+    let rpatch = parse_codex_ratelimit_headers(&reset_hdr).unwrap();
+    let expected_5h = chrono::DateTime::from_timestamp(p_exact, 0).unwrap().to_rfc3339();
+    let expected_7d = chrono::DateTime::from_timestamp(s_exact, 0).unwrap().to_rfc3339();
+    assert_eq!(rpatch["codex_5h_reset_at"], expected_5h);
+    assert_eq!(rpatch["codex_7d_reset_at"], expected_7d);
+    assert_eq!(rpatch["codex_credits_has_credits"], true);
+    assert_eq!(rpatch["codex_credits_unlimited"], false);
+    assert_eq!(rpatch["codex_credits_balance"], 123.45);
+
+    // Out-of-range `reset-at` falls back to `reset-after-seconds`
+    let mut fallback_hdr = HeaderMap::new();
+    fallback_hdr.insert("x-codex-primary-used-percent", HeaderValue::from_static("5"));
+    fallback_hdr.insert("x-codex-primary-reset-at", HeaderValue::from_static("1"));
+    fallback_hdr.insert("x-codex-primary-reset-after-seconds", HeaderValue::from_static("120"));
+    let fb_patch = parse_codex_ratelimit_headers(&fallback_hdr).unwrap();
+    let parsed_fb = chrono::DateTime::parse_from_rfc3339(fb_patch["codex_5h_reset_at"].as_str().unwrap())
+        .unwrap()
+        .timestamp();
+    assert!((now_ts + 115..=now_ts + 130).contains(&parsed_fb));
+
+    // Credits-only headers still return patch cleanly; invalid values ignored
+    let mut credits_only = HeaderMap::new();
+    credits_only.insert("x-codex-credits-has-credits", HeaderValue::from_static("TRUE"));
+    credits_only.insert("x-codex-credits-unlimited", HeaderValue::from_static("maybe"));
+    credits_only.insert("x-codex-credits-balance", HeaderValue::from_static("NaN"));
+    let co_patch = parse_codex_ratelimit_headers(&credits_only).unwrap();
+    assert_eq!(co_patch["codex_credits_has_credits"], true);
+    assert!(co_patch.get("codex_credits_unlimited").is_none());
+    assert!(co_patch.get("codex_credits_balance").is_none());
 }
 
 #[test]
@@ -1419,4 +1578,40 @@ fn test_sse_inspector_response_metadata_safety_buffering() {
             "response.metadata must NOT mark saw_semantic_output for {payload}"
         );
     }
+}
+
+#[test]
+fn test_extract_usage_preserves_cache_and_input_on_regressed_frames() {
+    let mut u = TokenUsage::default();
+    extract_usage_from_value(
+        Some(&json!({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 700}, "output_tokens": 10})),
+        &mut u,
+    );
+    assert_eq!((u.input_tokens, u.cache_read_tokens, u.output_tokens), (300, 700, 10));
+
+    // Same total input without cached_tokens keeps prior cache_read_tokens
+    extract_usage_from_value(Some(&json!({"input_tokens": 1000, "output_tokens": 12})), &mut u);
+    assert_eq!((u.input_tokens, u.cache_read_tokens, u.output_tokens), (300, 700, 12));
+
+    // Smaller input_tokens frame does not regress prior (300, 700)
+    extract_usage_from_value(Some(&json!({"input_tokens": 100, "output_tokens": 15})), &mut u);
+    assert_eq!((u.input_tokens, u.cache_read_tokens, u.output_tokens), (300, 700, 15));
+
+    // Larger total input updates to the new breakdown
+    extract_usage_from_value(
+        Some(&json!({"input_tokens": 1200, "input_tokens_details": {"cached_tokens": 800}, "output_tokens": 20})),
+        &mut u,
+    );
+    assert_eq!((u.input_tokens, u.cache_read_tokens, u.output_tokens), (400, 800, 20));
+}
+
+#[test]
+fn test_non_event_preview_bounds_huge_multibyte_line_cleanly() {
+    let mut insp = SseFrameInspector::new();
+    // 60000 3-byte UTF-8 chars (180 KiB) on a single non-SSE line
+    let huge = format!("{}\n", "中".repeat(60_000));
+    insp.feed(huge.as_bytes());
+    insp.finish();
+    assert_eq!(insp.telemetry.non_event_preview.chars().count(), 512);
+    assert!(insp.telemetry.non_event_preview.chars().all(|c| c == '中'));
 }

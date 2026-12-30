@@ -3034,7 +3034,7 @@ PY
     fi
 
     local meta=""
-    meta="$(printf 'header = "Authorization: Bearer %s"\nheader = "User-Agent: codex_cli_rs/0.1.0"\nheader = "originator: codex_cli_rs"\nheader = "Accept-Encoding: gzip"\n' "$escaped_header_key" \
+    meta="$(printf 'header = "Authorization: Bearer %s"\nheader = "User-Agent: codex_cli_rs/0.180.0"\nheader = "originator: codex_cli_rs"\nheader = "Accept-Encoding: gzip"\n' "$escaped_header_key" \
       | curl "${curl_args[@]}" -- "$url" 2>/dev/null)" || FETCH_RC=$?
 
     FETCH_HTTP_CODE="${meta%%|*}"

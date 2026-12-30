@@ -243,12 +243,16 @@ pub fn generate_pkce_auth_url(redirect_uri: Option<&str>) -> PkceAuthChallenge {
         .append_pair("response_type", "code")
         .append_pair("client_id", OPENAI_OAUTH_CLIENT_ID)
         .append_pair("redirect_uri", &redir)
-        .append_pair("scope", "openid profile email offline_access")
+        .append_pair(
+            "scope",
+            "openid profile email offline_access api.connectors.read api.connectors.invoke",
+        )
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", &state)
         .append_pair("id_token_add_organizations", "true")
-        .append_pair("codex_cli_simplified_flow", "true");
+        .append_pair("codex_cli_simplified_flow", "true")
+        .append_pair("originator", "codex_cli_rs");
 
     PkceAuthChallenge {
         auth_url: url.to_string(),
