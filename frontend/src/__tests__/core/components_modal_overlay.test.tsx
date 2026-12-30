@@ -611,6 +611,40 @@ describe('CodexConfigModal: TOML escaping, model selector, shell safety & clipbo
     });
     expect(screen.getByRole('alert')).toHaveTextContent('无法访问剪贴板，请手动选中上方内容复制');
 
+    // Repeated /v1 and uppercase /V1 suffixes normalize cleanly to bare origin & base_url
+    for (const badBase of [
+      'https://gw.example.com/v1/v1',
+      'https://gw.example.com/V1',
+      'https://gw.example.com/v1/V1///',
+    ]) {
+      rerender(<CodexConfigModal open onClose={onClose} apiBaseUrl={badBase} />);
+      expect(
+        screen.getByText("bash <(curl -fsSL 'https://gw.example.com/codex-apicloud-setup.sh')"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/base_url = "https:\/\/gw\.example\.com\/v1"/),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/model_catalog_url = "https:\/\/gw\.example\.com\/backend-api\/codex\/models"/),
+      ).toBeInTheDocument();
+    }
+
+    // Bare hostname `http://v1` and `/v1-proxy` subpath must NOT be stripped
+    rerender(<CodexConfigModal open onClose={onClose} apiBaseUrl="http://v1" />);
+    expect(
+      screen.getByText("bash <(curl -fsSL 'http://v1/codex-apicloud-setup.sh')"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/base_url = "http:\/\/v1\/v1"/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/model_catalog_url = "http:\/\/v1\/backend-api\/codex\/models"/),
+    ).toBeInTheDocument();
+
+    rerender(<CodexConfigModal open onClose={onClose} apiBaseUrl="https://gw.example.com/v1-proxy" />);
+    expect(
+      screen.getByText("bash <(curl -fsSL 'https://gw.example.com/v1-proxy/codex-apicloud-setup.sh')"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/base_url = "https:\/\/gw\.example\.com\/v1-proxy\/v1"/)).toBeInTheDocument();
+
     // Close modal cleans state & footer close button triggers onClose
     const closeButtons = screen.getAllByRole('button', { name: '关闭' });
     fireEvent.click(closeButtons[closeButtons.length - 1]);

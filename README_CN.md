@@ -151,7 +151,7 @@ curl -fsS http://127.0.0.1:8080/health
 
 ```toml
 model_provider = "OpenAI"
-model = "gpt-5.4"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
@@ -166,7 +166,7 @@ wire_api = "responses"
 或直接运行内置的一键配置脚本（macOS / Linux），无损合并写入 `~/.codex/config.toml`（保留已有 MCP、profiles 等其他配置，隐藏输入密钥不留命令历史，支持 1–7 切换模型与 8 一键还原）：
 
 ```bash
-bash <(curl --noproxy '*' -fsSL https://your-team-apicloud.example/codex-apicloud-setup.sh)
+bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
 ```
 
 ### OpenAI SDK（Python）

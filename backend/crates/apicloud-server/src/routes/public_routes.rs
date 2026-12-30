@@ -848,6 +848,15 @@ pub async fn serve_codex_setup_script(
         && parsed.fragment().is_none()
         && parsed.host_str().is_some()
     {
+        let mut parsed = parsed;
+        let mut p = parsed.path().trim_end_matches('/').to_string();
+        while let Some(stripped) = p
+            .strip_suffix("/v1")
+            .or_else(|| p.strip_suffix("/V1"))
+        {
+            p = stripped.trim_end_matches('/').to_string();
+        }
+        parsed.set_path(&p);
         parsed.as_str().trim_end_matches('/').to_string()
     } else {
         let trust = crate::peer_is_trusted_proxy(state.cfg.trust_proxy_headers, peer);

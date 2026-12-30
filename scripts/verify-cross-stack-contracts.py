@@ -4026,6 +4026,86 @@ def check_c9_coverage_and_codex_models_alignment(root: Optional[Path] = None) ->
         if "backend-api/codex/models" not in txt:
             errors.append(f"C9 {rel}: missing 'backend-api/codex/models' route/path alignment")
 
+    # Verify 3-way exact order & membership of the 7 Codex model presets
+    modal_path = base / "frontend/src/components/CodexConfigModal.tsx"
+    setup_sh_path = base / "backend/crates/apicloud-server/assets/codex-apicloud-setup.sh"
+    defaults_path = base / "backend/assets/codex_defaults.json"
+    missing_preset_files = [
+        rel
+        for rel, p in [
+            ("frontend/src/components/CodexConfigModal.tsx", modal_path),
+            ("backend/crates/apicloud-server/assets/codex-apicloud-setup.sh", setup_sh_path),
+            ("backend/assets/codex_defaults.json", defaults_path),
+        ]
+        if not p.exists()
+    ]
+    if missing_preset_files:
+        for rel in missing_preset_files:
+            errors.append(f"C9 {rel}: required preset alignment file is missing")
+    else:
+        modal_txt = strip_ts_comments_keep_newlines(modal_path.read_text(encoding="utf-8"))
+        setup_txt = "\n".join(
+            ln
+            for ln in setup_sh_path.read_text(encoding="utf-8").splitlines()
+            if not ln.lstrip().startswith("#")
+        )
+        defaults_data = json.loads(defaults_path.read_text(encoding="utf-8"))
+
+        m_presets = re.search(
+            r"export\s+const\s+CODEX_MODEL_PRESETS\s*=\s*\[(.*?)\]\s*as\s+const",
+            modal_txt,
+            re.DOTALL,
+        )
+        fe_presets = (
+            re.findall(r"""['"]([^'"]+)['"]""", m_presets.group(1))
+            if m_presets
+            else []
+        )
+        sh_menu = re.findall(
+            r'printf\s+"  %b([1-7])\)%b\s+([A-Za-z0-9._-]+)',
+            setup_txt,
+        )
+        sh_case = re.findall(
+            r'^\s*([1-7])\)\s*SELECTED_MODEL="([^"]+)";\s*break\s*;;',
+            setup_txt,
+            re.MULTILINE,
+        )
+        expected_nums = ["1", "2", "3", "4", "5", "6", "7"]
+        sh_menu_nums = [idx for idx, _ in sh_menu]
+        sh_case_nums = [idx for idx, _ in sh_case]
+        if sh_menu_nums != expected_nums:
+            errors.append(
+                f"C9 setup.sh menu numbering order drift: expected {expected_nums}, got {sh_menu_nums}"
+            )
+        if sh_case_nums != expected_nums:
+            errors.append(
+                f"C9 setup.sh case numbering order drift: expected {expected_nums}, got {sh_case_nums}"
+            )
+        sh_menu_ids = [m for _, m in sh_menu]
+        sh_case_ids = [m for _, m in sh_case]
+        default_ids = {
+            m.get("id")
+            for m in defaults_data.get("models", [])
+            if isinstance(m, dict) and isinstance(m.get("id"), str)
+        }
+        if len(fe_presets) != 7:
+            errors.append(
+                f"C9 CodexConfigModal.tsx: expected 7 CODEX_MODEL_PRESETS, found {len(fe_presets)}: {fe_presets}"
+            )
+        if fe_presets != sh_menu_ids:
+            errors.append(
+                f"C9 Codex model preset drift (modal vs setup.sh menu): {fe_presets} vs {sh_menu_ids}"
+            )
+        if fe_presets != sh_case_ids:
+            errors.append(
+                f"C9 Codex model preset drift (modal vs setup.sh case): {fe_presets} vs {sh_case_ids}"
+            )
+        missing_defaults = [p for p in fe_presets if p not in default_ids]
+        if missing_defaults:
+            errors.append(
+                f"C9 backend/assets/codex_defaults.json missing preset model(s): {missing_defaults}"
+            )
+
     # Forbid raw fetch('/api/v1/...') outside frontend/src/api/client.ts
     fe_src_dir = base / "frontend/src"
     if fe_src_dir.exists():

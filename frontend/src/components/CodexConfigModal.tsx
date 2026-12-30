@@ -73,14 +73,25 @@ export function CodexConfigModal({
   const cleanBaseUrl = apiBaseUrl.trim().replace(/\/+$/, '');
   const hasConcreteKey = Boolean(keyHint && keyHint.trim() && keyHint !== 'sk-your-apicloud-key');
   const effectiveKey = hasConcreteKey ? keyHint!.trim() : 'sk-your-apicloud-key';
-  const origin = cleanBaseUrl.replace(/\/+v1$/, '').replace(/\/+$/, '');
+  const schemeEnd = cleanBaseUrl.indexOf('://');
+  let origin = cleanBaseUrl;
+  if (schemeEnd >= 0) {
+    const pathStart = cleanBaseUrl.indexOf('/', schemeEnd + 3);
+    if (pathStart >= 0) {
+      const authority = cleanBaseUrl.slice(0, pathStart);
+      const path = cleanBaseUrl.slice(pathStart).replace(/(?:\/+v1)+$/i, '').replace(/\/+$/, '');
+      origin = `${authority}${path}`;
+    }
+  } else {
+    origin = cleanBaseUrl.replace(/(?:\/+v1)+$/i, '').replace(/\/+$/, '');
+  }
 
   const codexToml = `model_provider = "OpenAI"
 model = "${escapeTomlBasicString(selectedModel)}"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
-base_url = "${escapeTomlBasicString(cleanBaseUrl)}"
+base_url = "${escapeTomlBasicString(origin)}/v1"
 experimental_bearer_token = "${escapeTomlBasicString(effectiveKey)}"
 model_catalog_url = "${escapeTomlBasicString(origin)}/backend-api/codex/models"
 name = "OpenAI"

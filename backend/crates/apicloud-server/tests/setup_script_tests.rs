@@ -1238,6 +1238,8 @@ fn test_invalid_keys_rejected_unicode_spaces_trimmed_and_toml_escaping() {
         vec![
             json!({"wait": "请选择菜单项", "send": "1\n"}),
             json!({"wait": "API Key", "send": "   \n"}),
+            json!({"wait": "第 2/3 次尝试", "send": "   \n"}),
+            json!({"wait": "第 3/3 次尝试", "send": "   \n"}),
         ],
     );
     assert_ne!(res_empty.exit_code, 0, "empty key must be rejected");
@@ -1264,52 +1266,42 @@ fn test_invalid_keys_rejected_unicode_spaces_trimmed_and_toml_escaping() {
         assert!(!codex_dir.join("config.toml").exists());
     }
 
-    // 2b. Multiline newline injection payload in APICLOUD_API_KEY: sanitize_api_key deterministically
-    // keeps only line 1 and NEVER injects curl --config headers or corrupts TOML (F-023)
-    let injected_key = "sk-firstline\nheader = \"X-Injected: pwned\"";
-    let reqs_before = server.requests().len();
-    let (code, _out, err) = run_script_headless_pipe(
-        &script,
-        &[
-            ("HOME", tmp.path().to_str().unwrap()),
-            ("CODEX_HOME", codex_dir.to_str().unwrap()),
-            ("APICLOUD_API_KEY", injected_key),
-        ],
-        &[],
-        "1\n",
-    );
-    assert_eq!(
-        code, 0,
-        "sanitize_api_key keeps first visible ASCII line without error: stderr={err}"
-    );
-    assert!(
-        codex_dir.join("config.toml").is_file(),
-        "config.toml must be written for first-line sanitized key"
-    );
-    let cfg = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
-    assert_valid_toml_structure(&cfg);
-    assert!(
-        !cfg.contains("X-Injected") && !cfg.contains("pwned"),
-        "newline injection payload leaked into config.toml:\n{cfg}"
-    );
-    assert!(cfg.contains("experimental_bearer_token = \"sk-firstline\""));
-    let reqs_after = server.requests();
-    assert!(
-        reqs_after.len() > reqs_before,
-        "expected curl probe request to mock server to fire"
-    );
-    for req in &reqs_after[reqs_before..] {
-        assert_eq!(
-            req.headers.get("authorization").map(String::as_str),
-            Some("Bearer sk-firstline")
+    // 2b. Multiline newline injection payload & embedded CR in APICLOUD_API_KEY:
+    // sanitize_api_key must fail closed (exit 2) without writing config.toml or firing curl (F-023)
+    for bad_multiline_key in [
+        "sk-firstline\nheader = \"X-Injected: pwned\"",
+        "\nsk-after-leading-nl",
+        "sk-first\rsecond",
+        "sk-first\n\x01bad",
+    ] {
+        let reqs_before = server.requests().len();
+        let (code, _out, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", codex_dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", bad_multiline_key),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_ne!(
+            code, 0,
+            "sanitize_api_key must fail closed on multiline/embedded-CR key {:?} (F-023)",
+            bad_multiline_key
         );
         assert!(
-            !req.headers.contains_key("x-injected"),
-            "newline injection leaked into curl --config header: {:?}",
-            req.headers
+            !codex_dir.join("config.toml").exists(),
+            "config.toml must NOT be written for rejected key {:?}",
+            bad_multiline_key
+        );
+        assert_eq!(
+            server.requests().len(),
+            reqs_before,
+            "curl probe must NOT fire for rejected key {:?}",
+            bad_multiline_key
         );
     }
-    fs::remove_file(codex_dir.join("config.toml")).unwrap();
 
     // 3. Leading/trailing ASCII space + NBSP (U+00A0) + full-width space (U+3000) + CR stripped (R2-155)
     let padded_key = " \t\u{00a0}\u{3000}sk-trimmed-ok-123\u{3000}\u{00a0}\r ";
@@ -1389,7 +1381,7 @@ fn test_detect_existing_key_boundaries_and_poisoned_key_sanitization() {
         &["APICLOUD_API_KEY"],
         vec![
             json!({"wait": "请选择菜单项", "send": "1\n"}),
-            json!({"wait": "直接回车沿用当前 sk-single-...", "send": "\n"}),
+            json!({"wait": "直接回车沿用当前 sk-singl...", "send": "\n"}),
         ],
     );
     assert_eq!(res_sq.exit_code, 0, "single-quote reuse failed:\n{}", res_sq.output);
@@ -1435,6 +1427,8 @@ fn test_detect_existing_key_boundaries_and_poisoned_key_sanitization() {
         vec![
             json!({"wait": "请选择菜单项", "send": "1\n"}),
             json!({"wait": "请输入 APICloud API Key (sk-...", "send": "\n"}),
+            json!({"wait": "第 2/3 次尝试", "send": "\n"}),
+            json!({"wait": "第 3/3 次尝试", "send": "\n"}),
         ],
     );
     assert_ne!(
@@ -1792,20 +1786,23 @@ fn test_validate_connection_http_status_matrix_and_headers() {
         assert_eq!(code, 0, "stderr={err}");
         assert!(stdout.contains("连通性校验通过 (HTTP 200 JSON)"), "stdout={stdout}");
         let reqs = server.requests();
-        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs.len(), 2, "expected /v1/models + /backend-api/codex/models probes, got {reqs:?}");
         assert!(reqs[0].request_line.starts_with("GET /v1/models HTTP/"));
-        assert_eq!(
-            reqs[0].headers.get("authorization").map(String::as_str),
-            Some("Bearer sk-probe-secret-42")
-        );
-        assert_eq!(
-            reqs[0].headers.get("user-agent").map(String::as_str),
-            Some("codex_cli_rs/0.1.0")
-        );
-        assert_eq!(
-            reqs[0].headers.get("originator").map(String::as_str),
-            Some("codex_cli_rs")
-        );
+        assert!(reqs[1].request_line.starts_with("GET /backend-api/codex/models HTTP/"));
+        for req in &reqs {
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer sk-probe-secret-42")
+            );
+            assert_eq!(
+                req.headers.get("user-agent").map(String::as_str),
+                Some("codex_cli_rs/0.1.0")
+            );
+            assert_eq!(
+                req.headers.get("originator").map(String::as_str),
+                Some("codex_cli_rs")
+            );
+        }
     }
 
     // 2. 200 text/html login portal must NOT false-pass as OK (R2-155)
@@ -2000,4 +1997,2210 @@ wire_api = "responses"
         "option 8 uninstall must preserve user's model_catalog_json:\n{after_uninstall}"
     );
     assert!(!after_uninstall.contains("[model_providers.OpenAI]"));
+}
+
+#[test]
+fn test_round2_toml_escapes_inline_parent_tables_and_validator() {
+    let tmp = TestTempDir::new("r2_toml");
+    let server = start_ok_mock_server();
+    let script = materialize_script(tmp.path(), &server.origin(), &server.base_url());
+
+    // 1. Unicode-escaped table headers/keys + managed comment note preservation
+    let c_esc = tmp.path().join("c_esc");
+    fs::create_dir_all(&c_esc).unwrap();
+    let esc_input = r#"# Managed by APICloud (my personal note)
+# Managed by APICloud (https://old.example.com)
+"\u006dodel_provider" = "OpenAI"
+"\u006dodel" = "old-unicode-model"
+"model_reasoning_\u0065ffort" = "low"
+desc_dq = """
+para1
+
+
+   
+para2
+"""
+desc_sq = '''
+s1
+
+
+s2
+'''
+
+[model_providers."Open\u0041I"]
+base_url = "https://old.example.com/v1"
+experimental_bearer_token = "sk-old-unicode"
+
+["\u006dodel_providers".OpenAI.headers]
+X-Old-Unicode = "drop"
+
+[mcp_servers.keep]
+command = "echo"
+"#;
+    fs::write(c_esc.join("config.toml"), esc_input).unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_esc.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-esc-new"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "unicode escape merge failed: stdout={stdout}\nstderr={stderr}");
+    let out = fs::read_to_string(c_esc.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&out);
+    assert!(out.contains("# Managed by APICloud (my personal note)"));
+    assert!(!out.contains("https://old.example.com"));
+    assert!(!out.contains("old-unicode-model"));
+    assert!(!out.contains("sk-old-unicode"));
+    assert!(!out.contains("X-Old-Unicode"));
+    assert!(out.contains("para1\n\n\n   \npara2"), "multiline dq blanks corrupted:\n{out}");
+    assert!(out.contains("s1\n\n\ns2"), "multiline sq blanks corrupted:\n{out}");
+    assert!(out.contains("sk-esc-new"));
+    assert!(out.contains("[mcp_servers.keep]"));
+
+    // 2. Parent [model_providers] table: keeps sibling other.base_url, strips OpenAI.*,
+    //    and drops empty [model_providers] header when OpenAI was the only key.
+    let c_parent = tmp.path().join("c_parent");
+    fs::create_dir_all(&c_parent).unwrap();
+    fs::write(
+        c_parent.join("config.toml"),
+        "[model_providers]\nOpenAI.base_url = \"https://old.test/v1\"\nOpenAI.experimental_bearer_token = \"sk-pold\"\n",
+    )
+    .unwrap();
+    let (code, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_parent.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-pnew"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "parent empty drop failed: stderr={err}");
+    let p_out = fs::read_to_string(c_parent.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&p_out);
+    assert!(!p_out.contains("sk-pold"));
+    assert!(!p_out.contains("\n[model_providers]\n"));
+    assert!(p_out.contains("[model_providers.OpenAI]"));
+
+    fs::write(
+        c_parent.join("config.toml"),
+        "[model_providers]\nOpenAI = { base_url = \"https://old.test/v1\" }\nother.base_url = \"https://other.test/v1\"\n",
+    )
+    .unwrap();
+    let (code, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_parent.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-pnew2"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "parent sibling keep failed: stderr={err}");
+    let p_out2 = fs::read_to_string(c_parent.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&p_out2);
+    assert!(!p_out2.contains("https://old.test/v1"));
+    assert!(p_out2.contains("[model_providers]"));
+    assert!(p_out2.contains("other.base_url = \"https://other.test/v1\""));
+
+    // 3. Top-level inline `model_providers = { ... }`:
+    //    OpenAI-only stripped cleanly on write; OpenAI + other fails closed on write & strips only OpenAI on 8.
+    let c_inline = tmp.path().join("c_inline");
+    fs::create_dir_all(&c_inline).unwrap();
+    fs::write(
+        c_inline.join("config.toml"),
+        "model_providers = { OpenAI = { base_url = \"https://old.test/v1\" } }\n",
+    )
+    .unwrap();
+    let (code, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_inline.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-inew"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "inline OpenAI-only write failed: stderr={err}");
+    let i_out = fs::read_to_string(c_inline.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&i_out);
+    assert!(!i_out.contains("model_providers = {"));
+    assert!(i_out.contains("sk-inew"));
+
+    let inline_mixed = "model_providers = { OpenAI = { base_url = \"https://old.test/v1\" }, other = { base_url = \"https://other.test/v1\" } }\n";
+    fs::write(c_inline.join("config.toml"), inline_mixed).unwrap();
+    let (code, _out, _err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_inline.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-imixed"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_ne!(code, 0, "inline mixed model_providers must fail closed on write");
+    assert_eq!(fs::read_to_string(c_inline.join("config.toml")).unwrap(), inline_mixed);
+
+    let (code, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_inline.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_eq!(code, 0, "inline mixed restore 8 failed: stderr={err}");
+    let i_restored = fs::read_to_string(c_inline.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&i_restored);
+    assert!(!i_restored.contains("OpenAI"));
+    assert!(i_restored.contains("other = { base_url = \"https://other.test/v1\" }"));
+
+    // 4. NUL-byte binary config fails closed on both write and restore
+    let c_nul = tmp.path().join("c_nul");
+    fs::create_dir_all(&c_nul).unwrap();
+    let nul_bytes = b"keep = \"before\0after\"\n[model_providers.OpenAI]\n";
+    fs::write(c_nul.join("config.toml"), nul_bytes).unwrap();
+    for opt in ["1", "8"] {
+        let (code, _out, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", c_nul.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-nul"),
+            ],
+            &[],
+            &format!("{opt}\n"),
+        );
+        assert_ne!(code, 0, "NUL-byte config must fail closed for option {opt}");
+        assert_eq!(fs::read(c_nul.join("config.toml")).unwrap(), nul_bytes);
+    }
+
+    // 5. BSD awk validator rejects invalid TOML even without python3/tomllib
+    let no_py_bin = tmp.path().join("bin_no_py");
+    fs::create_dir_all(&no_py_bin).unwrap();
+    for tool in [
+        "bash", "awk", "mkdir", "chmod", "cp", "rm", "mv", "mktemp", "cat", "date", "dirname",
+        "readlink", "stty", "tr", "grep", "cmp", "sed", "wc", "sort", "head", "tail", "cut",
+    ] {
+        for base in ["/bin", "/usr/bin"] {
+            let candidate = Path::new(base).join(tool);
+            if candidate.exists() && !no_py_bin.join(tool).exists() {
+                let _ = symlink(&candidate, no_py_bin.join(tool));
+            }
+        }
+    }
+    let bad_tomls = [
+        ("dup_table", "[mcp_servers.a]\nx = 1\n[mcp_servers.a]\ny = 2\n"),
+        ("extend_inline", "a = { x = 1 }\n[a.sub]\ny = 2\n"),
+        ("bad_nest", "x = [{ a = 1 ]}\n"),
+        ("header_junk", "[mcp_servers.a] junk\nx = 1\n"),
+        ("dup_key", "k = 1\nk = 2\n"),
+        ("bad_esc", "k = \"\\q\"\n"),
+        ("raw_ctrl", "k = \"a\x01b\"\n"),
+        ("trailing_comma", "a = { x = 1, }\n"),
+        ("bare_cr", "a = 1\rb = 2\n"),
+        ("missing_eq", "just_garbage\n"),
+        ("ml_junk", "x = \"\"\"a\"\"\" junk\n"),
+    ];
+    for (idx, (label, payload)) in bad_tomls.iter().enumerate() {
+        let dir = tmp.path().join(format!("bad_toml_{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), payload).unwrap();
+        let (code, _out, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-badtoml"),
+                ("PATH", no_py_bin.to_str().unwrap()),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_ne!(code, 0, "invalid TOML case '{label}' must fail closed without python3");
+        assert_eq!(fs::read_to_string(dir.join("config.toml")).unwrap(), *payload);
+    }
+}
+
+#[test]
+fn test_round2_detect_existing_key_escapes_and_unclosed() {
+    let tmp = TestTempDir::new("r2_detect");
+    let codex_dir = tmp.path().join("codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let server = start_ok_mock_server();
+    let script = materialize_script(tmp.path(), &server.origin(), &server.base_url());
+
+    // 1. \u0041 and \U00000042 decode accurately to A and B on Enter reuse
+    fs::write(
+        codex_dir.join("config.toml"),
+        "[model_providers.OpenAI]\nexperimental_bearer_token = \"sk-\\u0041\\U00000042-123456\"\n",
+    )
+    .unwrap();
+    let res = run_script_pty(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+        ],
+        &["APICLOUD_API_KEY"],
+        vec![
+            json!({"wait": "请选择菜单项", "send": "1\n"}),
+            json!({"wait": "直接回车沿用当前", "send": "\n"}),
+        ],
+    );
+    assert_eq!(res.exit_code, 0, "unicode escaped key reuse failed:\n{}", res.output);
+    let cfg = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(
+        cfg.contains("experimental_bearer_token = \"sk-AB-123456\""),
+        "expected decoded sk-AB-123456, got:\n{cfg}"
+    );
+
+    // 2. \n, \r, \b, \f, \q, and unclosed quote must NOT be silently reused
+    for raw_line in [
+        "experimental_bearer_token = \"sk-a\\nb-12345\"",
+        "experimental_bearer_token = \"sk-a\\rb-12345\"",
+        "experimental_bearer_token = \"sk-a\\bb-12345\"",
+        "experimental_bearer_token = \"sk-a\\fb-12345\"",
+        "experimental_bearer_token = \"sk-a\\qb-12345\"",
+        "experimental_bearer_token = \"sk-unclosed-12345",
+    ] {
+        fs::write(
+            codex_dir.join("config.toml"),
+            format!("[model_providers.OpenAI]\n{raw_line}\n"),
+        )
+        .unwrap();
+        let res_bad = run_script_pty(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", codex_dir.to_str().unwrap()),
+            ],
+            &["APICLOUD_API_KEY"],
+            vec![
+                json!({"wait": "请选择菜单项", "send": "1\n"}),
+                json!({"wait": "请输入 APICloud API Key (sk-...", "send": "\n"}),
+                json!({"wait": "第 2/3 次尝试", "send": "\n"}),
+                json!({"wait": "第 3/3 次尝试", "send": "\n"}),
+            ],
+        );
+        assert_ne!(
+            res_bad.exit_code, 0,
+            "invalid/unclosed key line `{raw_line}` must NOT reuse on Enter:\n{}",
+            res_bad.output
+        );
+        assert!(
+            !res_bad.output.contains("直接回车沿用当前"),
+            "must not offer reuse for invalid/unclosed line `{raw_line}`"
+        );
+    }
+}
+
+#[test]
+fn test_round2_codex_0177_compatibility_and_warnings() {
+    let tmp = TestTempDir::new("r2_codex0177");
+    let codex_dir = tmp.path().join("codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let server = start_ok_mock_server();
+    let script = materialize_script(tmp.path(), &server.origin(), &server.base_url());
+
+    // Pre-create auth.json and V2 profile file to trigger compatibility warnings
+    fs::write(codex_dir.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-old-auth"}"#).unwrap();
+    fs::write(codex_dir.join("work.config.toml"), "model = \"o3\"\n").unwrap();
+
+    let seed = r#"profile = "legacy"
+forced_login_method = "chatgpt"
+
+[profiles.legacy]
+model = "gpt-5.4"
+
+[model_providers.openai]
+base_url = "https://reserved.example/v1"
+wire_api = "responses"
+
+[model_providers.openai.http_headers]
+X-Res = "1"
+
+[model_providers.OPENAI]
+name = "UpperOpenAI"
+base_url = "https://upper.example/v1"
+
+[model_providers.chat_relay]
+wire_api = "chat"
+"#;
+    fs::write(codex_dir.join("config.toml"), seed).unwrap();
+
+    let run1 = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-compat-key"),
+            ("OPENAI_API_KEY", "sk-env-shadow"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(run1.0, 0, "compat run1 failed: stdout={}\nstderr={}", run1.1, run1.2);
+    let cfg1 = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&cfg1);
+    assert!(!cfg1.contains("\nprofile = \"legacy\""), "legacy profile must be stripped:\n{cfg1}");
+    assert!(cfg1.contains("[profiles.legacy]"), "[profiles.legacy] must be preserved");
+    assert!(
+        cfg1.contains("# [APICloud disabled reserved openai] [model_providers.openai]"),
+        "reserved lowercase openai must be commented out:\n{cfg1}"
+    );
+    assert!(
+        cfg1.contains("[model_providers.OPENAI]"),
+        "uppercase OPENAI must remain untouched:\n{cfg1}"
+    );
+    for expected_warn in [
+        "wire_api",
+        "name",
+        "forced_login_method",
+        "auth.json",
+        "work.config.toml",
+        "OPENAI_API_KEY",
+    ] {
+        assert!(
+            run1.1.contains(expected_warn) || run1.2.contains(expected_warn),
+            "expected warning mentioning '{expected_warn}', stdout={}\nstderr={}",
+            run1.1,
+            run1.2
+        );
+    }
+
+    // Repeat option 1 must be byte-identical (no double-commenting reserved openai)
+    let run2 = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-compat-key"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(run2.0, 0, "compat run2 failed: stderr={}", run2.2);
+    let cfg2 = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert_eq!(cfg1, cfg2, "repeat run must not double-comment reserved openai");
+
+    // Option 8 keeps the commented-out reserved section intact
+    let run8 = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_eq!(run8.0, 0, "compat option 8 failed: stderr={}", run8.2);
+    let cfg8 = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(cfg8.contains("# [APICloud disabled reserved openai] [model_providers.openai]"));
+    assert!(!cfg8.contains("[model_providers.OpenAI]"));
+
+    // Empty [model_providers.openai] stays untouched
+    let c_empty_res = tmp.path().join("c_empty_res");
+    fs::create_dir_all(&c_empty_res).unwrap();
+    fs::write(c_empty_res.join("config.toml"), "[model_providers.openai]\n").unwrap();
+    let r_empty = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_empty_res.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-empty-res"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(r_empty.0, 0, "empty reserved openai failed: stderr={}", r_empty.2);
+    let out_empty = fs::read_to_string(c_empty_res.join("config.toml")).unwrap();
+    assert!(out_empty.contains("\n[model_providers.openai]\n"));
+
+    // Conditional real `codex doctor --json` check (skipped automatically if codex is absent on CI)
+    let codex_bin = Command::new("which")
+        .arg("codex")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+        .or_else(|| {
+            let candidate = PathBuf::from(std::env::var_os("HOME")?)
+                .join(".local/bin/codex");
+            candidate.is_file().then_some(candidate)
+        });
+    if let Some(bin) = codex_bin {
+        let c_doc = tmp.path().join("c_doc");
+        fs::create_dir_all(&c_doc).unwrap();
+        fs::write(
+            c_doc.join("config.toml"),
+            "profile = \"old\"\n[model_providers.openai]\nbase_url = \"https://r.test/v1\"\n",
+        )
+        .unwrap();
+        let r_doc = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", c_doc.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-doc-verify"),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_eq!(r_doc.0, 0, "doctor setup failed: stderr={}", r_doc.2);
+        let doctor = Command::new(bin)
+            .args(["doctor", "--json"])
+            .env("HOME", tmp.path())
+            .env("CODEX_HOME", &c_doc)
+            .output()
+            .expect("run codex doctor --json");
+        assert!(
+            doctor.status.success(),
+            "codex doctor --json failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&doctor.stdout),
+            String::from_utf8_lossy(&doctor.stderr)
+        );
+    }
+}
+
+#[test]
+fn test_round2_security_curl_fs_and_restore_noop() {
+    let tmp = TestTempDir::new("r2_sec");
+    let server = start_ok_mock_server();
+
+    // 1. curl -q prevents ~/.curlrc trace-ascii from leaking Bearer token
+    let curlrc_home = tmp.path().join("curlrc_home");
+    let curlrc_codex = curlrc_home.join(".codex");
+    fs::create_dir_all(&curlrc_codex).unwrap();
+    let trace_file = tmp.path().join("curl_trace.log");
+    fs::write(
+        curlrc_home.join(".curlrc"),
+        format!("trace-ascii \"{}\"\n", trace_file.display()),
+    )
+    .unwrap();
+    // Trailing slash in base_url must normalize to /v1/models (not /v1//models)
+    let trailing_base = format!("{}/", server.base_url());
+    let script_slash = materialize_script(tmp.path(), &format!("{}/", server.origin()), &trailing_base);
+    let (code, stdout, err) = run_script_headless_pipe(
+        &script_slash,
+        &[
+            ("HOME", curlrc_home.to_str().unwrap()),
+            ("CODEX_HOME", curlrc_codex.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-no-curlrc-leak-999"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "curl -q test failed: stdout={stdout}\nstderr={err}");
+    assert!(!trace_file.exists(), "~/.curlrc trace-ascii must be blocked by curl -q");
+    let reqs = server.requests();
+    assert!(
+        reqs.iter().any(|r| r.request_line.starts_with("GET /v1/models HTTP/")),
+        "expected normalized GET /v1/models, got {:?}",
+        reqs
+    );
+    assert!(
+        reqs.iter().all(|r| !r.request_line.contains("/v1//models")),
+        "must not emit double slash /v1//models: {:?}",
+        reqs
+    );
+
+    // 2. Loopback userinfo bypass rejected without explicit confirmation
+    let script_userinfo = materialize_script(
+        tmp.path(),
+        "http://localhost:8080@evil.example",
+        "http://localhost:8080@evil.example/v1",
+    );
+    let c_ui = tmp.path().join("c_ui");
+    let res_ui = run_script_pty(
+        &script_userinfo,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_ui.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-userinfo-blocked"),
+        ],
+        &[],
+        vec![
+            json!({"wait": "请选择菜单项", "send": "1\n"}),
+            json!({"wait": "确认继续使用明文 HTTP", "send": "n\n"}),
+        ],
+    );
+    assert_ne!(res_ui.exit_code, 0, "userinfo loopback bypass must require confirmation");
+    assert!(!c_ui.join("config.toml").exists());
+
+    // 3. Whitespace-only CODEX_HOME rejected; leading ~/ expanded against HOME
+    let script = materialize_script(tmp.path(), &server.origin(), &server.base_url());
+    let (code_ws, _out, _err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", "   "),
+            ("APICLOUD_API_KEY", "sk-ws"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_ne!(code_ws, 0, "whitespace-only CODEX_HOME must be rejected");
+
+    let tilde_home = tmp.path().join("tilde_home");
+    fs::create_dir_all(&tilde_home).unwrap();
+    let (code_td, _out, err_td) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tilde_home.to_str().unwrap()),
+            ("CODEX_HOME", "~/custom_codex"),
+            ("APICLOUD_API_KEY", "sk-tilde"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code_td, 0, "tilde CODEX_HOME failed: stderr={err_td}");
+    assert!(tilde_home.join("custom_codex/config.toml").is_file());
+
+    // 4. CODEX_HOME starting with '-' works for both install and restore (needs relative cwd)
+    let dash_parent = tmp.path().join("dash_parent");
+    fs::create_dir_all(&dash_parent).unwrap();
+    let py_dash = format!(
+        r#"
+import os, subprocess, sys
+env = dict(os.environ)
+env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+env["HOME"] = {home:?}
+env["CODEX_HOME"] = "-dashdir"
+env["APICLOUD_API_KEY"] = "sk-dash-ok"
+env["APICLOUD_NO_PROXY"] = "1"
+r1 = subprocess.run(["/bin/bash", {script:?}], input=b"1\n", cwd={cwd:?}, env=env, capture_output=True, start_new_session=True, timeout=15)
+r8 = subprocess.run(["/bin/bash", {script:?}], input=b"8\n", cwd={cwd:?}, env=env, capture_output=True, start_new_session=True, timeout=15)
+if r1.returncode != 0 or r8.returncode != 0:
+    sys.stderr.write(f"r1={{r1.returncode}} out={{r1.stdout!r}} err={{r1.stderr!r}}\nr8={{r8.returncode}} out={{r8.stdout!r}} err={{r8.stderr!r}}\n")
+    sys.exit(1)
+sys.exit(0)
+"#,
+        home = tmp.path().to_str().unwrap(),
+        script = script.to_str().unwrap(),
+        cwd = dash_parent.to_str().unwrap()
+    );
+    let dash_out = Command::new("python3").arg("-c").arg(py_dash).output().unwrap();
+    assert!(
+        dash_out.status.success(),
+        "-dashdir CODEX_HOME failed: {}",
+        String::from_utf8_lossy(&dash_out.stderr)
+    );
+
+    // 5. Symlink target parent directory permissions (0755) are NOT overwritten to 0700
+    let sym_dir = tmp.path().join("sym_codex");
+    let dot_dir = tmp.path().join("dot_parent");
+    fs::create_dir_all(&sym_dir).unwrap();
+    fs::create_dir_all(&dot_dir).unwrap();
+    fs::set_permissions(&dot_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let dot_target = dot_dir.join("config.toml");
+    fs::write(&dot_target, "keep = 1\n").unwrap();
+    symlink(&dot_target, sym_dir.join("config.toml")).unwrap();
+    let (code_sym, _out, err_sym) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", sym_dir.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-sym-mode"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code_sym, 0, "symlink mode test failed: stderr={err_sym}");
+    assert_eq!(
+        fs::metadata(&dot_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "must NOT chmod 700 symlink target parent directory"
+    );
+
+    // 6. Existing 0500 CODEX_DIR is NOT overridden to 0700 (skip if uid == 0)
+    if fs::metadata(&dot_dir).unwrap().uid() != 0 {
+        let ro_codex = tmp.path().join("ro_codex_0500");
+        fs::create_dir_all(&ro_codex).unwrap();
+        fs::write(ro_codex.join("config.toml"), "keep = 1\n").unwrap();
+        fs::set_permissions(&ro_codex, fs::Permissions::from_mode(0o500)).unwrap();
+        let (code_ro, _out, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", ro_codex.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-ro-dir"),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_ne!(code_ro, 0, "0500 CODEX_DIR must not be silently chmodded to 0700");
+        assert_eq!(
+            fs::metadata(&ro_codex).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+    }
+
+    // 7. Dangling symlink on option 8 fails cleanly without creating target file or raw mktemp error
+    let dang_dir = tmp.path().join("dang_codex");
+    fs::create_dir_all(&dang_dir).unwrap();
+    let dang_target = tmp.path().join("should_not_be_created.toml");
+    symlink(&dang_target, dang_dir.join("config.toml")).unwrap();
+    let (code_dang, _out, err_dang) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", dang_dir.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_ne!(code_dang, 0, "dangling symlink on option 8 must fail cleanly");
+    assert!(!dang_target.exists(), "must not create dangling symlink target file");
+    assert!(!err_dang.contains("mkstemp"), "must not emit raw mktemp error: {err_dang}");
+
+    // 8. Option 8 on pure non-APICloud config is a true no-op (no backup created)
+    let noop_dir = tmp.path().join("noop_codex");
+    fs::create_dir_all(&noop_dir).unwrap();
+    let pure_user = "model = \"o3\"\n[mcp_servers.fs]\ncommand = \"npx\"\n";
+    fs::write(noop_dir.join("config.toml"), pure_user).unwrap();
+    let (code_noop, _out, err_noop) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", noop_dir.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_eq!(code_noop, 0, "noop option 8 failed: stderr={err_noop}");
+    assert_eq!(fs::read_to_string(noop_dir.join("config.toml")).unwrap(), pure_user);
+    assert!(
+        !noop_dir.join("config.toml.apicloud.bak").exists(),
+        "noop option 8 must not create backup"
+    );
+
+    // 9. Backup rotation strict glob preserves manual config.toml.apicloud.2020-manual-keep
+    let rot_dir = tmp.path().join("rot_codex");
+    fs::create_dir_all(&rot_dir).unwrap();
+    fs::write(rot_dir.join("config.toml"), "keep = 1\n").unwrap();
+    let manual_bak = rot_dir.join("config.toml.apicloud.2020-manual-keep");
+    fs::write(&manual_bak, "manual = true\n").unwrap();
+    for idx in 1..=6 {
+        let (code_r, _out, err_r) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", rot_dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", &format!("sk-rot-{idx}")),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_eq!(code_r, 0, "rot {idx} failed: stderr={err_r}");
+    }
+    assert!(manual_bak.is_file(), "backup rotation must preserve unrelated manual backup");
+
+    // 10. Option 8 prints backup guidance when modifying an APICloud-managed config
+    let (code_o8, out_o8, err_o8) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", rot_dir.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_eq!(code_o8, 0, "opt8 guidance run failed: stderr={err_o8}");
+    assert!(
+        out_o8.contains("config.toml.apicloud.bak"),
+        "option 8 must mention backup file location:\n{out_o8}"
+    );
+
+    // 11. SIGQUIT and SIGTERM traps restore PTY ECHO immediately
+    // (Note: macOS Bash 3.2.57 defers SIGHUP while blocked inside `read -r` until EOF/newline;
+    //  the EXIT/HUP trap still runs on hangup/exit.)
+    for sig in ["SIGQUIT", "SIGTERM"] {
+        let sig_home = tmp.path().join(format!("sig_{sig}"));
+        fs::create_dir_all(&sig_home).unwrap();
+        let res_sig = run_script_pty(
+            &script,
+            &[("HOME", sig_home.to_str().unwrap())],
+            &["CODEX_HOME", "APICLOUD_API_KEY"],
+            vec![
+                json!({"wait": "请选择菜单项", "send": "1\n"}),
+                json!({"wait": "API Key", "wait_echo_off": true, "signal": sig}),
+            ],
+        );
+        assert_ne!(res_sig.exit_code, 0, "{sig} must exit non-zero");
+        assert!(res_sig.echo_after_exit, "TTY ECHO must be restored after {sig}");
+    }
+}
+
+#[test]
+fn test_round2_cr_backfill_inline_comments_validator_and_warnings() {
+    let tmp = TestTempDir::new("r2_cr_bf");
+    let server = start_ok_mock_server();
+    let script = materialize_script(tmp.path(), &server.origin(), &server.base_url());
+
+    // 1. Inline model_providers with trailing `# comment with } brace` on write (1)
+    let c_brace = tmp.path().join("c_brace");
+    fs::create_dir_all(&c_brace).unwrap();
+    fs::write(
+        c_brace.join("config.toml"),
+        "model_providers = { OpenAI = { base_url = \"https://old.example\" } } # comment with } brace\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_brace.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-cr-brace-01"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "trailing brace comment write failed: stdout={stdout}\nstderr={stderr}");
+    let out_brace = fs::read_to_string(c_brace.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&out_brace);
+    assert!(!out_brace.contains("https://old.example"));
+    assert!(out_brace.contains("sk-cr-brace-01"));
+
+    // 2. Multiline inline model_providers with `# keep me` comment on restore (8)
+    let c_ml_inline = tmp.path().join("c_ml_inline");
+    fs::create_dir_all(&c_ml_inline).unwrap();
+    fs::write(
+        c_ml_inline.join("config.toml"),
+        "model_providers = {\n  OpenAI = { base_url = \"https://old.example\" },\n  crs = { name = \"crs\" } # keep me\n}\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_ml_inline.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_eq!(code, 0, "multiline inline restore failed: stdout={stdout}\nstderr={stderr}");
+    let out_ml = fs::read_to_string(c_ml_inline.join("config.toml")).unwrap();
+    assert_valid_toml_structure(&out_ml);
+    assert!(!out_ml.contains("https://old.example"));
+    assert!(
+        out_ml.contains("[model_providers]\ncrs = { name = \"crs\" } # keep me"),
+        "expected TOML 1.0 [model_providers] table expansion:\n{out_ml}"
+    );
+    assert!(
+        !out_ml.contains("model_providers = {"),
+        "must NOT emit multiline inline table (TOML 1.0 violation):\n{out_ml}"
+    );
+
+    // 2b. Failed restore (invalid TOML after trace match) must NOT create a stray backup
+    let c_fail_bak = tmp.path().join("c_fail_bak");
+    fs::create_dir_all(&c_fail_bak).unwrap();
+    let invalid_traced = "model_provider = \"OpenAI\"\n[mcp_servers.a]\nx = 1\n[mcp_servers.a]\ny = 2\n";
+    fs::write(c_fail_bak.join("config.toml"), invalid_traced).unwrap();
+    let (code, _out, _err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_fail_bak.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_ne!(code, 0, "invalid traced restore must fail closed");
+    assert!(
+        !c_fail_bak.join("config.toml.apicloud.bak").exists(),
+        "failed restore must NOT create a stray backup"
+    );
+    assert_eq!(fs::read_to_string(c_fail_bak.join("config.toml")).unwrap(), invalid_traced);
+
+    // 3. Validator cases without python3/tomllib (all must fail closed)
+    let no_py_bin = tmp.path().join("bin_no_py_cr");
+    fs::create_dir_all(&no_py_bin).unwrap();
+    for tool in [
+        "bash", "awk", "mkdir", "chmod", "cp", "rm", "mv", "mktemp", "cat", "date", "dirname",
+        "readlink", "stty", "tr", "grep", "cmp", "sed", "wc", "sort", "head", "tail", "cut",
+    ] {
+        for base in ["/bin", "/usr/bin"] {
+            let candidate = Path::new(base).join(tool);
+            if candidate.exists() && !no_py_bin.join(tool).exists() {
+                let _ = symlink(&candidate, no_py_bin.join(tool));
+            }
+        }
+    }
+    let bad_cases = [
+        ("str_garbage", "x = \"hello\" garbage\n"),
+        ("adj_str", "x = \"a\" \"b\"\n"),
+        ("adj_num", "x = 123 456\n"),
+        ("inline_dup_key", "x = { a = 1, a = 2 }\n"),
+        ("ctrl_in_comment", "x = 1 # bad\x01comment\n"),
+        ("inline_missing_comma_num", "x = { a = 1 b = 2 }\n"),
+        ("inline_missing_comma_str", "x = { a = \"hi\" b = 2 }\n"),
+        ("inline_missing_comma_arr", "x = { a = [1] b = 2 }\n"),
+        ("inline_missing_comma_tbl", "x = { a = { c = 1 } b = 2 }\n"),
+        ("inline_adj_num", "x = { a = 1 2 }\n"),
+        ("inline_double_eq", "x = { a = = 1 }\n"),
+        ("inline_missing_comma_ml", "x = { a = \"\"\"hi\"\"\" b = 2 }\n"),
+    ];
+    for (idx, (label, payload)) in bad_cases.iter().enumerate() {
+        let dir = tmp.path().join(format!("cr_bad_{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), payload).unwrap();
+        let (code, _out, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-cr-bad"),
+                ("PATH", no_py_bin.to_str().unwrap()),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_ne!(code, 0, "CR validator case '{label}' must fail closed without python3");
+        assert_eq!(fs::read_to_string(dir.join("config.toml")).unwrap(), *payload);
+    }
+
+    // 3b. Valid inline tables & ISO datetime pass without python3
+    let c_valid_no_py = tmp.path().join("cr_valid_no_py");
+    fs::create_dir_all(&c_valid_no_py).unwrap();
+    fs::write(
+        c_valid_no_py.join("config.toml"),
+        "dt = 2026-12-30 10:00:00Z\ntbl = { a = 1, b = { c = \"ok\" } }\n",
+    )
+    .unwrap();
+    let (code, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_valid_no_py.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-cr-valid"),
+            ("PATH", no_py_bin.to_str().unwrap()),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "valid TOML without python3 failed: stderr={err}");
+
+    // 4. Reserved lowercase [model_providers.openai] + [model_providers.openai.http_headers] 1->1 byte-identical
+    let c_res_idem = tmp.path().join("c_res_idem");
+    fs::create_dir_all(&c_res_idem).unwrap();
+    fs::write(
+        c_res_idem.join("config.toml"),
+        "[model_providers.openai]\nbase_url = \"https://res.example/v1\"\n\n[model_providers.openai.http_headers]\nX-Res = \"1\"\n",
+    )
+    .unwrap();
+    let (c1, _o1, e1) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_res_idem.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-res-idem"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(c1, 0, "res idem run1 failed: stderr={e1}");
+    let out1 = fs::read_to_string(c_res_idem.join("config.toml")).unwrap();
+    let (c2, _o2, e2) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_res_idem.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-res-idem"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(c2, 0, "res idem run2 failed: stderr={e2}");
+    let out2 = fs::read_to_string(c_res_idem.join("config.toml")).unwrap();
+    assert_eq!(out1, out2, "reserved openai 1->1 must be byte-identical:\n---RUN1---\n{out1}\n---RUN2---\n{out2}");
+
+    // 5. Option 8 trace detection for unicode-escaped model_provider = "Open\u0041I"
+    let c_uni_trace = tmp.path().join("c_uni_trace");
+    fs::create_dir_all(&c_uni_trace).unwrap();
+    fs::write(
+        c_uni_trace.join("config.toml"),
+        "model_provider = \"Open\\u0041I\"\nmodel = \"gpt-6.3-astra\"\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_uni_trace.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_eq!(code, 0, "unicode trace restore failed: stdout={stdout}\nstderr={stderr}");
+    assert!(
+        !c_uni_trace.join("config.toml").exists(),
+        "unicode-escaped APICloud trace should be detected and removed cleanly"
+    );
+
+    // 6. warn_codex_conflicts detects whitespace-only name and unicode-escaped wire_api = "ch\u0061t"
+    let c_warn = tmp.path().join("c_warn");
+    fs::create_dir_all(&c_warn).unwrap();
+    fs::write(
+        c_warn.join("config.toml"),
+        "[model_providers.ws_name]\nname = \"   \"\nbase_url = \"https://ws.example/v1\"\n\n[model_providers.uni_chat]\nname = \"UniChat\"\nwire_api = \"ch\\u0061t\"\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_warn.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-warn-check"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "warn check failed: stdout={stdout}\nstderr={stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(
+        combined.contains("ws_name") && combined.contains("name"),
+        "expected warning for whitespace-only name in ws_name, got:\n{combined}"
+    );
+    assert!(
+        combined.contains("uni_chat") && combined.contains("wire_api"),
+        "expected warning for unicode-escaped wire_api=chat in uni_chat, got:\n{combined}"
+    );
+}
+
+#[test]
+fn test_round4_codex_reserved_ids_provider_errors_coexistence_and_codex_home() {
+    let tmp = TestTempDir::new("r4_compat");
+    let server = start_ok_mock_server();
+    let script = materialize_script(tmp.path(), &server.origin(), &server.base_url());
+
+    // 1. Reserved built-in IDs (ollama, lmstudio, amazon-bedrock, gcp) + inactive provider hard errors
+    let c_res = tmp.path().join("c_res");
+    fs::create_dir_all(&c_res).unwrap();
+    fs::write(
+        c_res.join("config.toml"),
+        r#"[model_providers.ollama]
+name = "LocalOllama"
+base_url = "http://127.0.0.1:11434/v1"
+
+[model_providers.lmstudio]
+name = "LMStudio"
+base_url = "http://127.0.0.1:1234/v1"
+
+[model_providers.amazon-bedrock]
+name = "BadBedrock"
+base_url = "https://bedrock.example"
+
+[model_providers.amazon-bedrock.aws]
+region = "us-east-1"
+bad_aws_field = "nope"
+
+[model_providers.gcp]
+name = "BadGcp"
+project_id = "my-proj"
+
+[model_providers.bad_wire]
+name = "BadWire"
+wire_api = "grpc"
+
+[model_providers.bad_aws_non_bedrock]
+name = "BadAws"
+aws.region = "us-west-2"
+
+[model_providers.bad_auth_sub]
+name = "BadAuthSub"
+env_key = "SOME_KEY"
+
+[model_providers.bad_auth_sub.auth]
+command = "   "
+
+[model_providers.bad_auth_dotted]
+name = "BadAuthDotted"
+auth.command = ""
+experimental_bearer_token = "sk-x"
+
+[model_providers.bad_auth_inline]
+name = "BadAuthInline"
+auth = { command = " " }
+requires_openai_auth = true
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_res.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r4-check"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "r4 reserved/error scan failed: stdout={stdout}\nstderr={stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    for expected in [
+        "ollama",
+        "lmstudio",
+        "amazon-bedrock",
+        "gcp",
+        "bad_wire",
+        "grpc",
+        "bad_aws_non_bedrock",
+        "bad_auth_sub",
+        "bad_auth_dotted",
+        "bad_auth_inline",
+        "auth.command",
+    ] {
+        assert!(
+            combined.contains(expected),
+            "expected warning mentioning '{expected}', got:\n{combined}"
+        );
+    }
+
+    // 1b. Valid amazon-bedrock & gcp overrides must NOT emit reserved-override warnings
+    let c_valid_cloud = tmp.path().join("c_valid_cloud");
+    fs::create_dir_all(&c_valid_cloud).unwrap();
+    fs::write(
+        c_valid_cloud.join("config.toml"),
+        r#"[model_providers.amazon-bedrock]
+base_url = "https://bedrock.example"
+
+[model_providers.amazon-bedrock.aws]
+profile = "dev"
+region = "us-east-1"
+
+[model_providers.gcp]
+project_id = "my-proj"
+location = "us-central1"
+credential_file = "/tmp/cred.json"
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_valid_cloud.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r4-cloud-ok"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "valid cloud overrides failed: stdout={stdout}\nstderr={stderr}");
+    let cloud_out = format!("{stdout}\n{stderr}");
+    assert!(
+        !cloud_out.contains("amazon-bedrock") && !cloud_out.contains("gcp"),
+        "valid bedrock/gcp overrides must NOT warn, got:\n{cloud_out}"
+    );
+
+    // 2. Coexistence diagnostics: matching vs mismatching forced_login_method, forced_chatgpt_workspace_id, model_instructions_file
+    let c_match = tmp.path().join("c_match");
+    fs::create_dir_all(&c_match).unwrap();
+    fs::write(c_match.join("auth.json"), r#"{"tokens":{"access_token":"tok"}}"#).unwrap();
+    fs::write(
+        c_match.join("config.toml"),
+        "forced_login_method = \"chatgpt\"\nforced_chatgpt_workspace_id = \"ws_abc\"\nmodel_instructions_file = \"/tmp/instr.md\"\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_match.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r4-match"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "coexistence match failed: stderr={stderr}");
+    let match_out = format!("{stdout}\n{stderr}");
+    assert!(
+        match_out.contains("forced_chatgpt_workspace_id"),
+        "expected forced_chatgpt_workspace_id warning, got:\n{match_out}"
+    );
+    assert!(
+        match_out.contains("model_instructions_file") && match_out.contains("base_instructions"),
+        "expected model_instructions_file info note, got:\n{match_out}"
+    );
+    assert!(
+        match_out.contains("forced_login_method") && !match_out.contains("与 auth.json 不匹配"),
+        "matching forced_login_method must not emit mismatch warning, got:\n{match_out}"
+    );
+    assert!(
+        !match_out.contains("tok"),
+        "auth.json secret token must never appear in output"
+    );
+
+    let c_mismatch = tmp.path().join("c_mismatch");
+    fs::create_dir_all(&c_mismatch).unwrap();
+    fs::write(c_mismatch.join("auth.json"), r#"{"tokens":{"access_token":"tok-secret"}}"#).unwrap();
+    fs::write(c_mismatch.join("config.toml"), "forced_login_method = \"api\"\n").unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_mismatch.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r4-mismatch"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "coexistence mismatch failed: stderr={stderr}");
+    let mismatch_out = format!("{stdout}\n{stderr}");
+    assert!(
+        mismatch_out.contains("WARN") && mismatch_out.contains("forced_login_method") && mismatch_out.contains("auth.json"),
+        "mismatching forced_login_method must emit strong WARN, got:\n{mismatch_out}"
+    );
+    assert!(!mismatch_out.contains("tok-secret"), "auth.json secret must never leak");
+
+    // 3. Inline-table model_providers with reserved lowercase openai mentions reserved built-in ID
+    let c_inline_oi = tmp.path().join("c_inline_oi");
+    fs::create_dir_all(&c_inline_oi).unwrap();
+    fs::write(
+        c_inline_oi.join("config.toml"),
+        "model_providers = { openai = { base_url = \"https://r.example/v1\" }, other = { name = \"other\" } }\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_inline_oi.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r4-inline"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_ne!(code, 0, "inline mixed openai must fail closed");
+    let inline_err = format!("{stdout}\n{stderr}");
+    assert!(
+        inline_err.contains("openai") && inline_err.contains("保留"),
+        "inline error should mention lowercase openai is reserved, got:\n{inline_err}"
+    );
+
+    // 4. CODEX_HOME leading/trailing whitespace rejected; HOME="/" + CODEX_HOME="~/foo" avoids //foo
+    for bad_codex_home in ["~ ", " ~", "  /tmp/padded  ", "/tmp/padded "] {
+        let (code, _out, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", bad_codex_home),
+                ("APICLOUD_API_KEY", "sk-r4-ws"),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_ne!(code, 0, "CODEX_HOME {:?} with leading/trailing space must be rejected", bad_codex_home);
+    }
+
+    if fs::metadata(tmp.path()).unwrap().uid() != 0 {
+        let (code, stdout, stderr) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", "/"),
+                ("CODEX_HOME", "~/apicloud_no_double_slash_probe"),
+                ("APICLOUD_API_KEY", "sk-r4-root"),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_ne!(code, 0, "writing to /apicloud_no_double_slash_probe as non-root must fail");
+        let root_out = format!("{stdout}\n{stderr}");
+        assert!(
+            !root_out.contains("//apicloud_no_double_slash_probe"),
+            "HOME=/ + CODEX_HOME=~/... must not emit double leading slash, got:\n{root_out}"
+        );
+    }
+}
+
+#[test]
+fn test_round6_toml_nul_esc_arrays_scalars_unquoted_hash_and_auth_cmd() {
+    let tmp = TestTempDir::new("r6_toml");
+    let server = start_ok_mock_server();
+    let script = materialize_script(tmp.path(), &server.origin(), &server.base_url());
+
+    // Build python3-less PATH to exercise pure-awk validator directly
+    let no_py_bin = tmp.path().join("bin_no_py_r6");
+    fs::create_dir_all(&no_py_bin).unwrap();
+    for tool in [
+        "bash", "awk", "mkdir", "chmod", "cp", "rm", "mv", "mktemp", "cat", "date", "dirname",
+        "readlink", "stty", "tr", "grep", "cmp", "sed", "wc", "sort", "head", "tail", "cut",
+    ] {
+        for base in ["/bin", "/usr/bin"] {
+            let candidate = Path::new(base).join(tool);
+            if candidate.exists() && !no_py_bin.join(tool).exists() {
+                let _ = symlink(&candidate, no_py_bin.join(tool));
+            }
+        }
+    }
+
+    // 1. Valid TOML 1.0 \u0000 / \U00000000 escapes pass syntax validation (without python3)
+    let c_nul_esc = tmp.path().join("c_nul_esc");
+    fs::create_dir_all(&c_nul_esc).unwrap();
+    fs::write(
+        c_nul_esc.join("config.toml"),
+        "s1 = \"a\\u0000b\"\ns2 = \"c\\U00000000d\"\ns3 = \"\"\"e\\u0000f\"\"\"\n",
+    )
+    .unwrap();
+    let (code, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_nul_esc.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r6-nul-esc"),
+            ("PATH", no_py_bin.to_str().unwrap()),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "valid \\u0000 escape in TOML string must pass: stderr={err}");
+
+    // 1b. detect_existing_key must STILL reject \u0000 in API key
+    let c_nul_key = tmp.path().join("c_nul_key");
+    fs::create_dir_all(&c_nul_key).unwrap();
+    fs::write(
+        c_nul_key.join("config.toml"),
+        "[model_providers.OpenAI]\nexperimental_bearer_token = \"sk-bad\\u0000key\"\n",
+    )
+    .unwrap();
+    let res_nul_key = run_script_pty(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_nul_key.to_str().unwrap()),
+        ],
+        &["APICLOUD_API_KEY"],
+        vec![
+            json!({"wait": "请选择菜单项", "send": "1\n"}),
+            json!({"wait": "请输入 APICloud API Key (sk-...", "send": "\n"}),
+            json!({"wait": "第 2/3 次尝试", "send": "\n"}),
+            json!({"wait": "第 3/3 次尝试", "send": "\n"}),
+        ],
+    );
+    assert_ne!(res_nul_key.exit_code, 0, "\\u0000 in API key must NOT be reused");
+    assert!(!res_nul_key.output.contains("直接回车沿用当前"));
+
+    // 2. Repeated [[array_of_tables]] with descendant [[a.b]] passes validation
+    for (idx, payload) in [
+        "[[a]]\n[[a.b]]\nx = 1\n[[a]]\nb = 2\n",
+        "[[a]]\n[[a.b]]\nx = 1\n[[a]]\n[a.b]\ny = 2\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = tmp.path().join(format!("c_aot_{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), payload).unwrap();
+        let (code, _out, err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-r6-aot"),
+                ("PATH", no_py_bin.to_str().unwrap()),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_eq!(code, 0, "repeated [[a]] case {idx} failed: stderr={err}");
+    }
+
+    // 3. Inline model_providers with `#` inside quoted URL stays single-line TOML 1.0 on restore (8)
+    let c_hash_url = tmp.path().join("c_hash_url");
+    fs::create_dir_all(&c_hash_url).unwrap();
+    fs::write(
+        c_hash_url.join("config.toml"),
+        "model_providers = { OpenAI = { base_url = \"https://old\" }, other = { url = \"https://x/#frag\" } }\n",
+    )
+    .unwrap();
+    let (code, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_hash_url.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_eq!(code, 0, "quoted #frag restore failed: stderr={err}");
+    let restored = fs::read_to_string(c_hash_url.join("config.toml")).unwrap();
+    assert_eq!(
+        restored.trim(),
+        "model_providers = { other = { url = \"https://x/#frag\" } }",
+        "quoted # must NOT force multiline inline table:\n{restored}"
+    );
+
+    // 4. Pure-awk validator rejects dotted subtable extension, bad array commas, invalid bare scalars
+    let invalid_cases = [
+        ("dotted_ext_tbl", "[a.b]\nx = 1\n[a]\nb.y = 2\n"),
+        ("dotted_ext_arr", "[[a.b]]\nx = 1\n[a]\nb.y = 2\n"),
+        ("arr_no_comma_num", "a = [1 2]\n"),
+        ("arr_no_comma_str", "a = [\"a\" \"b\"]\n"),
+        ("arr_double_comma", "a = [1,, 2]\n"),
+        ("arr_leading_comma", "a = [, 1]\n"),
+        ("arr_no_comma_arr", "a = [[1] [2]]\n"),
+        ("arr_no_comma_tbl", "a = [{x=1} {y=2}]\n"),
+        ("scalar_bare_word", "a = not_a_value\n"),
+        ("scalar_num_alpha", "a = 123abc\n"),
+        ("scalar_truee", "a = truee\n"),
+        ("scalar_bad_hex", "a = 0xZZZ\n"),
+        ("scalar_double_dot", "a = 1..2\n"),
+        ("scalar_leading_zero", "a = 0123\n"),
+        ("scalar_plus_expr", "a = 1+2\n"),
+        ("scalar_in_inline", "a = { x = foo }\n"),
+        ("scalar_in_arr", "a = [foo]\n"),
+        ("scalar_trailing_us", "a = 1_\n"),
+        ("scalar_double_us", "a = 1__0\n"),
+    ];
+    for (idx, (label, payload)) in invalid_cases.iter().enumerate() {
+        let dir = tmp.path().join(format!("r6_bad_{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), payload).unwrap();
+        let (code, _out, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-r6-bad"),
+                ("PATH", no_py_bin.to_str().unwrap()),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_ne!(code, 0, "pure-awk case '{label}' must fail closed");
+    }
+
+    // 4b. Valid TOML 1.0 cases pass pure-awk validator
+    let c_valid_r6 = tmp.path().join("r6_valid");
+    fs::create_dir_all(&c_valid_r6).unwrap();
+    fs::write(
+        c_valid_r6.join("config.toml"),
+        r#"b1 = true
+b2 = false
+f1 = inf
+f2 = nan
+h1 = 0xDEAD_BEEF
+o1 = 0o755
+bin1 = 0b1010
+n1 = 1_000_000
+e1 = 1e10
+d1 = 2026-12-30T10:00:00Z
+a0 = []
+a1 = [1, 2,]
+a2 = [[1], [2,]]
+
+[a.b]
+x = 1
+
+[a]
+c.d = 2
+"#,
+    )
+    .unwrap();
+    let (code, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_valid_r6.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r6-valid"),
+            ("PATH", no_py_bin.to_str().unwrap()),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "valid TOML 1.0 scalars/arrays/sibling dotted failed: stderr={err}");
+
+    // 5. warn_codex_conflicts check_inline_auth_cmd: unicode-escaped key & TOML 1.0 multiline command string, no false positive
+    let c_auth_warn = tmp.path().join("c_auth_warn");
+    fs::create_dir_all(&c_auth_warn).unwrap();
+    fs::write(
+        c_auth_warn.join("config.toml"),
+        r#"[model_providers.uni_auth]
+name = "UniAuth"
+auth = { "comm\u0061nd" = "" }
+
+[model_providers.ml_auth]
+name = "MlAuth"
+
+[model_providers.ml_auth.auth]
+command = """   """
+
+[model_providers.good_auth]
+name = "GoodAuth"
+auth = { args = ["command = ''"], command = "/bin/true" }
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_auth_warn.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r6-auth"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "inline auth warn test failed: stdout={stdout}\nstderr={stderr}");
+    let auth_out = format!("{stdout}\n{stderr}");
+    assert!(auth_out.contains("uni_auth"), "expected warning for uni_auth:\n{auth_out}");
+    assert!(auth_out.contains("ml_auth"), "expected warning for ml_auth:\n{auth_out}");
+    assert!(
+        !auth_out.contains("good_auth"),
+        "good_auth must NOT trigger false-positive warning:\n{auth_out}"
+    );
+
+    // 5b. Multiline inline table (illegal in TOML 1.0 / Python 3.12 tomllib) must be rejected
+    let c_ml_inline_bad = tmp.path().join("c_ml_inline_bad");
+    fs::create_dir_all(&c_ml_inline_bad).unwrap();
+    fs::write(
+        c_ml_inline_bad.join("config.toml"),
+        "[model_providers.bad_ml]\nname = \"BadMl\"\nauth = {\n  command = \"   \"\n}\n",
+    )
+    .unwrap();
+    let (bad_code, _bad_out, _bad_err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_ml_inline_bad.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r6-ml-bad"),
+            ("PATH", no_py_bin.to_str().unwrap()),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_ne!(
+        bad_code, 0,
+        "multiline inline table must be rejected to match TOML 1.0 / Python 3.12 tomllib"
+    );
+
+    // 5c. Round 12 inline-table comment/multiline-string boundaries (under no_py_bin)
+    for (label, payload) in [
+        ("comment_in_inline", "a = { k = 1 # c\n}\n"),
+        ("nl_after_ml_in_inline", "a = { k = \"\"\"\nhello\n\"\"\"\n}\n"),
+    ] {
+        let dir = tmp.path().join(format!("r12_bad_{label}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), payload).unwrap();
+        let (rc, _out, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-r12-bad"),
+                ("PATH", no_py_bin.to_str().unwrap()),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_ne!(rc, 0, "round 12 invalid inline case '{label}' must fail closed");
+    }
+
+    let c_r12_ok = tmp.path().join("r12_ok_ml_str_in_inline");
+    fs::create_dir_all(&c_r12_ok).unwrap();
+    fs::write(
+        c_r12_ok.join("config.toml"),
+        "a = { k = \"\"\"\nhello\n\"\"\" }\nb = { k = '''\nworld\n''' }\n",
+    )
+    .unwrap();
+    let (rc, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_r12_ok.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r12-ok"),
+            ("PATH", no_py_bin.to_str().unwrap()),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(rc, 0, "valid multiline string inside single-line inline table must pass: stderr={err}");
+
+    let c_r12_restore = tmp.path().join("r12_restore_ml_str");
+    fs::create_dir_all(&c_r12_restore).unwrap();
+    fs::write(
+        c_r12_restore.join("config.toml"),
+        "model_providers = { OpenAI = { base_url = \"https://old\" }, other = { note = \"\"\"\nhello\n\"\"\" } }\n",
+    )
+    .unwrap();
+    let (rc, _out, err) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_r12_restore.to_str().unwrap()),
+            ("PATH", no_py_bin.to_str().unwrap()),
+        ],
+        &[],
+        "8\n",
+    );
+    assert_eq!(rc, 0, "r12 restore multiline string entry failed: stderr={err}");
+    let r12_out = fs::read_to_string(c_r12_restore.join("config.toml")).unwrap();
+    assert!(
+        r12_out.contains("[model_providers]\nother = { note = \"\"\"\nhello\n\"\"\" }"),
+        "expected TOML 1.0 [model_providers] expansion:\n{r12_out}"
+    );
+}
+
+struct MockRouterServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockRouterServer {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&str, Option<&str>) -> (&'static str, &'static str, Vec<u8>) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock router server");
+        let addr = listener.local_addr().expect("local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let handler = Arc::new(handler);
+        let handle = thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(req) = read_http_request(&mut stream) {
+                    let path = req
+                        .request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+                    let auth = req.headers.get("authorization").map(String::as_str);
+                    let (status, ct, body) = handler(path, auth);
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn origin(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+}
+
+impl Drop for MockRouterServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn test_round7_validate_connection_catalog_probe_and_key_ux() {
+    let tmp = TestTempDir::new("r7_probe_ux");
+
+    // 1. Strict /v1/models 200 JSON validation (both with python3 and without python3)
+    let no_py_bin = tmp.path().join("bin_no_py_r7");
+    fs::create_dir_all(&no_py_bin).unwrap();
+    for tool in [
+        "bash", "awk", "mkdir", "chmod", "cp", "rm", "mv", "mktemp", "cat", "date", "dirname",
+        "readlink", "stty", "tr", "grep", "cmp", "sed", "wc", "sort", "head", "tail", "cut",
+        "curl", "gzip",
+    ] {
+        for base in ["/bin", "/usr/bin"] {
+            let candidate = Path::new(base).join(tool);
+            if candidate.exists() && !no_py_bin.join(tool).exists() {
+                let _ = symlink(&candidate, no_py_bin.join(tool));
+            }
+        }
+    }
+
+    let json_parity_cases = [
+        ("empty_data", r#"{"object":"list","data":[]}"#, false, "模型列表为空"),
+        ("empty_models", r#"{"models":[]}"#, false, "模型列表为空"),
+        ("error_data_null", r#"{"error":{"message":"bad"},"data":null}"#, false, "非预期模型 JSON"),
+        ("error_obj_with_data", r#"{"error":{"message":"bad"},"data":[{"id":"x"}]}"#, false, "非预期模型 JSON"),
+        ("error_empty_arr_with_data", r#"{"error":[],"data":[{"id":"x"}]}"#, true, "连通性校验通过"),
+        ("nested_empty_models_in_data", r#"{"data":[{"id":"a","models":[]}]}"#, true, "连通性校验通过"),
+        ("error_zero_with_data", r#"{"error":0,"data":[{"id":"x"}]}"#, false, "非预期模型 JSON"),
+        ("error_false_with_data", r#"{"error":false,"data":[{"id":"x"}]}"#, true, "连通性校验通过"),
+    ];
+    for (idx, (label, body, expect_ok, expected)) in json_parity_cases.iter().enumerate() {
+        let srv = MockHttpServer::start("200 OK", "application/json", body);
+        let script = materialize_script(tmp.path(), &srv.origin(), &srv.base_url());
+        for (mode, path_env) in [
+            ("with_py", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            ("no_py", no_py_bin.to_str().unwrap()),
+        ] {
+            let dir = tmp.path().join(format!("json_{idx}_{mode}"));
+            fs::create_dir_all(&dir).unwrap();
+            let (code, stdout, stderr) = run_script_headless_pipe(
+                &script,
+                &[
+                    ("HOME", tmp.path().to_str().unwrap()),
+                    ("CODEX_HOME", dir.to_str().unwrap()),
+                    ("APICLOUD_API_KEY", "sk-r7-json-check"),
+                    ("PATH", path_env),
+                ],
+                &[],
+                "1\n",
+            );
+            assert_eq!(code, 0, "{label}/{mode} failed: stderr={stderr}");
+            assert_eq!(
+                stdout.contains("连通性校验通过"),
+                *expect_ok,
+                "{label}/{mode} ok mismatch (expect_ok={expect_ok}):\n{stdout}"
+            );
+            assert!(
+                stdout.contains(expected),
+                "{label}/{mode} expected '{expected}', got:\n{stdout}"
+            );
+        }
+    }
+
+    // 2. Specific HTTP 404/500/502/503/504 warnings + curl_rc=63 (>5MB response)
+    for (idx, (status, expected)) in [
+        ("404 Not Found", "HTTP 404"),
+        ("500 Internal Server Error", "HTTP 500"),
+        ("502 Bad Gateway", "HTTP 502"),
+        ("503 Service Unavailable", "HTTP 503"),
+        ("504 Gateway Timeout", "HTTP 504"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let srv = MockHttpServer::start(status, "application/json", r#"{"error":"x"}"#);
+        let script = materialize_script(tmp.path(), &srv.origin(), &srv.base_url());
+        let dir = tmp.path().join(format!("http_err_{idx}"));
+        let (code, stdout, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-r7-http"),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_eq!(code, 0);
+        assert!(stdout.contains(expected), "expected {expected}, got:\n{stdout}");
+    }
+
+    {
+        let srv = MockRouterServer::start(|_path, _auth| {
+            ("200 OK", "application/json", vec![b'x'; 5_500_000])
+        });
+        let script = materialize_script(tmp.path(), &srv.origin(), &srv.base_url());
+        let dir = tmp.path().join("over_5mb");
+        let (code, stdout, _err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-r7-big"),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_eq!(code, 0);
+        assert!(
+            stdout.contains("5 MB"),
+            "curl_rc=63 >5MB must emit 5 MB limit warning, got:\n{stdout}"
+        );
+    }
+
+    // 3. /backend-api/codex/models catalog probe matrix
+    let catalog_cases: [(&str, &'static str, &'static str, &'static str, &str); 5] = [
+        (
+            "ok",
+            "200 OK",
+            "application/json",
+            r#"{"models":[{"slug":"gpt-6.3-astra"}]}"#,
+            "实时模型目录校验通过",
+        ),
+        ("empty", "200 OK", "application/json", r#"{"models":[]}"#, "返回空列表 []"),
+        (
+            "wrong_shape",
+            "200 OK",
+            "application/json",
+            r#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#,
+            "返回结构异常",
+        ),
+        ("not_found", "404 Not Found", "application/json", r#"{"error":"nf"}"#, "HTTP 404"),
+        (
+            "html",
+            "200 OK",
+            "text/html",
+            "<html>login</html>",
+            "非 JSON 响应",
+        ),
+    ];
+    for (label, cat_status, cat_ct, cat_body, expected) in catalog_cases {
+        let srv = MockRouterServer::start(move |path, _auth| {
+            if path.starts_with("/v1/models") {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#.to_vec(),
+                )
+            } else {
+                (cat_status, cat_ct, cat_body.as_bytes().to_vec())
+            }
+        });
+        let script = materialize_script(tmp.path(), &srv.origin(), &srv.base_url());
+        let dir = tmp.path().join(format!("cat_{label}"));
+        let (code, stdout, err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-r7-cat"),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_eq!(code, 0, "catalog {label} failed: stderr={err}");
+        assert!(stdout.contains("连通性校验通过 (HTTP 200 JSON)"));
+        assert!(
+            stdout.contains(expected),
+            "catalog {label} expected '{expected}', got:\n{stdout}"
+        );
+    }
+
+    // 4. Key UX: short key masking, placeholder rejection, Bearer prefix hint, menu status, 401 retry
+    let srv_auth = MockRouterServer::start(|path, auth| {
+        if auth != Some("Bearer sk-valid-retry-key-01") {
+            return (
+                "401 Unauthorized",
+                "application/json",
+                br#"{"error":"unauthorized"}"#.to_vec(),
+            );
+        }
+        if path.starts_with("/v1/models") {
+            (
+                "200 OK",
+                "application/json",
+                br#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#.to_vec(),
+            )
+        } else {
+            (
+                "200 OK",
+                "application/json",
+                br#"{"models":[{"slug":"gpt-6.3-astra"}]}"#.to_vec(),
+            )
+        }
+    });
+    let script_auth = materialize_script(tmp.path(), &srv_auth.origin(), &srv_auth.base_url());
+    let c_ux = tmp.path().join("c_ux");
+    fs::create_dir_all(&c_ux).unwrap();
+
+    // Short key `sk-12` (len 5) must mask as `***` and never print `sk-12`
+    let (code, stdout, _err) = run_script_headless_pipe(
+        &script_auth,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_ux.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-12"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0);
+    assert!(stdout.contains("(***)"), "short key must mask to (***), got:\n{stdout}");
+    assert!(!stdout.contains("sk-12"), "short key must never leak in output:\n{stdout}");
+
+    // Placeholder rejected in APICLOUD_API_KEY env var
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script_auth,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_ux.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-your-apicloud-key"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_ne!(code, 0, "placeholder env key must fail");
+    assert!(format!("{stdout}\n{stderr}").contains("sk-your-apicloud-key"));
+
+    // Bearer prefix hint
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script_auth,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_ux.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "Bearer sk-abc12345"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_ne!(code, 0, "Bearer-prefixed key must fail");
+    assert!(
+        format!("{stdout}\n{stderr}").contains("Bearer "),
+        "expected Bearer prefix hint, got:\n{stdout}\n{stderr}"
+    );
+
+    // Menu shows current configured model + interactive 401 retry succeeds with valid key
+    let res_retry_401 = run_script_pty(
+        &script_auth,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_ux.to_str().unwrap()),
+        ],
+        &["APICLOUD_API_KEY"],
+        vec![
+            json!({"wait": "当前配置: APICloud (gpt-6.3-astra)", "send": "1\n"}),
+            json!({"wait": "直接回车沿用当前 ***", "send": "sk-wrong-key-999\n"}),
+            json!({"wait": "是否立即重新输入", "send": "y\n"}),
+            json!({"wait": "请输入 APICloud API Key (sk-...", "send": "sk-valid-retry-key-01\n"}),
+        ],
+    );
+    assert_eq!(
+        res_retry_401.exit_code, 0,
+        "interactive 401 retry failed:\n{}",
+        res_retry_401.output
+    );
+    assert!(
+        res_retry_401.output.contains("连通性校验通过 (HTTP 200 JSON)")
+            && res_retry_401.output.contains("实时模型目录校验通过"),
+        "expected retry to succeed with both probes:\n{}",
+        res_retry_401.output
+    );
+    let final_cfg = fs::read_to_string(c_ux.join("config.toml")).unwrap();
+    assert!(final_cfg.contains("experimental_bearer_token = \"sk-valid-retry-key-01\""));
+}
+
+#[test]
+fn test_round10_gzip_bomb_json_rfc8259_parity_and_redteam_polish() {
+    let tmp = TestTempDir::new("r10_rt");
+
+    let no_py_bin = tmp.path().join("bin_no_py_r10");
+    fs::create_dir_all(&no_py_bin).unwrap();
+    for tool in [
+        "bash", "awk", "mkdir", "chmod", "cp", "rm", "mv", "mktemp", "cat", "date", "dirname",
+        "readlink", "stty", "tr", "grep", "cmp", "sed", "wc", "sort", "head", "tail", "cut",
+        "curl", "gzip",
+    ] {
+        for base in ["/bin", "/usr/bin"] {
+            let candidate = Path::new(base).join(tool);
+            if candidate.exists() && !no_py_bin.join(tool).exists() {
+                let _ = symlink(&candidate, no_py_bin.join(tool));
+            }
+        }
+    }
+
+    // Helper: create a tiny high-ratio gzip bomb payload that decompresses to ~10 MB JSON
+    let gz_out = Command::new("python3")
+        .args([
+            "-c",
+            "import gzip, sys; payload = b'{\"object\":\"list\",\"data\":[{\"id\":\"' + (b'a'*10500000) + b'\"}]}'; sys.stdout.buffer.write(gzip.compress(payload))",
+        ])
+        .output()
+        .expect("generate gzip bomb payload");
+    assert!(gz_out.status.success());
+    let gz_bytes = gz_out.stdout;
+    assert!(gz_bytes.len() < 100_000, "compressed payload must be tiny");
+
+    // 1. Gzip bomb (~10 MB decompressed) bounded cleanly on BOTH /v1/models and /backend-api/codex/models
+    let send_gz_server = |on_catalog_only: bool| {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind gz server");
+        let addr = listener.local_addr().expect("local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let gz = gz_bytes.clone();
+        let handle = thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(req) = read_http_request(&mut stream) {
+                    let path = req.request_line.split_whitespace().nth(1).unwrap_or("/");
+                    if on_catalog_only && path.starts_with("/v1/models") {
+                        let body = br#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(body);
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            gz.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&gz);
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+        (addr, stop, handle)
+    };
+
+    for (label, catalog_only) in [("v1_models", false), ("catalog", true)] {
+        let (addr, stop, handle) = send_gz_server(catalog_only);
+        let origin = format!("http://{addr}");
+        let base = format!("http://{addr}/v1");
+        let script = materialize_script(tmp.path(), &origin, &base);
+        for (mode, path_env) in [
+            ("with_py", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            ("no_py", no_py_bin.to_str().unwrap()),
+        ] {
+            let dir = tmp.path().join(format!("gz_{label}_{mode}"));
+            fs::create_dir_all(&dir).unwrap();
+            let (code, stdout, err) = run_script_headless_pipe(
+                &script,
+                &[
+                    ("HOME", tmp.path().to_str().unwrap()),
+                    ("CODEX_HOME", dir.to_str().unwrap()),
+                    ("APICLOUD_API_KEY", "sk-r10-gz"),
+                    ("PATH", path_env),
+                ],
+                &[],
+                "1\n",
+            );
+            assert_eq!(code, 0, "gz {label}/{mode} failed: stderr={err}");
+            assert!(
+                stdout.contains("5 MB"),
+                "gz {label}/{mode} must reject >5 MB decompressed payload:\n{stdout}"
+            );
+            if !catalog_only {
+                assert!(
+                    !stdout.contains("连通性校验通过"),
+                    "gz {label}/{mode} must NOT false-pass:\n{stdout}"
+                );
+            } else {
+                assert!(
+                    !stdout.contains("实时模型目录校验通过"),
+                    "gz {label}/{mode} must NOT false-pass catalog:\n{stdout}"
+                );
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    // 2. RFC 8259 JSON parity matrix (with_py vs no_py) including raw NUL bytes
+    let raw_cases: [(&str, &[u8], bool); 10] = [
+        ("nul_trailing", b"{\"data\":[{\"id\":\"x\"}]}\0junk", false),
+        (
+            "esc_error_key",
+            br#"{"\u0065rror":{"message":"bad"},"data":[{"id":"x"}]}"#,
+            false,
+        ),
+        ("esc_data_key", br#"{"\u0064ata":[{"id":"x"}]}"#, true),
+        (
+            "trailing_comma_obj",
+            br#"{"data":[{"id":"x"}],}"#,
+            false,
+        ),
+        (
+            "trailing_comma_arr",
+            br#"{"data":[{"id":"x"},]}"#,
+            false,
+        ),
+        (
+            "dup_error_last_wins_null",
+            br#"{"error":"bad","error":null,"data":[{"id":"x"}]}"#,
+            true,
+        ),
+        (
+            "bad_prim_tru",
+            br#"{"data":[{"id":"x"}],"ok":tru}"#,
+            false,
+        ),
+        (
+            "bad_prim_nope",
+            br#"{"data":[{"id":"x"}],"ok":nope}"#,
+            false,
+        ),
+        ("bad_arr_notjson", br#"{"data":[notjson]}"#, false),
+        ("raw_nl_in_str", b"{\"data\":[\"a\nb\"]}", false),
+    ];
+    for (idx, (label, body_bytes, expect_ok)) in raw_cases.iter().enumerate() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind json raw server");
+        let addr = listener.local_addr().expect("local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let body = body_bytes.to_vec();
+        let handle = thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                if stop_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = read_http_request(&mut stream);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        let origin = format!("http://{addr}");
+        let base = format!("http://{addr}/v1");
+        let script = materialize_script(tmp.path(), &origin, &base);
+        for (mode, path_env) in [
+            ("with_py", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            ("no_py", no_py_bin.to_str().unwrap()),
+        ] {
+            let dir = tmp.path().join(format!("rfc_{idx}_{mode}"));
+            fs::create_dir_all(&dir).unwrap();
+            let (code, stdout, err) = run_script_headless_pipe(
+                &script,
+                &[
+                    ("HOME", tmp.path().to_str().unwrap()),
+                    ("CODEX_HOME", dir.to_str().unwrap()),
+                    ("APICLOUD_API_KEY", "sk-r10-rfc"),
+                    ("PATH", path_env),
+                ],
+                &[],
+                "1\n",
+            );
+            assert_eq!(code, 0, "rfc {label}/{mode} failed: stderr={err}");
+            assert_eq!(
+                stdout.contains("连通性校验通过"),
+                *expect_ok,
+                "rfc {label}/{mode} mismatch (expect_ok={expect_ok}):\n{stdout}"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    // 3. probe_codex_catalog 401 & 403 hints
+    for (label, cat_status, expected) in [
+        ("cat_401", "401 Unauthorized", "Authorization"),
+        ("cat_403", "403 Forbidden", "HTTP 403"),
+    ] {
+        let srv = MockRouterServer::start(move |path, _auth| {
+            if path.starts_with("/v1/models") {
+                (
+                    "200 OK",
+                    "application/json",
+                    br#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#.to_vec(),
+                )
+            } else {
+                (cat_status, "application/json", br#"{"error":"denied"}"#.to_vec())
+            }
+        });
+        let script = materialize_script(tmp.path(), &srv.origin(), &srv.base_url());
+        let dir = tmp.path().join(label);
+        let (code, stdout, err) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", tmp.path().to_str().unwrap()),
+                ("CODEX_HOME", dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-r10-cat"),
+            ],
+            &[],
+            "1\n",
+        );
+        assert_eq!(code, 0, "{label} failed: stderr={err}");
+        assert!(
+            stdout.contains(expected),
+            "{label} expected '{expected}', got:\n{stdout}"
+        );
+    }
+
+    // 4. detect_current_apicloud_model hides label when model_provider != "OpenAI"
+    let srv_ok = start_ok_mock_server();
+    let script_ok = materialize_script(tmp.path(), &srv_ok.origin(), &srv_ok.base_url());
+    let c_crs = tmp.path().join("c_crs_menu");
+    fs::create_dir_all(&c_crs).unwrap();
+    fs::write(
+        c_crs.join("config.toml"),
+        "# Managed by APICloud (https://old.example)\nmodel_provider = \"crs\"\nmodel = \"gpt-5.4\"\n",
+    )
+    .unwrap();
+    let res_menu = run_script_pty(
+        &script_ok,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_crs.to_str().unwrap()),
+        ],
+        &["APICLOUD_API_KEY"],
+        vec![json!({"wait": "请选择菜单项", "send": "q\n"})],
+    );
+    assert_eq!(res_menu.exit_code, 0, "menu quit failed:\n{}", res_menu.output);
+    assert!(
+        !res_menu.output.contains("当前配置: APICloud"),
+        "must NOT display APICloud status when model_provider != OpenAI:\n{}",
+        res_menu.output
+    );
+
+    // 5. explain_invalid_key still prints Bearer hint after leading blank line
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script_ok,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_crs.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "\nBearer sk-abc"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_ne!(code, 0);
+    assert!(
+        format!("{stdout}\n{stderr}").contains("Bearer "),
+        "leading newline + Bearer must still show Bearer hint:\n{stdout}\n{stderr}"
+    );
+
+    // 6. Empty/whitespace multiline auth.command caught; non-empty multiline allowed
+    let c_ml_auth = tmp.path().join("c_ml_auth");
+    fs::create_dir_all(&c_ml_auth).unwrap();
+    fs::write(
+        c_ml_auth.join("config.toml"),
+        r#"[model_providers.ml_inline]
+name = "MlInline"
+auth = { command = """   """ }
+
+[model_providers.ml_sub.auth]
+command = '''
+  '''
+
+[model_providers.ml_good.auth]
+command = """/bin/true"""
+"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script_ok,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_ml_auth.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-r10-ml"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code, 0, "ml auth check failed: stdout={stdout}\nstderr={stderr}");
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(combined.contains("ml_inline"), "expected warning for ml_inline:\n{combined}");
+    assert!(combined.contains("ml_sub"), "expected warning for ml_sub:\n{combined}");
+    assert!(!combined.contains("ml_good"), "ml_good must NOT warn:\n{combined}");
 }

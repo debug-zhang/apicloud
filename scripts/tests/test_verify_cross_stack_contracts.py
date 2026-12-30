@@ -1578,10 +1578,41 @@ class TestC9CoverageAndModels(_TempRepoMixin):
         for rel in [
             "backend/crates/apicloud-server/src/lib.rs",
             "deploy/nginx.conf.example",
-            "frontend/src/components/CodexConfigModal.tsx",
-            "backend/crates/apicloud-server/assets/codex-apicloud-setup.sh",
         ]:
             self.write(rel, "backend-api/codex/models\n")
+        presets = [
+            "gpt-6.3-astra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+            "gpt-6-luna",
+            "gpt-5.4",
+            "gpt-5.3-codex-spark",
+        ]
+        self.write(
+            "frontend/src/components/CodexConfigModal.tsx",
+            "export const CODEX_MODEL_PRESETS = [\n"
+            + "".join(f"  '{m}',\n" for m in presets)
+            + "] as const;\n"
+            + "const u = '/backend-api/codex/models';\n",
+        )
+        self.write(
+            "backend/crates/apicloud-server/assets/codex-apicloud-setup.sh",
+            "# backend-api/codex/models\n"
+            + "".join(
+                f'  printf "  %b{i})%b {m}\\n"\n' for i, m in enumerate(presets, 1)
+            )
+            + "".join(
+                f'      {i}) SELECTED_MODEL="{m}"; break ;;\n'
+                for i, m in enumerate(presets, 1)
+            ),
+        )
+        import json
+
+        self.write(
+            "backend/assets/codex_defaults.json",
+            json.dumps({"models": [{"id": m} for m in presets]}),
+        )
         if raw_fetch:
             self.write("frontend/src/pages/Bad.tsx", "fetch('/api/v1/me/keys');\n")
 

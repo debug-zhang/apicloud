@@ -2009,6 +2009,68 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
     drop(h);
     let _ = std::fs::remove_dir_all(&tmp_static);
 
+    // 7b. PUBLIC_BASE_URL with trailing `/v1/` or `/V1/v1/` (and optional subpath) must NOT double `/v1/v1`
+    for (configured, expected_origin, expected_base) in [
+        (
+            "https://api.apicloud.test/v1/",
+            "https://api.apicloud.test",
+            "https://api.apicloud.test/v1",
+        ),
+        (
+            "https://api.apicloud.test/V1/v1/",
+            "https://api.apicloud.test",
+            "https://api.apicloud.test/v1",
+        ),
+        (
+            "https://api.apicloud.test/apicloud/v1/",
+            "https://api.apicloud.test/apicloud",
+            "https://api.apicloud.test/apicloud/v1",
+        ),
+        (
+            "http://v1",
+            "http://v1",
+            "http://v1/v1",
+        ),
+        (
+            "https://api.apicloud.test/v1-proxy",
+            "https://api.apicloud.test/v1-proxy",
+            "https://api.apicloud.test/v1-proxy/v1",
+        ),
+    ] {
+        let mut cfg_v1 = make_test_config();
+        cfg_v1.public_base_url = Some(configured.into());
+        let h_v1 = MtpHarness::with_config(cfg_v1).await;
+        let resp = h_v1
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/codex-apicloud-setup.sh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            text.contains(&format!("APICLOUD_ORIGIN=\"{expected_origin}\"")),
+            "PUBLIC_BASE_URL={configured} expected origin {expected_origin}"
+        );
+        assert!(
+            text.contains(&format!("APICLOUD_BASE_URL=\"{expected_base}\"")),
+            "PUBLIC_BASE_URL={configured} expected base {expected_base}"
+        );
+        assert!(
+            !text.contains(&format!("{expected_base}/v1")),
+            "PUBLIC_BASE_URL={configured} must not double /v1 suffix"
+        );
+        drop(h_v1);
+    }
+
     // 8. /codex-apicloud-setup.sh with MALICIOUS PUBLIC_BASE_URL (injection rejected) & fallback Host validation (R2-127)
     let mut cfg_bad_pub = make_test_config();
     cfg_bad_pub.public_base_url = Some("https://evil.com';rm -rf /".into());

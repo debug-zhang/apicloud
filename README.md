@@ -151,7 +151,7 @@ curl -fsS http://127.0.0.1:8080/health
 
 ```toml
 model_provider = "OpenAI"
-model = "gpt-5.4"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
@@ -166,7 +166,7 @@ wire_api = "responses"
 Or run the built-in one-click setup script (macOS / Linux) to merge into `~/.codex/config.toml` non-destructively (preserves MCP servers & profiles, prompts for API key silently without saving to shell history, supports 1–7 model switch and 8 restore):
 
 ```bash
-bash <(curl --noproxy '*' -fsSL https://your-team-apicloud.example/codex-apicloud-setup.sh)
+bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
 ```
 
 ### OpenAI SDK (Python)
