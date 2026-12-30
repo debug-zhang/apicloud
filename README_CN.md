@@ -90,7 +90,7 @@
 
 ```mermaid
 flowchart TB
-    Client["团队客户端 (Codex CLI / OpenAI SDK)"] --> Ingress["APICloud 内部网关 (Axum 0.8 + Tokio)"]
+    Client["团队客户端 (Codex 官方客户端 / OpenAI SDK)"] --> Ingress["APICloud 内部网关 (Axum 0.8 + Tokio)"]
 
     subgraph Core["Rust 数据面与控制面"]
         Ingress --> Auth["客户端白名单 · L1 Moka 缓存 · BodyMemoryBudget"]

@@ -329,7 +329,10 @@ pub fn strip_invalid_encrypted_content_in_value(val: &mut Value) -> usize {
     fn walk(node: &mut Value, removed: &mut usize) {
         match node {
             Value::Object(map) => {
-                if map.remove("previous_response_id").is_some() {
+                if let Some(prev) = map.remove("previous_response_id")
+                    && !prev.is_null()
+                    && !prev.as_str().is_some_and(|s| s.trim().is_empty())
+                {
                     *removed += 1;
                 }
                 // Drop encrypted compaction items wholesale before recursing so no empty shell remains.
@@ -347,8 +350,10 @@ pub fn strip_invalid_encrypted_content_in_value(val: &mut Value) -> usize {
                     });
                     *removed += before.saturating_sub(arr.len());
                 }
-                if map.remove("encrypted_content").is_some() {
-                    *removed += 1;
+                if let Some(enc) = map.remove("encrypted_content") {
+                    if !enc.is_null() && !enc.as_str().is_some_and(|s| s.trim().is_empty()) {
+                        *removed += 1;
+                    }
                     // Also remove account-bound item id on reasoning/encrypted items
                     map.remove("id");
                 }
@@ -442,7 +447,9 @@ pub fn has_unstrippable_account_bound_reference(val: &Value) -> bool {
                     return true;
                 }
                 for (k, child) in map {
-                    if k == "parameters" && child.is_object() {
+                    if matches!(k.as_str(), "parameters" | "schema" | "$defs" | "definitions")
+                        && child.is_object()
+                    {
                         continue;
                     }
                     if walk(child) {

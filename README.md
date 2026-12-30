@@ -90,7 +90,7 @@ Unlike commercial or public-facing multi-provider relay platforms, APICloud is d
 
 ```mermaid
 flowchart TB
-    Client["Team Clients (Codex CLI / OpenAI SDK)"] --> Ingress["APICloud Gateway (Axum 0.8 + Tokio)"]
+    Client["Team Clients (Codex Official Clients / OpenAI SDK)"] --> Ingress["APICloud Gateway (Axum 0.8 + Tokio)"]
 
     subgraph Core["Rust Data & Control Plane"]
         Ingress --> Auth["Client Allowlist · L1 Moka Cache · BodyMemoryBudget"]

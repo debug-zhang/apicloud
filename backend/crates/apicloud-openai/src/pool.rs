@@ -198,6 +198,33 @@ impl Resolve for SsrfSafeDnsResolver {
     }
 }
 
+/// Redact any embedded `user:pass@` authority credentials inside URLs within transport error strings.
+pub fn redact_transport_error_for_log(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(scheme_sep) = rest.find("://") {
+        let after_scheme = scheme_sep + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let authority_end = rest
+            .find(|c: char| {
+                c.is_ascii_whitespace()
+                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ')' | ']')
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("<redacted>");
+            out.push_str(&authority[at_pos..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn join_error_source_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut chain = err.to_string();
     let mut cur = err.source();
@@ -216,6 +243,17 @@ pub fn format_error_source_chain(err: &(dyn std::error::Error + 'static)) -> Str
         chain.chars().take(400).collect()
     } else {
         chain
+    }
+}
+
+/// Format an error and its full `.source()` chain, redacting URL credentials BEFORE truncating
+/// to 400 chars so a `user:pass@host` spanning the 400-char boundary can never leak plaintext secrets.
+pub fn format_redacted_error_source_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let redacted = redact_transport_error_for_log(&join_error_source_chain(err));
+    if redacted.chars().count() > 400 {
+        redacted.chars().take(400).collect()
+    } else {
+        redacted
     }
 }
 
@@ -323,6 +361,23 @@ impl UpstreamClientPool {
         };
         let chain = join_error_source_chain(err);
         self.record_proxy_h2_error_if_detected(Some(pid), &chain, transport_cfg)
+    }
+
+    /// Unified transport error handler for all upstream HTTP/WS/OAuth send & stream-read failures:
+    /// 1. detects H2 protocol errors across the full `.source()` chain and updates proxy cooldown;
+    /// 2. evicts only the affected `(account_id, proxy_id)` pooled client without touching siblings;
+    /// 3. returns `(h2_recorded, redacted_truncated_error_chain)` with redaction run BEFORE truncation.
+    pub fn handle_transport_error(
+        &self,
+        account_id: i64,
+        proxy_id: Option<i64>,
+        err: &(dyn std::error::Error + 'static),
+        transport_cfg: Option<&TransportCooldownSettings>,
+    ) -> (bool, String) {
+        let h2_recorded = self.record_proxy_h2_transport_error(proxy_id, err, transport_cfg);
+        self.evict_account_for_proxy(account_id, proxy_id);
+        let safe_err = format_redacted_error_source_chain(err);
+        (h2_recorded, safe_err)
     }
 
     pub(crate) fn record_proxy_h2_error_at(
@@ -567,12 +622,59 @@ pub async fn read_response_bytes_bounded(
     max_bytes: usize,
     timeout: Duration,
 ) -> AppResult<Bytes> {
+    read_response_bytes_bounded_inner(resp, max_bytes, timeout, None).await
+}
+
+/// Variant of `read_response_bytes_bounded` that reports mid-body transport errors (e.g., H2
+/// `GOAWAY`/`RST_STREAM` during DATA frames) to `UpstreamClientPool::handle_transport_error`.
+pub async fn read_response_bytes_bounded_tracked(
+    resp: wreq::Response,
+    max_bytes: usize,
+    timeout: Duration,
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy_id: Option<i64>,
+    cooldowns: Option<&TransportCooldownSettings>,
+) -> AppResult<Bytes> {
+    read_response_bytes_bounded_inner(
+        resp,
+        max_bytes,
+        timeout,
+        Some((pool, account_id, proxy_id, cooldowns)),
+    )
+    .await
+}
+
+async fn read_response_bytes_bounded_inner(
+    resp: wreq::Response,
+    max_bytes: usize,
+    timeout: Duration,
+    pool_ctx: Option<(
+        &UpstreamClientPool,
+        i64,
+        Option<i64>,
+        Option<&TransportCooldownSettings>,
+    )>,
+) -> AppResult<Bytes> {
     tokio::time::timeout(timeout, async move {
         let mut stream = resp.bytes_stream();
         let mut out = BytesMut::new();
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res.map_err(|e| {
-                warn!(error = %e, "Upstream response body stream failed");
+                if let Some((pool, account_id, proxy_id, cooldowns)) = pool_ctx {
+                    let (h2_recorded, safe_err) =
+                        pool.handle_transport_error(account_id, proxy_id, &e, cooldowns);
+                    warn!(
+                        account_id,
+                        proxy_id = ?proxy_id,
+                        h2_recorded,
+                        error = %safe_err,
+                        "Upstream response body stream failed"
+                    );
+                } else {
+                    let safe_err = format_redacted_error_source_chain(&e);
+                    warn!(error = %safe_err, "Upstream response body stream failed");
+                }
                 AppError::bad_gateway(
                     "UPSTREAM_BODY_READ_ERROR",
                     "Upstream response body stream failed",

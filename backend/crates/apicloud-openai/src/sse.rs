@@ -4,6 +4,40 @@ use bytes::{Buf, Bytes, BytesMut};
 use chrono::TimeDelta;
 use serde_json::Value;
 
+/// Single source of truth for true semantic content/tool delta event types shared by SSE and WS.
+pub fn is_semantic_delta_event_type(ev_type: &str) -> bool {
+    matches!(
+        ev_type,
+        "response.output_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
+            | "response.mcp_call_arguments.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.refusal.delta"
+            | "response.audio.delta"
+            | "response.audio_transcript.delta"
+            | "response.code_interpreter_call_code.delta"
+    )
+}
+
+/// Single source of truth for OpenAI `response.metadata` safety-buffering events shared by SSE and WS.
+pub fn is_safety_buffering_metadata_event(val: &Value) -> bool {
+    let meta_type = val
+        .pointer("/metadata/type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let has_non_empty_top = val.get("safety_buffering").is_some_and(|v| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Number(_) => true,
+    });
+    matches!(meta_type, "safety_buffering" | "safety_buffering_released") || has_non_empty_top
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SseTelemetry {
     pub response_id: Option<String>,
@@ -315,19 +349,7 @@ impl SseFrameInspector {
             Self::record_event_type_into(telemetry, ev_type);
             telemetry.staged_event_count = telemetry.staged_event_count.saturating_add(1);
             frame_counted = true;
-            let is_delta_type = matches!(
-                ev_type,
-                "response.output_text.delta"
-                    | "response.function_call_arguments.delta"
-                    | "response.custom_tool_call_input.delta"
-                    | "response.mcp_call_arguments.delta"
-                    | "response.reasoning_summary_text.delta"
-                    | "response.reasoning_text.delta"
-                    | "response.refusal.delta"
-                    | "response.audio.delta"
-                    | "response.audio_transcript.delta"
-                    | "response.code_interpreter_call_code.delta"
-            );
+            let is_delta_type = is_semantic_delta_event_type(ev_type);
             if is_delta_type {
                 *saw_semantic_output = true;
                 let delta_bytes = extract_json_string_field_len_fast(payload, b"\"delta\"")
@@ -395,21 +417,7 @@ impl SseFrameInspector {
         let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match ev_type {
             "response.metadata" => {
-                let meta_type = val
-                    .pointer("/metadata/type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let has_non_empty_top = val.get("safety_buffering").is_some_and(|v| match v {
-                    Value::Null => false,
-                    Value::Bool(b) => *b,
-                    Value::String(s) => !s.trim().is_empty(),
-                    Value::Array(a) => !a.is_empty(),
-                    Value::Object(o) => !o.is_empty(),
-                    Value::Number(_) => true,
-                });
-                if matches!(meta_type, "safety_buffering" | "safety_buffering_released")
-                    || has_non_empty_top
-                {
+                if is_safety_buffering_metadata_event(&val) {
                     telemetry.saw_safety_buffering = true;
                 }
             }
@@ -512,8 +520,12 @@ impl SseFrameInspector {
                     }
                     InStreamErrorKind::Other => {}
                 }
-                if code == "invalid_encrypted_content"
-                    || lower_msg.contains("invalid_encrypted_content")
+                if crate::upstream_error::is_invalid_encrypted_or_account_bound_error(
+                    &code,
+                    &err_type,
+                    msg,
+                    true,
+                ) || lower_msg.contains("invalid_encrypted_content")
                 {
                     telemetry.invalid_encrypted_content = true;
                 }
@@ -821,6 +833,24 @@ impl Default for SseCapacityShedRewriter {
     }
 }
 
+/// Given the trailing bytes of an SSE payload whose terminal `response.completed` event has
+/// already been parsed, return the minimal blank-line terminator needed to close the event
+/// (matching `\n\n`, `\r\n\r\n`, and `\r\r` boundaries without mixing CRLF/LF).
+pub fn missing_sse_event_terminator(bytes: &[u8]) -> Option<&'static [u8]> {
+    if bytes.ends_with(b"\n\n") || bytes.ends_with(b"\r\n\r\n") || bytes.ends_with(b"\r\r") {
+        return None;
+    }
+    if bytes.ends_with(b"\r\n") {
+        Some(b"\r\n")
+    } else if bytes.ends_with(b"\n") {
+        Some(b"\n")
+    } else if bytes.ends_with(b"\r") {
+        Some(b"\r")
+    } else {
+        Some(b"\n\n")
+    }
+}
+
 impl SseCapacityShedRewriter {
     pub fn new() -> Self {
         Self {
@@ -866,6 +896,15 @@ impl SseCapacityShedRewriter {
     /// places the keepalive strictly before `self.buf` and never tears an SSE frame.
     pub fn is_downstream_at_boundary(&self) -> bool {
         !self.passthrough_until_boundary && self.last_flushed_at_boundary
+    }
+
+    /// When a stream ends right after `response.completed` while sitting mid-event (e.g. a split
+    /// single `\n` before EOF), return the minimal blank-line terminator to close the SSE event.
+    pub fn completed_event_terminator(&self) -> Option<&'static [u8]> {
+        if self.is_downstream_at_boundary() {
+            return None;
+        }
+        missing_sse_event_terminator(&self.tail[..self.tail_len as usize])
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Bytes> {

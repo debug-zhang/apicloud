@@ -3750,6 +3750,7 @@ pub async fn probe_proxy(
         .proxy_probe_primary_url
         .as_deref()
         .unwrap_or("https://ipwho.is/");
+    // NON-POOL-PROBE: isolated admin proxy diagnostic probe (does not share upstream account pool)
     if let Ok(resp) = client.get(primary_probe_url).send().await
         && resp.status().is_success()
         && let Ok(bytes) = read_response_bytes_bounded(resp, MAX_PROBE_BODY_BYTES, std::time::Duration::from_secs(6)).await
@@ -3784,6 +3785,7 @@ pub async fn probe_proxy(
             .proxy_probe_fallback_url
             .as_deref()
             .unwrap_or("https://ipapi.co/json/");
+        // NON-POOL-PROBE: isolated admin proxy fallback diagnostic probe
         if let Ok(resp) = client.get(fallback_probe_url).send().await
             && resp.status().is_success()
             && let Ok(bytes) = read_response_bytes_bounded(resp, MAX_PROBE_BODY_BYTES, std::time::Duration::from_secs(6)).await
@@ -3834,6 +3836,7 @@ pub async fn probe_proxy(
         .unwrap_or("https://chatgpt.com/robots.txt");
     let openai_reachable = match tokio::time::timeout(
         std::time::Duration::from_secs(6),
+        // NON-POOL-PROBE: isolated admin proxy reachability HEAD check
         client.head(openai_probe_url).send(),
     )
     .await

@@ -76,14 +76,15 @@ fn with_codex_wham_headers(
     req
 }
 
-/// Record HTTP/2 protocol failures encountered on OAuth/WHAM transport `.send()` errors against
-/// the bound proxy using `TransportCooldownSettings::default()` (preserving existing endpoint signatures).
-fn record_oauth_h2_transport_error(
+/// Record HTTP/2 protocol failures, evict only the affected `(account_id, proxy_id)` client,
+/// and return a credential-redacted `.source()` error chain for safe logging on OAuth/WHAM errors.
+fn handle_oauth_transport_error(
     pool: &UpstreamClientPool,
+    account_id: i64,
     proxy: Option<&ProxySnapshot>,
     err: &(dyn std::error::Error + 'static),
-) {
-    pool.record_proxy_h2_transport_error(proxy.map(|p| p.id), err, None);
+) -> (bool, String) {
+    pool.handle_transport_error(account_id, proxy.map(|p| p.id), err, None)
 }
 
 /// Enforce that `*_at` OAuth endpoint overrides either match the exact official URL constant
@@ -404,8 +405,8 @@ pub async fn exchange_oauth_code_at(
             AppError::gateway_timeout("OAUTH_EXCHANGE_TIMEOUT", "OAuth token exchange timed out")
         })?
         .map_err(|e| {
-            record_oauth_h2_transport_error(pool, proxy, &e);
-            warn!(account_id, error = %e, "OAuth token exchange network error");
+            let (h2_recorded, safe_err) = handle_oauth_transport_error(pool, account_id, proxy, &e);
+            warn!(account_id, h2_recorded, error = %safe_err, "OAuth token exchange network error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "OAUTH_EXCHANGE_TRANSPORT_ERROR",
@@ -489,8 +490,8 @@ pub async fn refresh_oauth_token_at(
             )
         })?
         .map_err(|e| {
-            record_oauth_h2_transport_error(pool, proxy, &e);
-            warn!(account_id, error = %e, "OAuth token refresh transport error");
+            let (h2_recorded, safe_err) = handle_oauth_transport_error(pool, account_id, proxy, &e);
+            warn!(account_id, h2_recorded, error = %safe_err, "OAuth token refresh transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "OAUTH_REFRESH_TRANSIENT",
@@ -613,8 +614,8 @@ pub async fn fetch_wham_usage_at_with_policy(
             AppError::gateway_timeout("WHAM_USAGE_TIMEOUT", "wham/usage request timed out")
         })?
         .map_err(|e| {
-            record_oauth_h2_transport_error(pool, proxy, &e);
-            warn!(account_id, error = %e, "wham/usage transport error");
+            let (h2_recorded, safe_err) = handle_oauth_transport_error(pool, account_id, proxy, &e);
+            warn!(account_id, h2_recorded, error = %safe_err, "wham/usage transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "WHAM_USAGE_TRANSPORT_ERROR",
@@ -846,8 +847,8 @@ pub async fn fetch_wham_reset_credits_at_with_policy(
             )
         })?
         .map_err(|e| {
-            record_oauth_h2_transport_error(pool, proxy, &e);
-            warn!(account_id, error = %e, "wham/rate-limit-reset-credits transport error");
+            let (h2_recorded, safe_err) = handle_oauth_transport_error(pool, account_id, proxy, &e);
+            warn!(account_id, h2_recorded, error = %safe_err, "wham/rate-limit-reset-credits transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "WHAM_RESET_CREDITS_TRANSPORT_ERROR",
@@ -1099,8 +1100,8 @@ pub async fn consume_wham_reset_credit_at_with_policy(
             )
         })?
         .map_err(|e| {
-            record_oauth_h2_transport_error(pool, proxy, &e);
-            warn!(account_id, error = %e, "wham/rate-limit-reset-credits/consume transport error");
+            let (h2_recorded, safe_err) = handle_oauth_transport_error(pool, account_id, proxy, &e);
+            warn!(account_id, h2_recorded, error = %safe_err, "wham/rate-limit-reset-credits/consume transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "WHAM_RESET_CONSUME_TRANSPORT_ERROR",
@@ -1239,8 +1240,8 @@ pub async fn fetch_subscription_expiry_at_with_policy(
             AppError::gateway_timeout("SUBSCRIPTIONS_TIMEOUT", "subscriptions fetch timed out")
         })?
         .map_err(|e| {
-            record_oauth_h2_transport_error(pool, proxy, &e);
-            warn!(account_id, error = %e, "subscriptions fetch transport error");
+            let (h2_recorded, safe_err) = handle_oauth_transport_error(pool, account_id, proxy, &e);
+            warn!(account_id, h2_recorded, error = %safe_err, "subscriptions fetch transport error");
             AppError::service_unavailable(
                 ErrorPhase::Upstream,
                 "SUBSCRIPTIONS_TRANSPORT_ERROR",

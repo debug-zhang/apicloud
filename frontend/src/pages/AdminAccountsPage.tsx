@@ -2279,7 +2279,7 @@ export function AdminAccountsPage({
                 <div className="flex items-center justify-between gap-3">
                   <div>
                     <div className="text-[13px] font-medium">仅允许 Codex 官方客户端</div>
-                    <div className="text-[11px] text-[var(--text-tertiary)]">开启后仅 Codex CLI 请求可调度到此账号</div>
+                    <div className="text-[11px] text-[var(--text-tertiary)]">开启后仅 Codex 官方客户端（CLI / Desktop / Computer Use 等）请求可调度到此账号</div>
                   </div>
                   <Switch checked={editCodexOnly} ariaLabel="仅允许 Codex 官方客户端" onChange={setEditCodexOnly} />
                 </div>

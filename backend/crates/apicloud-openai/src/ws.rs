@@ -1,3 +1,4 @@
+use apicloud_core::config::TransportCooldownSettings;
 use apicloud_core::domain::ProxySnapshot;
 use apicloud_core::error::{AppError, ErrorPhase};
 use dashmap::DashMap;
@@ -103,6 +104,7 @@ pub struct CheckedOutWs {
     pub created_at: Instant,
     pub key: WsPoolKey,
     pub reused: bool,
+    pub response_headers: http::HeaderMap,
 }
 
 impl CheckedOutWs {
@@ -143,6 +145,35 @@ impl UpstreamWsPool {
         extra_headers: &[(String, String)],
         force_fresh: bool,
     ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
+        self.checkout_or_dial_with_cooldowns(
+            http_pool,
+            key,
+            is_oauth,
+            proxy,
+            ws_url,
+            bearer_token,
+            extra_headers,
+            force_fresh,
+            None,
+        )
+        .await
+    }
+
+    /// Checkout or dial an upstream WS connection using runtime `TransportCooldownSettings`
+    /// for H2 protocol fallback detection on dial/upgrade errors.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn checkout_or_dial_with_cooldowns(
+        &self,
+        http_pool: &UpstreamClientPool,
+        key: WsPoolKey,
+        is_oauth: bool,
+        proxy: Option<&ProxySnapshot>,
+        ws_url: &str,
+        bearer_token: &str,
+        extra_headers: &[(String, String)],
+        force_fresh: bool,
+        cooldowns: Option<&TransportCooldownSettings>,
+    ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
         self.checkout_or_dial_with_timeouts(
             http_pool,
             key,
@@ -152,6 +183,7 @@ impl UpstreamWsPool {
             bearer_token,
             extra_headers,
             force_fresh,
+            cooldowns,
             WS_CHECKOUT_HANDOFF_TIMEOUT,
             WS_DIAL_TIMEOUT,
             WS_UPGRADE_TIMEOUT,
@@ -170,6 +202,7 @@ impl UpstreamWsPool {
         bearer_token: &str,
         extra_headers: &[(String, String)],
         force_fresh: bool,
+        cooldowns: Option<&TransportCooldownSettings>,
         handoff_timeout: Duration,
         dial_timeout: Duration,
         upgrade_timeout: Duration,
@@ -210,6 +243,7 @@ impl UpstreamWsPool {
                         created_at: entry.created_at,
                         key,
                         reused: true,
+                        response_headers: http::HeaderMap::new(),
                     });
                 }
             }
@@ -257,10 +291,15 @@ impl UpstreamWsPool {
             .map_err(|e| {
                 let st = e.status().map(|s| s.as_u16());
                 let status_hint = st.map(|c| format!(" (HTTP {c})")).unwrap_or_default();
+                let proxy_id = proxy.map(|p| p.id);
+                let (h2_recorded, safe_err) =
+                    http_pool.handle_transport_error(key.account_id, proxy_id, &e, cooldowns);
                 tracing::warn!(
                     account_id = key.account_id,
+                    proxy_id = ?proxy_id,
                     status = ?st,
-                    error = %e,
+                    h2_recorded,
+                    error = %safe_err,
                     "Upstream WebSocket dial failed"
                 );
                 Box::new(WsDialFailure {
@@ -331,15 +370,20 @@ impl UpstreamWsPool {
                 })
             })?
             .map_err(|e| {
+                let proxy_id = proxy.map(|p| p.id);
+                let (h2_recorded, safe_err) =
+                    http_pool.handle_transport_error(key.account_id, proxy_id, &e, cooldowns);
                 tracing::warn!(
                     account_id = key.account_id,
+                    proxy_id = ?proxy_id,
                     status = up_status.as_u16(),
-                    error = %e,
+                    h2_recorded,
+                    error = %safe_err,
                     "Upstream WebSocket upgrade failed"
                 );
                 Box::new(WsDialFailure {
                     status: Some(up_status.as_u16()),
-                    headers: up_headers,
+                    headers: up_headers.clone(),
                     body: String::new(),
                     error: AppError::service_unavailable(
                         ErrorPhase::Upstream,
@@ -358,6 +402,7 @@ impl UpstreamWsPool {
             created_at: Instant::now(),
             key,
             reused: false,
+            response_headers: up_headers,
         })
     }
 

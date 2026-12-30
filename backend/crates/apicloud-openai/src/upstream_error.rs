@@ -163,6 +163,41 @@ pub fn extract_retry_after_from_json(val: &Value) -> Option<u64> {
     None
 }
 
+/// Deterministic content safety / policy error codes that must NOT penalize account health,
+/// trigger failover, or count against platform SLA across HTTP 403, SSE, and WS channels.
+pub const DETERMINISTIC_CONTENT_POLICY_CODES: &[&str] = &[
+    "content_policy_violation",
+    "cyber_policy",
+    "bio_policy",
+    "misalignment_policy_violation",
+    "inference_hook_denied",
+];
+
+pub fn is_deterministic_content_policy_code(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    DETERMINISTIC_CONTENT_POLICY_CODES.contains(&lower.as_str())
+}
+
+/// Single source of truth for detecting cross-account encrypted reasoning mismatches and OpenAI's
+/// `This request contains account-bound history or file references...` prefix across HTTP 400,
+/// SSE `response.failed`/`error`, NonStream-SSE, and WebSocket turns.
+pub fn is_invalid_encrypted_or_account_bound_error(
+    code: &str,
+    err_type: &str,
+    msg: &str,
+    has_structured_error: bool,
+) -> bool {
+    let code_l = code.trim().to_ascii_lowercase();
+    let type_l = err_type.trim().to_ascii_lowercase();
+    let msg_l = msg.trim().to_ascii_lowercase();
+    code_l == "invalid_encrypted_content"
+        || type_l == "invalid_encrypted_content"
+        || (has_structured_error
+            && msg_l.contains("encrypted content")
+            && msg_l.contains("could not be verified"))
+        || msg_l.starts_with("this request contains account-bound history or file references")
+}
+
 pub fn classify_upstream_error(
     status: u16,
     headers: &HeaderMap,
@@ -226,14 +261,12 @@ pub fn classify_upstream_error(
     // 1. Cross-account encrypted reasoning mismatch (R2-039: require structured code on 400)
     //    or exact account-bound history/file-reference prefix (sub2api #9708).
     if status == 400
-        && (err_code == "invalid_encrypted_content"
-            || err_type == "invalid_encrypted_content"
-            || (err_obj.is_some()
-                && err_msg.contains("encrypted content")
-                && err_msg.contains("could not be verified"))
-            || err_msg
-                .trim()
-                .starts_with("this request contains account-bound history or file references"))
+        && is_invalid_encrypted_or_account_bound_error(
+            &err_code,
+            &err_type,
+            &err_msg,
+            err_obj.is_some(),
+        )
     {
         return UpstreamErrorAction::InvalidEncryptedContent;
     }
@@ -329,23 +362,10 @@ pub fn classify_upstream_error(
     if status == 403
         && !is_html_ct
         && parsed.as_ref().is_some_and(Value::is_object)
-        && (matches!(
-            err_code.as_str(),
-            "content_policy_violation"
-                | "cyber_policy"
-                | "bio_policy"
-                | "misalignment_policy_violation"
-                | "inference_hook_denied"
-                | "model_not_found"
-        ) || matches!(
-            err_type.as_str(),
-            "content_policy_violation"
-                | "cyber_policy"
-                | "bio_policy"
-                | "misalignment_policy_violation"
-                | "inference_hook_denied"
-                | "model_not_found"
-        ))
+        && (is_deterministic_content_policy_code(&err_code)
+            || err_code == "model_not_found"
+            || is_deterministic_content_policy_code(&err_type)
+            || err_type == "model_not_found")
     {
         return UpstreamErrorAction::ClientOrPolicyError;
     }

@@ -618,9 +618,9 @@ function AdminSettingsView() {
             <div className="text-[13px] font-semibold">API 客户端访问控制</div>
             <div className="flex items-center justify-between gap-4">
               <div>
-                <div className="text-[13px] font-medium">仅允许 Codex CLI / OpenAI SDK 访问</div>
+                <div className="text-[13px] font-medium">仅允许 Codex 官方客户端 / OpenAI SDK 访问</div>
                 <div className="text-[12px] text-[var(--text-secondary)]">
-                  默认开启。只放行 Codex CLI 与 OpenAI 官方 SDK，拒绝 Claude Code、浏览器、curl 等其他客户端。
+                  默认开启。只放行 Codex 官方客户端（CLI / Desktop / Computer Use 等）与 OpenAI 官方 SDK，拒绝 Claude Code、浏览器、curl 等其他客户端。
                 </div>
               </div>
               <Switch
@@ -629,7 +629,7 @@ function AdminSettingsView() {
                   setEnforceAllowedClients(v);
                   markRuntimeDirty();
                 }}
-                ariaLabel="仅允许 Codex CLI / OpenAI SDK 访问"
+                ariaLabel="仅允许 Codex 官方客户端 / OpenAI SDK 访问"
               />
             </div>
             <div className="flex items-center justify-between gap-4">

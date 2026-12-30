@@ -23,6 +23,7 @@ const OFFICIAL_CODEX_ORIGINATORS: &[&str] = &[
     "codex_atlas",
     "codex_exec",
     "codex_sdk_ts",
+    "codex-sdk-ts",
     "codex-browser-use",
     "codex_browser_use",
     "codex-computer-use",
@@ -41,6 +42,7 @@ const OFFICIAL_CODEX_UA_PREFIXES: &[&str] = &[
     "codex_atlas/",
     "codex_exec/",
     "codex_sdk_ts/",
+    "codex-sdk-ts/",
     "codex-browser-use/",
     "codex_browser_use/",
     "codex-computer-use/",
@@ -594,6 +596,7 @@ mod tests {
             ("codex-computer-use/0.180.0-alpha.5.1", Some("anthropic-ai")),
             ("codex_sdk_py/0.1.0 (Claude-Agent/1.0)", None),
             ("codex_sdk_py/0.1.0", Some("claude_code")),
+            ("codex-sdk-ts/0.1.0 claude-code/1.0", None),
         ] {
             assert_eq!(
                 enforce_gateway_client_allowlist(
@@ -608,6 +611,16 @@ mod tests {
                 "Anthropic/Claude variant must remain blocked: {blocked_variant:?}"
             );
         }
+        assert_eq!(
+            enforce_gateway_client_allowlist(
+                Some("codex-sdk-ts/0.1.0"),
+                Some("codex-sdk-ts"),
+                false,
+                &policy_be07
+            )
+            .unwrap(),
+            InboundClientKind::CodexOfficial
+        );
     }
 
     #[test]
