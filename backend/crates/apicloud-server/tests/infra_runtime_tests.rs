@@ -679,6 +679,45 @@ fn scan_line_code_braces(line: &str, st: &mut RustBraceLexerState) -> (i32, i32,
     (opens, closes, last_code_byte == Some(b';'))
 }
 
+fn strip_comments_and_strings_for_attr_check(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
 fn scan_non_test_rust_source_for_forbidden_token(content: &str, token: &str) -> Vec<usize> {
     let mut hits = Vec::new();
     let mut pending_cfg_test = false;
@@ -687,15 +726,27 @@ fn scan_non_test_rust_source_for_forbidden_token(content: &str, token: &str) -> 
     let mut lex = RustBraceLexerState::default();
 
     for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
         let was_outside_multiline =
             !lex.in_string && lex.raw_string_hashes.is_none() && lex.block_comment_depth == 0;
         let (opens, closes, ends_semi) = scan_line_code_braces(line, &mut lex);
 
-        if !in_cfg_test && was_outside_multiline && trimmed.starts_with("#[cfg(test)]") {
-            pending_cfg_test = true;
-            if ends_semi && opens == 0 {
+        let is_cfg_test_attr = {
+            let code_only = strip_comments_and_strings_for_attr_check(line);
+            let compact: String = code_only.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            compact.contains("#[cfg(test)]")
+        };
+        if !in_cfg_test && was_outside_multiline && is_cfg_test_attr {
+            if opens > 0 {
                 pending_cfg_test = false;
+                brace_depth = opens - closes;
+                if brace_depth > 0 {
+                    in_cfg_test = true;
+                } else {
+                    in_cfg_test = false;
+                    brace_depth = 0;
+                }
+            } else {
+                pending_cfg_test = !ends_semi;
             }
             continue;
         }
@@ -731,6 +782,33 @@ fn scan_non_test_rust_source_for_forbidden_token(content: &str, token: &str) -> 
         }
     }
     hits
+}
+
+#[test]
+fn test_cross_stack_contracts_unit_tests_pass() {
+    let root = repo_root();
+    let status = std::process::Command::new("python3")
+        .args(["-m", "unittest", "discover", "-s", "scripts/tests", "-p", "test_*.py"])
+        .current_dir(&root)
+        .status()
+        .expect("run python3 unittest for scripts/tests");
+    assert!(
+        status.success(),
+        "scripts/tests unit tests failed with status {status}"
+    );
+}
+
+#[test]
+fn test_static_scanner_ignores_single_line_cfg_test_without_swallowing_prod() {
+    let sample = r##"
+#[cfg(test)] fn helper() { let _ = "FORBIDDEN"; }
+#[allow(dead_code)] #[cfg(test)] mod t { fn x() { let _ = "FORBIDDEN"; } }
+// comment mentioning #[cfg(test)] must NOT swallow next fn
+pub fn prod_after_comment() { let _ = "FORBIDDEN"; }
+pub fn prod_with_str() -> &'static str { let _ = "#[cfg(test)]"; "FORBIDDEN" }
+"##;
+    let hits = scan_non_test_rust_source_for_forbidden_token(sample, "FORBIDDEN");
+    assert_eq!(hits, vec![5, 6], "single-line #[cfg(test)] or comment/string mentions must not swallow production fns");
 }
 
 #[test]

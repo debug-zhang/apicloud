@@ -890,7 +890,8 @@ describe('Frontend source static invariants', () => {
     const sleepPattern = /new\s+Promise(?:\s*<[^>]*>)?\s*\([\s\S]{0,120}?setTimeout\s*\(/;
     const violations: string[] = [];
     for (const [path, src] of Object.entries(testFiles)) {
-      if (sleepPattern.test(src)) {
+      const clean = stripComments(src);
+      if (sleepPattern.test(clean) || /\btimers\/promises\b/.test(clean)) {
         violations.push(path);
       }
     }
@@ -906,6 +907,9 @@ describe('Frontend source static invariants', () => {
       const res = checkS7InSource(src);
       for (const v of res.effectViolations) {
         effectViolations.push(`${path}: ${v}`);
+      }
+      if (/use(?:Layout)?Effect\s*\([\s\S]{0,600}?history\.pushState\s*\(/.test(stripComments(src))) {
+        effectViolations.push(`${path}: history.pushState inside effect`);
       }
       if (res.hasReplaceState) {
         urlSyncPagesCount += 1;
@@ -1001,22 +1005,24 @@ describe('Frontend source static invariants', () => {
     ).toEqual([]);
   });
 
-  it('[S10] forbids "只读" wording in TeamPortalPage, AppShell team navigation, and navTeam* i18n entries', () => {
-    expect(teamPortalSrc).not.toContain('只读');
-    expect(teamPortalSrc).not.toMatch(/\bread-?only\b/i);
+  it('[S10] forbids "只读" wording in TeamPortalPage, AppShell team navigation, and team* i18n entries', () => {
+    const cleanTeamPortal = stripComments(teamPortalSrc);
+    expect(cleanTeamPortal).not.toContain('只读');
+    expect(cleanTeamPortal).not.toMatch(/\bread-?only\b/i);
 
-    const teamNavStart = appShellSrc.indexOf('if (isTeamLead)');
-    const adminNavStart = appShellSrc.indexOf('if (isAdmin)', teamNavStart);
+    const cleanAppShell = stripComments(appShellSrc);
+    const teamNavStart = cleanAppShell.indexOf('if (isTeamLead)');
+    const adminNavStart = cleanAppShell.indexOf('if (isAdmin)', teamNavStart);
     expect(teamNavStart).toBeGreaterThan(-1);
     expect(adminNavStart).toBeGreaterThan(teamNavStart);
-    const teamNavSegment = appShellSrc.slice(teamNavStart, adminNavStart);
+    const teamNavSegment = cleanAppShell.slice(teamNavStart, adminNavStart);
     expect(teamNavSegment).not.toContain('只读');
     expect(teamNavSegment).not.toMatch(/\bread-?only\b/i);
 
-    const navTeamEntryRe = /\b(navTeam\w*)\s*:\s*['"]([^'"]*)['"]/g;
+    const teamEntryRe = /\b((?:navTeam|team)\w*)\s*:\s*['"]([^'"]*)['"]/g;
     const matchedEntries: Array<[string, string]> = [];
     let m: RegExpExecArray | null;
-    while ((m = navTeamEntryRe.exec(i18nSrc)) !== null) {
+    while ((m = teamEntryRe.exec(stripComments(i18nSrc))) !== null) {
       matchedEntries.push([m[1], m[2]]);
     }
     expect(matchedEntries.length).toBeGreaterThanOrEqual(8);
@@ -1077,11 +1083,49 @@ describe('Frontend source static invariants', () => {
   it('[S13] enforces same-snapshot quota synchronization on every [member-keys] consumer and forbids stale user.quota reads in pages', () => {
     const countMemberKeysFetchers = (clean: string): number => {
       // Count every ['member-keys'] query/prefetch fetcher definition in the file
-      // (excluding invalidateQueries({ queryKey: ['member-keys'] }) calls).
-      const matches = clean.match(
-        /(?:queryKey\s*:\s*\[\s*['"]member-keys['"]\s*\]\s*,\s*queryFn\b|prefetchPrivate(?:<[^>]+>)?\s*\([\s\S]{0,120}?\[\s*['"]member-keys['"]\s*\])/g,
+      // (allowing arbitrary properties such as `enabled:` / `staleTime:` between `queryKey` and `queryFn`,
+      // while excluding invalidateQueries({ queryKey: ['member-keys'] }) calls).
+      let total = 0;
+      const prefetchMatches = clean.match(
+        /prefetchPrivate(?:<[^>]+>)?\s*\([\s\S]{0,120}?\[\s*['"]member-keys['"]\s*\]/g,
       );
-      return matches ? matches.length : 0;
+      if (prefetchMatches) total += prefetchMatches.length;
+
+      const qKeyRe = /queryKey\s*:\s*\[\s*['"]member-keys['"]\s*\]/g;
+      let m: RegExpExecArray | null;
+      while ((m = qKeyRe.exec(clean)) !== null) {
+        // Walk backwards to enclosing `{` and scan forward for matching `}`
+        let openIdx = -1;
+        let depth = 0;
+        for (let i = m.index - 1; i >= 0; i -= 1) {
+          const ch = clean[i];
+          if (ch === '}') depth += 1;
+          else if (ch === '{') {
+            if (depth === 0) {
+              openIdx = i;
+              break;
+            }
+            depth -= 1;
+          }
+        }
+        if (openIdx === -1) continue;
+        depth = 0;
+        let closeIdx = -1;
+        for (let i = openIdx; i < clean.length; i += 1) {
+          if (clean[i] === '{') depth += 1;
+          else if (clean[i] === '}') {
+            depth -= 1;
+            if (depth === 0) {
+              closeIdx = i;
+              break;
+            }
+          }
+        }
+        if (closeIdx > openIdx && /\bqueryFn\s*:/.test(clean.slice(openIdx, closeIdx + 1))) {
+          total += 1;
+        }
+      }
+      return total;
     };
     const countSyncCalls = (clean: string): number => {
       // Exclude `function syncAuthMeQuotaFromKeysResponse(` declarations so the defining file
@@ -1108,6 +1152,16 @@ describe('Frontend source static invariants', () => {
     `;
     expect(countMemberKeysFetchers(syntheticPartial)).toBe(2);
     expect(countSyncCalls(syntheticPartial)).toBe(1);
+
+    const syntheticInterleaved = `
+      useQuery({
+        queryKey: ['member-keys'],
+        enabled: hasToken,
+        staleTime: 15_000,
+        queryFn: () => apiFetch('/api/v1/me/keys'),
+      });
+    `;
+    expect(countMemberKeysFetchers(syntheticInterleaved)).toBe(1);
 
     const memberKeysConsumers: string[] = [];
     let totalFetchers = 0;
@@ -1155,7 +1209,7 @@ describe('Frontend source static invariants', () => {
     for (const [path, src] of Object.entries(pageFiles)) {
       if (path.endsWith('/MemberKeysPage.tsx')) continue;
       const clean = stripComments(src);
-      if (/\buser(?:\?)?\.quota\b/.test(clean)) {
+      if (/\buser(?:\?)?\.quota\b/.test(clean) || /const\s*\{[^}]*\bquota\b[^}]*\}\s*=\s*user\b/.test(clean)) {
         staleUserQuotaPages.push(path);
       }
     }
@@ -1172,7 +1226,11 @@ describe('Frontend source static invariants', () => {
       '/ProfilePage.tsx',
       '/prefetch.ts',
     ];
-    const authMeWriteRe = /setQueryData(?:<[^>]+>)?\s*\(\s*\[\s*['"]auth-me['"]\s*\]/;
+    const authMeWriteRe = /setQuer(?:y|ies)Data(?:<[^>]+>)?\s*\(\s*(?:\{\s*queryKey\s*:\s*)?\[\s*['"]auth-me['"]\s*\]/;
+    // Negative self-check for setQueriesData bypass
+    expect(authMeWriteRe.test("qc.setQueriesData({ queryKey: ['auth-me'] }, fn)")).toBe(true);
+    expect(authMeWriteRe.test("qc.setQueryData(['auth-me'], fn)")).toBe(true);
+    expect(authMeWriteRe.test("qc.setQueryData(['other'], fn)")).toBe(false);
     const matchedWriters: string[] = [];
     const unauthorizedWriters: string[] = [];
     for (const [path, src] of Object.entries(appSrcFiles)) {
@@ -1229,5 +1287,40 @@ describe('Frontend source static invariants', () => {
     expect(unvalidatedBranch).toMatch(
       /setQueryData\(\s*\[\s*['"]auth-me['"]\s*\],\s*next,\s*\{\s*updatedAt:\s*0\s*\}\s*\)/,
     );
+  });
+
+  it('[S15] keeps Codex official client allowlist copy aligned with client_gate.rs (no stale CLI-only wording)', () => {
+    const targetSuffixes = [
+      '/AdminSettingsLogsPage.tsx',
+      '/AdminAccountsPage.tsx',
+      '/AdminOverviewPage.tsx',
+    ];
+    const stalePatterns = [
+      /仅\s*Codex\s*CLI\s*请求/,
+      /只放行\s*Codex\s*CLI\s*与\s*OpenAI\s*官方\s*SDK/,
+      /仅放行\s*Codex\s*CLI\s*与\s*OpenAI\s*SDK/,
+      /仅允许\s*Codex\s*CLI\s*\/\s*OpenAI\s*SDK\s*访问/,
+    ];
+    const checkCopy = (clean: string): string[] =>
+      stalePatterns.filter((re) => re.test(clean)).map((re) => re.source);
+
+    // Negative self-check
+    expect(checkCopy('<div>开启后仅 Codex CLI 请求可调度到此账号</div>')).toHaveLength(1);
+    expect(checkCopy('<div>只放行 Codex CLI 与 OpenAI 官方 SDK</div>')).toHaveLength(1);
+    expect(checkCopy('<div>开启后仅 Codex 官方客户端（CLI / Desktop / Computer Use 等）请求可调度</div>')).toEqual([]);
+
+    let checked = 0;
+    const violations: string[] = [];
+    for (const [path, src] of Object.entries(pageFiles)) {
+      if (!targetSuffixes.some((s) => path.endsWith(s))) continue;
+      checked += 1;
+      const clean = stripComments(src);
+      const hits = checkCopy(clean);
+      if (hits.length > 0) {
+        violations.push(`${path}: stale CLI-only copy matched ${hits.join(', ')}`);
+      }
+    }
+    expect(checked).toBe(targetSuffixes.length);
+    expect(violations, violations.join('\n')).toEqual([]);
   });
 });

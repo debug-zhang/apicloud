@@ -106,6 +106,7 @@ if [ "$RUN_FRONTEND" -eq 1 ]; then
     exit 1
   fi
   printf "\n==> Running Frontend Vitest V8 coverage...\n"
+  rm -f "$ROOT_DIR/frontend/coverage/coverage-summary.json"
   (
     cd "$ROOT_DIR" &&
       if [ -n "${FRONTEND_TEST_ARGS:-}" ]; then

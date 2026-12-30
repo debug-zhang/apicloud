@@ -3306,6 +3306,37 @@ def check_c5_runtime_settings_and_log_level() -> List[str]:
                 f"C5 {page_rel}:{sel_ln} logLevel <select> is missing backend log_level option '{lvl}'"
             )
 
+    # C5++: Default initial state alignment in AdminSettingsLogsPage.tsx vs config.rs Default
+    default_pairs = [
+        ("canonicalClientVersion", "canonical_client_version"),
+        ("firstOutputTimeout", "first_output_timeout_seconds"),
+        ("highReasoningFirstOutputTimeout", "high_reasoning_first_output_timeout_seconds"),
+    ]
+    cfg_prod = strip_rust_cfg_test((ROOT / cfg_rel).read_text(encoding="utf-8"))
+    page_clean = strip_ts_comments_keep_newlines(page_src)
+    for ts_state, rs_field in default_pairs:
+        ts_m = re.search(
+            rf"\bset{ts_state[0].upper()}{ts_state[1:]}\s*\(\s*['\"]([^'\"]+)['\"]\s*\)|\bconst\s*\[\s*{ts_state}\s*,\s*[^\]]+\]\s*=\s*useState\(\s*['\"]([^'\"]+)['\"]\s*\)",
+            page_clean,
+        )
+        rs_m = re.search(rf"\b{rs_field}\s*:\s*(?:\"([^\"]+)\"|(\d+))", cfg_prod)
+        if not ts_m:
+            errors.append(
+                f"C5++ {page_rel}:1 could not find initial state default for '{ts_state}'"
+            )
+            continue
+        if not rs_m:
+            errors.append(
+                f"C5++ {cfg_rel}:1 could not find Default value for '{rs_field}'"
+            )
+            continue
+        ts_val = ts_m.group(1) or ts_m.group(2)
+        rs_val = rs_m.group(1) or rs_m.group(2)
+        if ts_val != rs_val:
+            errors.append(
+                f"C5++ {page_rel}:1 initial state '{ts_state}'='{ts_val}' drifts from {cfg_rel} default '{rs_field}'='{rs_val}'"
+            )
+
     return errors
 
 
@@ -3857,6 +3888,156 @@ def check_c8_error_category_and_invalidation_events() -> List[str]:
                 f"C8 {cache_rel}:{vln} InvalidationEvent::{var} has no production publisher (publish_invalidation*) and is not in C8_OPS_ONLY_INVALIDATION_EVENTS"
             )
 
+    # Part 3 (C8+): DETERMINISTIC_CONTENT_POLICY_CODES three-way sync across
+    # upstream_error.rs <-> gateway_routes.rs (classify_client_4xx_category & classify_in_stream_client_4xx)
+    ue_rel = "backend/crates/apicloud-openai/src/upstream_error.rs"
+    gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs"
+    ue_prod = strip_rust_cfg_test((ROOT / ue_rel).read_text(encoding="utf-8"))
+    gw_prod = strip_rust_cfg_test((ROOT / gw_rel).read_text(encoding="utf-8"))
+    const_m = re.search(
+        r"pub\s+const\s+DETERMINISTIC_CONTENT_POLICY_CODES\s*:\s*&\[&str\]\s*=\s*&\[([^\]]+)\]",
+        ue_prod,
+    )
+    if not const_m:
+        errors.append(f"C8+ {ue_rel}:1 missing DETERMINISTIC_CONTENT_POLICY_CODES constant")
+    else:
+        policy_codes = re.findall(r'"([a-z0-9_]+)"', const_m.group(1))
+        if not policy_codes:
+            errors.append(f"C8+ {ue_rel}:1 DETERMINISTIC_CONTENT_POLICY_CODES is empty")
+        try:
+            c4_body, _ = extract_rust_fn_body(gw_prod, "classify_client_4xx_category")
+            if "DETERMINISTIC_CONTENT_POLICY_CODES" not in c4_body:
+                for pc in policy_codes:
+                    if f'"{pc}"' not in c4_body:
+                        errors.append(
+                            f"C8+ {gw_rel}: classify_client_4xx_category missing policy code '{pc}'"
+                        )
+        except ValueError as exc:
+            errors.append(f"C8+ {gw_rel}:1 {exc}")
+        try:
+            cis_body, _ = extract_rust_fn_body(gw_prod, "classify_in_stream_client_4xx")
+            if "is_deterministic_content_policy_code(" not in cis_body:
+                for pc in policy_codes:
+                    if f'"{pc}"' not in cis_body:
+                        errors.append(
+                            f"C8+ {gw_rel}: classify_in_stream_client_4xx missing policy code '{pc}'"
+                        )
+        except ValueError as exc:
+            errors.append(f"C8+ {gw_rel}:1 {exc}")
+
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# C9: Coverage thresholds & /backend-api/codex/models cross-stack alignment
+# ---------------------------------------------------------------------------
+
+def check_c9_coverage_and_codex_models_alignment(root: Optional[Path] = None) -> List[str]:
+    base = root if root is not None else ROOT
+    errors: List[str] = []
+
+    be_wf = (base / ".github/workflows/_backend-verify.yml").read_text(encoding="utf-8")
+    fe_wf = (base / ".github/workflows/_frontend-verify.yml").read_text(encoding="utf-8")
+    cov_sh = (base / "scripts/coverage-report.sh").read_text(encoding="utf-8")
+
+    def extract_nums(pattern: str, text: str, label: str) -> Optional[str]:
+        m = re.search(pattern, text)
+        if not m:
+            errors.append(f"C9 missing threshold pattern ({label})")
+            return None
+        return m.group(1)
+
+    be_pairs = [
+        (
+            "MIN_BE_LINES",
+            r'\("Lines",\s*pct\([^)]+\),\s*[^,]+,\s*[^,]+,\s*(\d+\.\d+)\)',
+            r"MIN_BE_LINES\s+\(default:\s*(\d+\.\d+)\)",
+            r'env_float\("MIN_BE_LINES",\s*(\d+\.\d+)\)',
+        ),
+        (
+            "MIN_BE_FUNCTIONS",
+            r'\("Functions",\s*pct\([^)]+\),\s*[^,]+,\s*[^,]+,\s*(\d+\.\d+)\)',
+            r"MIN_BE_FUNCTIONS\s+\(default:\s*(\d+\.\d+)\)",
+            r'env_float\("MIN_BE_FUNCTIONS",\s*(\d+\.\d+)\)',
+        ),
+        (
+            "MIN_BE_REGIONS",
+            r'\("Regions",\s*pct\([^)]+\),\s*[^,]+,\s*[^,]+,\s*(\d+\.\d+)\)',
+            r"MIN_BE_REGIONS\s+\(default:\s*(\d+\.\d+)\)",
+            r'env_float\("MIN_BE_REGIONS",\s*(\d+\.\d+)\)',
+        ),
+    ]
+    for name, wf_pat, sh_doc_pat, sh_code_pat in be_pairs:
+        wf_v = extract_nums(wf_pat, be_wf, f"_backend-verify.yml {name}")
+        sh_doc_v = extract_nums(sh_doc_pat, cov_sh, f"coverage-report.sh comment {name}")
+        sh_code_v = extract_nums(sh_code_pat, cov_sh, f"coverage-report.sh code {name}")
+        if wf_v is not None and sh_doc_v is not None and wf_v != sh_doc_v:
+            errors.append(f"C9 coverage threshold drift for {name}: _backend-verify.yml={wf_v} vs coverage-report.sh comment={sh_doc_v}")
+        if wf_v is not None and sh_code_v is not None and wf_v != sh_code_v:
+            errors.append(f"C9 coverage threshold drift for {name}: _backend-verify.yml={wf_v} vs coverage-report.sh code={sh_code_v}")
+
+    fe_pairs = [
+        (
+            "MIN_FE_LINES",
+            r'"lines"\s*:\s*(\d+\.\d+)',
+            r"MIN_FE_LINES\s+\(default:\s*(\d+\.\d+)\)",
+            r'"MIN_FE_LINES",\s*(\d+\.\d+)\)',
+        ),
+        (
+            "MIN_FE_STATEMENTS",
+            r'"statements"\s*:\s*(\d+\.\d+)',
+            r"MIN_FE_STATEMENTS\s+\(default:\s*(\d+\.\d+)\)",
+            r'"MIN_FE_STATEMENTS",\s*(\d+\.\d+)\)',
+        ),
+        (
+            "MIN_FE_FUNCTIONS",
+            r'"functions"\s*:\s*(\d+\.\d+)',
+            r"MIN_FE_FUNCTIONS\s+\(default:\s*(\d+\.\d+)\)",
+            r'"MIN_FE_FUNCTIONS",\s*(\d+\.\d+)\)',
+        ),
+        (
+            "MIN_FE_BRANCHES",
+            r'"branches"\s*:\s*(\d+\.\d+)',
+            r"MIN_FE_BRANCHES\s+\(default:\s*(\d+\.\d+)\)",
+            r'"MIN_FE_BRANCHES",\s*(\d+\.\d+)\)',
+        ),
+    ]
+    for name, wf_pat, sh_doc_pat, sh_code_pat in fe_pairs:
+        wf_v = extract_nums(wf_pat, fe_wf, f"_frontend-verify.yml {name}")
+        sh_doc_v = extract_nums(sh_doc_pat, cov_sh, f"coverage-report.sh comment {name}")
+        sh_code_v = extract_nums(sh_code_pat, cov_sh, f"coverage-report.sh code {name}")
+        if wf_v is not None and sh_doc_v is not None and wf_v != sh_doc_v:
+            errors.append(f"C9 coverage threshold drift for {name}: _frontend-verify.yml={wf_v} vs coverage-report.sh comment={sh_doc_v}")
+        if wf_v is not None and sh_code_v is not None and wf_v != sh_code_v:
+            errors.append(f"C9 coverage threshold drift for {name}: _frontend-verify.yml={wf_v} vs coverage-report.sh code={sh_code_v}")
+
+    # Verify backend-api/codex/models path is aligned across router, nginx example, modal, and setup script
+    for rel in [
+        "backend/crates/apicloud-server/src/lib.rs",
+        "deploy/nginx.conf.example",
+        "frontend/src/components/CodexConfigModal.tsx",
+        "backend/crates/apicloud-server/assets/codex-apicloud-setup.sh",
+    ]:
+        p = base / rel
+        if not p.exists():
+            errors.append(f"C9 {rel}: required alignment file is missing")
+            continue
+        txt = p.read_text(encoding="utf-8")
+        if "backend-api/codex/models" not in txt:
+            errors.append(f"C9 {rel}: missing 'backend-api/codex/models' route/path alignment")
+
+    # Forbid raw fetch('/api/v1/...') outside frontend/src/api/client.ts
+    fe_src_dir = base / "frontend/src"
+    if fe_src_dir.exists():
+        for ts_path in sorted(fe_src_dir.rglob("*.ts*")):
+            if "__tests__" in ts_path.parts or ts_path.name == "client.ts":
+                continue
+            cleaned = strip_ts_comments_keep_newlines(ts_path.read_text(encoding="utf-8"))
+            if re.search(r"(?<![A-Za-z0-9_])fetch\s*\(\s*['\"`]/api/v1/", cleaned):
+                errors.append(
+                    f"C2++ {ts_path.relative_to(base)}: raw fetch('/api/v1/...') bypasses apiFetch()"
+                )
+
     return errors
 
 
@@ -3902,7 +4083,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ("C4 Versions, Node & crawler policy alignment", check_c4_versions_and_policies),
         ("C5 RuntimeSettings, bounds, default models & log_level alignment", check_c5_runtime_settings_and_log_level),
         ("C7 Text maxLength & core control-plane DTOs contract", check_c7_text_limits_and_core_dtos),
-        ("C8 ErrorCategory & InvalidationEvent lifecycle contract", check_c8_error_category_and_invalidation_events),
+        ("C8 ErrorCategory, InvalidationEvent & policy codes contract", check_c8_error_category_and_invalidation_events),
+        ("C9 Coverage thresholds, raw fetch & codex models alignment", check_c9_coverage_and_codex_models_alignment),
     ]
 
     total_errors = 0

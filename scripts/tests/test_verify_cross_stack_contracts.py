@@ -232,8 +232,18 @@ def _c5_base_files() -> Dict[str, str]:
                 pub lb_top_k: usize,
             }
             pub struct CodexClientPolicy {
+                pub canonical_client_version: String,
                 pub first_output_timeout_seconds: u64,
                 pub high_reasoning_first_output_timeout_seconds: u64,
+            }
+            impl Default for CodexClientPolicy {
+                fn default() -> Self {
+                    Self {
+                        canonical_client_version: "0.180.0".into(),
+                        first_output_timeout_seconds: 45,
+                        high_reasoning_first_output_timeout_seconds: 120,
+                    }
+                }
             }
             pub struct TransportCooldownSettings {
                 pub rate_limit_429_default_seconds: u64,
@@ -255,6 +265,8 @@ def _c5_base_files() -> Dict[str, str]:
                     self.scheduler.weight_priority = clamp_weight(self.scheduler.weight_priority);
                     self.scheduler.weight_load = clamp_weight(self.scheduler.weight_load);
                     self.scheduler.lb_top_k = self.scheduler.lb_top_k.clamp(1, 8);
+                    self.codex_client.canonical_client_version =
+                        self.codex_client.canonical_client_version.trim().to_string();
                     self.codex_client.first_output_timeout_seconds =
                         self.codex_client.first_output_timeout_seconds.clamp(5, 900);
                     self.codex_client.high_reasoning_first_output_timeout_seconds =
@@ -298,7 +310,7 @@ def _c5_base_files() -> Dict[str, str]:
                     s.cooldowns.rate_limit_429_default_seconds.clamp(1, 86_400);
                 s.cooldowns.reachability_cooldown_seconds =
                     s.cooldowns.reachability_cooldown_seconds.clamp(1, 3600);
-                let _ = (&s.curated_monitor_models, &s.log_level);
+                let _ = (&s.codex_client.canonical_client_version, &s.curated_monitor_models, &s.log_level);
                 s.sanitize_clamped();
                 Ok(())
             }
@@ -312,6 +324,7 @@ def _c5_base_files() -> Dict[str, str]:
                 lb_top_k?: number;
               };
               codex_client?: {
+                canonical_client_version?: string;
                 first_output_timeout_seconds?: number;
                 high_reasoning_first_output_timeout_seconds?: number;
               };
@@ -330,6 +343,9 @@ def _c5_base_files() -> Dict[str, str]:
               'gpt-6.2-sol',
             ] as const;
             export function AdminSettingsLogsPage() {
+              const [canonicalClientVersion, setCanonicalClientVersion] = useState('0.180.0');
+              const [firstOutputTimeout, setFirstOutputTimeout] = useState('45');
+              const [highReasoningFirstOutputTimeout, setHighReasoningFirstOutputTimeout] = useState('120');
               const firstOutSec = parseBoundedInt(firstOutputTimeout, 5, 900);
               const highFirstOutSec = parseBoundedInt(highReasoningFirstOutputTimeout, 10, 1800);
               const cooldownFields = [
@@ -554,6 +570,28 @@ def _c7_base_files() -> Dict[str, str]:
 
 def _c8_base_files() -> Dict[str, str]:
     return {
+        "backend/crates/apicloud-openai/src/upstream_error.rs": """
+            pub const DETERMINISTIC_CONTENT_POLICY_CODES: &[&str] = &[
+                "content_policy_violation",
+                "cyber_policy",
+            ];
+        """,
+        "backend/crates/apicloud-server/src/routes/gateway_routes.rs": """
+            fn classify_client_4xx_category(status: u16, raw_body: &str) -> ErrorCategory {
+                if DETERMINISTIC_CONTENT_POLICY_CODES.iter().any(|c| raw_body.contains(c)) {
+                    return ErrorCategory::ContentPolicy;
+                }
+                ErrorCategory::InvalidRequest
+            }
+            fn classify_in_stream_client_4xx(code: Option<&str>) -> Option<ErrorCategory> {
+                if let Some(c) = code {
+                    if is_deterministic_content_policy_code(c) {
+                        return Some(ErrorCategory::ContentPolicy);
+                    }
+                }
+                None
+            }
+        """,
         "backend/crates/apicloud-core/src/error.rs": """
             pub enum ErrorPhase {
                 Client,
@@ -1063,6 +1101,7 @@ class TestC5RuntimeSettingsAndTsParser(_TempRepoMixin):
             interface BaseSettings {
               scheduler?: FullScheduler;
               codex_client?: {
+                canonical_client_version?: string;
                 first_output_timeout_seconds?: number;
                 high_reasoning_first_output_timeout_seconds?: number;
               };
@@ -1101,6 +1140,7 @@ class TestC5RuntimeSettingsAndTsParser(_TempRepoMixin):
                 lb_top_k?: number;
               };
               codex_client?: {
+                canonical_client_version?: string;
                 first_output_timeout_seconds?: number;
                 high_reasoning_first_output_timeout_seconds?: number;
               };
@@ -1125,6 +1165,21 @@ class TestC5RuntimeSettingsAndTsParser(_TempRepoMixin):
         self.write_files(files)
         errs = MOD.check_c5_runtime_settings_and_log_level()
         self.assertTrue(any("ghost_setting" in e and "unknown top-level" in e for e in errs), errs)
+
+    def test_c5_detects_initial_state_default_drift(self) -> None:
+        files = _c5_base_files()
+        files["frontend/src/pages/AdminSettingsLogsPage.tsx"] = files[
+            "frontend/src/pages/AdminSettingsLogsPage.tsx"
+        ].replace(
+            "const [firstOutputTimeout, setFirstOutputTimeout] = useState('45');",
+            "const [firstOutputTimeout, setFirstOutputTimeout] = useState('60');",
+        )
+        self.write_files(files)
+        errs = MOD.check_c5_runtime_settings_and_log_level()
+        self.assertTrue(
+            any("C5++" in e and "firstOutputTimeout" in e for e in errs),
+            errs,
+        )
 
     def test_c5_ts_parser_partial_and_nullable_inline_object(self) -> None:
         ts_src = MOD.strip_ts_comments_keep_newlines(
@@ -1429,6 +1484,129 @@ class TestC8ErrorCategoryAndInvalidationEvents(_TempRepoMixin):
         )
         self.write_files(files)
         self.assertEqual(MOD.check_c8_error_category_and_invalidation_events(), [])
+
+    def test_c8_detects_policy_code_drift_in_http_4xx_classifier(self) -> None:
+        files = _c8_base_files()
+        files["backend/crates/apicloud-server/src/routes/gateway_routes.rs"] = """
+            fn classify_client_4xx_category(status: u16, raw_body: &str) -> ErrorCategory {
+                ErrorCategory::InvalidRequest
+            }
+            fn classify_in_stream_client_4xx(code: Option<&str>) -> Option<ErrorCategory> {
+                if let Some(c) = code {
+                    if is_deterministic_content_policy_code(c) {
+                        return Some(ErrorCategory::ContentPolicy);
+                    }
+                }
+                None
+            }
+        """
+        self.write_files(files)
+        errs = MOD.check_c8_error_category_and_invalidation_events()
+        self.assertTrue(
+            any("classify_client_4xx_category missing policy code 'cyber_policy'" in e for e in errs),
+            errs,
+        )
+
+
+class TestC3EnvAlignment(_TempRepoMixin):
+    def test_c3_detects_env_drift_missing_in_example(self) -> None:
+        self.write(
+            "backend/crates/apicloud-core/src/config.rs",
+            'pub fn load() { let _ = std::env::var("NEW_UNMAPPED_KEY"); }',
+        )
+        for rel in [
+            "backend/crates/apicloud-db/src/partitions.rs",
+            "backend/crates/apicloud-server/src/lib.rs",
+            "backend/crates/apicloud-server/src/auth.rs",
+            "backend/crates/apicloud-server/src/main.rs",
+        ]:
+            self.write(rel, "pub fn noop() {}\n")
+        self.write("deploy/.env.example", "DATABASE_URL=postgres://x\n")
+        self.write("deploy/docker-compose.yml", "services:\n  app:\n    environment:\n      DATABASE_URL: ${DATABASE_URL}\n")
+        self.write("deploy/docker-compose.test.yml", "services:\n  app:\n    environment:\n      DATABASE_URL: ${DATABASE_URL}\n")
+        self.write("README.md", "\n")
+        self.write("README_CN.md", "\n")
+        errs = MOD.check_c3_env_alignment()
+        self.assertTrue(any("NEW_UNMAPPED_KEY" in e for e in errs), errs)
+
+
+class TestC4VersionsAndPolicies(_TempRepoMixin):
+    def test_c4_detects_version_drift(self) -> None:
+        self.write("backend/Cargo.toml", '[workspace.package]\nversion = "0.1.2"\n')
+        self.write("frontend/package.json", '{"version":"0.1.1"}\n')
+        self.write(
+            "backend/crates/apicloud-server/src/lib.rs",
+            'const ROBOTS_TXT_CONTENT: &str = "User-agent: *\\nDisallow: /\\n";\n'
+            'const TDMREP_JSON_CONTENT: &str = "{}";\n',
+        )
+        self.write("frontend/public/robots.txt", "User-agent: *\nDisallow: /\n")
+        self.write("frontend/public/.well-known/tdmrep.json", "{}")
+        self.write(".github/workflows/_frontend-verify.yml", 'node-version: "26"\n')
+        self.write(".github/workflows/security.yml", 'node-version: "26"\n')
+        self.write("deploy/Dockerfile", "FROM node:26-alpine\n")
+        self.write("README.md", "**Node.js** `26+`\n")
+        self.write("README_CN.md", "**Node.js** `26+`\n")
+        errs = MOD.check_c4_versions_and_policies()
+        self.assertTrue(any("0.1.2" in e and "0.1.1" in e for e in errs), errs)
+
+
+class TestC9CoverageAndModels(_TempRepoMixin):
+    def _seed_c9(self, be_lines: str = "93.0", raw_fetch: bool = False) -> None:
+        self.write(
+            ".github/workflows/_backend-verify.yml",
+            f'("Lines", pct(1, 1), 1, 1, {be_lines}),\n'
+            '("Functions", pct(1, 1), 1, 1, 83.0),\n'
+            '("Regions", pct(1, 1), 1, 1, 91.0),\n',
+        )
+        self.write(
+            ".github/workflows/_frontend-verify.yml",
+            '"lines": 95.0,\n"statements": 95.0,\n"functions": 90.0,\n"branches": 85.0,\n',
+        )
+        self.write(
+            "scripts/coverage-report.sh",
+            "# MIN_BE_LINES (default: 93.0)\n# MIN_BE_FUNCTIONS (default: 83.0)\n"
+            "# MIN_BE_REGIONS (default: 91.0)\n# MIN_FE_LINES (default: 95.0)\n"
+            "# MIN_FE_STATEMENTS (default: 95.0)\n# MIN_FE_FUNCTIONS (default: 90.0)\n"
+            "# MIN_FE_BRANCHES (default: 85.0)\n"
+            'env_float("MIN_BE_LINES", 93.0)\nenv_float("MIN_BE_FUNCTIONS", 83.0)\n'
+            'env_float("MIN_BE_REGIONS", 91.0)\n'
+            '("Lines", "lines", "MIN_FE_LINES", 95.0),\n'
+            '("Statements", "statements", "MIN_FE_STATEMENTS", 95.0),\n'
+            '("Functions", "functions", "MIN_FE_FUNCTIONS", 90.0),\n'
+            '("Branches", "branches", "MIN_FE_BRANCHES", 85.0),\n',
+        )
+        for rel in [
+            "backend/crates/apicloud-server/src/lib.rs",
+            "deploy/nginx.conf.example",
+            "frontend/src/components/CodexConfigModal.tsx",
+            "backend/crates/apicloud-server/assets/codex-apicloud-setup.sh",
+        ]:
+            self.write(rel, "backend-api/codex/models\n")
+        if raw_fetch:
+            self.write("frontend/src/pages/Bad.tsx", "fetch('/api/v1/me/keys');\n")
+
+    def test_c9_passes_valid_fixture(self) -> None:
+        self._seed_c9()
+        self.assertEqual(MOD.check_c9_coverage_and_codex_models_alignment(self.tmp_root), [])
+
+    def test_c9_detects_threshold_drift_and_raw_fetch(self) -> None:
+        self._seed_c9(be_lines="94.0", raw_fetch=True)
+        errs = MOD.check_c9_coverage_and_codex_models_alignment(self.tmp_root)
+        self.assertTrue(any("MIN_BE_LINES" in e for e in errs), errs)
+        self.assertTrue(any("raw fetch" in e for e in errs), errs)
+
+    def test_c9_detects_coverage_script_code_vs_comment_drift(self) -> None:
+        self._seed_c9()
+        script_path = self.tmp_root / "scripts/coverage-report.sh"
+        script_path.write_text(
+            script_path.read_text(encoding="utf-8").replace(
+                'env_float("MIN_BE_LINES", 93.0)',
+                'env_float("MIN_BE_LINES", 94.0)',
+            ),
+            encoding="utf-8",
+        )
+        errs = MOD.check_c9_coverage_and_codex_models_alignment(self.tmp_root)
+        self.assertTrue(any("MIN_BE_LINES" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

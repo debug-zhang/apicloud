@@ -213,6 +213,45 @@ fn scan_line_code_braces(line: &str, st: &mut RustBraceLexerState) -> (i32, i32,
     (opens, closes, last_code_byte == Some(b';'))
 }
 
+fn strip_comments_and_strings_for_attr_check(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
 /// Partition lines into `(1-indexed line_no, line, is_test_line)`.
 fn split_rust_non_test_lines(content: &str) -> Vec<(usize, &str, bool)> {
     let mut out = Vec::new();
@@ -222,15 +261,27 @@ fn split_rust_non_test_lines(content: &str) -> Vec<(usize, &str, bool)> {
     let mut lex = RustBraceLexerState::default();
 
     for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
         let was_outside_multiline =
             !lex.in_string && lex.raw_string_hashes.is_none() && lex.block_comment_depth == 0;
         let (opens, closes, ends_semi) = scan_line_code_braces(line, &mut lex);
 
-        if !in_cfg_test && was_outside_multiline && trimmed.starts_with("#[cfg(test)]") {
-            pending_cfg_test = true;
-            if ends_semi && opens == 0 {
+        let is_cfg_test_attr = {
+            let code_only = strip_comments_and_strings_for_attr_check(line);
+            let compact: String = code_only.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            compact.contains("#[cfg(test)]")
+        };
+        if !in_cfg_test && was_outside_multiline && is_cfg_test_attr {
+            if opens > 0 {
                 pending_cfg_test = false;
+                brace_depth = opens - closes;
+                if brace_depth > 0 {
+                    in_cfg_test = true;
+                } else {
+                    in_cfg_test = false;
+                    brace_depth = 0;
+                }
+            } else {
+                pending_cfg_test = !ends_semi;
             }
             out.push((idx + 1, line, true));
             continue;
@@ -2092,7 +2143,13 @@ fn g8_test_hygiene_no_conditional_skips_or_bare_sleeps() {
                     ));
                 }
 
-                // 3. Bare non-loop `tokio::time::sleep(` without adjacent `// POLL-LOOP` or `// MOCK-LATENCY` comment
+                // 3. Bare non-loop sleep (`tokio::time::sleep(` / `std::thread::sleep(`)
+                let has_std_thread_sleep = code_only.contains("std::thread::sleep(");
+                if has_std_thread_sleep {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden `std::thread::sleep(` in test code (blocks Tokio worker thread)"
+                    ));
+                }
                 if code_only.contains("tokio::time::sleep(") && loop_depths.is_empty() {
                     let prev_comment = if idx > 0 {
                         split_code_and_comment(lines[idx - 1]).1
@@ -2531,7 +2588,10 @@ fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, usize, Vec<String>) 
                             let dur_arg = args[0].trim();
                             let fut_arg = args[1];
                             let fixed_lit = dur_arg.contains("Duration::from_secs(")
-                                || dur_arg.contains("Duration::from_millis(");
+                                || dur_arg.contains("Duration::from_millis(")
+                                || dur_arg.contains("Duration::from_secs_f64(")
+                                || dur_arg.contains("Duration::from_micros(")
+                                || dur_arg.contains("Duration::new(");
                             let fixed_var = is_simple_ident(dur_arg)
                                 && !is_loop_local_budget_var(
                                     cleaned_src,
@@ -2559,7 +2619,10 @@ fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, usize, Vec<String>) 
                     {
                         let dur_arg = header[open_idx + 1..close_idx].trim();
                         let fixed_lit = dur_arg.contains("Duration::from_secs(")
-                            || dur_arg.contains("Duration::from_millis(");
+                            || dur_arg.contains("Duration::from_millis(")
+                            || dur_arg.contains("Duration::from_secs_f64(")
+                            || dur_arg.contains("Duration::from_micros(")
+                            || dur_arg.contains("Duration::new(");
                         let fixed_var = is_simple_ident(dur_arg)
                             && !is_loop_local_budget_var(
                                 cleaned_src,
@@ -2584,7 +2647,8 @@ fn check_g9_source(rel: &str, cleaned_src: &str) -> (usize, usize, Vec<String>) 
                 let after_cancel = &header[cancel_pos + "shutdown_token.cancelled()".len()..];
                 let compact_after: String =
                     after_cancel.chars().filter(|c| !c.is_whitespace()).collect();
-                let has_branch_guard = compact_after.contains(",if");
+                let has_branch_guard =
+                    compact_after.contains(",if") && !compact_after.contains(",iftrue=>");
                 if !has_branch_guard && !arm_ends_with_unconditional_break_or_return(body) {
                     violations.push(format!(
                         "{rel}:{arm_line}: unguarded `shutdown_token.cancelled() =>` does not end with unconditional `break`/`return` (SIGTERM 100% CPU busy-spin risk); add `, if ...` branch guard or unconditional break/return"
@@ -2938,10 +3002,11 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
             check_g10_h2_fn_body(gw_rel, start_line, &body, &mut violations);
         }
     }
-    let gw_h2_delegated = gw_cleaned.matches("record_proxy_h2_transport_error(").count();
+    let gw_h2_delegated = gw_cleaned.matches("record_proxy_h2_transport_error(").count()
+        + gw_cleaned.matches("handle_transport_error(").count();
     assert!(
         found_gw_h2 || gw_h2_delegated >= 2,
-        "G10 non-vacuous guard: expected `is_h2_protocol_error*` or >= 2 `record_proxy_h2_transport_error(` calls in {gw_rel}, found {gw_h2_delegated}"
+        "G10 non-vacuous guard: expected `is_h2_protocol_error*` or >= 2 transport H2 handler calls in {gw_rel}, found {gw_h2_delegated}"
     );
 
     let mut found_pool_h2 = false;
@@ -2951,6 +3016,7 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
             found_pool_h2 = true;
             check_g10_h2_fn_body(pool_rel, start_line, &body, &mut violations);
         } else if fn_name == "record_proxy_h2_transport_error"
+            && (body.contains("join_error_source_chain(") || body.contains(".source()"))
             && (body.contains("record_proxy_h2_error_if_detected(")
                 || body.contains("is_h2_protocol_error_message("))
         {
@@ -2963,8 +3029,33 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
     );
     assert!(
         found_pool_transport_delegation,
-        "G10 non-vacuous guard: `record_proxy_h2_transport_error` in {pool_rel} must delegate to `record_proxy_h2_error_if_detected` or `is_h2_protocol_error_message`"
+        "G10 non-vacuous guard: `record_proxy_h2_transport_error` in {pool_rel} must traverse `.source()` chain via `join_error_source_chain` and delegate to `record_proxy_h2_error_if_detected`"
     );
+
+    // 2b. Forbid calling H2 classifiers directly on `.to_string()` (loses `.source()` chain) or
+    //     calling `record_proxy_h2_error(` directly outside `pool.rs`.
+    for file in collect_crate_src_rs_files() {
+        let rel = rel_path(&file);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&file).expect("read rs");
+        let cleaned = strip_rust_comments(&extract_non_test_source(&raw));
+        let compact: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("is_h2_protocol_error_message(&e.to_string())")
+            || compact.contains("is_h2_protocol_error_message(&err.to_string())")
+            || compact.contains("record_proxy_h2_error_if_detected(") && rel != pool_rel
+        {
+            violations.push(format!(
+                "{rel}: must use `handle_transport_error` / `record_proxy_h2_transport_error` so `.source()` chain is preserved"
+            ));
+        }
+        if rel != pool_rel && cleaned.contains("record_proxy_h2_error(") {
+            violations.push(format!(
+                "{rel}: direct `record_proxy_h2_error(` outside `pool.rs` bypasses `.source()` detection"
+            ));
+        }
+    }
 
     // 3. Inspect CapacityShed arms across:
     //    - `UpstreamErrorAction::CapacityShed`
@@ -3002,8 +3093,16 @@ fn g10_capacity_shed_isolation_and_protocol_headers() {
         "clear_sticky_session",
         "skip_sticky_update",
     ];
+    let cp_arms =
+        extract_match_arms_for_pattern(&gw_cleaned, "UpstreamErrorAction::ClientOrPolicyError");
+    assert!(
+        cp_arms.len() >= 3,
+        "G10 non-vacuous guard: expected >= 3 UpstreamErrorAction::ClientOrPolicyError match arms in {gw_rel}, found {}",
+        cp_arms.len()
+    );
     for (label, arms) in [
         ("UpstreamErrorAction::CapacityShed", cs_arms),
+        ("UpstreamErrorAction::ClientOrPolicyError", cp_arms),
         ("SseStageExit::InStreamCapacityShed", in_stream_arms),
         ("if ws_need_capacity_shed_failover", ws_cs_branches),
     ] {
@@ -3152,7 +3251,13 @@ fn check_g11_sql_update(rel: &str, line_no: usize, sql: &str, violations: &mut V
         if !left_ok || !right_ok {
             continue;
         }
-        let after_upd = low[next_off..].trim_start();
+        let mut after_upd = low[next_off..].trim_start();
+        if let Some(s) = after_upd.strip_prefix("only") {
+            after_upd = s.trim_start();
+        }
+        if let Some(s) = after_upd.strip_prefix("public.") {
+            after_upd = s.trim_start();
+        }
         if !after_upd.starts_with("accounts") {
             continue;
         }
@@ -3186,9 +3291,11 @@ fn check_g11_sql_update(rel: &str, line_no: usize, sql: &str, violations: &mut V
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
             .collect();
-        if !compact_where.contains("credentials_encrypted=") {
+        if !compact_where.contains("credentials_encrypted=$")
+            && !compact_where.contains("andcredentials_encrypted=")
+        {
             violations.push(format!(
-                "{rel}:{line_no}: `UPDATE accounts SET ... credentials_encrypted` lacks atomic CAS predicate `credentials_encrypted = ...` in WHERE clause"
+                "{rel}:{line_no}: `UPDATE accounts SET ... credentials_encrypted` lacks atomic CAS predicate `AND credentials_encrypted = $...` in WHERE clause"
             ));
         }
     }
@@ -3312,7 +3419,7 @@ fn check_g12_pointer_aba(rel: &str, cleaned_src: &str, violations: &mut Vec<Stri
     let bytes = cleaned_src.as_bytes();
     let len = bytes.len();
 
-    // 1. `.as_ptr() as usize`
+    // 1. `.as_ptr() as usize|u64|u128|isize` and Rust 2024 `.addr()`
     let mut off = 0usize;
     while let Some(pos) = cleaned_src[off..].find("as_ptr()") {
         let abs = off + pos;
@@ -3321,18 +3428,28 @@ fn check_g12_pointer_aba(rel: &str, cleaned_src: &str, violations: &mut Vec<Stri
         let tail = cleaned_src[after..].trim_start();
         if let Some(after_as) = tail.strip_prefix("as") {
             let after_as_trim = after_as.trim_start();
-            if after_as_trim.starts_with("usize")
-                && after_as_trim
-                    .as_bytes()
-                    .get("usize".len())
-                    .is_none_or(|&b| !is_ident_char(b))
-            {
+            let hits_int = ["usize", "u64", "u128", "isize"].iter().any(|int_ty| {
+                after_as_trim.starts_with(int_ty)
+                    && after_as_trim
+                        .as_bytes()
+                        .get(int_ty.len())
+                        .is_none_or(|&b| !is_ident_char(b))
+            });
+            if hits_int {
                 violations.push(format!(
-                    "{rel}:{line_no}: forbidden `as_ptr() as usize` pointer-to-integer key (ABA hazard)"
+                    "{rel}:{line_no}: forbidden `as_ptr() as <int>` pointer-to-integer key (ABA hazard)"
                 ));
             }
         }
         off = after;
+    }
+    // Forbid `std::ptr::from_ref(...).addr()` within the same statement (avoids unrelated socket `.addr()` hits)
+    for stmt in cleaned_src.split(';') {
+        if stmt.contains("from_ref(") && stmt.contains(".addr()") {
+            violations.push(format!(
+                "{rel}: forbidden `from_ref(...).addr()` pointer address key (ABA hazard)"
+            ));
+        }
     }
 
     // 2. `as *const <T> as usize` / `as *mut <T> as usize`
@@ -3489,12 +3606,16 @@ fn check_g13_eviction_pairing(
         }
     }
 
-    // Ignore onboarding temp slot cleanup `evict_account(0)`
+    // Ignore onboarding temp slot cleanup `evict_account(0)` (allowing whitespace)
     let evicts_real_account = body.contains("evict_account(")
-        && body
-            .split("evict_account(")
-            .skip(1)
-            .any(|after| !after.trim_start().starts_with("0)"));
+        && body.split("evict_account(").skip(1).any(|after| {
+            let compact: String = after
+                .chars()
+                .take_while(|c| *c != ')')
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            compact != "0"
+        });
     if evicts_real_account {
         saw_account_evict = true;
         if !body.contains("http_pool.evict_account(") || !body.contains("ws_pool.evict_account(") {
@@ -3718,11 +3839,41 @@ fn check_g14_ws_interrupted_guard(rel: &str, gw_cleaned: &str, violations: &mut 
         let abs = off + pos;
         hits += 1;
         let line_no = gw_cleaned[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
-        let lookback_start = abs.saturating_sub(600);
-        let window = &gw_cleaned[lookback_start..abs];
-        if !window.contains("!forwarded_terminal_frame") {
+        // Find the innermost enclosing `if <cond> { ... }` containing `abs` instead of a blind byte window.
+        let before = &gw_cleaned[..abs];
+        let mut guard_found = false;
+        let mut scan = before.len();
+        let mut brace_bal: i32 = 0;
+        while scan > 0 {
+            scan -= 1;
+            match before.as_bytes()[scan] {
+                b'}' => brace_bal += 1,
+                b'{' => {
+                    if brace_bal == 0 {
+                        let cond_end = scan;
+                        let cond_start = before[..cond_end]
+                            .rfind([';', '{', '}'])
+                            .map(|p| p + 1)
+                            .unwrap_or(0);
+                        let header = before[cond_start..cond_end].trim_start();
+                        if (header.starts_with("if ")
+                            || header.starts_with("if\n")
+                            || header.starts_with("else if "))
+                            && header.contains("!forwarded_terminal_frame")
+                        {
+                            guard_found = true;
+                            break;
+                        }
+                    } else {
+                        brace_bal -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !guard_found {
             violations.push(format!(
-                "{rel}:{line_no}: `UPSTREAM_WS_INTERRUPTED` fallback must be guarded by `!forwarded_terminal_frame`"
+                "{rel}:{line_no}: `UPSTREAM_WS_INTERRUPTED` fallback must be inside an enclosing `if` guarded by `!forwarded_terminal_frame`"
             ));
         }
         off = abs + needle.len();
@@ -3743,7 +3894,7 @@ fn check_g14_wham_policy(
         let open_idx = abs + "build_codex_oauth_client_headers".len();
         if let Some(close_idx) = find_balanced_rust_delimiter(cleaned_src, open_idx, b'(', b')') {
             let arg = cleaned_src[open_idx + 1..close_idx].trim();
-            if arg == "None" {
+            if arg == "None" || arg == "Option::None" {
                 let line_no = cleaned_src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
                 violations.push(format!(
                     "{rel}:{line_no}: forbidden `build_codex_oauth_client_headers(None)` in non-test production code"
@@ -4110,8 +4261,11 @@ fn check_g16_list_member_keys_body(body: &str) -> Vec<String> {
         ".fetch_one(&state.db)",
         ".fetch(&state.db)",
         ".execute(&state.db)",
+        "= &state.db",
     ] {
-        if code.contains(banned) {
+        let compact_code: String = code.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let compact_banned: String = banned.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact_code.contains(&compact_banned) {
             violations.push(format!(
                 "must execute queries/statements on `&mut *tx`, not directly via `{banned}`"
             ));
@@ -4131,9 +4285,9 @@ fn check_g16_list_member_keys_body(body: &str) -> Vec<String> {
             "transaction ordering violation: require .begin() < SET TRANSACTION ... < (FROM users & FROM api_keys) < tx.commit()".to_string(),
         );
     }
-    if !code.contains("\"USER_NOT_FOUND\"") {
+    if !code.contains("\"USER_NOT_FOUND\"") || !code.contains("AppError::unauthorized(") {
         violations.push(
-            "must fail closed with 401 `USER_NOT_FOUND` when user row is soft-deleted".to_string(),
+            "must fail closed with 401 `AppError::unauthorized(\"USER_NOT_FOUND\", ...)` when user row is soft-deleted".to_string(),
         );
     }
     for field in ["\"keys\"", "\"quota\"", "\"concurrency_limit\"", "\"rpm_limit\""] {
@@ -4175,7 +4329,7 @@ fn g16_cross_table_quota_snapshot_isolation() {
         let _u = sqlx::query("SELECT 1 FROM users").fetch_optional(&state.db).await?;
         let _k = sqlx::query("SELECT 1 FROM api_keys").fetch_all(&mut *tx).await?;
         tx.commit().await?;
-        let _err = "USER_NOT_FOUND";
+        let _err = AppError::unauthorized("USER_NOT_FOUND", "missing");
         Ok(json!({ "keys": [], "quota": {}, "concurrency_limit": 1, "rpm_limit": null }))
     }"#;
     let direct_hits = check_g16_list_member_keys_body(bad_direct_db);
@@ -4191,7 +4345,7 @@ fn g16_cross_table_quota_snapshot_isolation() {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
         let _k = sqlx::query("SELECT 1 FROM api_keys").fetch_all(&mut *tx).await?;
         tx.commit().await?;
-        let _err = "USER_NOT_FOUND";
+        let _err = AppError::unauthorized("USER_NOT_FOUND", "missing");
         Ok(json!({ "keys": [], "quota": {}, "concurrency_limit": 1, "rpm_limit": null }))
     }"#;
     let order_hits = check_g16_list_member_keys_body(bad_ordering);
@@ -4205,6 +4359,523 @@ fn g16_cross_table_quota_snapshot_isolation() {
     assert!(
         violations.is_empty(),
         "G16 violations in member_routes.rs::list_member_keys:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// Lexer self-check: single-line `#[cfg(test)]` must not swallow production code
+// =============================================================================
+#[test]
+fn lexer_single_line_cfg_test_does_not_swallow_prod() {
+    let sample = r##"
+#[cfg(test)] fn helper() { let _ = "TEST_ONLY"; }
+#[allow(dead_code)] #[cfg(test)] mod t { fn x() { let _ = "TEST_ONLY"; } }
+// comment mentioning #[cfg(test)] must NOT swallow next fn
+pub fn prod_fn() { let _ = "PROD_LINE"; }
+pub fn prod_str() -> &'static str { let _ = "#[cfg(test)]"; "PROD_STR" }
+"##;
+    let prod = extract_non_test_source(sample);
+    assert!(!prod.contains("TEST_ONLY"), "cfg(test) items must be stripped");
+    assert!(
+        prod.contains("PROD_LINE") && prod.contains("PROD_STR"),
+        "single-line #[cfg(test)] or comment/string mentions must NOT swallow subsequent production fn"
+    );
+}
+
+// =============================================================================
+// G14++ / G9++ parity invariants: PostCompleteDrain, SlowReasoningCommit,
+// HTTP <-> WS budget & single-source event/error helpers
+// =============================================================================
+fn check_g14_http_ws_parity(gw_cleaned: &str, sse_cleaned: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    // 1. WS must reuse `compute_failover_wall_budget` and never hardcode `> 512 * 1024` wall budget split
+    if !gw_cleaned.contains("ws_failover_wall_budget = compute_failover_wall_budget(") {
+        violations.push(
+            "run_ws_session must compute `ws_failover_wall_budget` via `compute_failover_wall_budget(...)`"
+                .to_string(),
+        );
+    }
+    if gw_cleaned.contains("text.len() > 512 * 1024") {
+        violations.push(
+            "forbidden hardcoded `text.len() > 512 * 1024` WS failover budget split (starves Hop 2 on large payloads)"
+                .to_string(),
+        );
+    }
+    // 2. Single-source error & event helpers must be used across both SSE and WS
+    if !sse_cleaned.contains("is_invalid_encrypted_or_account_bound_error(") {
+        violations.push(
+            "sse.rs must call `is_invalid_encrypted_or_account_bound_error(...)` instead of ad-hoc substring checks"
+                .to_string(),
+        );
+    }
+    if !gw_cleaned.contains("is_invalid_encrypted_or_account_bound_error(") {
+        violations.push(
+            "gateway_routes.rs WS/classifier must call `is_invalid_encrypted_or_account_bound_error(...)`"
+                .to_string(),
+        );
+    }
+    if !gw_cleaned.contains("is_safety_buffering_metadata_event(") {
+        violations.push(
+            "gateway_routes.rs WS turn loop must reuse `is_safety_buffering_metadata_event(...)`"
+                .to_string(),
+        );
+    }
+    if !gw_cleaned.contains("is_semantic_delta_event_type(") {
+        violations.push(
+            "gateway_routes.rs WS turn loop must reuse `is_semantic_delta_event_type(...)`"
+                .to_string(),
+        );
+    }
+    // 3. PostCompleteDrain must precede DisconnectDrain and normalize UpstreamReadError
+    let pcd = gw_cleaned.find("if let Some(dl) = post_complete_drain_deadline");
+    let dcd = gw_cleaned.find("else if let Some(dl) = disconnect_drain_deadline");
+    match (pcd, dcd) {
+        (Some(p), Some(d)) if p < d => {}
+        _ => violations.push(
+            "SSE loop must evaluate `post_complete_drain_deadline` strictly before `disconnect_drain_deadline`"
+                .to_string(),
+        ),
+    }
+    if !gw_cleaned.contains("SseAbortReason::IdleTimeout | SseAbortReason::UpstreamReadError") {
+        violations.push(
+            "`normalize_post_commit_sse_abort` must normalize both `IdleTimeout` and `UpstreamReadError` after `response.completed`"
+                .to_string(),
+        );
+    }
+    if !gw_cleaned.contains("should_commit_sse_on_stage_timeout(") {
+        violations.push(
+            "SSE staging timeout must delegate to `should_commit_sse_on_stage_timeout(...)`"
+                .to_string(),
+        );
+    }
+    violations
+}
+
+#[test]
+fn g14_http_ws_parity_and_drain_invariants() {
+    let gw_raw = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-server/src/routes/gateway_routes.rs"),
+    )
+    .expect("read gateway_routes.rs");
+    let sse_raw = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-openai/src/sse.rs"),
+    )
+    .expect("read sse.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+    let sse_cleaned = strip_rust_comments(&extract_non_test_source(&sse_raw));
+
+    let bad = check_g14_http_ws_parity(
+        "if text.len() > 512 * 1024 { 60 } else { 90 }",
+        "if code == \"invalid_encrypted_content\" {}",
+    );
+    assert!(
+        bad.len() >= 7,
+        "G14++ self-check must reject drifted WS budget / missing shared helpers / missing drain ordering: {bad:?}"
+    );
+
+    let violations = check_g14_http_ws_parity(&gw_cleaned, &sse_cleaned);
+    assert!(
+        violations.is_empty(),
+        "G14++ HTTP/WS parity violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G17: All outbound HTTP/WS/OAuth `.send()` & stream-read error paths must
+//      use `handle_transport_error` (H2 source chain + scoped evict + redact
+//      BEFORE truncate) and never log raw `error = %e`.
+// =============================================================================
+fn check_g17_transport_redaction_and_pool_handling(
+    pool_cleaned: &str,
+    ws_cleaned: &str,
+    oauth_cleaned: &str,
+    gw_cleaned: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    // 1. `format_redacted_error_source_chain` must redact BEFORE truncating
+    let fns = extract_fn_bodies(pool_cleaned);
+    match fns
+        .iter()
+        .find(|(name, _, _)| name == "format_redacted_error_source_chain")
+    {
+        Some((_, _, red_body)) => {
+            let redact_pos = red_body.find("redact_transport_error_for_log(");
+            let take_pos = red_body.find(".take(400)");
+            match (redact_pos, take_pos) {
+                (Some(r), Some(t)) if r < t => {}
+                _ => violations.push(
+                    "pool.rs::format_redacted_error_source_chain must call `redact_transport_error_for_log` BEFORE `.take(400)`"
+                        .to_string(),
+                ),
+            }
+        }
+        None => violations.push("pool.rs missing `format_redacted_error_source_chain`".to_string()),
+    }
+
+    // 2. ws.rs must invoke `handle_transport_error` >= 2 times (dial + upgrade) and never log raw `error = %e`
+    let ws_calls = ws_cleaned.matches("handle_transport_error(").count();
+    if ws_calls < 2 {
+        violations.push(format!(
+            "ws.rs must call `handle_transport_error(` for both dial & upgrade errors (found {ws_calls})"
+        ));
+    }
+    let has_raw_err_log = |src: &str| -> bool {
+        let compact: String = src.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        compact.contains("error=%e,")
+            || compact.contains("error=%e)")
+            || compact.contains("error=%err,")
+            || compact.contains("error=%err)")
+    };
+    if has_raw_err_log(ws_cleaned) {
+        violations.push("ws.rs logs raw unredacted `error = %e`".to_string());
+    }
+
+    // 3. oauth.rs must route all 6 `.send()` errors through `handle_oauth_transport_error` -> `handle_transport_error`
+    let oauth_sends = oauth_cleaned.matches(".send()").count();
+    let oauth_handlers = oauth_cleaned.matches("handle_oauth_transport_error(").count();
+    if oauth_sends < 6 || oauth_handlers < oauth_sends + 1 {
+        violations.push(format!(
+            "oauth.rs must route all {oauth_sends} `.send()` failures through `handle_oauth_transport_error` (found {oauth_handlers} mentions including def)"
+        ));
+    }
+    if has_raw_err_log(oauth_cleaned) {
+        violations.push("oauth.rs logs raw unredacted `error = %e`".to_string());
+    }
+
+    // 4. gateway_routes.rs must use `handle_transport_error` for send & SSE read errors (>= 4)
+    let gw_handlers = gw_cleaned.matches("handle_transport_error(").count();
+    if gw_handlers < 4 {
+        violations.push(format!(
+            "gateway_routes.rs must call `handle_transport_error(` across HTTP send, /v1/models send, SSE staging read, and SSE post-commit read (found {gw_handlers})"
+        ));
+    }
+    if gw_cleaned.contains("read_response_bytes_bounded(") {
+        violations.push(
+            "gateway_routes.rs should use `read_response_bytes_bounded_tracked(` for upstream account-bound body reads"
+                .to_string(),
+        );
+    }
+    // 5. No bare `error = %e` in upstream SSE read warnings
+    if gw_cleaned.contains("Upstream SSE read error during staging: {e}")
+        || gw_cleaned.contains("Upstream SSE chunk error post-commit: {e}")
+    {
+        violations.push(
+            "gateway_routes.rs logs unredacted `{e}` on SSE read errors".to_string(),
+        );
+    }
+    violations
+}
+
+#[test]
+fn g17_all_outbound_transport_errors_h2_evict_and_redact() {
+    let pool_raw = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-openai/src/pool.rs"),
+    )
+    .expect("read pool.rs");
+    let ws_raw = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-openai/src/ws.rs"),
+    )
+    .expect("read ws.rs");
+    let oauth_raw = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-openai/src/oauth.rs"),
+    )
+    .expect("read oauth.rs");
+    let gw_raw = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-server/src/routes/gateway_routes.rs"),
+    )
+    .expect("read gateway_routes.rs");
+
+    let bad = check_g17_transport_redaction_and_pool_handling(
+        "fn format_redacted_error_source_chain(e: &str) { let s = e.chars().take(400); redact_transport_error_for_log(&s); }",
+        "warn!(error = %e, \"fail\");",
+        "req.send(); warn!(error = %e, \"fail\");",
+        "read_response_bytes_bounded(r, 1, d); Upstream SSE read error during staging: {e}",
+    );
+    assert!(
+        bad.len() >= 6,
+        "G17 self-check must catch truncate-before-redact, missing handle_transport_error, and raw %e: {bad:?}"
+    );
+
+    let violations = check_g17_transport_redaction_and_pool_handling(
+        &strip_rust_comments(&extract_non_test_source(&pool_raw)),
+        &strip_rust_comments(&extract_non_test_source(&ws_raw)),
+        &strip_rust_comments(&extract_non_test_source(&oauth_raw)),
+        &strip_rust_comments(&extract_non_test_source(&gw_raw)),
+    );
+    assert!(
+        violations.is_empty(),
+        "G17 violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Verify every `.send()` in admin_routes.rs is explicitly annotated as `// NON-POOL-PROBE:`
+    let admin_raw = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-server/src/routes/admin_routes.rs"),
+    )
+    .expect("read admin_routes.rs");
+    let admin_lines: Vec<(usize, &str, bool)> = split_rust_non_test_lines(&admin_raw);
+    let mut admin_sends = 0usize;
+    for idx in 0..admin_lines.len() {
+        let (ln, line, is_test) = admin_lines[idx];
+        if is_test || !line.contains(".send()") {
+            continue;
+        }
+        admin_sends += 1;
+        let prev = if idx > 0 { admin_lines[idx - 1].1 } else { "" };
+        assert!(
+            line.contains("NON-POOL-PROBE") || prev.contains("NON-POOL-PROBE"),
+            "admin_routes.rs:{ln}: outbound `.send()` must be annotated `// NON-POOL-PROBE:` or use `handle_transport_error`"
+        );
+    }
+    assert!(admin_sends >= 3, "G17 non-vacuous guard: expected >= 3 admin probe `.send()` sites");
+}
+
+// =============================================================================
+// G18: EWMA `record_success` must receive per-hop latency, never cumulative
+//      `started.elapsed()` / `turn_started.elapsed()` / `first_token_ms` / `first_ms`.
+// =============================================================================
+fn check_g18_ewma_per_hop_latency(rel: &str, cleaned_src: &str) -> (usize, Vec<String>) {
+    let mut calls = 0usize;
+    let mut violations = Vec::new();
+    let needle = "ewma.record_success(";
+    let mut off = 0usize;
+    while let Some(pos) = cleaned_src[off..].find(needle) {
+        let abs = off + pos;
+        let open_idx = abs + "ewma.record_success".len();
+        if let Some(close_idx) = find_balanced_rust_delimiter(cleaned_src, open_idx, b'(', b')') {
+            calls += 1;
+            let args = split_top_level_rust_args(&cleaned_src[open_idx + 1..close_idx]);
+            if let Some(lat_arg) = args.get(1) {
+                let t = lat_arg.trim();
+                for forbidden in ["started.elapsed", "turn_started.elapsed", "first_token_ms", "first_ms"] {
+                    if contains_word(t, forbidden) || t.contains(forbidden) {
+                        let line_no = cleaned_src[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+                        violations.push(format!(
+                            "{rel}:{line_no}: `ewma.record_success` passes cross-hop/cumulative `{t}` instead of per-hop latency"
+                        ));
+                    }
+                }
+            }
+            off = close_idx + 1;
+            continue;
+        }
+        off = open_idx + 1;
+    }
+    (calls, violations)
+}
+
+#[test]
+fn g18_ewma_per_hop_ttft_isolation() {
+    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
+    let gw_raw = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    let (bad_calls, bad_viols) = check_g18_ewma_per_hop_latency(
+        "syn.rs",
+        "state.ewma.record_success(id, started.elapsed().as_millis() as f64); state.ewma.record_success(id, first_ms);",
+    );
+    assert_eq!(bad_calls, 2);
+    assert_eq!(bad_viols.len(), 2, "G18 self-check must reject cumulative TTFT args: {bad_viols:?}");
+
+    let (calls, violations) = check_g18_ewma_per_hop_latency(gw_rel, &gw_cleaned);
+    assert!(
+        calls >= 3,
+        "G18 non-vacuous guard: expected >= 3 `ewma.record_success(` calls in {gw_rel}, found {calls}"
+    );
+    assert!(
+        violations.is_empty(),
+        "G18 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G19: Single-entry `try_strip_encrypted_for_retry` across all 4 retry paths
+//      and zero SLA pollution for ClientOrPolicyError / InvalidEncryptedContent
+// =============================================================================
+fn check_g19_encrypted_strip_single_entry(gw_cleaned: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let fns = extract_fn_bodies(gw_cleaned);
+    let helper_body = fns
+        .iter()
+        .find(|(n, _, _)| n == "try_strip_encrypted_for_retry")
+        .map(|(_, _, b)| b.as_str());
+    match helper_body {
+        Some(b) => {
+            if !b.contains("has_unstrippable_account_bound_reference(") {
+                violations.push(
+                    "try_strip_encrypted_for_retry must check `has_unstrippable_account_bound_reference(`"
+                        .to_string(),
+                );
+            }
+        }
+        None => violations.push("missing `try_strip_encrypted_for_retry` helper".to_string()),
+    }
+    let direct_calls = gw_cleaned
+        .matches("strip_invalid_encrypted_content_in_value(")
+        .count();
+    if direct_calls != 1 {
+        violations.push(format!(
+            "gateway_routes.rs must call `strip_invalid_encrypted_content_in_value(` only once (inside `try_strip_encrypted_for_retry`), found {direct_calls}"
+        ));
+    }
+    let retry_calls = gw_cleaned
+        .matches("try_strip_encrypted_for_retry(")
+        .count()
+        .saturating_sub(gw_cleaned.matches("fn try_strip_encrypted_for_retry(").count());
+    if retry_calls < 4 {
+        violations.push(format!(
+            "gateway_routes.rs must route all 4 channels (HTTP 400 / SSE / NonStream-SSE / WS) through `try_strip_encrypted_for_retry(` (found {retry_calls} call sites)"
+        ));
+    }
+    if gw_cleaned.contains("UPSTREAM_ENCRYPTED_CONTENT_FAILED") {
+        violations.push(
+            "gateway_routes.rs must return 400 INVALID_REQUEST_ERROR (non-SLA), not 502 UPSTREAM_ENCRYPTED_CONTENT_FAILED"
+                .to_string(),
+        );
+    }
+    let client_policy_non_sla = gw_cleaned.matches("!is_client_policy,").count();
+    if client_policy_non_sla < 3 {
+        violations.push(format!(
+            "gateway_routes.rs must pass `!is_client_policy` as count_in_sla on all 3 HTTP ClientOrPolicyError paths (found {client_policy_non_sla})"
+        ));
+    }
+    if !gw_cleaned.contains("final_count_in_sla")
+        || !gw_cleaned.contains("phase: ErrorPhase::Client")
+    {
+        violations.push(
+            "gateway_routes.rs WS post-loop must exclude `ErrorPhase::Client` from SLA via `final_count_in_sla`"
+                .to_string(),
+        );
+    }
+    violations
+}
+
+#[test]
+fn g19_invalid_encrypted_single_entry_and_client_4xx_non_sla() {
+    let gw_raw = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-server/src/routes/gateway_routes.rs"),
+    )
+    .expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    let bad = check_g19_encrypted_strip_single_entry(
+        r#"fn try_strip_encrypted_for_retry(v: &mut Value) { strip_invalid_encrypted_content_in_value(v); }
+           fn f(v: &mut Value) { strip_invalid_encrypted_content_in_value(v); let _ = "UPSTREAM_ENCRYPTED_CONTENT_FAILED"; }"#,
+    );
+    assert!(
+        bad.len() >= 5,
+        "G19 self-check must catch missing guard, direct strip call, 502 encrypted failure, and missing non-SLA gates: {bad:?}"
+    );
+
+    let violations = check_g19_encrypted_strip_single_entry(&gw_cleaned);
+    assert!(
+        violations.is_empty(),
+        "G19 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G20: Safe Codex response header allowlist never forwards secrets/quotas
+// =============================================================================
+fn check_g20_safe_response_headers(gw_cleaned: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let Some(pos) = gw_cleaned.find("SAFE_CODEX_RESPONSE_HEADERS") else {
+        violations.push("missing `SAFE_CODEX_RESPONSE_HEADERS` allowlist".to_string());
+        return violations;
+    };
+    let tail = &gw_cleaned[pos..];
+    let Some(semi) = tail.find(';') else {
+        violations.push("unterminated `SAFE_CODEX_RESPONSE_HEADERS`".to_string());
+        return violations;
+    };
+    let decl = &tail[..semi];
+    let lits = extract_string_literals(decl);
+    if lits.is_empty() {
+        violations.push("empty `SAFE_CODEX_RESPONSE_HEADERS`".to_string());
+    }
+    for (_, name) in lits {
+        let low = name.to_ascii_lowercase();
+        let forbidden = matches!(low.as_str(), "set-cookie" | "authorization" | "cookie")
+            || low.starts_with("x-codex-primary-")
+            || low.starts_with("x-codex-secondary-")
+            || low.starts_with("x-codex-credits-")
+            || low.starts_with("x-ratelimit-");
+        if forbidden {
+            violations.push(format!(
+                "SAFE_CODEX_RESPONSE_HEADERS must never expose sensitive/quota header `{name}`"
+            ));
+        }
+    }
+    if gw_cleaned.matches("forward_safe_codex_response_headers(").count() < 2 {
+        violations.push(
+            "gateway_routes.rs must use `forward_safe_codex_response_headers(` on SSE and non-stream responses"
+                .to_string(),
+        );
+    }
+    violations
+}
+
+#[test]
+fn g20_safe_codex_response_header_allowlist() {
+    let gw_raw = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-server/src/routes/gateway_routes.rs"),
+    )
+    .expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    let bad = check_g20_safe_response_headers(
+        r#"const SAFE_CODEX_RESPONSE_HEADERS: &[&str] = &["set-cookie", "x-codex-primary-used-percent"];"#,
+    );
+    assert!(
+        bad.len() >= 3,
+        "G20 self-check must reject set-cookie, quota headers, and missing helper calls: {bad:?}"
+    );
+
+    let violations = check_g20_safe_response_headers(&gw_cleaned);
+    assert!(
+        violations.is_empty(),
+        "G20 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G21: Scheduler Sticky Escape tests using `RuntimeSettings::default()` must
+//      explicitly pin `cfg.sticky_escape_ttft_ms = ...` to avoid brittle drift.
+// =============================================================================
+fn check_g21_no_implicit_ttft_default_magic(rel: &str, src: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let uses_default_sched = src.contains("RuntimeSettings::default().scheduler")
+        || src.contains("SchedulerSettings::default()");
+    if uses_default_sched
+        && (src.contains("ewma.record_success(aid1, 35_000.0)")
+            || src.contains("ewma.record_success(aid1, 30_000.0)"))
+        && !src.contains("sticky_escape_ttft_ms =")
+    {
+        violations.push(format!(
+            "{rel}: Sticky Escape TTFT test uses default SchedulerSettings with hardcoded ms threshold without explicit `sticky_escape_ttft_ms = ...`"
+        ));
+    }
+    violations
+}
+
+#[test]
+fn g21_sticky_escape_tests_pin_explicit_threshold() {
+    let sched_rel = "backend/crates/apicloud-scheduler/src/scheduler.rs";
+    let sched_raw = std::fs::read_to_string(repo_root().join(sched_rel)).expect("read scheduler.rs");
+    let bad = check_g21_no_implicit_ttft_default_magic(
+        "syn_sched.rs",
+        "let cfg = RuntimeSettings::default().scheduler; ewma.record_success(aid1, 35_000.0);",
+    );
+    assert_eq!(bad.len(), 1, "G21 self-check must catch unpinned default TTFT magic literal");
+    let violations = check_g21_no_implicit_ttft_default_magic(sched_rel, &sched_raw);
+    assert!(
+        violations.is_empty(),
+        "G21 violations:\n{}",
         violations.join("\n")
     );
 }
