@@ -1743,4 +1743,127 @@ describe('AdminAccountsPage', () => {
     expect(container.textContent).not.toMatch(/过载冷却：\s*(刚刚|\d+\s*(秒前|分钟前))/);
     expect(container.textContent).not.toMatch(/临时冷却：\s*(刚刚|\d+\s*(秒前|分钟前))/);
   });
+
+  it('supports inline status and schedulable switches with re-entrancy locks, error toasts, and inactive hints', async () => {
+    const accActive = createAccountItem({
+      id: 981,
+      name: 'acct-inline-active',
+      status: 'active',
+      runtime_status: 'active',
+      schedulable: true,
+    });
+    const accDisabled = createAccountItem({
+      id: 982,
+      name: 'acct-inline-disabled',
+      status: 'disabled',
+      runtime_status: 'inactive_or_expired',
+      schedulable: true,
+    });
+    const accError = createAccountItem({
+      id: 983,
+      name: 'acct-inline-error',
+      status: 'error',
+      runtime_status: 'error',
+      schedulable: false,
+    });
+    const accExpired = createAccountItem({
+      id: 984,
+      name: 'acct-inline-expired',
+      status: 'expired',
+      runtime_status: 'inactive_or_expired',
+      schedulable: true,
+    });
+
+    const { router } = setupAdminAccountsMocks({
+      accounts: [accActive, accDisabled, accError, accExpired],
+    });
+    const { user } = renderWithProviders(<AdminAccountsPage />, { token: 'admin-token' });
+
+    expect(await screen.findByText('acct-inline-active')).toBeInTheDocument();
+
+    // Non-active rows render clear inline status labels & "停用未生效" hint when disabled + schedulable=true
+    const disabledStatusCell = screen
+      .getByRole('switch', { name: '启用账号 (acct-inline-disabled)' })
+      .closest('td')!;
+    const disabledSchedCell = screen
+      .getByRole('switch', { name: '允许参与调度 (acct-inline-disabled)' })
+      .closest('td')!;
+    const errorStatusCell = screen
+      .getByRole('switch', { name: '启用账号 (acct-inline-error)' })
+      .closest('td')!;
+    const expiredStatusCell = screen
+      .getByRole('switch', { name: '启用账号 (acct-inline-expired)' })
+      .closest('td')!;
+    const expiredSchedCell = screen
+      .getByRole('switch', { name: '允许参与调度 (acct-inline-expired)' })
+      .closest('td')!;
+    expect(within(disabledStatusCell).getByText('已停用')).toBeInTheDocument();
+    expect(within(disabledSchedCell).getByText('停用未生效')).toBeInTheDocument();
+    expect(within(errorStatusCell).getByText('异常')).toBeInTheDocument();
+    expect(within(expiredStatusCell).getByText('已过期')).toBeInTheDocument();
+    expect(within(expiredSchedCell).getByText('过期未生效')).toBeInTheDocument();
+
+    // Toggle status active -> disabled with in-flight re-entrancy guard & dependent invalidation
+    const accountsCallsBeforeStatus = router.callsFor('/api/v1/admin/accounts', 'GET').length;
+    const proxiesCallsBeforeStatus = router.callsFor('/api/v1/admin/proxies', 'GET').length;
+    let resolveStatus!: (res: Response) => void;
+    router.put('/api/v1/admin/accounts/981', () => new Promise<Response>((r) => { resolveStatus = r; }));
+    const statusSwitch = screen.getByRole('switch', { name: '启用账号 (acct-inline-active)' });
+    expect(statusSwitch).toHaveAttribute('aria-checked', 'true');
+    await user.click(statusSwitch);
+    expect(statusSwitch).toBeDisabled();
+    fireEvent.click(statusSwitch);
+    expect(router.callsFor('/api/v1/admin/accounts/981', 'PUT')).toHaveLength(1);
+    expect(router.lastCall('/api/v1/admin/accounts/981', 'PUT')?.json()).toEqual({ status: 'disabled' });
+    resolveStatus(jsonResponse({ updated: true }));
+    expect(await screen.findByText('已手动停用账号「acct-inline-active」')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(router.callsFor('/api/v1/admin/accounts', 'GET').length).toBeGreaterThan(
+        accountsCallsBeforeStatus,
+      );
+      expect(router.callsFor('/api/v1/admin/proxies', 'GET').length).toBeGreaterThan(
+        proxiesCallsBeforeStatus,
+      );
+    });
+
+    // Toggle disabled -> active
+    router.put('/api/v1/admin/accounts/982', () => jsonResponse({ updated: true }));
+    const enableSwitch = screen.getByRole('switch', { name: '启用账号 (acct-inline-disabled)' });
+    expect(enableSwitch).toHaveAttribute('aria-checked', 'false');
+    await user.click(enableSwitch);
+    expect(router.lastCall('/api/v1/admin/accounts/982', 'PUT')?.json()).toEqual({ status: 'active' });
+    expect(await screen.findByText('已启用账号「acct-inline-disabled」')).toBeInTheDocument();
+
+    // Toggle schedulable true -> false with in-flight re-entrancy guard & dependent invalidation
+    const accountsCallsBeforeSched = router.callsFor('/api/v1/admin/accounts', 'GET').length;
+    let resolveSched!: (res: Response) => void;
+    router.put('/api/v1/admin/accounts/981', () => new Promise<Response>((r) => { resolveSched = r; }));
+    const schedSwitch = screen.getByRole('switch', { name: '允许参与调度 (acct-inline-active)' });
+    expect(schedSwitch).toHaveAttribute('aria-checked', 'true');
+    await user.click(schedSwitch);
+    expect(schedSwitch).toBeDisabled();
+    fireEvent.click(schedSwitch);
+    expect(router.callsFor('/api/v1/admin/accounts/981', 'PUT')).toHaveLength(2);
+    expect(router.lastCall('/api/v1/admin/accounts/981', 'PUT')?.json()).toEqual({ schedulable: false });
+    resolveSched(jsonResponse({ updated: true }));
+    expect(await screen.findByText('账号「acct-inline-active」已暂停参与调度')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(router.callsFor('/api/v1/admin/accounts', 'GET').length).toBeGreaterThan(
+        accountsCallsBeforeSched,
+      );
+    });
+
+    // Toggle schedulable false -> true & handle API errors gracefully
+    router.put('/api/v1/admin/accounts/983', () => jsonResponse({ updated: true }));
+    await user.click(screen.getByRole('switch', { name: '允许参与调度 (acct-inline-error)' }));
+    expect(router.lastCall('/api/v1/admin/accounts/983', 'PUT')?.json()).toEqual({ schedulable: true });
+    expect(await screen.findByText('账号「acct-inline-error」已开启参与调度')).toBeInTheDocument();
+
+    router.once('PUT', '/api/v1/admin/accounts/984', () => apiErrorResponse(400, 'STATUS_ERR', 'status-boom'));
+    await user.click(screen.getByRole('switch', { name: '启用账号 (acct-inline-expired)' }));
+    expect(await screen.findByText('status-boom')).toBeInTheDocument();
+    router.once('PUT', '/api/v1/admin/accounts/984', () => apiErrorResponse(400, 'SCHED_ERR', 'sched-boom'));
+    await user.click(screen.getByRole('switch', { name: '允许参与调度 (acct-inline-expired)' }));
+    expect(await screen.findByText('sched-boom')).toBeInTheDocument();
+  });
 });

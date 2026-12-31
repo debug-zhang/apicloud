@@ -352,6 +352,10 @@ export function AdminAccountsPage({
   const refreshingIdsRef = useRef<Set<number>>(new Set());
   const [queryingResetIds, setQueryingResetIds] = useState<number[]>([]);
   const queryingResetIdsRef = useRef<Set<number>>(new Set());
+  const [togglingStatusIds, setTogglingStatusIds] = useState<number[]>([]);
+  const togglingStatusIdsRef = useRef<Set<number>>(new Set());
+  const [togglingSchedulableIds, setTogglingSchedulableIds] = useState<number[]>([]);
+  const togglingSchedulableIdsRef = useRef<Set<number>>(new Set());
   const [togglingCodexIds, setTogglingCodexIds] = useState<number[]>([]);
   const togglingCodexIdsRef = useRef<Set<number>>(new Set());
   const refreshAbortRef = useRef<AbortController | null>(null);
@@ -668,6 +672,49 @@ export function AdminAccountsPage({
     } finally {
       editBusyRef.current = false;
       setEditBusy(false);
+    }
+  };
+
+  const toggleAccountStatus = async (a: AccountItem, nextActive: boolean) => {
+    if (togglingStatusIdsRef.current.has(a.id)) return;
+    togglingStatusIdsRef.current.add(a.id);
+    setTogglingStatusIds(Array.from(togglingStatusIdsRef.current));
+    const nextStatus = nextActive ? 'active' : 'disabled';
+    try {
+      await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      invalidateAccountDependents();
+      toast.success(
+        nextActive ? `已启用账号「${a.name}」` : `已手动停用账号「${a.name}」`,
+      );
+    } catch (ex) {
+      toast.error(ex, '更新账号状态失败');
+    } finally {
+      togglingStatusIdsRef.current.delete(a.id);
+      setTogglingStatusIds(Array.from(togglingStatusIdsRef.current));
+    }
+  };
+
+  const toggleAccountSchedulable = async (a: AccountItem, next: boolean) => {
+    if (togglingSchedulableIdsRef.current.has(a.id)) return;
+    togglingSchedulableIdsRef.current.add(a.id);
+    setTogglingSchedulableIds(Array.from(togglingSchedulableIdsRef.current));
+    try {
+      await apiFetch(`/api/v1/admin/accounts/${a.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ schedulable: next }),
+      });
+      invalidateAccountDependents();
+      toast.success(
+        `账号「${a.name}」已${next ? '开启' : '暂停'}参与调度`,
+      );
+    } catch (ex) {
+      toast.error(ex, '更新调度开关失败');
+    } finally {
+      togglingSchedulableIdsRef.current.delete(a.id);
+      setTogglingSchedulableIds(Array.from(togglingSchedulableIdsRef.current));
     }
   };
 
@@ -1328,7 +1375,21 @@ export function AdminAccountsPage({
               <th scope="col" className="py-2.5 px-4 font-medium">账号 / 订阅 / 分组</th>
               <th scope="col" className="py-2.5 px-4 font-medium">实时状态 / 负载</th>
               <th scope="col" className="py-2.5 px-4 font-medium min-w-[340px]">用量窗口与重置治理</th>
-              <th scope="col" className="py-2.5 px-4 font-medium whitespace-nowrap">仅 Codex</th>
+              <th
+                scope="col"
+                className="py-2.5 px-3 font-medium whitespace-nowrap"
+                title="账号启用/停用开关：停用后会释放出口代理名额并立即驱逐连接池"
+              >
+                启用
+              </th>
+              <th
+                scope="col"
+                className="py-2.5 px-3 font-medium whitespace-nowrap"
+                title="调度开关：关闭后账号保留在线与代理名额，但不承接新请求"
+              >
+                调度
+              </th>
+              <th scope="col" className="py-2.5 px-3 font-medium whitespace-nowrap">仅 Codex</th>
               <th scope="col" className="py-2.5 px-4 font-medium">出口代理（防呆锁）</th>
               <th scope="col" className="py-2.5 px-4 font-medium text-right">操作</th>
             </tr>
@@ -1336,7 +1397,7 @@ export function AdminAccountsPage({
           <tbody className="divide-y divide-[var(--border-hairline)]">
             {accountsError ? (
               <tr>
-                <td colSpan={6} className="py-10 text-center text-[var(--sem-red)]">
+                <td colSpan={8} className="py-10 text-center text-[var(--sem-red)]">
                   加载 OpenAI 账号池失败：{accountsErrObj instanceof Error ? accountsErrObj.message : '请重试'}{' '}
                   <button type="button" onClick={() => void refetchAccounts()} className="underline ml-2 cursor-pointer">
                     重试
@@ -1344,10 +1405,10 @@ export function AdminAccountsPage({
                 </td>
               </tr>
             ) : accountsLoading ? (
-              <TableRowsSkeleton cols={6} rows={5} />
+              <TableRowsSkeleton cols={8} rows={5} />
             ) : accounts.length === 0 ? (
               <tr>
-                <td colSpan={6}>
+                <td colSpan={8}>
                   <EmptyState
                     icon={<ExternalLink className="w-5 h-5" />}
                     title="账号池暂无 OpenAI OAuth 账号"
@@ -1367,7 +1428,7 @@ export function AdminAccountsPage({
               </tr>
             ) : filteredAccounts.length === 0 ? (
               <tr>
-                <td colSpan={6}>
+                <td colSpan={8}>
                   <EmptyState
                     icon={<Search className="w-5 h-5" />}
                     title="未找到匹配的账号"
@@ -1720,10 +1781,85 @@ export function AdminAccountsPage({
                       </div>
                     </td>
 
-                    {/* Col 4: Codex CLI only switch */}
-                    <td className="py-3.5 px-4">
+                    {/* Col 4: Account enabled/disabled inline switch */}
+                    <td className="py-3.5 px-3 whitespace-nowrap">
+                      <div
+                        className="flex flex-col items-start gap-1"
+                        title={
+                          a.status === 'active'
+                            ? '当前正常启用；关闭后手动停用账号、释放出口代理名额并立即驱逐连接池'
+                            : a.status === 'error'
+                              ? '当前处于异常状态；打开可重新设为正常启用（如需同步清空报错与冷却请点击右侧重置按钮）'
+                              : a.status === 'expired'
+                                ? '当前处于已过期状态；打开可重新设为正常启用'
+                                : '当前已手动停用；打开可恢复正常启用'
+                        }
+                      >
+                        <Switch
+                          key={`status-${a.id}-${a.status}`}
+                          checked={a.status === 'active'}
+                          disabled={togglingStatusIds.includes(a.id)}
+                          ariaLabel={`启用账号 (${a.name})`}
+                          onChange={(next) => {
+                            void toggleAccountStatus(a, next);
+                          }}
+                        />
+                        {a.status !== 'active' && (
+                          <span
+                            className={`text-[10px] ${
+                              a.status === 'error'
+                                ? 'text-[var(--sem-red)]'
+                                : 'text-[var(--text-tertiary)]'
+                            }`}
+                          >
+                            {a.status === 'error'
+                              ? '异常'
+                              : a.status === 'expired'
+                                ? '已过期'
+                                : '已停用'}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* Col 5: Schedulable inline switch */}
+                    <td className="py-3.5 px-3 whitespace-nowrap">
+                      <div
+                        className="flex flex-col items-start gap-1"
+                        title={
+                          a.status !== 'active' && a.schedulable
+                            ? '当前账号未启用，调度开关将在账号恢复启用后生效'
+                            : a.schedulable
+                              ? '当前允许参与调度；关闭后账号保留在线与代理名额，但不承接新请求'
+                              : '当前已暂停调度；打开后恢复承接新请求'
+                        }
+                      >
+                        <Switch
+                          key={`sched-${a.id}-${String(a.schedulable)}`}
+                          checked={Boolean(a.schedulable)}
+                          disabled={togglingSchedulableIds.includes(a.id)}
+                          ariaLabel={`允许参与调度 (${a.name})`}
+                          onChange={(next) => {
+                            void toggleAccountSchedulable(a, next);
+                          }}
+                        />
+                        {a.status !== 'active' && a.schedulable && (
+                          <span className="text-[10px] text-[var(--text-tertiary)]">
+                            {a.status === 'error'
+                              ? '异常未生效'
+                              : a.status === 'expired'
+                                ? '过期未生效'
+                                : '停用未生效'}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* Col 6: Codex CLI only switch */}
+                    <td className="py-3.5 px-3">
                       {isOAuthLike ? (
                         <Switch
+                          key={`codex-${a.id}-${String(a.codex_cli_only)}`}
                           checked={Boolean(a.codex_cli_only)}
                           disabled={togglingCodexIds.includes(a.id)}
                           ariaLabel={`仅允许 Codex 官方客户端 (${a.name})`}
@@ -1736,7 +1872,7 @@ export function AdminAccountsPage({
                       )}
                     </td>
 
-                    {/* Col 5: Proxy selector with safety lock */}
+                    {/* Col 7: Proxy selector with safety lock */}
                     <td className="py-3.5 px-4">
                       <select
                         aria-label={`账号 ${a.name} 出口代理`}
@@ -1760,7 +1896,7 @@ export function AdminAccountsPage({
                       </select>
                     </td>
 
-                    {/* Col 6: Row operations */}
+                    {/* Col 8: Row operations */}
                     <td className="py-3.5 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-0.5">
                         <button
