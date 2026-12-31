@@ -2186,7 +2186,12 @@ async fn test_quota_header_write_amplification_and_concurrent_oauth_cas_protecti
     let rot_outcome = state.refresh_and_persist_oauth_token(aid_cas).await;
     match rot_outcome {
         OAuthRefreshOutcome::Refreshed(ref tok) => assert_eq!(tok, "tok-rotated-v2"),
-        other => panic!("Expected Refreshed(tok-rotated-v2), got {other:?}"),
+        OAuthRefreshOutcome::InProgressOrTransient(_) => {
+            panic!("Expected Refreshed(tok-rotated-v2), got InProgressOrTransient")
+        }
+        OAuthRefreshOutcome::PermanentlyRejected(_) => {
+            panic!("Expected Refreshed(tok-rotated-v2), got PermanentlyRejected")
+        }
     }
 
     // Release `/subscriptions` so refresh_account_quota writes extra (plan_type = "team", 5h = 42.0)

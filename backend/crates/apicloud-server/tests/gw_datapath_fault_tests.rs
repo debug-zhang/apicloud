@@ -11868,7 +11868,7 @@ async fn test_anti_ban_http_stripping_oauth_no_direct_models_cache_403_window_al
         .await;
     assert!(
         matches!(outcome, OAuthRefreshOutcome::PermanentlyRejected(_)),
-        "expected PermanentlyRejected, got {outcome:?}"
+        "expected PermanentlyRejected"
     );
     let oauth_bodies = oauth_seen.lock().await.clone();
     assert_eq!(oauth_bodies.len(), 1);
@@ -12037,9 +12037,11 @@ async fn test_anti_ban_http_stripping_oauth_no_direct_models_cache_403_window_al
         .select_and_acquire(&sched_req, &settings_waf.scheduler, &settings_waf.quota_auto_pause)
         .await
         .unwrap();
+    assert_ne!(chosen.account.id, a1);
+    assert_ne!(chosen.account.id, a2);
     assert_eq!(
         chosen.account.id, b1,
-        "scheduler must skip cooled proxy siblings ({a1}, {a2}) and pick healthy account {b1}"
+        "scheduler must skip cooled proxy siblings and pick healthy account"
     );
     drop(chosen);
     // All-cooled fail-open (move b1 onto px_b and cool both px_a and px_b)

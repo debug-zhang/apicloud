@@ -3770,7 +3770,7 @@ fn g13_invalidation_event_and_cluster_eviction_completeness() {
     );
     assert!(
         account_evict_fns >= 3,
-        "G13(b) non-vacuous guard: expected >= 3 account eviction fns in admin_routes.rs, found {account_evict_fns}"
+        "G13(b) non-vacuous guard: expected >= 3 account eviction fns in admin_routes.rs"
     );
     assert!(
         ewma_reset_fns >= 4,
@@ -4191,7 +4191,7 @@ fn g15_multi_account_tests_disable_weighted_scheduling() {
 
     assert!(
         total_multi >= 10,
-        "G15 non-vacuous guard: expected >= 10 multi-account tests, found {total_multi}"
+        "G15 non-vacuous guard: expected >= 10 multi-account tests"
     );
 
     // Self-check non-vacuity before asserting repository violations
@@ -5383,22 +5383,22 @@ fn g24_account_deactivated_structured_code_only_no_free_text() {
     let (_, _, bad_hits) = check_g24_account_deactivated_structured_only("syn_err.rs", bad_src);
     assert!(
         bad_hits.iter().any(|v| v.contains("err_msg.contains(")),
-        "G24 self-check must reject free-text `err_msg.contains(`: {bad_hits:?}"
+        "G24 self-check must reject free-text `err_msg.contains(`"
     );
     assert!(
         bad_hits.iter().any(|v| v.contains("missing 23 expected literals")),
-        "G24 self-check must catch incomplete deactivation code list: {bad_hits:?}"
+        "G24 self-check must catch incomplete deactivation code list"
     );
 
     let (branch_count, literal_count, violations) =
         check_g24_account_deactivated_structured_only(err_rel, &err_cleaned);
     assert!(
         branch_count >= 1,
-        "G24 non-vacuous guard: expected >= 1 `AccountDeactivated` branch in {err_rel}, found {branch_count}"
+        "G24 non-vacuous guard: expected >= 1 `AccountDeactivated` branch in {err_rel}"
     );
     assert!(
         literal_count >= 24,
-        "G24 non-vacuous guard: expected >= 24 deactivation literals in {err_rel}, found {literal_count}"
+        "G24 non-vacuous guard: expected >= 24 deactivation literals in {err_rel}"
     );
     assert!(
         violations.is_empty(),
@@ -5939,7 +5939,7 @@ fn g27_oauth_no_direct_fallback_and_proactive_refresh_permanent_rejection() {
     assert!(
         bad_gw_hits.iter().any(|v| v.contains("!is_oauth"))
             && bad_gw_hits.iter().any(|v| v.contains("fetch_codex_models_manifest_from_upstream")),
-        "G27 self-check must catch unguarded OAuth direct fallback (incl. 2nd site): {bad_gw_hits:?}"
+        "G27 self-check must catch unguarded OAuth direct fallback (incl. 2nd site)"
     );
 
     let bad_lib = r#"
@@ -5955,18 +5955,18 @@ fn g27_oauth_no_direct_fallback_and_proactive_refresh_permanent_rejection() {
     assert!(
         bad_lib_hits.iter().any(|v| v.contains("set_account_error"))
             && bad_lib_hits.iter().any(|v| v.contains("trigger_scheduler_reload_and_broadcast")),
-        "G27 self-check must catch missing set_account_error / reload: {bad_lib_hits:?}"
+        "G27 self-check must catch missing set_account_error / reload"
     );
 
     let (gw_sites, mut violations) = check_g27_oauth_direct_fallback(gw_rel, &gw_cleaned);
     assert!(
         gw_sites >= 3,
-        "G27 non-vacuous guard: expected >= 3 direct fallback sites in {gw_rel}, found {gw_sites}"
+        "G27 non-vacuous guard: expected >= 3 direct fallback sites in {gw_rel}"
     );
     let (lib_sites, lib_violations) = check_g27_proactive_oauth_rejection(lib_rel, &lib_cleaned);
     assert!(
         lib_sites >= 1,
-        "G27 non-vacuous guard: expected >= 1 proactive PermanentlyRejected arm in {lib_rel}, found {lib_sites}"
+        "G27 non-vacuous guard: expected >= 1 proactive PermanentlyRejected arm in {lib_rel}"
     );
     violations.extend(lib_violations);
     assert!(
@@ -6066,7 +6066,7 @@ fn g28_oauth_profile_headers_refresh_reason_and_fingerprint_stripping() {
     let (_, bad_oauth_hits) = check_g28_oauth_profile_and_reason("syn_oauth.rs", bad_oauth);
     assert!(
         bad_oauth_hits.len() >= 3,
-        "G28 self-check must catch missing profile helper and refresh_reason: {bad_oauth_hits:?}"
+        "G28 self-check must catch missing profile helper and refresh_reason"
     );
 
     let bad_fp = r#"
@@ -6088,7 +6088,7 @@ fn g28_oauth_profile_headers_refresh_reason_and_fingerprint_stripping() {
     let (oauth_sites, mut violations) = check_g28_oauth_profile_and_reason(oauth_rel, &oauth_cleaned);
     assert_eq!(
         oauth_sites, 2,
-        "G28 non-vacuous guard: expected 2 OAuth functions in {oauth_rel}, found {oauth_sites}"
+        "G28 non-vacuous guard: expected 2 OAuth functions in oauth.rs"
     );
     let (fp_sites, fp_violations) = check_g28_fingerprint_stripping(fp_rel, &fp_cleaned);
     assert_eq!(
