@@ -261,8 +261,8 @@ export function AdminAccountsPage({
   const hasToken = Boolean(getStoredToken());
 
   // OAuth onboarding state
-  const [priority, setPriority] = useState('2');
-  const [concurrency, setConcurrency] = useState('3');
+  const [priority, setPriority] = useState('1');
+  const [concurrency, setConcurrency] = useState('5');
   const [proxyId, setProxyId] = useState('');
   const [groupId, setGroupId] = useState('');
   const [oauthModal, setOauthModal] = useState<{ url: string; state: string } | null>(null);
@@ -366,8 +366,8 @@ export function AdminAccountsPage({
   const [editStatus, setEditStatus] = useState<EditAccountStatus>('active');
   const [editSchedulable, setEditSchedulable] = useState(true);
   const [editCodexOnly, setEditCodexOnly] = useState(false);
-  const [editPriority, setEditPriority] = useState('2');
-  const [editConcurrency, setEditConcurrency] = useState('6');
+  const [editPriority, setEditPriority] = useState('1');
+  const [editConcurrency, setEditConcurrency] = useState('5');
   const [editRateMultiplier, setEditRateMultiplier] = useState('1');
   const [editGroupIds, setEditGroupIds] = useState<number[]>([]);
   const [editPause5h, setEditPause5h] = useState('');
@@ -573,6 +573,8 @@ export function AdminAccountsPage({
     setOauthModal(null);
     setOauthCode('');
     setOauthName('');
+    setPriority('1');
+    setConcurrency('5');
     setCopiedAuthUrl(false);
     if (copyTimerRef.current) {
       clearTimeout(copyTimerRef.current);

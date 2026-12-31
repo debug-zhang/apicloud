@@ -894,22 +894,37 @@ describe('AdminAccountsPage', () => {
       state: 'st_def',
       code: 'raw_code_only',
       proxy_id: null,
-      priority: 2,
-      concurrency: 3,
+      priority: 1,
+      concurrency: 5,
       group_ids: [],
     });
 
-    // Re-open OAuth, copy once, verify 2s reset timer reverts button text, then copy again and unmount
+    // Re-open OAuth, modify priority/concurrency, cancel, then re-open -> resets to defaults (1 / 5)
     vi.useFakeTimers({ shouldAdvanceTime: true });
     await user.click(screen.getByRole('button', { name: /OAuth PKCE 授权接入/ }));
     const oauthDialog2 = await screen.findByRole('dialog', { name: 'OpenAI OAuth PKCE 授权接入' });
-    await user.click(within(oauthDialog2).getByRole('button', { name: /复制链接/ }));
-    expect(within(oauthDialog2).getByRole('button', { name: /已复制/ })).toBeInTheDocument();
+    const prio2 = within(oauthDialog2).getByLabelText('优先级（1 最高）') as HTMLInputElement;
+    const conc2 = within(oauthDialog2).getByLabelText('并发上限（1–500）') as HTMLInputElement;
+    expect(prio2.value).toBe('1');
+    expect(conc2.value).toBe('5');
+    await user.clear(prio2);
+    await user.type(prio2, '9');
+    await user.clear(conc2);
+    await user.type(conc2, '25');
+    await user.click(within(oauthDialog2).getByRole('button', { name: '取消' }));
+
+    await user.click(screen.getByRole('button', { name: /OAuth PKCE 授权接入/ }));
+    const oauthDialog3 = await screen.findByRole('dialog', { name: 'OpenAI OAuth PKCE 授权接入' });
+    expect((within(oauthDialog3).getByLabelText('优先级（1 最高）') as HTMLInputElement).value).toBe('1');
+    expect((within(oauthDialog3).getByLabelText('并发上限（1–500）') as HTMLInputElement).value).toBe('5');
+
+    await user.click(within(oauthDialog3).getByRole('button', { name: /复制链接/ }));
+    expect(within(oauthDialog3).getByRole('button', { name: /已复制/ })).toBeInTheDocument();
     await vi.advanceTimersByTimeAsync(2100);
     await waitFor(() => {
-      expect(within(oauthDialog2).getByRole('button', { name: /复制链接/ })).toBeInTheDocument();
+      expect(within(oauthDialog3).getByRole('button', { name: /复制链接/ })).toBeInTheDocument();
     });
-    await user.click(within(oauthDialog2).getByRole('button', { name: /复制链接/ }));
+    await user.click(within(oauthDialog3).getByRole('button', { name: /复制链接/ }));
     unmount();
   });
 

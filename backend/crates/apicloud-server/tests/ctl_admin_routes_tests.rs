@@ -1202,14 +1202,33 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
     assert_eq!(st, StatusCode::OK, "create apikey account failed: {acc2}");
     let acc2_id = acc2["id"].as_i64().unwrap();
 
+    let (st, acc_def) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "ApiKeyDefaultPrioConc",
+                "auth_type": "apikey",
+                "credentials": { "api_key": "sk-upstream-def", "base_url": "https://93.184.216.34/v1" },
+                "group_ids": [1]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create default apikey account failed: {acc_def}");
+    let acc_def_id = acc_def["id"].as_i64().unwrap();
+
     // Reload snapshot synchronously so list_accounts sees both accounts immediately
     h.state.reload_scheduler_snapshot().await;
     let (st, accs) = h.req(Method::GET, "/api/v1/admin/accounts", Some(&admin_tok), None).await;
     assert_eq!(st, StatusCode::OK);
     let a1_dto = accs["accounts"].as_array().unwrap().iter().find(|a| a["id"] == acc1_id).unwrap();
     let a2_dto = accs["accounts"].as_array().unwrap().iter().find(|a| a["id"] == acc2_id).unwrap();
+    let a_def_dto = accs["accounts"].as_array().unwrap().iter().find(|a| a["id"] == acc_def_id).unwrap();
     assert_eq!(a1_dto["concurrency"], 500, "concurrency must clamp to 500");
     assert_eq!(a2_dto["concurrency"], 1, "concurrency must clamp to 1");
+    assert_eq!(a_def_dto["priority"], 1, "CreateAccountReq default priority must be 1");
+    assert_eq!(a_def_dto["concurrency"], 5, "CreateAccountReq default concurrency must be 5");
     assert_eq!(a1_dto["codex_cli_only"], true);
     assert_eq!(a1_dto["codex_fingerprint_mode"], "device");
 
@@ -2822,6 +2841,14 @@ async fn test_admin_round2_mock_upstream_proxy_probe_oauth_exchange_quota_refres
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ex_unknown["plan_type"], "unknown");
+    let unknown_id = ex_unknown["id"].as_i64().unwrap();
+    let (def_prio, def_conc): (i32, i32) =
+        sqlx::query_as("SELECT priority, concurrency FROM accounts WHERE id = $1")
+            .bind(unknown_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!((def_prio, def_conc), (1, 5));
 
     // =========================================================================
     // PART C: `refresh_account_quota` full flow (200 + plan_type writeback + pre-refresh + 401 retry + 429)

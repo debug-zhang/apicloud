@@ -5785,10 +5785,10 @@ fn default_auth_type() -> String {
     "apikey".to_string()
 }
 fn default_priority() -> i32 {
-    2
+    1
 }
 fn default_acc_conc() -> i32 {
-    3
+    5
 }
 
 fn parse_strict_auth_type(raw: &str) -> Result<AccountAuthType, AppError> {
@@ -6812,8 +6812,8 @@ pub async fn openai_oauth_exchange(
     .bind(&creds_enc)
     .bind(&initial_extra)
     .bind(req.proxy_id)
-    .bind(req.priority.unwrap_or(2).clamp(1, 100))
-    .bind(req.concurrency.unwrap_or(3).clamp(1, 500))
+    .bind(req.priority.unwrap_or(1).clamp(1, 100))
+    .bind(req.concurrency.unwrap_or(5).clamp(1, 500))
     .bind(sub_exp)
     .fetch_one(&mut *tx)
     .await
