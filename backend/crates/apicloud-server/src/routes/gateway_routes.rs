@@ -3,7 +3,7 @@ use apicloud_core::client_gate::{
     InboundClientKind, enforce_account_codex_only, enforce_gateway_client_allowlist,
     is_valid_stainless_lang,
 };
-use apicloud_core::config::QuotaAutoPauseDefaults;
+use apicloud_core::config::{CodexClientPolicy, QuotaAutoPauseDefaults};
 use apicloud_core::domain::{
     AccountSnapshot, ApiKeyAuthSnapshot, OpsErrorLogEvent, ProxySnapshot, UsageSettlementEvent,
 };
@@ -23,9 +23,9 @@ use apicloud_openai::catalog::{
 };
 use apicloud_openai::fingerprint::{
     apply_fingerprint_body, apply_fingerprint_headers, effective_fingerprint_mode,
-    resolve_codex_fingerprint_ids,
+    resolve_account_os_profile, resolve_codex_fingerprint_ids,
 };
-use apicloud_openai::oauth::build_codex_oauth_client_headers;
+use apicloud_openai::oauth::build_codex_oauth_client_headers_for_profile;
 use apicloud_openai::pool::read_response_bytes_bounded_tracked;
 use apicloud_openai::sse::{
     FirstOutputStage, MAX_FIRST_OUTPUT_STAGE_BYTES, ResponsesToChatSseTranslator,
@@ -46,8 +46,8 @@ use apicloud_openai::upstream_error::{
 };
 use apicloud_openai::ws::{
     UPSTREAM_WS_MAX_FRAME_SIZE, UPSTREAM_WS_MAX_MESSAGE_SIZE, UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE,
-    UpstreamWsPool, compute_handshake_compat_key, rewrite_capacity_shed_ws_frame,
-    ws_close_with_timeout,
+    UpstreamWsPool, compute_handshake_compat_key, compute_outbound_handshake_compat_key,
+    rewrite_capacity_shed_ws_frame, ws_close_with_timeout,
 };
 use apicloud_redis::cache::QuotaEntityKey;
 use apicloud_redis::lua::{
@@ -1484,7 +1484,15 @@ async fn send_upstream_with_ct_and_proxy_failover(
     if let Some(bp) = backup_proxy {
         proxies_to_try.push((Some(bp), Some(bp.id)));
     } else if primary_proxy.is_some_and(|p| p.fallback_mode == "direct") {
-        proxies_to_try.push((None, None));
+        if !is_oauth {
+            proxies_to_try.push((None, None));
+        } else {
+            warn!(
+                account_id = acc.id,
+                proxy_id = ?primary_proxy.map(|p| p.id),
+                "Blocked direct fallback for OAuth account to prevent origin IP exposure"
+            );
+        }
     }
 
     let mut last_err = ("Upstream transport error".to_string(), false, primary_proxy.map(|p| p.id));
@@ -1516,12 +1524,33 @@ async fn send_upstream_with_ct_and_proxy_failover(
         for (hk, hv) in extra_headers {
             rb = rb.header(hk.as_str(), hv.as_str());
         }
+        let has_explicit_cookie = extra_headers
+            .iter()
+            .any(|(hk, _)| hk.eq_ignore_ascii_case("cookie"));
+        if is_oauth
+            && !has_explicit_cookie
+            && let Some(cookie_hdr) = state
+                .http_pool
+                .infra_cookie_header_for_request(acc.id, *px_id, upstream_url)
+        {
+            rb = rb.header("Cookie", cookie_hdr);
+        }
         if compressed_zstd {
             rb = rb.header("Content-Encoding", "zstd");
         }
         let body_for_try = send_bytes.clone();
         match tokio::time::timeout(timeout, rb.body(body_for_try).send()).await {
-            Ok(Ok(r)) => return Ok((r, *px_id)),
+            Ok(Ok(r)) => {
+                if is_oauth {
+                    state.http_pool.record_infra_cookies_from_response(
+                        acc.id,
+                        *px_id,
+                        upstream_url,
+                        r.headers(),
+                    );
+                }
+                return Ok((r, *px_id));
+            }
             Ok(Err(e)) => {
                 let cooldowns = state.settings.load().cooldowns.clone();
                 let (h2_recorded, err_str) = state.http_pool.handle_transport_error(
@@ -2542,6 +2571,11 @@ async fn handle_responses_inner(
                 } => {
                     dispatched_hops = dispatched_hops.saturating_add(1);
                     all_hops_capacity_shed = false;
+                    if let Some(pid) = used_proxy_id {
+                        state
+                            .ewma
+                            .record_proxy_waf_cooldown(pid, cooldown_secs.min(180));
+                    }
                     max_retry_after = Some(max_retry_after.unwrap_or(0).max(cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
@@ -2573,6 +2607,11 @@ async fn handle_responses_inner(
                 UpstreamErrorAction::CloudflareHtml403 { cooldown_secs } => {
                     dispatched_hops = dispatched_hops.saturating_add(1);
                     all_hops_capacity_shed = false;
+                    if let Some(pid) = used_proxy_id {
+                        state
+                            .ewma
+                            .record_proxy_waf_cooldown(pid, cooldown_secs.min(180));
+                    }
                     max_retry_after = Some(max_retry_after.unwrap_or(0).max(cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
@@ -4025,16 +4064,25 @@ async fn handle_responses_inner(
                     state_bg
                         .ewma
                         .record_model_success(acc_bg.id, &upstream_model_bg);
+                    if let Some(pid) = used_proxy_id {
+                        state_bg.ewma.record_proxy_success(pid);
+                    }
                 } else if let Some(ft) = attempt_first_token_ms {
                     state_bg.ewma.record_success(acc_bg.id, ft);
                     state_bg
                         .ewma
                         .record_model_success(acc_bg.id, &upstream_model_bg);
+                    if let Some(pid) = used_proxy_id {
+                        state_bg.ewma.record_proxy_success(pid);
+                    }
                 } else {
                     state_bg.ewma.record_success_no_ttft(acc_bg.id);
                     state_bg
                         .ewma
                         .record_model_success(acc_bg.id, &upstream_model_bg);
+                    if let Some(pid) = used_proxy_id {
+                        state_bg.ewma.record_proxy_success(pid);
+                    }
                 }
 
                 // R2-029 / R2-227: Prefer upstream-reported model & service_tier for accurate billing.
@@ -4524,6 +4572,9 @@ async fn handle_responses_inner(
             state_ns
                 .ewma
                 .record_model_success(acc_ns.id, &upstream_model_ns);
+            if let Some(pid) = used_proxy_id {
+                state_ns.ewma.record_proxy_success(pid);
+            }
 
             // R2-201: Record x-codex-turn-state provenance on non-streaming / compact responses too.
             if up_hdrs_ns.contains_key("x-codex-turn-state") {
@@ -4910,10 +4961,13 @@ fn prepare_upstream_responses_request(
             responses_lite,
             fp_ids.as_ref(),
         )?;
-        let mut hdrs: Vec<(String, String)> = build_codex_oauth_client_headers(Some(codex_cfg))
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
+        let mut hdrs: Vec<(String, String)> = build_codex_oauth_client_headers_for_profile(
+            Some(codex_cfg),
+            resolve_account_os_profile(acc).as_deref(),
+        )
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
         if let Some(cid) = acc
             .credentials
             .get("chatgpt_account_id")
@@ -5048,12 +5102,35 @@ async fn checkout_or_dial_ws_with_proxy_failover(
     if let Some(bp) = backup_proxy {
         proxies_to_try.push((Some(bp), Some(bp.id)));
     } else if primary_proxy.is_some_and(|p| p.fallback_mode == "direct") {
-        proxies_to_try.push((None, None));
+        if !is_oauth {
+            proxies_to_try.push((None, None));
+        } else {
+            warn!(
+                account_id = acc_id,
+                proxy_id = ?primary_proxy.map(|p| p.id),
+                "Blocked direct fallback for OAuth account to prevent origin IP exposure"
+            );
+        }
     }
 
     let cooldowns = state.settings.load().cooldowns.clone();
+    let has_explicit_cookie = extra_headers
+        .iter()
+        .any(|(hk, _)| hk.eq_ignore_ascii_case("cookie"));
     let mut last_err: Option<(Box<apicloud_openai::ws::WsDialFailure>, Option<i64>)> = None;
     for (idx, (px, px_id)) in proxies_to_try.iter().enumerate() {
+        let mut attempt_headers_owned: Option<Vec<(String, String)>> = None;
+        if is_oauth
+            && !has_explicit_cookie
+            && let Some(cookie_hdr) = state
+                .http_pool
+                .infra_cookie_header_for_request(acc_id, *px_id, ws_url)
+        {
+            let mut h = extra_headers.to_vec();
+            h.push(("Cookie".into(), cookie_hdr));
+            attempt_headers_owned = Some(h);
+        }
+        let attempt_headers = attempt_headers_owned.as_deref().unwrap_or(extra_headers);
         let ws_key = UpstreamWsPool::make_key(acc_id, *px, compat_key.to_string());
         match state
             .ws_pool
@@ -5064,14 +5141,32 @@ async fn checkout_or_dial_ws_with_proxy_failover(
                 *px,
                 ws_url,
                 bearer,
-                extra_headers,
+                attempt_headers,
                 force_fresh,
                 Some(&cooldowns),
             )
             .await
         {
-            Ok(conn) => return Ok((conn, *px_id)),
+            Ok(conn) => {
+                if is_oauth {
+                    state.http_pool.record_infra_cookies_from_response(
+                        acc_id,
+                        *px_id,
+                        ws_url,
+                        &conn.response_headers,
+                    );
+                }
+                return Ok((conn, *px_id));
+            }
             Err(fail) => {
+                if is_oauth && !fail.headers.is_empty() {
+                    state.http_pool.record_infra_cookies_from_response(
+                        acc_id,
+                        *px_id,
+                        ws_url,
+                        &fail.headers,
+                    );
+                }
                 // Only fail over to backup proxy/direct when transport/dial failed or proxy returned 407.
                 let is_proxy_transport_err = fail.status.is_none() || fail.status == Some(407);
                 if is_proxy_transport_err && idx + 1 < proxies_to_try.len() {
@@ -5642,9 +5737,10 @@ async fn run_ws_session(
                             let mut extra_hdrs: Vec<(String, String)> = Vec::new();
                             if is_oauth {
                                 extra_hdrs.push(("OpenAI-Beta".into(), ws_beta));
-                                for (hk, hv) in
-                                    build_codex_oauth_client_headers(Some(&settings.codex_client))
-                                {
+                                for (hk, hv) in build_codex_oauth_client_headers_for_profile(
+                                    Some(&settings.codex_client),
+                                    resolve_account_os_profile(&acc).as_deref(),
+                                ) {
                                     extra_hdrs.push((hk.to_string(), hv));
                                 }
                                 if let Some(cid) = acc
@@ -5687,13 +5783,26 @@ async fn run_ws_session(
                                 extra_hdrs.push(("OpenAI-Beta".into(), ws_beta));
                             }
 
-                            let compat_key = compute_handshake_compat_key(
-                                snap.api_key_id,
-                                &inbound_headers,
-                                &ws_url,
-                                fp_mode.as_str(),
-                                &bearer,
-                            );
+                            // Use converged outbound headers for OAuth accounts so heterogeneous inbound
+                            // telemetry headers never fragment the WS pool; keep inbound session isolation
+                            // for non-OAuth apikey accounts whose `extra_hdrs` omits `session-id`/`user-agent`.
+                            let compat_key = if is_oauth {
+                                compute_outbound_handshake_compat_key(
+                                    snap.api_key_id,
+                                    &extra_hdrs,
+                                    &ws_url,
+                                    fp_mode.as_str(),
+                                    &bearer,
+                                )
+                            } else {
+                                compute_handshake_compat_key(
+                                    snap.api_key_id,
+                                    &inbound_headers,
+                                    &ws_url,
+                                    fp_mode.as_str(),
+                                    &bearer,
+                                )
+                            };
 
                             let (mut up_conn, mut used_ws_proxy_id) = match checkout_or_dial_ws_with_proxy_failover(
                                 &state,
@@ -5817,6 +5926,12 @@ async fn run_ws_session(
                                                 cooldown_secs,
                                                 ..
                                             } => {
+                                                if let Some(pid) = failed_ws_px_id {
+                                                    state.ewma.record_proxy_waf_cooldown(
+                                                        pid,
+                                                        cooldown_secs.min(180),
+                                                    );
+                                                }
                                                 let _ = set_account_temp_unschedulable(
                                                     &state.db,
                                                     acc.id,
@@ -5999,6 +6114,35 @@ async fn run_ws_session(
                                     if let Some(r) = outbound_val.get_mut("response") {
                                         apply_fingerprint_body(r, fp);
                                     }
+                                    let has_top_fp_fields =
+                                        outbound_val.as_object().is_some_and(|o| {
+                                            o.contains_key("client_metadata")
+                                                || o.contains_key("prompt_cache_key")
+                                        });
+                                    if has_top_fp_fields {
+                                        let mut tmp = serde_json::Map::new();
+                                        if let Some(obj) = outbound_val.as_object() {
+                                            if let Some(cm) = obj.get("client_metadata") {
+                                                tmp.insert("client_metadata".into(), cm.clone());
+                                            }
+                                            if let Some(pck) = obj.get("prompt_cache_key") {
+                                                tmp.insert("prompt_cache_key".into(), pck.clone());
+                                            }
+                                        }
+                                        let mut tmp_val = Value::Object(tmp);
+                                        apply_fingerprint_body(&mut tmp_val, fp);
+                                        if let (Some(obj), Some(res_obj)) =
+                                            (outbound_val.as_object_mut(), tmp_val.as_object())
+                                        {
+                                            for key in ["client_metadata", "prompt_cache_key"] {
+                                                if obj.contains_key(key)
+                                                    && let Some(v) = res_obj.get(key)
+                                                {
+                                                    obj.insert(key.into(), v.clone());
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else {
                                     apply_fingerprint_body(&mut outbound_val, fp);
                                 }
@@ -6163,6 +6307,12 @@ async fn run_ws_session(
                                                     cooldown_secs,
                                                     ..
                                                 } => {
+                                                    if let Some(pid) = failed_ws_px_id {
+                                                        state.ewma.record_proxy_waf_cooldown(
+                                                            pid,
+                                                            cooldown_secs.min(180),
+                                                        );
+                                                    }
                                                     let _ = set_account_temp_unschedulable(
                                                         &state.db,
                                                         acc.id,
@@ -7422,16 +7572,25 @@ async fn run_ws_session(
                                 state
                                     .ewma
                                     .record_model_success(acc.id, &upstream_ws_model);
+                                if let Some(pid) = used_ws_proxy_id {
+                                    state.ewma.record_proxy_success(pid);
+                                }
                             } else if let Some(ft) = attempt_first_ms {
                                 state.ewma.record_success(acc.id, ft);
                                 state
                                     .ewma
                                     .record_model_success(acc.id, &upstream_ws_model);
+                                if let Some(pid) = used_ws_proxy_id {
+                                    state.ewma.record_proxy_success(pid);
+                                }
                             } else {
                                 state.ewma.record_success_no_ttft(acc.id);
                                 state
                                     .ewma
                                     .record_model_success(acc.id, &upstream_ws_model);
+                                if let Some(pid) = used_ws_proxy_id {
+                                    state.ewma.record_proxy_success(pid);
+                                }
                             }
 
                             if (turn_completed || turn_terminal_non_error || turn_failed)
@@ -7842,17 +8001,99 @@ async fn store_verified_models_manifest(
     etag
 }
 
+fn canonical_codex_client_version(codex_cfg: &CodexClientPolicy) -> String {
+    let trimmed = codex_cfg.canonical_client_version.trim();
+    if trimmed.is_empty() {
+        CodexClientPolicy::default().canonical_client_version
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn render_codex_manifest_for_group(
+    raw_text: &str,
+    group: &apicloud_core::domain::GroupSnapshot,
+    want_standard: bool,
+) -> String {
+    let filtered = filter_codex_manifest_by_allowlist(raw_text, group);
+    if want_standard {
+        if let Ok(mv) = serde_json::from_str::<Value>(&filtered) {
+            serde_json::to_string(&codex_manifest_to_standard_list(&mv, group))
+                .unwrap_or(filtered)
+        } else {
+            filtered
+        }
+    } else {
+        filtered
+    }
+}
+
 /// Probe up to 3 eligible upstream OAuth accounts (filtering ineligible accounts BEFORE counting `probed < 3`, BE-03)
-/// and log `warn!` diagnostics on upstream probe failures.
+/// using a shared raw manifest cache `models:codex:raw:{canonical_ver}` so multiple inbound client minor versions
+/// share one upstream fetch. Logs `warn!` diagnostics on upstream probe failures.
 async fn fetch_codex_models_manifest_from_upstream(
     state: &AppState,
     group: &apicloud_core::domain::GroupSnapshot,
     client_kind: InboundClientKind,
     headers: &HeaderMap,
-    client_ver: &str,
     want_standard: bool,
 ) -> Option<String> {
     let settings = state.settings.load();
+    let canonical_ver = canonical_codex_client_version(&settings.codex_client);
+    let raw_cache_key = format!("models:codex:raw:{canonical_ver}");
+    let now_epoch = Utc::now().timestamp();
+
+    // Fast path: fresh shared raw manifest in L1.
+    if let Some((_, raw_l1)) = state.models_l1.get(&raw_cache_key)
+        && let Some(env) = decode_models_cache_envelope(&raw_l1)
+        && env.verified
+        && now_epoch < env.fresh_until_epoch
+    {
+        return Some(render_codex_manifest_for_group(&env.body, group, want_standard));
+    }
+
+    // Distinct key (`models:codex:raw:*`) from outer group cache key (`models:codex:g*`), avoiding reentrant deadlock.
+    if state.models_sf.len() > 256 {
+        state.models_sf.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    let raw_sf_lock = state
+        .models_sf
+        .entry(raw_cache_key.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _raw_sf_guard = raw_sf_lock.lock().await;
+
+    let now_epoch = Utc::now().timestamp();
+    if let Some((_, raw_l1)) = state.models_l1.get(&raw_cache_key)
+        && let Some(env) = decode_models_cache_envelope(&raw_l1)
+        && env.verified
+        && now_epoch < env.fresh_until_epoch
+    {
+        return Some(render_codex_manifest_for_group(&env.body, group, want_standard));
+    }
+
+    if let Ok(Some(raw_l2)) = get_models_manifest_cache(&state.redis, &raw_cache_key).await {
+        if let Some(env) = decode_models_cache_envelope(&raw_l2) {
+            if env.verified && now_epoch < env.fresh_until_epoch {
+                state
+                    .models_l1
+                    .insert(raw_cache_key.clone(), (env.etag.clone(), raw_l2));
+                return Some(render_codex_manifest_for_group(&env.body, group, want_standard));
+            }
+        } else if validate_codex_manifest_health(raw_l2.as_bytes(), &settings.models_cache).is_ok() {
+            let etag = compute_etag(raw_l2.as_bytes());
+            let mc = &settings.models_cache;
+            let fresh_until = now_epoch.saturating_add(mc.ttl_seconds as i64);
+            let stale_until = fresh_until.saturating_add(mc.stale_while_revalidate_seconds as i64);
+            let wrapped =
+                encode_models_cache_envelope(fresh_until, stale_until, true, &etag, &raw_l2);
+            state
+                .models_l1
+                .insert(raw_cache_key.clone(), (etag, wrapped));
+            return Some(render_codex_manifest_for_group(&raw_l2, group, want_standard));
+        }
+    }
+
     let snap_pool = state.snapshots.load();
 
     let mut candidate_accs: Vec<Arc<AccountSnapshot>> = Vec::new();
@@ -7919,12 +8160,14 @@ async fn fetch_codex_models_manifest_from_upstream(
             .codex_models_url
             .as_deref()
             .unwrap_or(CHATGPT_CODEX_MODELS_URL);
-        let url = format!("{models_base}?client_version={client_ver}");
-        let mut hdrs: Vec<(String, String)> =
-            build_codex_oauth_client_headers(Some(&settings.codex_client))
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect();
+        let url = format!("{models_base}?client_version={canonical_ver}");
+        let mut hdrs: Vec<(String, String)> = build_codex_oauth_client_headers_for_profile(
+            Some(&settings.codex_client),
+            resolve_account_os_profile(acc).as_deref(),
+        )
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
         if let Some(fp) = resolve_codex_fingerprint_ids(
             acc,
             headers,
@@ -7949,10 +8192,14 @@ async fn fetch_codex_models_manifest_from_upstream(
             .as_deref()
             .is_some_and(|p| p.fallback_mode == "direct")
         {
-            proxies_to_try.push((None, None));
+            warn!(
+                account_id = acc.id,
+                proxy_id = ?resolved_px.primary.as_deref().map(|p| p.id),
+                "Blocked direct fallback for OAuth account to prevent origin IP exposure"
+            );
         }
 
-        // R2-035 / R2-121 / BE-03: 15s request timeout + backup proxy/direct failover + redacted warn diagnostics.
+        // R2-035 / R2-121 / BE-03: 15s request timeout + backup proxy failover + redacted warn diagnostics.
         let mut resp_opt: Option<(wreq::Response, Option<i64>)> = None;
         for (idx, (px, px_id)) in proxies_to_try.iter().enumerate() {
             let has_fallback = idx + 1 < proxies_to_try.len();
@@ -7977,12 +8224,24 @@ async fn fetch_codex_models_manifest_from_upstream(
             for (k, v) in &hdrs {
                 req = req.header(k.as_str(), v.as_str());
             }
+            if let Some(cookie_hdr) = state
+                .http_pool
+                .infra_cookie_header_for_request(acc.id, *px_id, &url)
+            {
+                req = req.header("Cookie", cookie_hdr);
+            }
             if let Some(cid) = chatgpt_account_id {
                 req = req.header("chatgpt-account-id", cid);
             }
 
             match tokio::time::timeout(std::time::Duration::from_secs(15), req.send()).await {
                 Ok(Ok(r)) => {
+                    state.http_pool.record_infra_cookies_from_response(
+                        acc.id,
+                        *px_id,
+                        &url,
+                        r.headers(),
+                    );
                     resp_opt = Some((r, *px_id));
                     break;
                 }
@@ -8061,19 +8320,19 @@ async fn fetch_codex_models_manifest_from_upstream(
 
         match validate_codex_manifest_health(bytes.as_ref(), &settings.models_cache) {
             Ok(_) => {
-                let filtered = filter_codex_manifest_by_allowlist(text, group);
-                // R2-035: Convert to standard OpenAI list if `?format=standard` was requested!
-                let final_body = if want_standard {
-                    if let Ok(mv) = serde_json::from_str::<Value>(&filtered) {
-                        serde_json::to_string(&codex_manifest_to_standard_list(&mv, group))
-                            .unwrap_or(filtered)
-                    } else {
-                        filtered
-                    }
-                } else {
-                    filtered
-                };
-                return Some(final_body);
+                if let Some(pid) = hit_px_id {
+                    state.ewma.record_proxy_success(pid);
+                }
+                let mc = &settings.models_cache;
+                let _ = store_verified_models_manifest(
+                    state,
+                    &raw_cache_key,
+                    text,
+                    mc.ttl_seconds,
+                    mc.stale_while_revalidate_seconds,
+                )
+                .await;
+                return Some(render_codex_manifest_for_group(text, group, want_standard));
             }
             Err(reason) => {
                 warn!(account_id = acc.id, %reason, "Rejected shrunk or malformed Codex manifest");
@@ -8091,7 +8350,6 @@ fn spawn_models_swr_refresh(
     group: apicloud_core::domain::GroupSnapshot,
     client_kind: InboundClientKind,
     headers: HeaderMap,
-    client_ver: String,
     want_standard: bool,
 ) {
     let state_bg = state.clone();
@@ -8114,7 +8372,6 @@ fn spawn_models_swr_refresh(
             &group,
             client_kind,
             &headers,
-            &client_ver,
             want_standard,
         )
         .await
@@ -8209,7 +8466,6 @@ pub async fn list_models(
                         snap.group.clone(),
                         client_kind,
                         headers.clone(),
-                        client_ver.clone(),
                         want_standard,
                     );
                 }
@@ -8245,7 +8501,6 @@ pub async fn list_models(
                     snap.group.clone(),
                     client_kind,
                     headers.clone(),
-                    client_ver.clone(),
                     want_standard,
                 );
                 return build_cached_json_response(&headers, &env.etag, env.body, "STALE");
@@ -8276,7 +8531,6 @@ pub async fn list_models(
                     snap.group.clone(),
                     client_kind,
                     headers.clone(),
-                    client_ver.clone(),
                     want_standard,
                 );
                 return build_cached_json_response(&headers, &env.etag, env.body, "STALE");
@@ -8328,7 +8582,6 @@ pub async fn list_models(
         &snap.group,
         client_kind,
         &headers,
-        &client_ver,
         want_standard,
     )
     .await;
@@ -8637,11 +8890,13 @@ pub async fn alpha_search(
 
         // R2-062 / CODE P1-3: Attach canonical Codex headers (`version`, `originator`, `User-Agent`)
         // + chatgpt-account-id + fingerprint headers.
-        let mut extra_hdrs: Vec<(String, String)> =
-            build_codex_oauth_client_headers(Some(&settings.codex_client))
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect();
+        let mut extra_hdrs: Vec<(String, String)> = build_codex_oauth_client_headers_for_profile(
+            Some(&settings.codex_client),
+            resolve_account_os_profile(acc).as_deref(),
+        )
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
         if let Some(cid) = acc
             .credentials
             .get("chatgpt_account_id")
@@ -8791,6 +9046,11 @@ pub async fn alpha_search(
                     cooldown_secs,
                     snippet,
                 } => {
+                    if let Some(pid) = used_px_id {
+                        state
+                            .ewma
+                            .record_proxy_waf_cooldown(pid, (*cooldown_secs).min(180));
+                    }
                     max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
@@ -8803,6 +9063,11 @@ pub async fn alpha_search(
                     true
                 }
                 UpstreamErrorAction::CloudflareHtml403 { cooldown_secs } => {
+                    if let Some(pid) = used_px_id {
+                        state
+                            .ewma
+                            .record_proxy_waf_cooldown(pid, (*cooldown_secs).min(180));
+                    }
                     max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
@@ -8847,9 +9112,19 @@ pub async fn alpha_search(
                     .await;
                     true
                 }
-                UpstreamErrorAction::OAuthTokenInvalid { missing_scope, .. } => {
+                UpstreamErrorAction::OAuthTokenInvalid {
+                    missing_scope,
+                    snippet,
+                } => {
                     // R2-062: Trigger detached OAuth refresh on 401!
-                    if !missing_scope && refreshed.insert(acc.id) {
+                    if *missing_scope {
+                        let _ = set_account_error(
+                            &state.db,
+                            acc.id,
+                            &format!("OAuth missing scope: {snippet}"),
+                        )
+                        .await;
+                    } else if refreshed.insert(acc.id) {
                         match state.refresh_and_persist_oauth_token(acc.id).await {
                             OAuthRefreshOutcome::Refreshed(_) => {
                                 continue;
@@ -8872,6 +9147,13 @@ pub async fn alpha_search(
                                 .await;
                             }
                         }
+                    } else {
+                        let _ = set_account_error(
+                            &state.db,
+                            acc.id,
+                            &format!("OAuth token still invalid after refresh: {snippet}"),
+                        )
+                        .await;
                     }
                     state.ewma.record_error(acc.id);
                     true
@@ -9029,6 +9311,9 @@ pub async fn alpha_search(
             state_bg
                 .ewma
                 .record_model_success(acc_bg.id, "codex-alpha-search");
+            if let Some(pid) = used_px_id {
+                state_bg.ewma.record_proxy_success(pid);
+            }
 
             let ev = UsageSettlementEvent {
                 id: Uuid::now_v7(),
@@ -9745,6 +10030,11 @@ async fn proxy_apikey_json_endpoint(
                     cooldown_secs,
                     snippet,
                 } => {
+                    if let Some(pid) = used_px_id {
+                        state
+                            .ewma
+                            .record_proxy_waf_cooldown(pid, (*cooldown_secs).min(180));
+                    }
                     max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
@@ -9757,6 +10047,11 @@ async fn proxy_apikey_json_endpoint(
                     true
                 }
                 UpstreamErrorAction::CloudflareHtml403 { cooldown_secs } => {
+                    if let Some(pid) = used_px_id {
+                        state
+                            .ewma
+                            .record_proxy_waf_cooldown(pid, (*cooldown_secs).min(180));
+                    }
                     max_retry_after = Some(max_retry_after.unwrap_or(0).max(*cooldown_secs));
                     let _ = set_account_temp_unschedulable(
                         &state.db,
@@ -9967,6 +10262,9 @@ async fn proxy_apikey_json_endpoint(
             state_bg
                 .ewma
                 .record_model_success(acc_bg.id, &upstream_model_bg);
+            if let Some(pid) = used_px_id {
+                state_bg.ewma.record_proxy_success(pid);
+            }
 
             if require_image_gen {
                 // R2-227: Bill strictly by actual produced images in `data[]` (0 if `data: []`)!
@@ -11118,7 +11416,7 @@ mod unit_tests {
                 "chatgpt_account_id": "acct_123"
             }),
             json!({
-                "codex_fingerprint_mode": "converged",
+                "codex_fingerprint_mode": "session",
                 "codex_fingerprint_seed": "11111111-2222-4333-8444-555555555555"
             }),
         );
@@ -11126,6 +11424,8 @@ mod unit_tests {
         inbound.insert("conversation_id", HeaderValue::from_static("conv_1"));
         inbound.insert("x-responses-lite", HeaderValue::from_static("1"));
         inbound.insert("x-codex-turn-state", HeaderValue::from_static("ts_secret"));
+        inbound.insert("x-oai-attestation", HeaderValue::from_static("att_secret"));
+        inbound.insert("traceparent", HeaderValue::from_static("00-abcd-ef01-01"));
 
         let req_val = json!({"model": "gpt-5.4", "input": "hello"});
         let raw_bytes = Bytes::from(req_val.to_string());
@@ -11150,12 +11450,29 @@ mod unit_tests {
         assert!(is_oauth);
         assert_eq!(bearer, "oauth-tok-xyz");
         assert!(hdrs.iter().any(|(k, v)| k == "chatgpt-account-id" && v == "acct_123"));
-        assert!(hdrs.iter().any(|(k, v)| k == "conversation_id" && v == "conv_1"));
+        let body_v: Value = serde_json::from_slice(&body).unwrap();
+        let converged_sid = body_v["client_metadata"]["session_id"]
+            .as_str()
+            .expect("session fingerprint mode must converge client_metadata.session_id");
+        assert_ne!(converged_sid, "conv_1");
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "conversation_id" && v == converged_sid),
+            "session fingerprint mode must converge conversation_id to match session_id"
+        );
         assert!(
             !hdrs.iter().any(|(k, _)| k == "x-codex-turn-state"),
             "R2-072: missing provenance must NOT forward x-codex-turn-state"
         );
-        let body_v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-codex-installation-id")),
+            "session fingerprint mode must converge x-codex-installation-id"
+        );
+        assert!(
+            !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-oai-attestation")
+                || k.eq_ignore_ascii_case("traceparent")),
+            "session fingerprint mode must strip attestation and traceparent"
+        );
         assert_eq!(body_v["parallel_tool_calls"], json!(false));
 
         // 2. Provenance owned by DIFFERENT account -> STILL blocked

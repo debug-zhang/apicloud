@@ -13,8 +13,9 @@ use apicloud_db::migrations::run_migrations;
 use apicloud_db::partitions::{ensure_partitions, spawn_partition_maintainer};
 use apicloud_db::repos::{
     auto_pause_expired_accounts, cleanup_stale_tables, load_model_pricing_overrides,
-    load_or_create_secret, load_runtime_settings, load_scheduler_pool_data,
+    load_or_create_secret, load_runtime_settings, load_scheduler_pool_data, set_account_error,
 };
+use apicloud_openai::oauth::OAuthRefreshReason;
 use apicloud_openai::pool::UpstreamClientPool;
 use apicloud_openai::ws::UpstreamWsPool;
 use apicloud_redis::cache::{
@@ -307,6 +308,7 @@ pub async fn init_app_state(
                         InvalidationEvent::ProxyEvict { proxy_id } => {
                             st.http_pool.evict_proxy(proxy_id);
                             st.ws_pool.evict_proxy(proxy_id);
+                            st.ewma.reset_proxy(proxy_id);
                         }
                         InvalidationEvent::PricingOverrides => st.reload_pricing_overrides().await,
                         _ => {}
@@ -374,15 +376,24 @@ pub async fn init_app_state(
         let state_oauth = state.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            let mut transient_backoff: std::collections::HashMap<i64, (u32, Instant)> =
+                std::collections::HashMap::new();
             loop {
                 tokio::select! {
                     _ = state_oauth.shutdown_token.cancelled() => break,
                     _ = ticker.tick() => {}
                 }
+                let now_inst = Instant::now();
+                if transient_backoff.len() > 2048 {
+                    transient_backoff.retain(|_, (_, until)| *until > now_inst);
+                }
                 let snap = state_oauth.snapshots.load();
                 let now = chrono::Utc::now();
-                let refresh_horizon = now + chrono::Duration::minutes(10);
+                let mut refreshed_in_tick = false;
                 for acc in snap.by_id.values() {
+                    if state_oauth.shutdown_token.is_cancelled() {
+                        return;
+                    }
                     if acc.status != "active"
                         || !acc.schedulable
                         || !acc.auth_type.is_codex_oauth_like()
@@ -394,6 +405,12 @@ pub async fn init_app_state(
                     {
                         continue;
                     }
+                    if transient_backoff
+                        .get(&acc.id)
+                        .is_some_and(|(_, until)| Instant::now() < *until)
+                    {
+                        continue;
+                    }
                     let has_rt = acc
                         .credentials
                         .get("refresh_token")
@@ -402,6 +419,9 @@ pub async fn init_app_state(
                     if !has_rt {
                         continue;
                     }
+                    let jitter_secs =
+                        ((acc.id.wrapping_mul(2_654_435_761) as u64) % 241) as i64 - 120;
+                    let refresh_horizon = now + chrono::Duration::seconds(600 + jitter_secs);
                     let needs_refresh = match acc
                         .credentials
                         .get("token_expires_at")
@@ -416,14 +436,53 @@ pub async fn init_app_state(
                             .is_none_or(|s| s.is_empty()),
                     };
                     if needs_refresh {
+                        if refreshed_in_tick {
+                            tokio::select! {
+                                _ = state_oauth.shutdown_token.cancelled() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                            }
+                        }
+                        refreshed_in_tick = true;
                         // R2-194: HTTP request has its own 20s timeout inside oauth.rs; persistence is spawn-detached.
-                        match state_oauth.refresh_and_persist_oauth_token(acc.id).await {
-                            OAuthRefreshOutcome::Refreshed(_) => {}
+                        match state_oauth
+                            .refresh_and_persist_oauth_token_with_reason(
+                                acc.id,
+                                OAuthRefreshReason::ProactiveExpiry,
+                            )
+                            .await
+                        {
+                            OAuthRefreshOutcome::Refreshed(_) => {
+                                transient_backoff.remove(&acc.id);
+                            }
                             OAuthRefreshOutcome::InProgressOrTransient(msg) => {
-                                warn!(account_id = acc.id, error = %msg, "Proactive OAuth token refresh transient error");
+                                let streak = transient_backoff
+                                    .get(&acc.id)
+                                    .map(|(s, _)| s.saturating_add(1))
+                                    .unwrap_or(1);
+                                let shift = streak.saturating_sub(1).min(5);
+                                let backoff_secs = (30u64.saturating_mul(1u64 << shift)).min(600);
+                                transient_backoff.insert(
+                                    acc.id,
+                                    (streak, Instant::now() + Duration::from_secs(backoff_secs)),
+                                );
+                                warn!(
+                                    account_id = acc.id,
+                                    streak,
+                                    backoff_secs,
+                                    error = %msg,
+                                    "Proactive OAuth token refresh transient error"
+                                );
                             }
                             OAuthRefreshOutcome::PermanentlyRejected(msg) => {
                                 warn!(account_id = acc.id, error = %msg, "Proactive OAuth token refresh permanently rejected");
+                                let _ = set_account_error(
+                                    &state_oauth.db,
+                                    acc.id,
+                                    &format!("Proactive OAuth refresh rejected: {msg}"),
+                                )
+                                .await;
+                                state_oauth.trigger_scheduler_reload_and_broadcast();
+                                transient_backoff.remove(&acc.id);
                             }
                         }
                     }

@@ -17,17 +17,19 @@ use apicloud_core::validation::{
 };
 use apicloud_db::repos::{record_audit_log, update_account_codex_extra};
 use apicloud_openai::fingerprint::{
-    CODEX_FINGERPRINT_MODE_KEY, CODEX_FINGERPRINT_SEED_KEY, CodexFingerprintMode,
-    effective_fingerprint_mode, ensure_legacy_stable_seed_in_extra, ensure_seed_in_extra,
-    generate_fingerprint_seed, validate_canonical_uuid, validate_safe_device_id,
+    CODEX_FINGERPRINT_MODE_KEY, CODEX_FINGERPRINT_SEED_KEY, CODEX_OS_PROFILE_KEY,
+    CodexFingerprintMode, derive_os_profile_for_seed, effective_fingerprint_mode,
+    ensure_legacy_stable_seed_in_extra, ensure_os_profile_in_extra, ensure_seed_in_extra,
+    generate_fingerprint_seed, resolve_account_os_profile, validate_canonical_uuid,
+    validate_safe_device_id, validate_safe_os_profile,
 };
 use apicloud_openai::oauth::{
-    clamp_oauth_expires_in, consume_wham_reset_credit_at_with_policy,
-    consume_wham_reset_credit_with_policy, exchange_oauth_code, exchange_oauth_code_at,
-    fetch_subscription_expiry_at_with_policy, fetch_subscription_expiry_with_policy,
-    fetch_wham_reset_credits_at_with_policy, fetch_wham_reset_credits_with_policy,
-    fetch_wham_usage_at_with_policy, fetch_wham_usage_with_policy, generate_pkce_auth_url,
-    parse_id_token_claims,
+    clamp_oauth_expires_in, consume_wham_reset_credit_at_with_profile,
+    consume_wham_reset_credit_with_profile, exchange_oauth_code_at_with_policy,
+    exchange_oauth_code_with_policy, fetch_subscription_expiry_at_with_profile,
+    fetch_subscription_expiry_with_profile, fetch_wham_reset_credits_at_with_profile,
+    fetch_wham_reset_credits_with_profile, fetch_wham_usage_at_with_profile,
+    fetch_wham_usage_with_profile, generate_pkce_auth_url_with_originator, parse_id_token_claims,
 };
 use apicloud_openai::pool::read_response_bytes_bounded;
 use apicloud_redis::cache::{InvalidationEvent, QuotaEntityKey};
@@ -4655,9 +4657,11 @@ pub async fn update_proxy(
         }
         None => cur.get("protocol"),
     };
+    let old_host: String = cur.get("host");
+    let old_port: i32 = cur.get("port");
     let host = match req.host.as_deref() {
         Some(h) => validate_text_field("host", h, 1, 253, "INVALID_PROXY_HOST")?,
-        None => cur.get("host"),
+        None => old_host.clone(),
     };
     let port = match req.port {
         Some(p) if (1..=65535).contains(&p) => p,
@@ -4668,8 +4672,9 @@ pub async fn update_proxy(
             )
             .into());
         }
-        None => cur.get("port"),
+        None => old_port,
     };
+    let endpoint_changed = host != old_host || port != old_port;
     let status: String = match req.status.as_deref() {
         Some(s @ ("active" | "disabled")) => s.to_string(),
         Some(_) => {
@@ -4831,12 +4836,25 @@ pub async fn update_proxy(
         return Err(AppError::not_found("PROXY_NOT_FOUND", "Proxy not found").into());
     }
 
+    let bound_active_oauth_accounts: i64 = if endpoint_changed {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM accounts WHERE proxy_id = $1 AND deleted_at IS NULL AND status = 'active' AND auth_type IN ('oauth', 'codex_pat', 'setup_token')",
+        )
+        .bind(proxy_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+    } else {
+        0
+    };
+
     tx.commit()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     state.http_pool.evict_proxy(proxy_id);
     state.ws_pool.evict_proxy(proxy_id);
+    state.ewma.reset_proxy(proxy_id);
     state
         .publish_invalidation_cluster(&InvalidationEvent::ProxyEvict { proxy_id })
         .await;
@@ -4846,14 +4864,16 @@ pub async fn update_proxy(
         .publish_invalidation_cluster(&InvalidationEvent::Scheduler)
         .await;
 
+    if endpoint_changed && bound_active_oauth_accounts > 0 {
+        warn!(
+            proxy_id,
+            bound_active_oauth_accounts,
+            "Proxy endpoint (host/port) changed while active OAuth accounts are bound"
+        );
+    }
+
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
-    audit_or_warn(
-        &state,
-        &user,
-        "proxy.update",
-        "proxy",
-        Some(&proxy_id.to_string()),
-        json!({
+    let mut audit_meta = json!({
             "name": name,
             "protocol": protocol,
             "host": host,
@@ -4862,7 +4882,23 @@ pub async fn update_proxy(
             "max_accounts": max_accounts,
             "fallback_mode": fallback_mode,
             "backup_proxy_id": backup_proxy_id,
-        }),
+    });
+    if endpoint_changed
+        && let Some(obj) = audit_meta.as_object_mut()
+    {
+        obj.insert("endpoint_changed".into(), json!(true));
+        obj.insert(
+            "bound_active_oauth_accounts".into(),
+            json!(bound_active_oauth_accounts),
+        );
+    }
+    audit_or_warn(
+        &state,
+        &user,
+        "proxy.update",
+        "proxy",
+        Some(&proxy_id.to_string()),
+        audit_meta,
         &ip,
     )
     .await;
@@ -5853,6 +5889,15 @@ fn sanitize_account_extra(raw: &serde_json::Value) -> Result<serde_json::Map<Str
                 })?;
                 clean.insert(k.clone(), json!(valid));
             }
+            CODEX_OS_PROFILE_KEY => {
+                let Some(s) = v.as_str() else {
+                    return Err(AppError::bad_request("INVALID_EXTRA", "codex_os_profile must be a string"));
+                };
+                let valid = validate_safe_os_profile(s).ok_or_else(|| {
+                    AppError::bad_request("INVALID_EXTRA", "codex_os_profile contains disallowed characters or invalid format")
+                })?;
+                clean.insert(k.clone(), json!(valid));
+            }
             "model_mapping" => {
                 validate_model_mapping(v)?;
                 clean.insert(k.clone(), v.clone());
@@ -5914,7 +5959,12 @@ pub async fn create_account(
     }
     if auth_type.is_codex_oauth_like() {
         ensure_seed_in_extra(&mut extra_map);
+        ensure_os_profile_in_extra(&mut extra_map);
     }
+    let explicit_device_id = extra_map
+        .get("codex_device_id")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
     let extra = serde_json::Value::Object(extra_map);
 
     let synced_expires = req.expires_at.or_else(|| {
@@ -5931,18 +5981,53 @@ pub async fn create_account(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let mut proxy_max_accounts_warning = false;
     if let Some(pid) = req.proxy_id {
-        let exists: Option<(i64,)> = sqlx::query_as(
-            "SELECT id FROM proxies WHERE id = $1 AND deleted_at IS NULL AND status = 'active' FOR SHARE",
+        let row: Option<(i64, i32)> = sqlx::query_as(
+            "SELECT id, max_accounts FROM proxies WHERE id = $1 AND deleted_at IS NULL AND status = 'active' FOR SHARE",
         )
         .bind(pid)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-        if exists.is_none() {
+        let Some((_, max_accounts)) = row else {
             return Err(AppError::bad_request(
                 "PROXY_NOT_FOUND",
                 "Target proxy does not exist or is disabled",
+            )
+            .into());
+        };
+        let active_bound: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM accounts WHERE proxy_id = $1 AND deleted_at IS NULL AND status = 'active'",
+        )
+        .bind(pid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        // Newly inserted accounts always start with DB default `status = 'active'` (CreateAccountReq has no status field).
+        if active_bound >= max_accounts as i64 {
+            proxy_max_accounts_warning = true;
+            warn!(
+                proxy_id = pid,
+                active_bound,
+                max_accounts,
+                "Creating account on proxy that has reached or exceeded max_accounts"
+            );
+        }
+    }
+
+    if let Some(dev_id) = explicit_device_id.as_deref() {
+        let dup_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM accounts WHERE deleted_at IS NULL AND extra->>'codex_device_id' = $1)",
+        )
+        .bind(dev_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if dup_exists {
+            return Err(AppError::bad_request(
+                "INVALID_DEVICE_ID",
+                "codex_device_id is already assigned to another account",
             )
             .into());
         }
@@ -6000,13 +6085,23 @@ pub async fn create_account(
     invalidate_models_everywhere(&state).await;
 
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+    let mut audit_detail = json!({
+        "name": acc_name,
+        "auth_type": auth_type.as_str(),
+        "proxy_id": req.proxy_id,
+    });
+    if proxy_max_accounts_warning
+        && let Some(obj) = audit_detail.as_object_mut()
+    {
+        obj.insert("proxy_max_accounts_warning".into(), json!(true));
+    }
     audit_or_warn(
         &state,
         &user,
         "account.create",
         "account",
         Some(&account_id.to_string()),
-        json!({ "name": acc_name, "auth_type": auth_type.as_str(), "proxy_id": req.proxy_id }),
+        audit_detail,
         &ip,
     )
     .await;
@@ -6496,7 +6591,10 @@ pub async fn openai_oauth_url(
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
-    let challenge = generate_pkce_auth_url(None);
+    let challenge = generate_pkce_auth_url_with_originator(
+        None,
+        Some(&state.settings.load().codex_client.canonical_originator),
+    );
     store_oauth_pkce_state(
         &state.redis,
         &challenge.state,
@@ -6584,9 +6682,12 @@ pub async fn openai_oauth_exchange(
         .into());
     }
 
+    let seed = generate_fingerprint_seed();
+    let os_profile = derive_os_profile_for_seed(&seed);
+    let settings_now = state.settings.load_full();
     let tok_res = match state.test_upstream_overrides.oauth_token_url.as_deref() {
         Some(url) => {
-            exchange_oauth_code_at(
+            exchange_oauth_code_at_with_policy(
                 &state.http_pool,
                 0,
                 proxy.as_ref(),
@@ -6595,17 +6696,21 @@ pub async fn openai_oauth_exchange(
                 &redirect_uri,
                 url,
                 std::time::Duration::from_secs(20),
+                Some(&settings_now.codex_client),
+                Some(os_profile),
             )
             .await
         }
         None => {
-            exchange_oauth_code(
+            exchange_oauth_code_with_policy(
                 &state.http_pool,
                 0,
                 proxy.as_ref(),
                 &auth_code,
                 &verifier,
                 &redirect_uri,
+                Some(&settings_now.codex_client),
+                Some(os_profile),
             )
             .await
         }
@@ -6623,10 +6728,9 @@ pub async fn openai_oauth_exchange(
         .as_deref()
         .map(parse_id_token_claims)
         .unwrap_or_default();
-    let settings_now = state.settings.load_full();
     let (sub_plan, sub_exp) = match state.test_upstream_overrides.subscriptions_url.as_deref() {
         Some(url) => {
-            fetch_subscription_expiry_at_with_policy(
+            fetch_subscription_expiry_at_with_profile(
                 &state.http_pool,
                 0,
                 proxy.as_ref(),
@@ -6635,17 +6739,19 @@ pub async fn openai_oauth_exchange(
                 url,
                 std::time::Duration::from_secs(20),
                 Some(&settings_now.codex_client),
+                Some(os_profile),
             )
             .await
         }
         None => {
-            fetch_subscription_expiry_with_policy(
+            fetch_subscription_expiry_with_profile(
                 &state.http_pool,
                 0,
                 proxy.as_ref(),
                 &tok.access_token,
                 claims.chatgpt_account_id.as_deref(),
                 Some(&settings_now.codex_client),
+                Some(os_profile),
             )
             .await
         }
@@ -6683,10 +6789,8 @@ pub async fn openai_oauth_exchange(
     let creds_enc = encrypt_secret(state.aes_key_ref(), &creds.to_string())?;
 
     let mut initial_extra_map = serde_json::Map::new();
-    initial_extra_map.insert(
-        CODEX_FINGERPRINT_SEED_KEY.into(),
-        json!(generate_fingerprint_seed()),
-    );
+    initial_extra_map.insert(CODEX_FINGERPRINT_SEED_KEY.into(), json!(seed));
+    initial_extra_map.insert(CODEX_OS_PROFILE_KEY.into(), json!(os_profile));
     initial_extra_map.insert("plan_type".into(), json!(plan_type));
     if let Some(exp) = sub_exp {
         initial_extra_map.insert("subscription_expires_at".into(), json!(exp.to_rfc3339()));
@@ -6732,6 +6836,59 @@ pub async fn openai_oauth_exchange(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
     }
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(pid) = req.proxy_id {
+        let px_cap: Option<i32> =
+            sqlx::query_scalar("SELECT max_accounts FROM proxies WHERE id = $1 AND deleted_at IS NULL")
+                .bind(pid)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        let active_bound: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM accounts WHERE proxy_id = $1 AND deleted_at IS NULL AND status = 'active'",
+        )
+        .bind(pid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if let Some(max_acc) = px_cap
+            && active_bound > max_acc as i64
+        {
+            let msg = format!(
+                "Proxy {pid} now has {active_bound} active accounts (exceeds max_accounts={max_acc})"
+            );
+            warn!(proxy_id = pid, active_bound, max_accounts = max_acc, "{msg}");
+            warnings.push(msg);
+        }
+    }
+    if let Some(cid) = claims.chatgpt_account_id.as_deref().filter(|s| !s.is_empty()) {
+        // Best-effort non-blocking duplicate warning (credentials_encrypted cannot be SQL-queried).
+        let dup_acc = state.snapshots.load().by_id.values().find_map(|a| {
+            if a.id != aid
+                && a.credentials
+                    .get("chatgpt_account_id")
+                    .and_then(|v| v.as_str())
+                    == Some(cid)
+            {
+                Some((a.id, a.status.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some((existing_id, existing_status)) = dup_acc {
+            let msg = format!(
+                "chatgpt_account_id already exists on account #{existing_id} (status={existing_status})"
+            );
+            warn!(
+                account_id = aid,
+                existing_account_id = existing_id,
+                existing_status = %existing_status,
+                "{msg}"
+            );
+            warnings.push(msg);
+        }
+    }
+
     tx.commit()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -6744,17 +6901,29 @@ pub async fn openai_oauth_exchange(
     invalidate_models_everywhere(&state).await;
 
     let ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+    let mut audit_detail = json!({ "name": acc_name, "plan_type": plan_type, "proxy_id": req.proxy_id });
+    if !warnings.is_empty()
+        && let Some(obj) = audit_detail.as_object_mut()
+    {
+        obj.insert("warnings".into(), json!(warnings));
+    }
     audit_or_warn(
         &state,
         &user,
         "account.oauth_create",
         "account",
         Some(&aid.to_string()),
-        json!({ "name": acc_name, "plan_type": plan_type, "proxy_id": req.proxy_id }),
+        audit_detail,
         &ip,
     )
     .await;
-    Ok(Json(json!({ "id": aid, "plan_type": plan_type, "subscription_expires_at": sub_exp })))
+    let mut resp_json = json!({ "id": aid, "plan_type": plan_type, "subscription_expires_at": sub_exp });
+    if !warnings.is_empty()
+        && let Some(obj) = resp_json.as_object_mut()
+    {
+        obj.insert("warnings".into(), json!(warnings));
+    }
+    Ok(Json(resp_json))
 }
 
 /// Refresh OAuth quota snapshot (`/wham/usage`) + subscription expiry sync via unified `wreq` Firefox pool.
@@ -6805,12 +6974,13 @@ pub async fn refresh_account_quota(
     let fetch_wham = |tok: String, cid: Option<String>| {
         let http_pool = state.http_pool.clone();
         let proxy_ref = ctx.proxy.clone();
+        let os_profile = ctx.os_profile.clone();
         let override_url = state.test_upstream_overrides.wham_usage_url.clone();
         let settings_now = state.settings.load_full();
         async move {
             match override_url.as_deref() {
                 Some(url) => {
-                    fetch_wham_usage_at_with_policy(
+                    fetch_wham_usage_at_with_profile(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
@@ -6819,17 +6989,19 @@ pub async fn refresh_account_quota(
                         url,
                         std::time::Duration::from_secs(20),
                         Some(&settings_now.codex_client),
+                        os_profile.as_deref(),
                     )
                     .await
                 }
                 None => {
-                    fetch_wham_usage_with_policy(
+                    fetch_wham_usage_with_profile(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
                         &tok,
                         cid.as_deref(),
                         Some(&settings_now.codex_client),
+                        os_profile.as_deref(),
                     )
                     .await
                 }
@@ -6862,7 +7034,7 @@ pub async fn refresh_account_quota(
     let settings_sub = state.settings.load_full();
     let (sub_plan, sub_exp) = match state.test_upstream_overrides.subscriptions_url.as_deref() {
         Some(url) => {
-            fetch_subscription_expiry_at_with_policy(
+            fetch_subscription_expiry_at_with_profile(
                 &state.http_pool,
                 account_id,
                 ctx.proxy.as_ref(),
@@ -6871,17 +7043,19 @@ pub async fn refresh_account_quota(
                 url,
                 std::time::Duration::from_secs(20),
                 Some(&settings_sub.codex_client),
+                ctx.os_profile.as_deref(),
             )
             .await
         }
         None => {
-            fetch_subscription_expiry_with_policy(
+            fetch_subscription_expiry_with_profile(
                 &state.http_pool,
                 account_id,
                 ctx.proxy.as_ref(),
                 &ctx.access_token,
                 ctx.chatgpt_aid.as_deref(),
                 Some(&settings_sub.codex_client),
+                ctx.os_profile.as_deref(),
             )
             .await
         }
@@ -6946,6 +7120,7 @@ struct OAuthProbeContext {
     proxy: Option<apicloud_core::domain::ProxySnapshot>,
     access_token: String,
     chatgpt_aid: Option<String>,
+    os_profile: Option<String>,
 }
 
 async fn prepare_oauth_probe_context(
@@ -7003,10 +7178,12 @@ async fn prepare_oauth_probe_context(
         }
     }
 
+    let os_profile = resolve_account_os_profile(&acc);
     Ok(OAuthProbeContext {
         proxy,
         access_token,
         chatgpt_aid,
+        os_profile,
     })
 }
 
@@ -7031,12 +7208,13 @@ async fn call_wham_reset_credits(
     let run_once = |tok: String, cid: Option<String>| {
         let http_pool = state.http_pool.clone();
         let proxy_ref = ctx.proxy.clone();
+        let os_profile = ctx.os_profile.clone();
         let override_url = state.test_upstream_overrides.wham_reset_credits_url.clone();
         let settings_now = state.settings.load_full();
         async move {
             match override_url.as_deref() {
                 Some(url) => {
-                    fetch_wham_reset_credits_at_with_policy(
+                    fetch_wham_reset_credits_at_with_profile(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
@@ -7045,17 +7223,19 @@ async fn call_wham_reset_credits(
                         url,
                         std::time::Duration::from_secs(20),
                         Some(&settings_now.codex_client),
+                        os_profile.as_deref(),
                     )
                     .await
                 }
                 None => {
-                    fetch_wham_reset_credits_with_policy(
+                    fetch_wham_reset_credits_with_profile(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
                         &tok,
                         cid.as_deref(),
                         Some(&settings_now.codex_client),
+                        os_profile.as_deref(),
                     )
                     .await
                 }
@@ -7171,6 +7351,7 @@ async fn call_wham_reset_consume(
     let run_consume = |tok: String, cid: Option<String>| {
         let http_pool = state.http_pool.clone();
         let proxy_ref = ctx.proxy.clone();
+        let os_profile = ctx.os_profile.clone();
         let override_url = state
             .test_upstream_overrides
             .wham_reset_credits_consume_url
@@ -7181,7 +7362,7 @@ async fn call_wham_reset_consume(
         async move {
             match override_url.as_deref() {
                 Some(url) => {
-                    consume_wham_reset_credit_at_with_policy(
+                    consume_wham_reset_credit_at_with_profile(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
@@ -7192,11 +7373,12 @@ async fn call_wham_reset_consume(
                         url,
                         std::time::Duration::from_secs(20),
                         Some(&settings_now.codex_client),
+                        os_profile.as_deref(),
                     )
                     .await
                 }
                 None => {
-                    consume_wham_reset_credit_with_policy(
+                    consume_wham_reset_credit_with_profile(
                         &http_pool,
                         account_id,
                         proxy_ref.as_ref(),
@@ -7205,6 +7387,7 @@ async fn call_wham_reset_consume(
                         credit_id_opt.as_deref(),
                         &req_id,
                         Some(&settings_now.codex_client),
+                        os_profile.as_deref(),
                     )
                     .await
                 }
@@ -7318,7 +7501,7 @@ pub async fn consume_account_reset_credit(
     // Best-effort refresh of live quota + remaining reset credits immediately after consuming
     let refreshed_quota = match state.test_upstream_overrides.wham_usage_url.as_deref() {
         Some(url) => {
-            fetch_wham_usage_at_with_policy(
+            fetch_wham_usage_at_with_profile(
                 &state.http_pool,
                 account_id,
                 ctx.proxy.as_ref(),
@@ -7327,17 +7510,19 @@ pub async fn consume_account_reset_credit(
                 url,
                 std::time::Duration::from_secs(20),
                 Some(&settings_refresh.codex_client),
+                ctx.os_profile.as_deref(),
             )
             .await
             .ok()
         }
-        None => fetch_wham_usage_with_policy(
+        None => fetch_wham_usage_with_profile(
             &state.http_pool,
             account_id,
             ctx.proxy.as_ref(),
             &ctx.access_token,
             ctx.chatgpt_aid.as_deref(),
             Some(&settings_refresh.codex_client),
+            ctx.os_profile.as_deref(),
         )
         .await
         .ok(),

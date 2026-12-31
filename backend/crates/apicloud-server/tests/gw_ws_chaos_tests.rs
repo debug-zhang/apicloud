@@ -2593,7 +2593,11 @@ async fn test_ws_post_commit_faults_handshake_variants_and_exhaustion() {
         .await
         .unwrap();
         let frames = recv_ws_json_until_terminal(&mut ws).await;
-        assert_eq!(frames.last().unwrap()["error"]["code"], "UPSTREAM_WS_ERROR");
+        assert_eq!(
+            frames.last().unwrap()["error"]["code"],
+            "UPSTREAM_WS_ERROR",
+            "unexpected frames: {frames:?}"
+        );
         let _ = ws.close(CloseCode::NORMAL, "").await;
     }
     // Verify aid1 was NOT penalized by 400 handshake error
@@ -2691,7 +2695,11 @@ async fn test_ws_post_commit_faults_handshake_variants_and_exhaustion() {
         .await
         .unwrap();
         let frames = recv_ws_json_until_terminal(&mut ws).await;
-        assert_eq!(frames.last().unwrap()["error"]["code"], "UPSTREAM_WS_ERROR");
+        assert_eq!(
+            frames.last().unwrap()["error"]["code"],
+            "UPSTREAM_WS_ERROR",
+            "unexpected frames: {frames:?}"
+        );
         let _ = ws.close(CloseCode::NORMAL, "").await;
     }
     // Restore aid2
@@ -5259,5 +5267,220 @@ async fn test_wave2b_ws_stale_terminal_dedup_and_metadata_turn_state_e2e() {
     let _ = ws.close(CloseCode::NORMAL, "").await;
 
     env.assert_ws_leases_zero(uid, &[kid], &[aid]).await;
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_anti_ban_ws_convergence_double_layer_and_http_to_ws_infra_cookie_isolation() {
+    let _lock = WS_TEST_MUTEX.lock().await;
+    let (mock_url, mock_ws) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_ws_ab_1".into(),
+        delta: "ok".into(),
+        input_tokens: 10,
+        output_tokens: 5,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+
+    let ws_target = format!("{}/v1/responses", mock_url.replacen("http://", "ws://", 1));
+    let env = WsTestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_ws_url: Some(ws_target.clone()),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let g1 = env.create_group("ws-ab-g1", ModelAllowlist::default(), false, false).await;
+    let g2 = env.create_group("ws-ab-g2", ModelAllowlist::default(), false, false).await;
+    let tid = env.create_team("WsAbTeam", "ws-ab-team", &[g1, g2]).await;
+    let uid = env.create_user("wsab@corp.test", tid, 10).await;
+    let k1 = "sk-ws-ab-11111111111111111111111";
+    let k2 = "sk-ws-ab-22222222222222222222222";
+    let kid1 = env.create_api_key(uid, g1, k1).await;
+    let kid2 = env.create_api_key(uid, g2, k2).await;
+
+    let a1 = env
+        .create_account(
+            "ws-ab-oauth-1",
+            "oauth",
+            json!({
+                "access_token": "tok-ws-ab-1",
+                "chatgpt_account_id": "acct_ws_ab_1",
+                "plan_type": "pro"
+            }),
+            json!({
+                "codex_fingerprint_mode": "session",
+                "codex_fingerprint_seed": "11111111-2222-4333-8444-555555555555"
+            }),
+            1,
+            5,
+            &[g1],
+        )
+        .await;
+    let a2 = env
+        .create_account(
+            "ws-ab-oauth-2",
+            "oauth",
+            json!({
+                "access_token": "tok-ws-ab-2",
+                "chatgpt_account_id": "acct_ws_ab_2",
+                "plan_type": "pro"
+            }),
+            json!({
+                "codex_fingerprint_mode": "session",
+                "codex_fingerprint_seed": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+            }),
+            1,
+            5,
+            &[g2],
+        )
+        .await;
+
+    // Seed infra cookies for account 1 from an HTTP response (including a disallowed `session` cookie).
+    let mut set_cookie_hdrs = http::HeaderMap::new();
+    set_cookie_hdrs.append(http::header::SET_COOKIE, HeaderValue::from_static("__cf_bm=cf_val_1; Path=/; Max-Age=600"));
+    set_cookie_hdrs.append(http::header::SET_COOKIE, HeaderValue::from_static("__oailb=lb_val_1; Path=/; Max-Age=600"));
+    set_cookie_hdrs.append(http::header::SET_COOKIE, HeaderValue::from_static("session=must_never_store; Path=/"));
+    env.state.http_pool.record_infra_cookies_from_response(
+        a1,
+        None,
+        "http://127.0.0.1:8080/backend-api/codex/responses",
+        &set_cookie_hdrs,
+    );
+    assert!(
+        env.state.http_pool.infra_cookie_header_for_request(a1, None, &ws_target).is_some(),
+        "infra cookies recorded via HTTP must be readable for WS target of same account"
+    );
+
+    // 1. Account 1 WS handshake receives infra cookies (NO session cookie) & strips attestation/traceparent/tracestate/timing/parent-thread.
+    let turn_meta = json!({
+        "installation_id": "raw-inst",
+        "workspaces": {"/tmp/secret": {"name": "hidden"}}
+    })
+    .to_string();
+    let mut ws1 = ws_client()
+        .websocket(&env.ws_url)
+        .header("User-Agent", CODEX_UA)
+        .header("Authorization", format!("Bearer {k1}"))
+        .header("x-oai-attestation", "ws-secret-att")
+        .header("traceparent", "00-11111111111111111111111111111111-2222222222222222-01")
+        .header("tracestate", "vendor=secret")
+        .header("x-responsesapi-include-timing-metrics", "true")
+        .header("x-codex-parent-thread-id", "parent-123")
+        .header("x-codex-turn-metadata", &turn_meta)
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+
+    // Send double-layer response.create containing client_metadata & prompt_cache_key at BOTH top-level and nested `response`.
+    ws1.send(WreqWsMsg::text(
+        json!({
+            "type": "response.create",
+            "model": "gpt-5.4",
+            "prompt_cache_key": "raw-top-cache-key",
+            "client_metadata": {
+                "x-codex-installation-id": "raw-top-inst",
+                "x-codex-turn-metadata": turn_meta
+            },
+            "response": {
+                "model": "gpt-5.4",
+                "input": "double layer",
+                "prompt_cache_key": "raw-nested-cache-key",
+                "client_metadata": {
+                    "x-codex-installation-id": "raw-nested-inst",
+                    "x-codex-turn-metadata": turn_meta
+                }
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let f1 = recv_ws_json_until_terminal(&mut ws1).await;
+    assert_eq!(f1.last().unwrap()["response"]["id"], "resp_ws_ab_1");
+    let _ = ws1.close(CloseCode::NORMAL, "").await;
+
+    let hs1 = mock_ws.recorded_handshakes().await.into_iter().next().unwrap();
+    assert!(find_header(&hs1, "x-oai-attestation").is_none());
+    assert!(find_header(&hs1, "traceparent").is_none());
+    assert!(find_header(&hs1, "tracestate").is_none());
+    assert!(find_header(&hs1, "x-responsesapi-include-timing-metrics").is_none());
+    assert!(find_header(&hs1, "x-codex-parent-thread-id").is_none());
+    let hs1_cookie = find_header(&hs1, "cookie").unwrap_or("");
+    assert!(
+        hs1_cookie.contains("__cf_bm=cf_val_1") && hs1_cookie.contains("__oailb=lb_val_1"),
+        "account 1 WS handshake must replay HTTP-learned infra cookies: {hs1_cookie}"
+    );
+    assert!(
+        !hs1_cookie.contains("must_never_store") && !hs1_cookie.contains("session="),
+        "disallowed session cookie must NEVER be stored or replayed: {hs1_cookie}"
+    );
+
+    let sent_turns = mock_ws.received().await;
+    let t1 = &sent_turns[0];
+    let top_inst = t1["client_metadata"]["x-codex-installation-id"].as_str().unwrap_or("");
+    let nested_inst = t1["response"]["client_metadata"]["x-codex-installation-id"].as_str().unwrap_or("");
+    assert_ne!(top_inst, "raw-top-inst", "top-level client_metadata must be converged");
+    assert_eq!(top_inst, nested_inst, "top-level and nested response installation_id must match");
+    assert_eq!(
+        t1["prompt_cache_key"].as_str(),
+        t1["response"]["prompt_cache_key"].as_str(),
+        "top-level and nested response prompt_cache_key must both be converged identically"
+    );
+    assert!(
+        !t1["response"]["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .unwrap_or("")
+            .contains("workspaces"),
+        "workspaces must be stripped from nested WS turn metadata"
+    );
+
+    // 2. Account 2 WS handshake MUST NOT receive Account 1's infra cookies.
+    mock_ws.push_turn(MockWsTurn::Normal {
+        resp_id: "resp_ws_ab_2".into(),
+        delta: "ok2".into(),
+        input_tokens: 10,
+        output_tokens: 5,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+    let mut ws2 = ws_client()
+        .websocket(&env.ws_url)
+        .header("User-Agent", CODEX_UA)
+        .header("Authorization", format!("Bearer {k2}"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+    ws2.send(WreqWsMsg::text(
+        json!({"type": "response.create", "model": "gpt-5.4", "input": "acc2"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_ws_json_until_terminal(&mut ws2).await;
+    let _ = ws2.close(CloseCode::NORMAL, "").await;
+
+    let all_hs = mock_ws.recorded_handshakes().await;
+    let hs2 = all_hs.last().unwrap();
+    let hs2_cookie = find_header(hs2, "cookie").unwrap_or("");
+    assert!(
+        !hs2_cookie.contains("cf_val_1") && !hs2_cookie.contains("lb_val_1"),
+        "account 1 infra cookies MUST NOT leak to account 2: {hs2_cookie}"
+    );
+
+    env.assert_ws_leases_zero(uid, &[kid1, kid2], &[a1, a2]).await;
     env.shutdown().await;
 }

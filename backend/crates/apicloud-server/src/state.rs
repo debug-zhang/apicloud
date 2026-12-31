@@ -9,8 +9,10 @@ use apicloud_db::repos::{
     load_api_key_quota_state, load_model_pricing_overrides, load_runtime_settings,
     load_scheduler_pool_data, load_user_quota_state,
 };
+use apicloud_openai::fingerprint::{CODEX_OS_PROFILE_KEY, validate_safe_os_profile};
 use apicloud_openai::oauth::{
-    clamp_oauth_expires_in, parse_id_token_claims, refresh_oauth_token, refresh_oauth_token_at,
+    OAuthRefreshReason, clamp_oauth_expires_in, parse_id_token_claims,
+    refresh_oauth_token_at_with_policy, refresh_oauth_token_with_policy,
 };
 use apicloud_openai::pool::UpstreamClientPool;
 use apicloud_openai::ws::UpstreamWsPool;
@@ -517,8 +519,23 @@ impl AppState {
     /// - Uses a RAII `OAuthLockGuard` so distributed Redis locks are always released on panic/cancel.
     /// - Returns explicit `OAuthRefreshOutcome` distinguishing permanent rejection from transient/in-progress.
     pub async fn refresh_and_persist_oauth_token(&self, account_id: i64) -> OAuthRefreshOutcome {
+        self.refresh_and_persist_oauth_token_with_reason(
+            account_id,
+            OAuthRefreshReason::UnauthorizedRecovery,
+        )
+        .await
+    }
+
+    pub async fn refresh_and_persist_oauth_token_with_reason(
+        &self,
+        account_id: i64,
+        reason: OAuthRefreshReason,
+    ) -> OAuthRefreshOutcome {
         let st = self.clone();
-        let handle = tokio::spawn(async move { st.refresh_and_persist_oauth_token_inner(account_id).await });
+        let handle = tokio::spawn(async move {
+            st.refresh_and_persist_oauth_token_inner(account_id, reason)
+                .await
+        });
         match handle.await {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -528,7 +545,11 @@ impl AppState {
         }
     }
 
-    async fn refresh_and_persist_oauth_token_inner(&self, account_id: i64) -> OAuthRefreshOutcome {
+    async fn refresh_and_persist_oauth_token_inner(
+        &self,
+        account_id: i64,
+        reason: OAuthRefreshReason,
+    ) -> OAuthRefreshOutcome {
         let lock_token = uuid::Uuid::new_v4().to_string();
         let locked = acquire_oauth_refresh_lock(&self.redis, account_id, &lock_token)
             .await
@@ -621,14 +642,18 @@ impl AppState {
             released: false,
         };
 
-        let outcome = self.execute_locked_oauth_refresh(account_id).await;
+        let outcome = self.execute_locked_oauth_refresh(account_id, reason).await;
         lock_guard.release().await;
         outcome
     }
 
-    async fn execute_locked_oauth_refresh(&self, account_id: i64) -> OAuthRefreshOutcome {
+    async fn execute_locked_oauth_refresh(
+        &self,
+        account_id: i64,
+        reason: OAuthRefreshReason,
+    ) -> OAuthRefreshOutcome {
         let db_row = match sqlx::query(
-            "SELECT credentials_encrypted, proxy_id, status, expires_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
+            "SELECT credentials_encrypted, extra, proxy_id, status, expires_at FROM accounts WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(account_id)
         .fetch_optional(&self.db)
@@ -652,6 +677,12 @@ impl AppState {
         }
 
         let enc_creds: String = row.get("credentials_encrypted");
+        let extra: serde_json::Value = row.get("extra");
+        let os_profile = extra
+            .get(CODEX_OS_PROFILE_KEY)
+            .and_then(|v| v.as_str())
+            .and_then(validate_safe_os_profile);
+        let codex_cfg = self.settings.load().codex_client.clone();
         let proxy_id: Option<i64> = row.get("proxy_id");
         let plain_creds = match decrypt_secret(self.aes_key_ref(), &enc_creds) {
             Ok(p) => p,
@@ -700,17 +731,31 @@ impl AppState {
 
         let tok_res = match self.test_upstream_overrides.oauth_token_url.as_deref() {
             Some(url) => {
-                refresh_oauth_token_at(
+                refresh_oauth_token_at_with_policy(
                     &self.http_pool,
                     account_id,
                     proxy.as_ref(),
                     &rt,
                     url,
                     Duration::from_secs(20),
+                    Some(&codex_cfg),
+                    os_profile.as_deref(),
+                    reason,
                 )
                 .await
             }
-            None => refresh_oauth_token(&self.http_pool, account_id, proxy.as_ref(), &rt).await,
+            None => {
+                refresh_oauth_token_with_policy(
+                    &self.http_pool,
+                    account_id,
+                    proxy.as_ref(),
+                    &rt,
+                    Some(&codex_cfg),
+                    os_profile.as_deref(),
+                    reason,
+                )
+                .await
+            }
         };
         let tok = match tok_res {
             Ok(t) => t,

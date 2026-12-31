@@ -6734,6 +6734,11 @@ async fn test_models_oauth_manifest_fetch_health_validation_and_rate_limits() {
 
     // 14b. Shrunk manifest rejected -> warn! (L4273) -> FALLBACK
     {
+        // Clear shared raw manifest cache (`models:codex:raw:*`) from 14a so 14b actually probes upstream.
+        env.state.models_l1.invalidate_all();
+        apicloud_redis::state::invalidate_models_manifest_l2(&env.state.redis)
+            .await
+            .unwrap();
         mock_models
             .push(MockAction::JsonOk {
                 body: json!({"models": [{"slug": "gpt-5.4", "visibility": "list"}]}),
@@ -7455,6 +7460,10 @@ async fn test_wave2b_be02_be03_be05_be11_be15_be16_regressions() {
         now_ep - 10,
         now_ep + 300
     );
+    // Clear shared raw manifest cache (`models:codex:raw:*`) from A1 so background SWR refresh hits upstream.
+    apicloud_redis::state::invalidate_models_manifest_l2(&env_m.state.redis)
+        .await
+        .unwrap();
     set_models_manifest_cache(&env_m.state.redis, &swr_key, &stale_envelope, 300)
         .await
         .unwrap();
@@ -11515,6 +11524,541 @@ async fn test_wave2b_empty_stream_local_429_and_model_circuit_e2e() {
     .await
     .unwrap();
     assert_eq!(empty_sla_rows, 1, "all-empty-stream must record terminal 502 SLA fault");
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_anti_ban_http_stripping_oauth_no_direct_models_cache_403_window_alpha_and_proactive_refresh() {
+    let _lock = TEST_MUTEX.lock().await;
+
+    let (mock_url, mock_state) = spawn_mock_upstream(MockAction::JsonOk {
+        body: json!({
+            "id": "resp_ab_ok",
+            "model": "gpt-5.4",
+            "usage": {"input_tokens": 5, "output_tokens": 3}
+        }),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let (alpha_url, alpha_state) = spawn_mock_upstream(MockAction::Raw {
+        status: 401,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(br#"{"error":{"code":"missing_scope","message":"Missing scopes: model.request"}}"#),
+        delay_ms: 0,
+    })
+    .await;
+
+    // Dedicated mock for /v1/models capturing full URI (including ?client_version=) and `version` header.
+    type ModelsSeen = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let models_seen: ModelsSeen = Arc::new(Mutex::new(Vec::new()));
+    let models_seen_srv = models_seen.clone();
+    let models_router = Router::new().route(
+        "/backend-api/codex/models",
+        any(move |req: Request<Body>| {
+            let seen = models_seen_srv.clone();
+            async move {
+                let uri = req.uri().to_string();
+                let ver = req
+                    .headers()
+                    .get("version")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                seen.lock().await.push((uri, ver));
+                let body = json!({
+                    "models": [
+                        {"slug": "gpt-5.4", "display_name": "GPT 5.4", "visibility": "list", "priority": 1},
+                        {"slug": "gpt-5.3-codex", "display_name": "GPT 5.3 Codex", "visibility": "list", "priority": 2},
+                        {"slug": "gpt-5.2-codex", "display_name": "GPT 5.2 Codex", "visibility": "list", "priority": 3},
+                        {"slug": "gpt-5.1-codex", "display_name": "GPT 5.1 Codex", "visibility": "list", "priority": 4},
+                        {"slug": "gpt-5-codex", "display_name": "GPT 5 Codex", "visibility": "list", "priority": 5}
+                    ]
+                });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body.to_string(),
+                )
+            }
+        }),
+    );
+    let models_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let models_addr = models_listener.local_addr().unwrap();
+    let _models_srv = tokio::spawn(async move {
+        let _ = axum::serve(models_listener, models_router).await;
+    });
+    let models_url = format!("http://{models_addr}/backend-api/codex/models");
+
+    // Dedicated mock for OAuth token refresh verifying `refresh_reason` & returning invalid_grant.
+    let oauth_seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let oauth_seen_srv = oauth_seen.clone();
+    let oauth_router = Router::new().route(
+        "/oauth/token",
+        any(move |req: Request<Body>| {
+            let seen = oauth_seen_srv.clone();
+            async move {
+                let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                seen.lock().await.push(v);
+                (
+                    StatusCode::BAD_REQUEST,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    json!({"error": "invalid_grant", "error_description": "refresh token revoked"})
+                        .to_string(),
+                )
+            }
+        }),
+    );
+    let oauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oauth_addr = oauth_listener.local_addr().unwrap();
+    let _oauth_srv = tokio::spawn(async move {
+        let _ = axum::serve(oauth_listener, oauth_router).await;
+    });
+    let oauth_url = format!("http://{oauth_addr}/oauth/token");
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("{mock_url}/backend-api/codex/responses")),
+        codex_models_url: Some(models_url),
+        codex_alpha_search_url: Some(format!("{alpha_url}/backend-api/codex/alpha/search")),
+        oauth_token_url: Some(oauth_url),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        s.models_cache.min_codex_models = 1;
+        s.models_cache.min_visible_codex_models = 1;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let gid = env
+        .create_group(
+            "ab-http-pool",
+            GroupOpts {
+                allow_alpha_search: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env.create_team("AbHttpTeam", "ab-http-team", &[gid]).await;
+    let uid = env
+        .create_user("abhttp@corp.test", tid, "active", None, Some(Decimal::from(100)), None, 10, None)
+        .await;
+    let raw_key = "sk-ab-http-11111111111111111111111";
+    let auth = format!("Bearer {raw_key}");
+    let _kid = env
+        .create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+
+    // 1. Device / Session mode strips attestation, traceparent, tracestate, workspaces.
+    let aid_sess = env
+        .create_account(
+            "ab-oauth-session",
+            "oauth",
+            json!({
+                "access_token": "tok-ab-sess",
+                "refresh_token": "rt-ab-sess",
+                "chatgpt_account_id": "acct_ab_sess",
+                "plan_type": "pro"
+            }),
+            json!({
+                "codex_fingerprint_mode": "session",
+                "codex_fingerprint_seed": "11111111-2222-4333-8444-555555555555",
+                "codex_os_profile": "(Ubuntu 24.04; x86_64) xterm-256color"
+            }),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+    let turn_meta = json!({
+        "installation_id": "client-inst",
+        "workspaces": {"/Users/dev/secret": {"repo": "priv"}},
+        "request_kind": "turn"
+    })
+    .to_string();
+    let (st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("x-oai-attestation", "secret-att"),
+            ("traceparent", "00-11111111111111111111111111111111-2222222222222222-01"),
+            ("tracestate", "v=1"),
+            ("x-codex-turn-metadata", &turn_meta),
+        ],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "strip test"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rec = mock_state.recorded_requests().await.pop().unwrap();
+    assert!(rec.header("x-oai-attestation").is_none());
+    assert!(rec.header("traceparent").is_none());
+    assert!(rec.header("tracestate").is_none());
+    let ua = rec.header("user-agent").unwrap_or("");
+    assert!(
+        ua.contains("(Ubuntu 24.04; x86_64) xterm-256color"),
+        "expected persisted codex_os_profile in outbound UA, got: {ua}"
+    );
+    let fwd_tm = rec.header("x-codex-turn-metadata").unwrap_or("");
+    assert!(!fwd_tm.contains("workspaces"), "workspaces must be stripped from x-codex-turn-metadata: {fwd_tm}");
+
+    // 2. /v1/models canonical client_version matches `version` header & shares raw fetch across minor versions.
+    let canonical_ver = env.state.settings.load().codex_client.canonical_client_version.clone();
+    let (st1, _, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?client_version=0.180.1&format=codex",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let (st2, _, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?client_version=0.180.2&format=codex",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let seen_m = models_seen.lock().await.clone();
+    assert_eq!(
+        seen_m.len(),
+        1,
+        "multiple inbound minor versions must share a single raw upstream /models fetch: {seen_m:?}"
+    );
+    assert!(
+        seen_m[0].0.contains(&format!("client_version={canonical_ver}")),
+        "upstream ?client_version= must match canonical_client_version={canonical_ver}: {:?}",
+        seen_m[0].0
+    );
+    assert_eq!(seen_m[0].1.as_deref(), Some(canonical_ver.as_str()));
+
+    // 3. 2x403 -> 1x200 -> 3rd 403 must still flip account status to `error` (403 window NOT cleared by 200).
+    mock_state.push(MockAction::Raw {
+        status: 403,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(br#"{"error":{"code":"forbidden","message":"blocked 1"}}"#),
+        delay_ms: 0,
+    }).await;
+    let _ = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "f1"})),
+    )
+    .await;
+    sqlx::query("UPDATE accounts SET temp_unschedulable_until = NULL WHERE id = $1")
+        .bind(aid_sess)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+
+    mock_state.push(MockAction::Raw {
+        status: 403,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(br#"{"error":{"code":"forbidden","message":"blocked 2"}}"#),
+        delay_ms: 0,
+    }).await;
+    let _ = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "f2"})),
+    )
+    .await;
+    sqlx::query("UPDATE accounts SET temp_unschedulable_until = NULL WHERE id = $1")
+        .bind(aid_sess)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+
+    // Intervening 200 OK
+    let (st_mid, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "ok mid"})),
+    )
+    .await;
+    assert_eq!(st_mid, StatusCode::OK);
+
+    // 3rd 403 -> must transition account to status = 'error'
+    mock_state.push(MockAction::Raw {
+        status: 403,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: Bytes::from_static(br#"{"error":{"code":"forbidden","message":"blocked 3"}}"#),
+        delay_ms: 0,
+    }).await;
+    let _ = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "f3"})),
+    )
+    .await;
+    let st_after_3x403: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(aid_sess)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        st_after_3x403, "error",
+        "2x403 -> 1x200 -> 3rd 403 must still disable account with status='error'"
+    );
+
+    // 4. alpha_search 401 missing_scope flips account status to `error`.
+    sqlx::query("UPDATE accounts SET status = 'active', schedulable = TRUE, temp_unschedulable_until = NULL, error_message = NULL WHERE id = $1")
+        .bind(aid_sess)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+    let (st_alpha, _, v_alpha) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/alpha/search",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"query": "rust tokio"})),
+    )
+    .await;
+    assert!(
+        alpha_state.hit_count() >= 1,
+        "alpha_search did not hit upstream mock: status={st_alpha} body={v_alpha}"
+    );
+    let st_after_alpha: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(aid_sess)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        st_after_alpha, "error",
+        "alpha_search 401 missing_scope must mark account status='error'"
+    );
+
+    // 5. refresh_and_persist_oauth_token_with_reason(ProactiveExpiry) sends `refresh_reason: "proactive_expiry"`
+    //    and classifies invalid_grant as PermanentlyRejected (lib.rs proactive loop wiring to set_account_error +
+    //    trigger_scheduler_reload_and_broadcast is locked by architecture guard G27).
+    sqlx::query("UPDATE accounts SET status = 'active', schedulable = TRUE, temp_unschedulable_until = NULL, error_message = NULL WHERE id = $1")
+        .bind(aid_sess)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let outcome = env
+        .state
+        .refresh_and_persist_oauth_token_with_reason(
+            aid_sess,
+            apicloud_openai::oauth::OAuthRefreshReason::ProactiveExpiry,
+        )
+        .await;
+    assert!(
+        matches!(outcome, OAuthRefreshOutcome::PermanentlyRejected(_)),
+        "expected PermanentlyRejected, got {outcome:?}"
+    );
+    let oauth_bodies = oauth_seen.lock().await.clone();
+    assert_eq!(oauth_bodies.len(), 1);
+    assert_eq!(oauth_bodies[0]["refresh_reason"], "proactive_expiry");
+
+    // 6. OAuth account bound to dead primary proxy with fallback_mode='direct' MUST NOT fall back to direct upstream!
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port() as i32
+    };
+    let dead_direct_px = env
+        .create_proxy("oauth-dead-direct", "127.0.0.1", dead_port, "active", "direct", None)
+        .await;
+    let gid_no_dir = env.create_group("ab-no-direct", GroupOpts::default()).await;
+    let _ = sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2)")
+        .bind(tid)
+        .bind(gid_no_dir)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let raw_key_nd = "sk-ab-nodir-2222222222222222222222";
+    let _ = env
+        .create_api_key(uid, gid_no_dir, raw_key_nd, "active", None, None, json!([]), json!([]))
+        .await;
+    let _aid_nd = env
+        .create_account(
+            "ab-oauth-nodir",
+            "oauth",
+            json!({"access_token": "tok-nodir", "plan_type": "pro"}),
+            json!({}),
+            1,
+            5,
+            Some(dead_direct_px),
+            &[gid_no_dir],
+        )
+        .await;
+    let hits_before = mock_state.hit_count();
+    let (st_nd, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &format!("Bearer {raw_key_nd}"))],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "must not hit direct"})),
+    )
+    .await;
+    assert!(
+        matches!(st_nd, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE),
+        "OAuth with dead direct-fallback proxy must fail closed (502/503), got {st_nd}"
+    );
+    assert_eq!(
+        mock_state.hit_count(),
+        hits_before,
+        "OAuth account MUST NOT connect directly to upstream origin when primary proxy fails"
+    );
+
+    // 7. Same-proxy WAF/IP 403 via a real HTTP 403 HTML mock proxy triggers gateway_routes.rs proxy-level cooldown,
+    //    fails over past sibling account `a2` on the same proxy to healthy `b1`, and skips cooled siblings on subsequent scheduling.
+    let cf403_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cf403_proxy_port = cf403_listener.local_addr().unwrap().port() as i32;
+    let cf403_hits = Arc::new(AtomicUsize::new(0));
+    let cf403_hits_bg = cf403_hits.clone();
+    let cf403_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = cf403_listener.accept().await else {
+                break;
+            };
+            let hits = cf403_hits_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                let resp = b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 39\r\nConnection: close\r\n\r\n<html><body>Just a moment</body></html>";
+                let _ = sock.write_all(resp).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let gid_waf = env.create_group("ab-waf-pool", GroupOpts::default()).await;
+    sqlx::query("INSERT INTO team_groups (team_id, group_id) VALUES ($1, $2)")
+        .bind(tid)
+        .bind(gid_waf)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let raw_key_waf = "sk-ab-waf-333333333333333333333333";
+    let _ = env
+        .create_api_key(uid, gid_waf, raw_key_waf, "active", None, None, json!([]), json!([]))
+        .await;
+    let px_a = env
+        .create_proxy("waf-px-a", "127.0.0.1", cf403_proxy_port, "active", "none", None)
+        .await;
+    let px_b = env.create_proxy("waf-px-b", "127.0.0.1", dead_port, "active", "none", None).await;
+    let a1 = env
+        .create_account(
+            "waf-a1",
+            "apikey",
+            json!({"api_key": "sk-1", "base_url": mock_url}),
+            json!({}),
+            1,
+            5,
+            Some(px_a),
+            &[gid_waf],
+        )
+        .await;
+    let a2 = env
+        .create_account(
+            "waf-a2",
+            "apikey",
+            json!({"api_key": "sk-2", "base_url": mock_url}),
+            json!({}),
+            2,
+            5,
+            Some(px_a),
+            &[gid_waf],
+        )
+        .await;
+    let b1 = env
+        .create_account(
+            "waf-b1",
+            "apikey",
+            json!({"api_key": "sk-3", "base_url": mock_url}),
+            json!({}),
+            3,
+            5,
+            None,
+            &[gid_waf],
+        )
+        .await;
+    let (st_waf, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &format!("Bearer {raw_key_waf}"))],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "trigger cf403 proxy cooldown"})),
+    )
+    .await;
+    assert_eq!(st_waf, StatusCode::OK, "gateway must fail over from CF 403 proxy to healthy b1");
+    assert_eq!(
+        cf403_hits.load(Ordering::SeqCst),
+        1,
+        "after a1 hit CF 403 on px_a, sibling a2 on px_a must be skipped during failover"
+    );
+    assert!(
+        env.state.ewma.is_proxy_waf_cooled_down(px_a),
+        "gateway_routes.rs CloudflareHtml403 must record proxy-level WAF cooldown on px_a"
+    );
+    assert!(!env.state.ewma.is_proxy_waf_cooled_down(px_b));
+    let sched_req = apicloud_scheduler::scheduler::ScheduleRequest {
+        req_id: "waf-test-1".to_string(),
+        group_id: gid_waf,
+        model: "gpt-5.4".to_string(),
+        require_oauth_only: false,
+        require_apikey_only: false,
+        exclude_free_plan: false,
+        exclude_codex_cli_only_oauth: false,
+        sticky_account_id: None,
+        response_account_id: None,
+        excluded_accounts: std::collections::HashSet::new(),
+    };
+    let settings_waf = env.state.settings.load();
+    let chosen = env
+        .state
+        .scheduler
+        .select_and_acquire(&sched_req, &settings_waf.scheduler, &settings_waf.quota_auto_pause)
+        .await
+        .unwrap();
+    assert_eq!(
+        chosen.account.id, b1,
+        "scheduler must skip cooled proxy siblings ({a1}, {a2}) and pick healthy account {b1}"
+    );
+    drop(chosen);
+    // All-cooled fail-open (move b1 onto px_b and cool both px_a and px_b)
+    sqlx::query("UPDATE accounts SET proxy_id = $1 WHERE id = $2")
+        .bind(px_b)
+        .bind(b1)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.reload_scheduler_snapshot().await;
+    env.state.ewma.record_proxy_waf_cooldown(px_b, 120);
+    let chosen_open = env
+        .state
+        .scheduler
+        .select_and_acquire(&sched_req, &settings_waf.scheduler, &settings_waf.quota_auto_pause)
+        .await;
+    assert!(chosen_open.is_ok(), "all proxies WAF-cooled must fail open instead of starving");
+    drop(chosen_open);
+    cf403_task.abort();
 
     env.shutdown().await;
 }

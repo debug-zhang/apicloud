@@ -3981,29 +3981,32 @@ fn g14_ws_sse_protocol_parity_and_wham_policy() {
     let oauth_rel = "backend/crates/apicloud-openai/src/oauth.rs";
     let oauth_raw = std::fs::read_to_string(repo_root().join(oauth_rel)).expect("read oauth.rs");
     let oauth_cleaned = strip_rust_comments(&extract_non_test_source(&oauth_raw));
-    let mut wham_at_policy_fns = 0usize;
+    let mut wham_at_profile_fns = 0usize;
     for (fn_name, start_line, body) in extract_fn_bodies(&oauth_cleaned) {
-        if fn_name.ends_with("_at_with_policy") {
-            wham_at_policy_fns += 1;
-            if !body.contains("with_codex_wham_headers(") || !contains_word(&body, "codex_cfg") {
+        if fn_name.ends_with("_at_with_profile") {
+            wham_at_profile_fns += 1;
+            if !body.contains("with_codex_wham_headers_for_profile(")
+                || !contains_word(&body, "codex_cfg")
+            {
                 violations.push(format!(
-                    "{oauth_rel}:{start_line}: `{fn_name}` must forward `codex_cfg` into `with_codex_wham_headers`"
+                    "{oauth_rel}:{start_line}: `{fn_name}` must forward `codex_cfg` into `with_codex_wham_headers_for_profile`"
                 ));
             }
         }
     }
     assert!(
-        wham_at_policy_fns >= 4,
-        "G14(c) non-vacuous guard: expected >= 4 `*_at_with_policy` WHAM fns in oauth.rs, found {wham_at_policy_fns}"
+        wham_at_profile_fns >= 4,
+        "G14(c) non-vacuous guard: expected >= 4 `*_at_with_profile` WHAM fns in oauth.rs, found {wham_at_profile_fns}"
     );
 
     let admin_rel = "backend/crates/apicloud-server/src/routes/admin_routes.rs";
     let admin_raw = std::fs::read_to_string(repo_root().join(admin_rel)).expect("read admin_routes.rs");
     let admin_cleaned = strip_rust_comments(&extract_non_test_source(&admin_raw));
-    let policy_calls = admin_cleaned.matches("_with_policy(").count();
+    let policy_calls = admin_cleaned.matches("_with_policy(").count()
+        + admin_cleaned.matches("_with_profile(").count();
     assert!(
         policy_calls >= 6,
-        "G14(c) non-vacuous guard: expected >= 6 `*_with_policy(` calls in admin_routes.rs, found {policy_calls}"
+        "G14(c) non-vacuous guard: expected >= 6 `*_with_policy(` / `*_with_profile(` calls in admin_routes.rs, found {policy_calls}"
     );
 
     let mut files = collect_crate_src_rs_files();
@@ -5828,6 +5831,432 @@ fn g26_ws_terminal_dedup_completeness_and_client_gate_prefix_lock() {
     assert!(
         violations.is_empty(),
         "G26 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G27: Block OAuth direct fallback + proactive OAuth PermanentRejection disable
+// =============================================================================
+
+fn check_g27_oauth_direct_fallback(rel: &str, cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut sites = 0usize;
+    let fns = extract_fn_bodies(cleaned);
+    for (name, line, body) in &fns {
+        for (idx, _) in body.match_indices("fallback_mode == \"direct\"") {
+            sites += 1;
+            // Include the enclosing `if` / `else if` condition prefix since the last `;` or `{`
+            // so both `if !is_oauth && ... { push }` and `if ... { if !is_oauth { push } }` match
+            // without bleeding across adjacent `if` blocks.
+            let prefix = &body[..idx];
+            let cond_start = prefix
+                .rfind([';', '{'])
+                .map_or(0, |pos| pos + 1);
+            let cond_head = &body[cond_start..idx];
+            let tail = &body[idx..];
+            let scoped = match tail.find('{') {
+                Some(open_rel) => {
+                    let after_open = &tail[open_rel..];
+                    match find_balanced_rust_delimiter(after_open, 0, b'{', b'}') {
+                        Some(close_rel) => &tail[..open_rel + close_rel + 1],
+                        None => tail,
+                    }
+                }
+                None => tail,
+            };
+            let combined = format!("{cond_head}{scoped}");
+            let after_safe: String = combined.chars().take(600).collect();
+            let compact: String = after_safe.chars().filter(|c| !c.is_whitespace()).collect();
+            if name == "fetch_codex_models_manifest_from_upstream" {
+                if compact.contains("push((None,None))") {
+                    violations.push(format!(
+                        "{rel}:{line} fn `{name}` must never push `(None, None)` direct fallback for OAuth manifest probes"
+                    ));
+                }
+            } else if compact.contains("push((None,None))") && !compact.contains("!is_oauth") {
+                violations.push(format!(
+                    "{rel}:{line} fn `{name}` pushes direct fallback `(None, None)` without `!is_oauth` guard"
+                ));
+            }
+        }
+    }
+    (sites, violations)
+}
+
+fn check_g27_proactive_oauth_rejection(rel: &str, cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut sites = 0usize;
+    for (line, arm) in extract_match_arms_for_pattern(cleaned, "OAuthRefreshOutcome::PermanentlyRejected") {
+        if !arm.contains("Proactive OAuth") {
+            continue;
+        }
+        sites += 1;
+        if !arm.contains("set_account_error(") {
+            violations.push(format!(
+                "{rel}:{line} proactive OAuth PermanentlyRejected arm must call `set_account_error`"
+            ));
+        }
+        if !arm.contains("trigger_scheduler_reload_and_broadcast(") {
+            violations.push(format!(
+                "{rel}:{line} proactive OAuth PermanentlyRejected arm must call `trigger_scheduler_reload_and_broadcast`"
+            ));
+        }
+    }
+    (sites, violations)
+}
+
+#[test]
+fn g27_oauth_no_direct_fallback_and_proactive_refresh_permanent_rejection() {
+    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
+    let gw_raw = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    let lib_rel = "backend/crates/apicloud-server/src/lib.rs";
+    let lib_raw = std::fs::read_to_string(repo_root().join(lib_rel)).expect("read lib.rs");
+    let lib_cleaned = strip_rust_comments(&extract_non_test_source(&lib_raw));
+
+    // Negative self-checks (including a second unguarded occurrence inside the same function)
+    let bad_gw = r#"
+        fn send_upstream_with_ct_and_proxy_failover() {
+            if primary_proxy.is_some_and(|p| p.fallback_mode == "direct") {
+                if !is_oauth {
+                    proxies_to_try.push((None, None));
+                }
+            }
+            if other_proxy.is_some_and(|p| p.fallback_mode == "direct") {
+                proxies_to_try.push((None, None));
+            }
+        }
+        fn fetch_codex_models_manifest_from_upstream() {
+            if p.fallback_mode == "direct" {
+                proxies_to_try.push((None, None));
+            }
+        }
+    "#;
+    let (bad_gw_sites, bad_gw_hits) = check_g27_oauth_direct_fallback("syn_gw.rs", bad_gw);
+    assert_eq!(bad_gw_sites, 3, "G27 self-check must inspect every occurrence");
+    assert!(
+        bad_gw_hits.iter().any(|v| v.contains("!is_oauth"))
+            && bad_gw_hits.iter().any(|v| v.contains("fetch_codex_models_manifest_from_upstream")),
+        "G27 self-check must catch unguarded OAuth direct fallback (incl. 2nd site): {bad_gw_hits:?}"
+    );
+
+    let bad_lib = r#"
+        fn loop_refresh() {
+            match outcome {
+                OAuthRefreshOutcome::PermanentlyRejected(msg) => {
+                    warn!(error = %msg, "Proactive OAuth token refresh permanently rejected");
+                }
+            }
+        }
+    "#;
+    let (_, bad_lib_hits) = check_g27_proactive_oauth_rejection("syn_lib.rs", bad_lib);
+    assert!(
+        bad_lib_hits.iter().any(|v| v.contains("set_account_error"))
+            && bad_lib_hits.iter().any(|v| v.contains("trigger_scheduler_reload_and_broadcast")),
+        "G27 self-check must catch missing set_account_error / reload: {bad_lib_hits:?}"
+    );
+
+    let (gw_sites, mut violations) = check_g27_oauth_direct_fallback(gw_rel, &gw_cleaned);
+    assert!(
+        gw_sites >= 3,
+        "G27 non-vacuous guard: expected >= 3 direct fallback sites in {gw_rel}, found {gw_sites}"
+    );
+    let (lib_sites, lib_violations) = check_g27_proactive_oauth_rejection(lib_rel, &lib_cleaned);
+    assert!(
+        lib_sites >= 1,
+        "G27 non-vacuous guard: expected >= 1 proactive PermanentlyRejected arm in {lib_rel}, found {lib_sites}"
+    );
+    violations.extend(lib_violations);
+    assert!(
+        violations.is_empty(),
+        "G27 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G28: OAuth profile headers + refresh_reason + fingerprint stripping/budget
+// =============================================================================
+
+fn check_g28_oauth_profile_and_reason(rel: &str, cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut sites = 0usize;
+    for (name, line, body) in extract_fn_bodies(cleaned) {
+        if name == "exchange_oauth_code_at_with_policy" {
+            sites += 1;
+            if !body.contains("build_codex_oauth_client_headers_for_profile(") {
+                violations.push(format!(
+                    "{rel}:{line} fn `{name}` must call `build_codex_oauth_client_headers_for_profile`"
+                ));
+            }
+        } else if name == "refresh_oauth_token_at_with_policy" {
+            sites += 1;
+            if !body.contains("build_codex_oauth_client_headers_for_profile(") {
+                violations.push(format!(
+                    "{rel}:{line} fn `{name}` must call `build_codex_oauth_client_headers_for_profile`"
+                ));
+            }
+            if !body.contains("\"refresh_reason\"") {
+                violations.push(format!(
+                    "{rel}:{line} fn `{name}` must send `\"refresh_reason\"`"
+                ));
+            }
+        }
+    }
+    (sites, violations)
+}
+
+fn check_g28_fingerprint_stripping(rel: &str, cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut sites = 0usize;
+    for (name, line, body) in extract_fn_bodies(cleaned) {
+        if name == "apply_fingerprint_headers" {
+            sites += 1;
+            for hdr in [
+                "x-oai-attestation",
+                "traceparent",
+                "tracestate",
+                "x-responsesapi-include-timing-metrics",
+                "x-codex-parent-thread-id",
+            ] {
+                if !body.contains(&format!("\"{hdr}\"")) {
+                    violations.push(format!(
+                        "{rel}:{line} fn `{name}` must strip header `{hdr}`"
+                    ));
+                }
+            }
+        } else if name == "rewrite_turn_metadata_json" {
+            sites += 1;
+            if !body.contains("\"workspaces\"") {
+                violations.push(format!(
+                    "{rel}:{line} fn `{name}` must strip `\"workspaces\"`"
+                ));
+            }
+            if !body.contains("MAX_TURN_METADATA_BYTES") {
+                violations.push(format!(
+                    "{rel}:{line} fn `{name}` must enforce `MAX_TURN_METADATA_BYTES`"
+                ));
+            }
+        }
+    }
+    (sites, violations)
+}
+
+#[test]
+fn g28_oauth_profile_headers_refresh_reason_and_fingerprint_stripping() {
+    let oauth_rel = "backend/crates/apicloud-openai/src/oauth.rs";
+    let oauth_raw = std::fs::read_to_string(repo_root().join(oauth_rel)).expect("read oauth.rs");
+    let oauth_cleaned = strip_rust_comments(&extract_non_test_source(&oauth_raw));
+
+    let fp_rel = "backend/crates/apicloud-openai/src/fingerprint.rs";
+    let fp_raw = std::fs::read_to_string(repo_root().join(fp_rel)).expect("read fingerprint.rs");
+    let fp_cleaned = strip_rust_comments(&extract_non_test_source(&fp_raw));
+
+    // Negative self-checks
+    let bad_oauth = r#"
+        pub async fn exchange_oauth_code_at_with_policy() {
+            let _ = build_codex_oauth_client_headers(None);
+        }
+        pub async fn refresh_oauth_token_at_with_policy() {
+            let _ = build_codex_oauth_client_headers(None);
+        }
+    "#;
+    let (_, bad_oauth_hits) = check_g28_oauth_profile_and_reason("syn_oauth.rs", bad_oauth);
+    assert!(
+        bad_oauth_hits.len() >= 3,
+        "G28 self-check must catch missing profile helper and refresh_reason: {bad_oauth_hits:?}"
+    );
+
+    let bad_fp = r#"
+        pub fn apply_fingerprint_headers(headers: &mut Vec<(String, String)>) {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-oai-attestation"));
+        }
+        fn rewrite_turn_metadata_json(raw: &str) -> Option<String> {
+            Some(raw.to_string())
+        }
+    "#;
+    let (_, bad_fp_hits) = check_g28_fingerprint_stripping("syn_fp.rs", bad_fp);
+    assert!(
+        bad_fp_hits.iter().any(|v| v.contains("traceparent"))
+            && bad_fp_hits.iter().any(|v| v.contains("workspaces"))
+            && bad_fp_hits.iter().any(|v| v.contains("MAX_TURN_METADATA_BYTES")),
+        "G28 self-check must catch missing header/metadata stripping: {bad_fp_hits:?}"
+    );
+
+    let (oauth_sites, mut violations) = check_g28_oauth_profile_and_reason(oauth_rel, &oauth_cleaned);
+    assert_eq!(
+        oauth_sites, 2,
+        "G28 non-vacuous guard: expected 2 OAuth functions in {oauth_rel}, found {oauth_sites}"
+    );
+    let (fp_sites, fp_violations) = check_g28_fingerprint_stripping(fp_rel, &fp_cleaned);
+    assert_eq!(
+        fp_sites, 2,
+        "G28 non-vacuous guard: expected 2 fingerprint functions in {fp_rel}, found {fp_sites}"
+    );
+    violations.extend(fp_violations);
+    assert!(
+        violations.is_empty(),
+        "G28 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G29: 403 window preservation + infra cookie hygiene + alpha_search 401 symmetry
+// =============================================================================
+
+fn check_g29_ewma_no_403_clear(rel: &str, cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut sites = 0usize;
+    for (name, line, body) in extract_fn_bodies(cleaned) {
+        if matches!(name.as_str(), "record_success_at" | "record_success_no_ttft_at") {
+            sites += 1;
+            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains("recent_forbidden_403s.clear()") {
+                violations.push(format!(
+                    "{rel}:{line} fn `{name}` must never call `recent_forbidden_403s.clear()`"
+                ));
+            }
+        }
+    }
+    (sites, violations)
+}
+
+fn check_g29_pool_infra_cookies(rel: &str, cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut sites = 0usize;
+    for (name, line, body) in extract_fn_bodies(cleaned) {
+        if name == "is_allowed_chatgpt_infra_cookie_name" {
+            sites += 1;
+            for (_, lit) in extract_string_literals(&body) {
+                let low = lit.to_ascii_lowercase();
+                if low.contains('*')
+                    || low.contains("session")
+                    || low.contains("auth")
+                    || low.contains("token")
+                    || low == "sid"
+                {
+                    violations.push(format!(
+                        "{rel}:{line} infra cookie allowlist must not include wildcard/session cookie `{lit}`"
+                    ));
+                }
+            }
+        } else if matches!(
+            name.as_str(),
+            "evict_account" | "evict_proxy" | "evict_account_for_proxy"
+        ) {
+            sites += 1;
+            if !body.contains("infra_cookies") {
+                violations.push(format!(
+                    "{rel}:{line} fn `{name}` must evict `infra_cookies`"
+                ));
+            }
+        }
+    }
+    (sites, violations)
+}
+
+fn check_g29_alpha_search_401_symmetry(rel: &str, cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut sites = 0usize;
+    for (name, line, body) in extract_fn_bodies(cleaned) {
+        if name != "alpha_search" {
+            continue;
+        }
+        for (_, arm) in extract_match_arms_for_pattern(&body, "UpstreamErrorAction::OAuthTokenInvalid") {
+            sites += 1;
+            let err_calls = arm.matches("set_account_error(").count();
+            if err_calls < 3 {
+                violations.push(format!(
+                    "{rel}:{line} alpha_search OAuthTokenInvalid arm must call `set_account_error` for missing_scope, PermanentlyRejected, and post-refresh 401 (found {err_calls})"
+                ));
+            }
+            if !arm.contains("if *missing_scope") && !arm.contains("if missing_scope") {
+                violations.push(format!(
+                    "{rel}:{line} alpha_search OAuthTokenInvalid arm must explicitly handle `missing_scope` with `set_account_error`"
+                ));
+            }
+        }
+    }
+    (sites, violations)
+}
+
+#[test]
+fn g29_ewma_403_window_infra_cookies_and_alpha_search_401_symmetry() {
+    let ewma_rel = "backend/crates/apicloud-scheduler/src/ewma.rs";
+    let ewma_raw = std::fs::read_to_string(repo_root().join(ewma_rel)).expect("read ewma.rs");
+    let ewma_cleaned = strip_rust_comments(&extract_non_test_source(&ewma_raw));
+
+    let pool_rel = "backend/crates/apicloud-openai/src/pool.rs";
+    let pool_raw = std::fs::read_to_string(repo_root().join(pool_rel)).expect("read pool.rs");
+    let pool_cleaned = strip_rust_comments(&extract_non_test_source(&pool_raw));
+
+    let gw_rel = "backend/crates/apicloud-server/src/routes/gateway_routes.rs";
+    let gw_raw = std::fs::read_to_string(repo_root().join(gw_rel)).expect("read gateway_routes.rs");
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(&gw_raw));
+
+    // Negative self-checks
+    let bad_ewma = r#"
+        pub(crate) fn record_success_at(&self) {
+            entry.recent_forbidden_403s.clear();
+        }
+        pub(crate) fn record_success_no_ttft_at(&self) {
+            entry.recent_forbidden_403s.clear();
+        }
+    "#;
+    let (_, bad_ewma_hits) = check_g29_ewma_no_403_clear("syn_ewma.rs", bad_ewma);
+    assert_eq!(bad_ewma_hits.len(), 2, "G29 self-check must catch 403 clear: {bad_ewma_hits:?}");
+
+    let bad_pool = r#"
+        pub fn is_allowed_chatgpt_infra_cookie_name(name: &str) -> bool {
+            matches!(name, "__cf_bm" | "session_id" | "cf_*")
+        }
+        pub fn evict_account(&self, id: i64) {
+            self.clients.retain(|_, _| true);
+        }
+        pub fn evict_proxy(&self, id: i64) {
+            self.clients.retain(|_, _| true);
+        }
+        pub fn evict_account_for_proxy(&self, id: i64, p: Option<i64>) {
+            self.clients.retain(|_, _| true);
+        }
+    "#;
+    let (_, bad_pool_hits) = check_g29_pool_infra_cookies("syn_pool.rs", bad_pool);
+    assert!(
+        bad_pool_hits.len() >= 5,
+        "G29 self-check must catch session/wildcard cookie & missing evictions: {bad_pool_hits:?}"
+    );
+
+    let bad_gw = r#"
+        pub async fn alpha_search() {
+            match action {
+                UpstreamErrorAction::OAuthTokenInvalid { missing_scope, .. } => {
+                    if !missing_scope {
+                        let _ = set_account_error(&db, 1, "x").await;
+                    }
+                }
+            }
+        }
+    "#;
+    let (_, bad_gw_hits) = check_g29_alpha_search_401_symmetry("syn_gw.rs", bad_gw);
+    assert!(
+        bad_gw_hits.len() >= 2,
+        "G29 self-check must catch alpha_search 401 asymmetry: {bad_gw_hits:?}"
+    );
+
+    let (ewma_sites, mut violations) = check_g29_ewma_no_403_clear(ewma_rel, &ewma_cleaned);
+    assert_eq!(ewma_sites, 2, "G29 non-vacuous guard: expected 2 EWMA success fns, found {ewma_sites}");
+    let (pool_sites, pool_violations) = check_g29_pool_infra_cookies(pool_rel, &pool_cleaned);
+    assert_eq!(pool_sites, 4, "G29 non-vacuous guard: expected 4 pool fns, found {pool_sites}");
+    let (gw_sites, gw_violations) = check_g29_alpha_search_401_symmetry(gw_rel, &gw_cleaned);
+    assert!(gw_sites >= 1, "G29 non-vacuous guard: expected >= 1 alpha_search 401 arm, found {gw_sites}");
+    violations.extend(pool_violations);
+    violations.extend(gw_violations);
+    assert!(
+        violations.is_empty(),
+        "G29 violations:\n{}",
         violations.join("\n")
     );
 }
