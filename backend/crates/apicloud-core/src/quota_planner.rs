@@ -89,6 +89,7 @@ impl WindowMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapacityEstimationSource {
+    #[serde(rename = "observed_7d")]
     Observed7d,
     PlanMedian,
     Unestimated,
@@ -114,8 +115,8 @@ pub struct AccountCapacityInput {
     pub healthy_for_group: bool,
     pub is_oauth_like: bool,
     pub usage_7d_percent: Option<f64>,
-    /// True iff snapshot is fresh (or frozen at pause/100% with reset_at > now), updated_at >= window_start,
-    /// and reset_at is absent or > now.
+    /// True iff snapshot is within the active 7d reset window (`reset_at > now`, `window_start <= updated_at <= reset_at`)
+    /// or (when `reset_at` is absent) fresher than `stale_snapshot_seconds`, with `raw_7d >= 5%`.
     pub snapshot_valid_for_estimation: bool,
     /// Account 7d window duration in minutes (default 10,080).
     pub window_minutes: i64,
@@ -671,7 +672,7 @@ pub fn estimate_pool_capacity_7d(
             auth_type: acc.auth_type.clone(),
             plan_type: acc.plan_type.clone(),
             runtime_status: acc.runtime_status.clone(),
-            usage_7d_percent: acc.usage_7d_percent.filter(|v| v.is_finite()),
+            usage_7d_percent: acc.usage_7d_percent.filter(|v| v.is_finite() && *v >= 0.0),
             effective_pause_7d_threshold: if acc.effective_pause_7d_threshold.is_finite()
                 && acc.effective_pause_7d_threshold > 0.0
             {
@@ -920,7 +921,8 @@ pub fn plan_group_quota(input: &GroupQuotaPlanInput) -> GroupQuotaPlanResult {
         warnings.push("观察窗口内目标绑定成员无历史消耗记录，已安全退化为按人数保守均分".to_string());
     }
 
-    // 5. Solve unified 7d & 1d quotas when m_count > 0 && net_alloc_7d > 0.
+    // 5. Compute user activity weights & effective counts for any target set (even when net_alloc_7d == 0),
+    //    then solve unified 7d & 1d quotas when net_alloc_7d > 0.
     let mut weight_7d_by_uid: HashMap<i64, f64> = HashMap::with_capacity(m_count);
     let mut rec_1d_opt: Option<Decimal> = None;
     let mut rec_7d_opt: Option<Decimal> = None;
@@ -934,12 +936,7 @@ pub fn plan_group_quota(input: &GroupQuotaPlanInput) -> GroupQuotaPlanResult {
     let mut daily_to_weekly_ratio = 0.0_f64;
     let mut theoretical_7d_total: Option<f64> = None;
 
-    if m_count > 0 && net_alloc_7d > 0.0 {
-        let fair_7d = net_alloc_7d / m_count as f64;
-        let fair_1d = (net_alloc_1d / m_count as f64).clamp(fair_7d / 7.0, fair_7d);
-        fair_7d_opt = Some(f64_to_decimal_dp(fair_7d, 2));
-        fair_1d_opt = Some(f64_to_decimal_dp(fair_1d, 2));
-
+    if m_count > 0 {
         let demands_7d: Vec<f64> = target_metrics.iter().map(|m| m.equiv_7d).collect();
         let active_7d: Vec<f64> = demands_7d.iter().copied().filter(|&w| w > 0.0).collect();
 
@@ -971,15 +968,6 @@ pub fn plan_group_quota(input: &GroupQuotaPlanInput) -> GroupQuotaPlanResult {
         }
         n_eff_7d = weights_7d.iter().sum();
 
-        let sol_7d = solve_elastic_water_filling(&demands_7d, &weights_7d, net_alloc_7d);
-        let raw_7d = sol_7d.min(net_alloc_7d).min(fair_7d * k_max).max(fair_7d);
-
-        // Isomorphic daily solver for 1d pool cap
-        let max_ratio = if m_count == 1 {
-            SINGLE_USER_1D_MAX_RATIO
-        } else {
-            MULTI_USER_1D_MAX_RATIO
-        };
         let demands_1d: Vec<f64> = if group_active_days > 0 {
             target_metrics
                 .iter()
@@ -989,19 +977,15 @@ pub fn plan_group_quota(input: &GroupQuotaPlanInput) -> GroupQuotaPlanResult {
             vec![0.0; m_count]
         };
         let active_1d: Vec<f64> = demands_1d.iter().copied().filter(|&d| d > 0.0).collect();
-
-        let pool_cap_1d = if net_alloc_1d <= 0.0 {
-            raw_7d / 7.0
-        } else if active_1d.is_empty() {
-            n_eff_1d = m_count as f64;
-            net_alloc_1d / m_count as f64
+        let weights_1d: Vec<f64> = if active_1d.is_empty() {
+            vec![1.0; m_count]
         } else {
             let d_ref = if active_1d.len() <= 2 {
                 active_1d.iter().copied().fold(0.0_f64, f64::max)
             } else {
                 percentile(&active_1d, 0.90)
             };
-            let weights_1d: Vec<f64> = target_metrics
+            target_metrics
                 .iter()
                 .zip(demands_1d.iter())
                 .map(|(m, &avg_d)| {
@@ -1014,62 +998,86 @@ pub fn plan_group_quota(input: &GroupQuotaPlanInput) -> GroupQuotaPlanResult {
                     };
                     (alpha + (1.0 - alpha) * r_d).clamp(alpha, 1.0)
                 })
+                .collect()
+        };
+        n_eff_1d = weights_1d.iter().sum();
+
+        if net_alloc_7d > 0.0 {
+            let fair_7d = net_alloc_7d / m_count as f64;
+            let fair_1d = (net_alloc_1d / m_count as f64).clamp(fair_7d / 7.0, fair_7d);
+            fair_7d_opt = Some(f64_to_decimal_dp(fair_7d, 2));
+            fair_1d_opt = Some(f64_to_decimal_dp(fair_1d, 2));
+
+            let sol_7d = solve_elastic_water_filling(&demands_7d, &weights_7d, net_alloc_7d);
+            let raw_7d = sol_7d.min(net_alloc_7d).min(fair_7d * k_max).max(fair_7d);
+
+            // Isomorphic daily solver for 1d pool cap
+            let max_ratio = if m_count == 1 {
+                SINGLE_USER_1D_MAX_RATIO
+            } else {
+                MULTI_USER_1D_MAX_RATIO
+            };
+
+            let pool_cap_1d = if net_alloc_1d <= 0.0 {
+                raw_7d / 7.0
+            } else if active_1d.is_empty() {
+                net_alloc_1d / m_count as f64
+            } else {
+                let fair_1d_pool = net_alloc_1d / m_count as f64;
+                let sol_1d = solve_elastic_water_filling(&demands_1d, &weights_1d, net_alloc_1d);
+                sol_1d
+                    .min(net_alloc_1d)
+                    .min(fair_1d_pool * k_max)
+                    .max(fair_1d_pool)
+            };
+
+            // User burst ratio beta_user (P75 across active users)
+            let user_betas: Vec<f64> = target_metrics
+                .iter()
+                .filter(|m| m.equiv_7d > 0.0 && m.peak_daily > 0.0)
+                .map(|m| (m.peak_daily / m.equiv_7d).clamp(1.0 / 7.0, 1.0))
                 .collect();
-            n_eff_1d = weights_1d.iter().sum();
-            let fair_1d_pool = net_alloc_1d / m_count as f64;
-            let sol_1d = solve_elastic_water_filling(&demands_1d, &weights_1d, net_alloc_1d);
-            sol_1d
-                .min(net_alloc_1d)
-                .min(fair_1d_pool * k_max)
-                .max(fair_1d_pool)
-        };
+            let beta_user = if user_betas.is_empty() {
+                DEFAULT_WORKDAY_RATIO
+            } else {
+                percentile(&user_betas, 0.75)
+            };
+            let demand_1d = raw_7d * beta_user.clamp(1.0 / 7.0, max_ratio);
+            let raw_1d = pool_cap_1d
+                .min(demand_1d)
+                .clamp(raw_7d / 7.0, raw_7d * max_ratio);
 
-        // User burst ratio beta_user (P75 across active users)
-        let user_betas: Vec<f64> = target_metrics
-            .iter()
-            .filter(|m| m.equiv_7d > 0.0 && m.peak_daily > 0.0)
-            .map(|m| (m.peak_daily / m.equiv_7d).clamp(1.0 / 7.0, 1.0))
-            .collect();
-        let beta_user = if user_betas.is_empty() {
-            DEFAULT_WORKDAY_RATIO
-        } else {
-            percentile(&user_betas, 0.75)
-        };
-        let demand_1d = raw_7d * beta_user.clamp(1.0 / 7.0, max_ratio);
-        let raw_1d = pool_cap_1d
-            .min(demand_1d)
-            .clamp(raw_7d / 7.0, raw_7d * max_ratio);
+            let (rec_7d_dec, floored_7d) = floor_recommended_usd(raw_7d);
+            let (mut rec_1d_dec, floored_1d) = floor_recommended_usd(raw_1d);
+            if rec_1d_dec > rec_7d_dec {
+                rec_1d_dec = rec_7d_dec;
+            }
+            if floored_7d || floored_1d {
+                warnings.push(
+                    "人均净可分配额度低于 $0.01，已保底设为 $0.01（避免下发 $0 导致成员被完全阻断）"
+                        .to_string(),
+                );
+            }
 
-        let (rec_7d_dec, floored_7d) = floor_recommended_usd(raw_7d);
-        let (mut rec_1d_dec, floored_1d) = floor_recommended_usd(raw_1d);
-        if rec_1d_dec > rec_7d_dec {
-            rec_1d_dec = rec_7d_dec;
+            let rec_7d_f = decimal_to_nonneg_f64(rec_7d_dec);
+            let rec_1d_f = decimal_to_nonneg_f64(rec_1d_dec);
+
+            raw_7d_opt = Some(f64_to_decimal_dp(raw_7d, 2));
+            raw_1d_opt = Some(f64_to_decimal_dp(raw_1d, 2));
+            rec_7d_opt = Some(rec_7d_dec);
+            rec_1d_opt = Some(rec_1d_dec);
+            oversub_7d = if fair_7d > 0.0 {
+                round_f64_dp(rec_7d_f / fair_7d, 2)
+            } else {
+                1.0
+            };
+            daily_to_weekly_ratio = if rec_7d_f > 0.0 {
+                round_f64_dp(rec_1d_f / rec_7d_f, 4)
+            } else {
+                0.0
+            };
+            theoretical_7d_total = Some(eval_elastic_total(rec_7d_f, &demands_7d, &weights_7d));
         }
-        if floored_7d || floored_1d {
-            warnings.push(
-                "人均净可分配额度低于 $0.01，已保底设为 $0.01（避免下发 $0 导致成员被完全阻断）"
-                    .to_string(),
-            );
-        }
-
-        let rec_7d_f = decimal_to_nonneg_f64(rec_7d_dec);
-        let rec_1d_f = decimal_to_nonneg_f64(rec_1d_dec);
-
-        raw_7d_opt = Some(f64_to_decimal_dp(raw_7d, 2));
-        raw_1d_opt = Some(f64_to_decimal_dp(raw_1d, 2));
-        rec_7d_opt = Some(rec_7d_dec);
-        rec_1d_opt = Some(rec_1d_dec);
-        oversub_7d = if fair_7d > 0.0 {
-            round_f64_dp(rec_7d_f / fair_7d, 2)
-        } else {
-            1.0
-        };
-        daily_to_weekly_ratio = if rec_7d_f > 0.0 {
-            round_f64_dp(rec_1d_f / rec_7d_f, 4)
-        } else {
-            0.0
-        };
-        theoretical_7d_total = Some(eval_elastic_total(rec_7d_f, &demands_7d, &weights_7d));
     }
 
     // 6. Two-stage counterfactual simulation for fair-share & recommended limits.
@@ -1786,5 +1794,107 @@ mod tests {
         let tiny_sol = solve_elastic_water_filling(&tiny_w, &tiny_r, 1e-7);
         let tiny_eval = eval_elastic_total(tiny_sol, &tiny_w, &tiny_r);
         assert!((tiny_eval - 1e-7).abs() < 1e-13, "tiny-scale conservation: {tiny_eval}");
+    }
+
+    #[test]
+    fn test_zero_capacity_still_computes_user_weights_and_n_eff() {
+        let res = plan_group_quota(&GroupQuotaPlanInput {
+            lookback_days: 7,
+            effective_lookback_days: 7,
+            window_mode: WindowMode::FullDays,
+            complete_iso_weeks_in_window: 1,
+            strategy: QuotaPlannerStrategy::Balanced,
+            target_utilization: 0.95,
+            pool_capacity_7d_override: None,
+            skip_customized_users: false,
+            effective_group_multiplier: 1.0,
+            accounts: vec![],
+            global_plan_samples: vec![],
+            bound_users: vec![
+                mk_user(
+                    1,
+                    None,
+                    Some(500),
+                    false,
+                    vec![
+                        UserDailyPoint { day: d(2026, 12, 7), cost: 200.0 },
+                        UserDailyPoint { day: d(2026, 12, 8), cost: 200.0 },
+                    ],
+                ),
+                mk_user(
+                    2,
+                    None,
+                    Some(500),
+                    false,
+                    vec![UserDailyPoint { day: d(2026, 12, 7), cost: 100.0 }],
+                ),
+                mk_user(3, None, Some(500), false, vec![]),
+            ],
+            admin_daily_costs: vec![],
+            other_historical_cost: Decimal::ZERO,
+        });
+
+        assert_eq!(res.recommendation.recommended_1d, None);
+        assert_eq!(res.recommendation.recommended_7d, None);
+        assert_eq!(res.simulation.target_user_count, 3);
+        let u1 = res.simulation.users.iter().find(|u| u.user_id == 1).unwrap();
+        let u2 = res.simulation.users.iter().find(|u| u.user_id == 2).unwrap();
+        let u3 = res.simulation.users.iter().find(|u| u.user_id == 3).unwrap();
+        assert!((u1.effective_weight_7d - 1.0).abs() < 1e-4, "heavy user weight: {}", u1.effective_weight_7d);
+        assert!(u2.effective_weight_7d > 0.15 && u2.effective_weight_7d < 1.0, "mid user weight: {}", u2.effective_weight_7d);
+        assert!((u3.effective_weight_7d - 0.15).abs() < 1e-4, "idle user weight: {}", u3.effective_weight_7d);
+        assert!(
+            res.recommendation.effective_active_users_7d < 3.0
+                && res.recommendation.effective_active_users_7d > 1.0,
+            "n_eff_7d should reflect actual weights even when capacity is $0, got {}",
+            res.recommendation.effective_active_users_7d
+        );
+        assert!(
+            res.recommendation.effective_active_users_1d < 3.0
+                && res.recommendation.effective_active_users_1d > 1.0,
+            "n_eff_1d should reflect actual weights even when capacity is $0, got {}",
+            res.recommendation.effective_active_users_1d
+        );
+
+        // Serde wire-format regression: ensure `Observed7d` serializes with underscore to match frontend contract
+        assert_eq!(
+            serde_json::to_string(&CapacityEstimationSource::Observed7d).unwrap(),
+            "\"observed_7d\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CapacityEstimationSource::PlanMedian).unwrap(),
+            "\"plan_median\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CapacityEstimationSource::Unestimated).unwrap(),
+            "\"unestimated\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CapacityEstimationSource::InactiveExcluded).unwrap(),
+            "\"inactive_excluded\""
+        );
+
+        // Negative usage_7d_percent in breakdown must be sanitized to None
+        let neg_pool = estimate_pool_capacity_7d(
+            &[AccountCapacityInput {
+                account_id: 99,
+                name: "neg-pct".to_string(),
+                auth_type: "oauth".to_string(),
+                plan_type: Some("pro".to_string()),
+                runtime_status: "active".to_string(),
+                healthy_for_group: true,
+                is_oauth_like: true,
+                usage_7d_percent: Some(-5.0),
+                snapshot_valid_for_estimation: false,
+                window_minutes: 10_080,
+                window_total_cost: Decimal::ZERO,
+                effective_pause_7d_threshold: 0.0,
+                group_share: 1.0,
+                codex_7d_reset_at: None,
+            }],
+            &[],
+            1.0,
+        );
+        assert_eq!(neg_pool.1[0].usage_7d_percent, None);
     }
 }

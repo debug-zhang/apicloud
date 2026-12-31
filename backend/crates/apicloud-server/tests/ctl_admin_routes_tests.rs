@@ -6162,11 +6162,234 @@ async fn test_admin_group_quota_planner_recommendation_and_apply_lifecycle() {
     )
     .await
     .unwrap();
+
+    // Account 3 in grp_edge: overnight idle account (10% used, auto_pause=0, updated 10h ago > stale_snapshot_seconds,
+    // but reset_at > now and updated_at inside current 7d window) -> MUST be observed_7d ($15 / 10% = $150)!
+    let stale_10h = (now - Duration::hours(10)).to_rfc3339();
+    let (st, a_overnight) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "overnight-idle-acct",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-ov", "plan_type": "prolite" },
+                "extra": { "auto_pause_7d_threshold": 0.0 },
+                "group_ids": [grp_edge]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_overnight_id = a_overnight["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_overnight_id,
+        json!({
+            "plan_type": "prolite",
+            "codex_7d_used_percent": 10.0,
+            "codex_7d_reset_at": reset_future,
+            "codex_usage_updated_at": stale_10h
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Account 4 in grp_edge: past reset_at (reset 1h ago) -> MUST be excluded as unestimated
+    let reset_past = (now - Duration::hours(1)).to_rfc3339();
+    let (st, a_past_reset) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "past-reset-acct",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-pr", "plan_type": "ultra_unseen" },
+                "group_ids": [grp_edge]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_past_reset_id = a_past_reset["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_past_reset_id,
+        json!({
+            "plan_type": "ultra_unseen",
+            "codex_7d_used_percent": 20.0,
+            "codex_7d_reset_at": reset_past,
+            "codex_usage_updated_at": updated_recent
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Account 5 in grp_edge: missing reset_at + stale updated_at (10h ago) -> MUST be excluded as unestimated
+    let (st, a_no_reset_stale) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "no-reset-stale-acct",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-nr", "plan_type": "ultra_unseen" },
+                "group_ids": [grp_edge]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_no_reset_stale_id = a_no_reset_stale["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_no_reset_stale_id,
+        json!({
+            "plan_type": "ultra_unseen",
+            "codex_7d_used_percent": 25.0,
+            "codex_usage_updated_at": stale_10h
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Account 6 in grp_edge: missing reset_at + FRESH updated_at (5m ago) -> is_fresh_without_reset = true!
+    // $10 at 20% => raw_full $50, usable = $50
+    let (st, a_fresh_no_reset) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "fresh-no-reset-acct",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-fnr", "plan_type": "ultra_fresh" },
+                "extra": { "auto_pause_7d_threshold": 0.0 },
+                "group_ids": [grp_edge]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_fresh_no_reset_id = a_fresh_no_reset["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_fresh_no_reset_id,
+        json!({
+            "plan_type": "ultra_fresh",
+            "codex_7d_used_percent": 20.0,
+            "codex_usage_updated_at": updated_recent
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Account 7 in grp_edge: future updated_at (now + 10m > max_future_skew 5m) -> MUST be rejected as unestimated
+    let updated_future_10m = (now + Duration::minutes(10)).to_rfc3339();
+    let (st, a_future_skew) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "future-skew-acct",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-fs", "plan_type": "ultra_unseen" },
+                "group_ids": [grp_edge]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_future_skew_id = a_future_skew["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_future_skew_id,
+        json!({
+            "plan_type": "ultra_unseen",
+            "codex_7d_used_percent": 20.0,
+            "codex_7d_reset_at": reset_future,
+            "codex_usage_updated_at": updated_future_10m
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Account 8 in grp_edge: codex_last_reset_consumed_at (1h ago) AFTER updated_at (3h ago) -> u < window_start -> unestimated
+    let consumed_1h = (now - Duration::hours(1)).to_rfc3339();
+    let updated_3h = (now - Duration::hours(3)).to_rfc3339();
+    let (st, a_reset_after_upd) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "reset-consumed-after-upd-acct",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-rc", "plan_type": "ultra_unseen" },
+                "group_ids": [grp_edge]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_reset_after_upd_id = a_reset_after_upd["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_reset_after_upd_id,
+        json!({
+            "plan_type": "ultra_unseen",
+            "codex_7d_used_percent": 30.0,
+            "codex_7d_reset_at": reset_future,
+            "codex_usage_updated_at": updated_3h,
+            "codex_last_reset_consumed_at": consumed_1h
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Account 9 in grp_edge: corrupted negative used_percent (-5.0) -> unestimated & usage_7d_percent sanitized to null
+    let (st, a_neg_pct) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/accounts",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "neg-pct-acct",
+                "auth_type": "oauth",
+                "credentials": { "access_token": "ey-np", "plan_type": "ultra_unseen" },
+                "group_ids": [grp_edge]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let acc_neg_pct_id = a_neg_pct["id"].as_i64().unwrap();
+    apicloud_db::repos::update_account_codex_extra(
+        &h.state.db,
+        acc_neg_pct_id,
+        json!({
+            "plan_type": "ultra_unseen",
+            "codex_7d_used_percent": -5.0,
+            "codex_7d_reset_at": reset_future,
+            "codex_usage_updated_at": stale_10h
+        }),
+        None,
+    )
+    .await
+    .unwrap();
     h.state.reload_scheduler_snapshot().await;
 
     // Insert donor log ($60) + frozen account log ($85 in grp_other 6h ago before stale_5h)
+    // + overnight idle account log ($15 in grp_other 11h ago before stale_10h; plus $5 AFTER stale_10h that MUST NOT inflate window cost!)
+    // + fresh-no-reset account log ($10 in grp_other 1h ago before updated_recent)
     insert_log(heavy_uid, acc_team_donor_id, grp_other, "60", now - Duration::hours(12)).await;
     insert_log(heavy_uid, acc_frozen_id, grp_other, "85", now - Duration::hours(6)).await;
+    insert_log(heavy_uid, acc_overnight_id, grp_other, "15", now - Duration::hours(11)).await;
+    insert_log(heavy_uid, acc_overnight_id, grp_other, "5", now - Duration::hours(2)).await;
+    insert_log(heavy_uid, acc_fresh_no_reset_id, grp_other, "10", now - Duration::hours(1)).await;
 
     // Insert TODAY-ONLY log in grp_edge with total_cost=$10, actual_cost=$15 (1.5x peak effective multiplier, rolling_fallback!)
     // Pin timestamp >= business-tz today_start so test is deterministic even during 00:00-00:01 midnight window.
@@ -6209,13 +6432,37 @@ async fn test_admin_group_quota_planner_recommendation_and_apply_lifecycle() {
     assert_eq!(rec_edge["params"]["window_mode"], "rolling_fallback");
     assert_eq!(rec_edge["params"]["effective_lookback_days"], 1);
     assert_eq!(rec_edge["group"]["effective_multiplier"], 1.5);
-    // team-zero-local imputed $200 + frozen-ceiling observed $80 = $280 raw usable * 1.5x = $420.00!
-    assert_eq!(rec_edge["pool"]["observed_accounts"], 1);
+    // team-zero-local imputed $200 + frozen-ceiling observed $80 + overnight-idle observed $150 + fresh-no-reset observed $50
+    // = $480 raw usable * 1.5x = $720.00!
+    // past-reset, no-reset-stale, future-skew, reset-consumed-after-upd, neg-pct must remain unestimated (5).
+    assert_eq!(rec_edge["pool"]["observed_accounts"], 3);
     assert_eq!(rec_edge["pool"]["median_imputed_accounts"], 1);
+    assert_eq!(rec_edge["pool"]["unestimated_accounts"], 5);
     assert_eq!(
         Decimal::from_str_exact(rec_edge["pool"]["estimated_capacity_7d"].as_str().unwrap()).unwrap(),
-        Decimal::from(420)
+        Decimal::from(720)
     );
+    let edge_accs = rec_edge["pool"]["accounts"].as_array().unwrap();
+    let ov_item = edge_accs.iter().find(|a| a["account_id"] == acc_overnight_id).unwrap();
+    assert_eq!(ov_item["estimation_source"], "observed_7d");
+    assert_eq!(ov_item["usage_7d_percent"], 10.0);
+    let fnr_item = edge_accs.iter().find(|a| a["account_id"] == acc_fresh_no_reset_id).unwrap();
+    assert_eq!(fnr_item["estimation_source"], "observed_7d");
+    assert_eq!(fnr_item["usage_7d_percent"], 20.0);
+    let pr_item = edge_accs.iter().find(|a| a["account_id"] == acc_past_reset_id).unwrap();
+    assert_eq!(pr_item["estimation_source"], "unestimated");
+    assert_eq!(pr_item["usage_7d_percent"], 0.0);
+    let nr_item = edge_accs.iter().find(|a| a["account_id"] == acc_no_reset_stale_id).unwrap();
+    assert_eq!(nr_item["estimation_source"], "unestimated");
+    assert!(nr_item["usage_7d_percent"].is_null());
+    let fs_item = edge_accs.iter().find(|a| a["account_id"] == acc_future_skew_id).unwrap();
+    assert_eq!(fs_item["estimation_source"], "unestimated");
+    let rc_item = edge_accs.iter().find(|a| a["account_id"] == acc_reset_after_upd_id).unwrap();
+    assert_eq!(rc_item["estimation_source"], "unestimated");
+    assert!(rc_item["usage_7d_percent"].is_null());
+    let np_item = edge_accs.iter().find(|a| a["account_id"] == acc_neg_pct_id).unwrap();
+    assert_eq!(np_item["estimation_source"], "unestimated");
+    assert!(np_item["usage_7d_percent"].is_null());
 
     // 12. Rate-limit test: exhaust 30/60s budget on recommend endpoint -> 429 QUOTA_PLANNER_RATE_LIMITED
     let mut hit_429 = false;

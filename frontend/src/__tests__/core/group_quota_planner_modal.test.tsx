@@ -734,4 +734,162 @@ describe('GroupQuotaPlannerModal', () => {
       expect(screen.getByRole('button', { name: '应用到绑定成员' })).toBeDisabled();
     });
   });
+
+  it('shows last calculated timestamp, manual recalc toast feedback (with/without quota), and Enter key trigger', async () => {
+    const group = createGroupItem({ id: 7, name: 'Codex-Pro', status: 'active' });
+    let callCount = 0;
+
+    installFetchMock([
+      {
+        method: 'POST',
+        path: '/api/v1/admin/groups/7/quota-recommendation',
+        handler: ({ json }) => {
+          callCount += 1;
+          const body = json<{ pool_capacity_7d_override?: string | null }>() ?? {};
+          if (callCount === 3) {
+            return createRecommendationResponse({
+              pool: {
+                ...createRecommendationResponse().pool,
+                estimated_capacity_7d: '0.00',
+                effective_capacity_7d: '0.00',
+                net_allocatable_7d: '0.00',
+                net_allocatable_1d: '0.00',
+                observed_accounts: 0,
+              },
+              recommendation: {
+                ...createRecommendationResponse().recommendation,
+                recommended_1d: null,
+                recommended_7d: null,
+              },
+            });
+          }
+          if (body.pool_capacity_7d_override === '2000') {
+            return createRecommendationResponse({
+              recommendation: {
+                ...createRecommendationResponse().recommendation,
+                recommended_1d: '120',
+                recommended_7d: '450',
+              },
+            });
+          }
+          return createRecommendationResponse();
+        },
+      },
+    ]);
+
+    const { user } = renderWithProviders(
+      <GroupQuotaPlannerModal group={group} onClose={vi.fn()} onApplied={vi.fn()} />,
+      { token: 'admin-token' },
+    );
+
+    // Initial load displays timestamp without manual toast
+    expect(await screen.findByText(/测算于 \d{2}:\d{2}:\d{2}/)).toBeInTheDocument();
+    expect(screen.queryByText(/已完成重新测算/)).not.toBeInTheDocument();
+
+    // Clicking 重新测算 displays success toast with recommended 1d/7d
+    await user.click(screen.getByRole('button', { name: '重新测算' }));
+    expect(await screen.findByText(/已完成重新测算（推荐 1d \$68 \/ 7d \$240）/)).toBeInTheDocument();
+
+    // Clicking 重新测算 when capacity is $0 displays info toast
+    await user.click(screen.getByRole('button', { name: '重新测算' }));
+    expect(
+      await screen.findByText('已完成重新测算，当前暂无可分配额度，请查看下方提示'),
+    ).toBeInTheDocument();
+
+    // Pressing Enter inside override input triggers manual recalc
+    const overrideInput = screen.getByLabelText('号池7d总容量覆写');
+    await user.clear(overrideInput);
+    await user.type(overrideInput, '2000{Enter}');
+    expect(await screen.findByText(/已完成重新测算（推荐 1d \$120 \/ 7d \$450）/)).toBeInTheDocument();
+    expect(callCount).toBe(4);
+  });
+
+  it('guards IME Enter composition, formats single-dimension manual toast without ∞, handles unknown enum fallbacks, and blocks Enter during loading', async () => {
+    const group = createGroupItem({ id: 7, name: 'Codex-Pro', status: 'active' });
+    let calls = 0;
+    let resolveInFlight!: (r: Response) => void;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (!url.includes('/groups/7/quota-recommendation')) {
+          return new Response(JSON.stringify({}), { status: 200 });
+        }
+        calls += 1;
+        if (calls === 1) {
+          // Return single-dimension recommendation + unknown confidence/estimation_source to exercise defensive fallbacks
+          const base = createRecommendationResponse();
+          return new Response(
+            JSON.stringify({
+              ...base,
+              pool: {
+                ...base.pool,
+                accounts: [
+                  {
+                    ...base.pool.accounts[0],
+                    estimation_source: 'future_unknown_source' as unknown as 'observed_7d',
+                  },
+                ],
+              },
+              recommendation: {
+                ...base.recommendation,
+                recommended_1d: null,
+                recommended_7d: '240',
+                confidence: 'future_unknown_level' as unknown as 'low',
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (calls === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveInFlight = resolve;
+          });
+        }
+        return new Response(JSON.stringify(createRecommendationResponse()), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const { user } = renderWithProviders(
+      <GroupQuotaPlannerModal group={group} onClose={vi.fn()} onApplied={vi.fn()} />,
+      { token: 'admin-token' },
+    );
+
+    // Defensive fallback renders unknown confidence as low ('置信度低') and unknown account source as '缺少样本'
+    expect(await screen.findByText('置信度低')).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: /号池容量拆解/ }));
+    expect(await screen.findByText('缺少样本')).toBeInTheDocument();
+
+    // IME composing Enter (isComposing or keyCode 229) must NOT trigger recalc
+    const daysInput = screen.getByLabelText('自定义统计天数');
+    fireEvent.keyDown(daysInput, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(daysInput, { key: 'Enter', keyCode: 229 });
+    expect(calls).toBe(1);
+
+    // Normal Enter starts call #2; pressing Enter again while loading must NOT trigger call #3
+    fireEvent.keyDown(daysInput, { key: 'Enter' });
+    expect(calls).toBe(2);
+    fireEvent.keyDown(daysInput, { key: 'Enter' });
+    expect(calls).toBe(2);
+
+    // Resolve call #2 with single-dimension recommendation (1d = null, 7d = 240) -> toast must use '—', NEVER '∞'
+    const singleDim = createRecommendationResponse({
+      recommendation: {
+        ...createRecommendationResponse().recommendation,
+        recommended_1d: null,
+        recommended_7d: '240',
+      },
+    });
+    resolveInFlight(
+      new Response(JSON.stringify(singleDim), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    expect(await screen.findByText('已完成重新测算（推荐 1d — / 7d $240）')).toBeInTheDocument();
+  });
 });

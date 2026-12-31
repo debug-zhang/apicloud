@@ -18,7 +18,7 @@ import {
 } from '../utils/format';
 import { AccountStatusBadge } from './AccountStatusBadge';
 import { ConfirmDialog } from './ConfirmDialog';
-import { ModalDialog } from './ModalDialog';
+import { ModalDialog, isImeComposing } from './ModalDialog';
 import { Switch } from './Switch';
 import { useToast } from './ToastProvider';
 
@@ -93,6 +93,11 @@ function isFutureIso(iso: string | null | undefined): boolean {
   return Number.isFinite(ts) && ts > Date.now();
 }
 
+function formatHms(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function normalizeDecimalLiteral(trimmed: string): string {
   const [intPart, fracPart] = trimmed.split('.');
   const cleanInt = intPart.replace(/^0+(?=\d)/, '') || '0';
@@ -147,6 +152,7 @@ export function GroupQuotaPlannerModal({
   const [data, setData] = useState<GroupQuotaRecommendationResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lastCalculatedAt, setLastCalculatedAt] = useState<Date | null>(null);
 
   // Detail tabs (strict WAI-ARIA Tabs)
   const [detailTab, setDetailTab] = useState<'users' | 'accounts'>('users');
@@ -182,6 +188,7 @@ export function GroupQuotaPlannerModal({
         utilPctStr: string;
         overrideStr: string;
         skipCust: boolean;
+        manual?: boolean;
       },
     ) => {
       const days = Number(opts.daysStr.trim());
@@ -224,6 +231,7 @@ export function GroupQuotaPlannerModal({
         );
         if (seq !== reqSeqRef.current) return;
         setData(res);
+        setLastCalculatedAt(new Date());
         setApply1d(
           res.recommendation.recommended_1d != null
             ? String(Number(res.recommendation.recommended_1d))
@@ -234,6 +242,17 @@ export function GroupQuotaPlannerModal({
             ? String(Number(res.recommendation.recommended_7d))
             : '',
         );
+        if (opts.manual) {
+          const r1 = res.recommendation.recommended_1d;
+          const r7 = res.recommendation.recommended_7d;
+          if (r1 != null || r7 != null) {
+            const r1Text = r1 != null ? formatQuotaUsd(r1) : '—';
+            const r7Text = r7 != null ? formatQuotaUsd(r7) : '—';
+            toastRef.current.success(`已完成重新测算（推荐 1d ${r1Text} / 7d ${r7Text}）`);
+          } else {
+            toastRef.current.toast('已完成重新测算，当前暂无可分配额度，请查看下方提示', 'info');
+          }
+        }
       } catch (err) {
         if (seq !== reqSeqRef.current) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -253,6 +272,7 @@ export function GroupQuotaPlannerModal({
     reqSeqRef.current += 1;
     setData(null);
     setErrorMsg(null);
+    setLastCalculatedAt(null);
     setApply1d('');
     setApply7d('');
     setConfirmOpen(false);
@@ -335,6 +355,26 @@ export function GroupQuotaPlannerModal({
         overrideStr: poolOverride,
         skipCust: checked,
       });
+    }
+  };
+
+  const triggerManualRecalc = () => {
+    if (!group || loading) return;
+    void runCalculation(group, {
+      daysStr: lookbackDays,
+      strat: strategy,
+      utilPctStr: targetUtilPct,
+      overrideStr: poolOverride,
+      skipCust: skipCustomized,
+      manual: true,
+    });
+  };
+
+  const handleParamInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposing(e.nativeEvent)) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      triggerManualRecalc();
     }
   };
 
@@ -575,6 +615,7 @@ export function GroupQuotaPlannerModal({
                       max={90}
                       value={lookbackDays}
                       onChange={(e) => setLookbackDays(e.target.value)}
+                      onKeyDown={handleParamInputKeyDown}
                       className="g-input w-20 py-1.5 px-2 text-[12px] font-mono-num bg-[var(--bg-surface)]"
                     />
                   </div>
@@ -625,6 +666,7 @@ export function GroupQuotaPlannerModal({
                     step={1}
                     value={targetUtilPct}
                     onChange={(e) => setTargetUtilPct(e.target.value)}
+                    onKeyDown={handleParamInputKeyDown}
                     className="g-input w-24 py-1.5 px-2.5 text-[12px] font-mono-num bg-[var(--bg-surface)]"
                   />
                 </label>
@@ -638,6 +680,7 @@ export function GroupQuotaPlannerModal({
                     step="any"
                     value={poolOverride}
                     onChange={(e) => setPoolOverride(e.target.value)}
+                    onKeyDown={handleParamInputKeyDown}
                     placeholder={
                       data
                         ? `自动推算 ${formatUsd(data.pool.estimated_capacity_7d)}`
@@ -650,15 +693,7 @@ export function GroupQuotaPlannerModal({
                 <button
                   type="button"
                   disabled={loading}
-                  onClick={() =>
-                    void runCalculation(group, {
-                      daysStr: lookbackDays,
-                      strat: strategy,
-                      utilPctStr: targetUtilPct,
-                      overrideStr: poolOverride,
-                      skipCust: skipCustomized,
-                    })
-                  }
+                  onClick={triggerManualRecalc}
                   className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -685,6 +720,7 @@ export function GroupQuotaPlannerModal({
                       ? `${data.params.effective_lookback_days} 完整自然日`
                       : `滚动回退 (${data.params.effective_lookback_days} 天)`}{' '}
                     ({data.params.timezone})
+                    {lastCalculatedAt ? ` · 测算于 ${formatHms(lastCalculatedAt)}` : ''}
                   </span>
                 )}
               </div>
@@ -696,15 +732,7 @@ export function GroupQuotaPlannerModal({
                 <span>测算失败：{errorMsg}</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    void runCalculation(group, {
-                      daysStr: lookbackDays,
-                      strat: strategy,
-                      utilPctStr: targetUtilPct,
-                      overrideStr: poolOverride,
-                      skipCust: skipCustomized,
-                    })
-                  }
+                  onClick={triggerManualRecalc}
                   className="underline text-[12px] cursor-pointer shrink-0"
                 >
                   重试
@@ -721,7 +749,7 @@ export function GroupQuotaPlannerModal({
 
             {/* Main Results */}
             {data && (
-              <>
+              <div className={`flex flex-col gap-4 transition-opacity ${loading ? 'opacity-60' : ''}`}>
                 {/* KPI Cards */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5">
@@ -769,9 +797,9 @@ export function GroupQuotaPlannerModal({
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] text-[var(--text-tertiary)]">等效满载人数</span>
                       <span
-                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium ${CONFIDENCE_META[data.recommendation.confidence].cls}`}
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium ${(CONFIDENCE_META[data.recommendation.confidence] ?? CONFIDENCE_META.low).cls}`}
                       >
-                        {CONFIDENCE_META[data.recommendation.confidence].label}
+                        {(CONFIDENCE_META[data.recommendation.confidence] ?? CONFIDENCE_META.low).label}
                       </span>
                     </div>
                     <div className="text-[20px] font-semibold font-mono-num mt-1">
@@ -1008,7 +1036,7 @@ export function GroupQuotaPlannerModal({
                             </tr>
                           ) : (
                             data.pool.accounts.map((acc) => {
-                              const src = SOURCE_LABELS[acc.estimation_source];
+                              const src = SOURCE_LABELS[acc.estimation_source] ?? SOURCE_LABELS.unestimated;
                               const rawResetText = isFutureIso(acc.codex_7d_reset_at)
                                 ? formatResetCountdown(acc.codex_7d_reset_at)
                                 : '';
@@ -1111,7 +1139,7 @@ export function GroupQuotaPlannerModal({
                     </div>
                   )}
                 </div>
-              </>
+              </div>
             )}
           </div>
         )}

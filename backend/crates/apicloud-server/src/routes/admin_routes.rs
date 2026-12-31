@@ -3175,26 +3175,38 @@ fn evaluate_account_for_quota_planner(
     let reset_7d = parse_extra_rfc3339(a.extra.get("codex_7d_reset_at"));
     let updated_at = parse_extra_rfc3339(a.extra.get("codex_usage_updated_at"));
 
-    let not_past_reset = reset_7d.map(|r| r > now).unwrap_or(true);
-    let is_fresh = updated_at
-        .map(|u| (now - u).num_seconds() < defaults.stale_snapshot_seconds as i64)
+    // Capacity estimation correlates `usage_logs` within `[window_start, updated_at]` against
+    // `codex_7d_used_percent` observed at `updated_at`. As long as the current 7d reset cycle is
+    // still active (`reset_7d > now`) and `updated_at` falls inside `[window_start, reset_7d]`
+    // (not far in the future), the pair stays time-aligned even after idle periods (e.g. overnight)
+    // longer than `stale_snapshot_seconds` (which only guards scheduler auto-pause staleness).
+    // Fall back to `stale_snapshot_seconds` freshness only when `codex_7d_reset_at` is absent.
+    let max_future_skew = Duration::minutes(5);
+    let updated_not_far_future = updated_at
+        .map(|u| u <= now + max_future_skew)
         .unwrap_or(false);
-    let is_frozen_at_ceiling = reset_7d.map(|r| r > now).unwrap_or(false)
-        && raw_7d
-            .map(|p| p >= 100.0 || (eff_thr_7d > 0.0 && p >= eff_thr_7d))
+    let within_active_reset_window = match (reset_7d, updated_at) {
+        (Some(r), Some(u)) => r > now && u >= window_start && u <= r && updated_not_far_future,
+        _ => false,
+    };
+    let is_fresh_without_reset = reset_7d.is_none()
+        && updated_not_far_future
+        && updated_at
+            .map(|u| (now - u).num_seconds() < defaults.stale_snapshot_seconds as i64)
             .unwrap_or(false);
 
     let window_end = updated_at.map(|u| u.min(now_bucket_end));
     let snapshot_valid_for_estimation = a.auth_type.is_codex_oauth_like()
         && raw_7d.map(|p| p >= 5.0).unwrap_or(false)
-        && not_past_reset
-        && (is_fresh || is_frozen_at_ceiling)
+        && (within_active_reset_window || is_fresh_without_reset)
         && window_end.map(|end| end >= window_start).unwrap_or(false);
 
     AccountEvalMeta {
         runtime_status: eval.status,
         healthy_for_group,
-        usage_7d_percent: eval.effective_7d_percent.or(raw_7d.filter(|_| snapshot_valid_for_estimation)),
+        usage_7d_percent: eval.effective_7d_percent.or(raw_7d.filter(|&p| {
+            p >= 0.0 && (within_active_reset_window || is_fresh_without_reset)
+        })),
         effective_pause_7d_threshold: eff_thr_7d,
         window_minutes,
         window_start,
