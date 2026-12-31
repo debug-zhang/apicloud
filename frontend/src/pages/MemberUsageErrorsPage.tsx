@@ -1,18 +1,38 @@
-import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
+import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Eye,
   RefreshCw,
   RotateCcw,
+  Search,
 } from 'lucide-react';
 import { apiFetch, getStoredToken } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
+import { ErrorDiagnosticModal } from '../components/ErrorDiagnosticModal';
 import { RelativeTime } from '../components/RelativeTime';
+import { useToast } from '../components/ToastProvider';
 import type { ApiKeyItem, ErrorLogItem, UsageLogItem } from '../types';
-import { formatCompactNumber, formatDurationMs, formatUsd } from '../utils/format';
+import {
+  DIAGNOSTIC_CATEGORY_OPTIONS,
+  DIAGNOSTIC_STATUS_OPTIONS,
+  diagnosticToneBadgeClass,
+  getErrorCategoryMeta,
+  getErrorPhaseMeta,
+  hasActiveTextSelection,
+  resolveErrorCategoryCode,
+  summarizeUserAgent,
+} from '../utils/errorDiagnostics';
+import {
+  copyToClipboard,
+  formatCompactNumber,
+  formatDurationMs,
+  formatUsd,
+} from '../utils/format';
 import { type MemberKeysResponse, syncAuthMeQuotaFromKeysResponse } from '../utils/prefetch';
 
 const PAGE_SIZE = 30;
@@ -86,8 +106,23 @@ export function MemberUsageErrorsPage() {
   const [range, setRange] = useState<LogRange>(init.range);
   const [page, setPage] = useState(init.page);
   const [errPage, setErrPage] = useState(init.errPage);
+  const [errStatusCode, setErrStatusCode] = useState('');
+  const [errCategory, setErrCategory] = useState('');
+  const [errRequestId, setErrRequestId] = useState('');
+  const [debouncedErrRequestId, setDebouncedErrRequestId] = useState('');
+  const [selectedErr, setSelectedErr] = useState<ErrorLogItem | null>(null);
   const [cachedModels, setCachedModels] = useState<string[]>([]);
   const [cachedEndpoints, setCachedEndpoints] = useState<string[]>([]);
+  const toast = useToast();
+
+  useEffect(() => {
+    const trimmed = errRequestId.trim();
+    if (trimmed === debouncedErrRequestId) return;
+    const timer = setTimeout(() => {
+      setDebouncedErrRequestId(trimmed);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [errRequestId, debouncedErrRequestId]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -183,8 +218,16 @@ export function MemberUsageErrorsPage() {
     if (apiKeyId) p.set('api_key_id', apiKeyId);
     if (model.trim()) p.set('model', model.trim());
     if (endpoint.trim()) p.set('endpoint', endpoint.trim());
+    if (errStatusCode) p.set('status_code', errStatusCode);
+    if (errCategory) p.set('error_category', errCategory);
+    if (debouncedErrRequestId) p.set('request_id', debouncedErrRequestId);
     return p.toString();
   };
+
+  const apiKeyNameMap = useMemo(
+    () => new Map(myKeys.map((k) => [k.id, k.name])),
+    [myKeys],
+  );
 
   const {
     data: usageData,
@@ -232,11 +275,23 @@ export function MemberUsageErrorsPage() {
     items: ErrorLogItem[];
     total?: number;
   }>({
-    queryKey: ['member-errors', errPage, range, apiKeyId, model, endpoint],
+    queryKey: [
+      'member-errors',
+      errPage,
+      range,
+      apiKeyId,
+      model,
+      endpoint,
+      errStatusCode,
+      errCategory,
+      debouncedErrRequestId,
+    ],
     queryFn: ({ signal }) => apiFetch(`/api/v1/me/errors?${buildErrorParams()}`, { signal }),
     enabled: hasToken,
     placeholderData: keepPreviousData,
   });
+
+  const hasHiddenErrFilter = Boolean(errStatusCode || errCategory || debouncedErrRequestId);
 
   const hasUsageData = usageData !== undefined;
   const hasErrData = errData !== undefined;
@@ -283,6 +338,10 @@ export function MemberUsageErrorsPage() {
     setModel('');
     setEndpoint('');
     setStream('all');
+    setErrStatusCode('');
+    setErrCategory('');
+    setErrRequestId('');
+    setDebouncedErrRequestId('');
     setRange('7d');
     setPage(1);
     setErrPage(1);
@@ -476,6 +535,64 @@ export function MemberUsageErrorsPage() {
             </select>
           </label>
         </div>
+        {tab === 'errors' && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[var(--border-hairline)]">
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              状态码
+              <select
+                aria-label="按错误状态码筛选"
+                value={errStatusCode}
+                onChange={(e) => {
+                  setErrStatusCode(e.target.value);
+                  updateErrPage(1);
+                }}
+                className="g-input text-[13px]"
+              >
+                <option value="">全部状态码</option>
+                {DIAGNOSTIC_STATUS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              错误分类
+              <select
+                aria-label="按错误分类筛选"
+                value={errCategory}
+                onChange={(e) => {
+                  setErrCategory(e.target.value);
+                  updateErrPage(1);
+                }}
+                className="g-input text-[13px]"
+              >
+                <option value="">全部错误分类</option>
+                {DIAGNOSTIC_CATEGORY_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+              Request ID 追踪
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  aria-label="按 Request ID 搜索"
+                  value={errRequestId}
+                  onChange={(e) => {
+                    setErrRequestId(e.target.value);
+                    if (errPage !== 1) updateErrPage(1);
+                  }}
+                  placeholder="粘贴 req_... 快速定位请求"
+                  className="g-input w-full pl-8 text-[13px] font-mono-num"
+                />
+              </div>
+            </label>
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-tertiary)] font-mono-num">
             <span>
@@ -498,7 +615,7 @@ export function MemberUsageErrorsPage() {
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-sans font-medium bg-[var(--sem-red-bg)] text-[var(--sem-red)] hover:opacity-85 cursor-pointer"
               >
                 <AlertCircle className="w-3 h-3" />
-                查看 {errTotal} 条错误诊断
+                查看 {errTotal} 条错误诊断{hasHiddenErrFilter ? '（已筛选）' : ''}
               </button>
             )}
             {tab === 'usage' && errBadgeIsError && (
@@ -655,7 +772,7 @@ export function MemberUsageErrorsPage() {
             <div className="flex flex-wrap items-baseline gap-2">
               <span>错误诊断</span>
               <span className="text-[11px] font-normal text-[var(--text-tertiary)]">
-                按上方「API 密钥」「模型」「端点」与「时间范围」筛选
+                按上方「API 密钥」「模型」「端点」与「时间范围」筛选，点击任意行查看完整诊断详情
               </span>
             </div>
             <span className="text-[12px] font-normal font-mono-num text-[var(--text-tertiary)]">
@@ -666,15 +783,17 @@ export function MemberUsageErrorsPage() {
             <thead>
               <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                 <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                <th scope="col" className="py-2.5 px-4 font-medium">API 密钥 / 分组</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">模型 / 端点</th>
-                <th scope="col" className="py-2.5 px-4 font-medium">状态与分类</th>
+                <th scope="col" className="py-2.5 px-4 font-medium">状态与归因</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">安全诊断信息</th>
+                <th scope="col" className="py-2.5 px-4 font-medium text-right">详情</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)]">
               {errListError ? (
                 <tr>
-                  <td colSpan={4} className="py-8 text-center text-[var(--sem-red)]">
+                  <td colSpan={6} className="py-8 text-center text-[var(--sem-red)]">
                     加载错误记录失败：{errListErrObj instanceof Error ? errListErrObj.message : '请重试'}{' '}
                     <button type="button" onClick={() => void refetchErrs()} className="underline ml-2 cursor-pointer">
                       重试
@@ -683,13 +802,13 @@ export function MemberUsageErrorsPage() {
                 </tr>
               ) : loadingErr ? (
                 <tr>
-                  <td colSpan={4} className="py-8 text-center text-[var(--text-secondary)]">
+                  <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
                     加载中…
                   </td>
                 </tr>
               ) : (errData?.items ?? []).length === 0 ? (
                 <tr>
-                  <td colSpan={4}>
+                  <td colSpan={6}>
                     <EmptyState
                       icon={<CheckCircle2 className="w-5 h-5 text-[var(--sem-green)]" />}
                       title="无错误记录"
@@ -698,36 +817,111 @@ export function MemberUsageErrorsPage() {
                   </td>
                 </tr>
               ) : (
-                (errData?.items ?? []).map((item) => (
-                  <tr key={item.id} className="hover:bg-[var(--bg-surface-hover)]">
-                    <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                      <RelativeTime iso={item.created_at} />
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
-                      <div className="flex flex-col gap-0.5">
-                        <span>{item.model || '—'}</span>
-                        {item.endpoint && (
-                          <span className="text-[11px] text-[var(--text-tertiary)]">{item.endpoint}</span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-4 whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
-                          {item.status_code ?? '—'} · {item.category || 'error'}
-                        </span>
-                        {typeof item.duration_ms === 'number' && item.duration_ms > 0 && (
-                          <span className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                            {formatDurationMs(item.duration_ms)}
+                (errData?.items ?? []).map((item) => {
+                  const catCode = resolveErrorCategoryCode(item);
+                  const catMeta = getErrorCategoryMeta(catCode, item.status_code);
+                  const phaseMeta = getErrorPhaseMeta(item.error_phase);
+                  const keyLabel =
+                    item.api_key_name ||
+                    (item.api_key_id != null
+                      ? apiKeyNameMap.get(item.api_key_id) || `#${item.api_key_id}`
+                      : '—');
+                  const uaSummary = item.user_agent ? summarizeUserAgent(item.user_agent) : null;
+                  return (
+                    <tr
+                      key={item.id}
+                      onClick={() => {
+                        if (hasActiveTextSelection()) return;
+                        setSelectedErr(item);
+                      }}
+                      className="hover:bg-[var(--bg-surface-hover)] cursor-pointer align-top"
+                    >
+                      <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                        <RelativeTime iso={item.created_at} />
+                      </td>
+                      <td className="py-2.5 px-4 text-[12px] whitespace-nowrap">
+                        <div className="font-medium text-[var(--text-primary)]">{keyLabel}</div>
+                        {item.group_name && (
+                          <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                            {item.group_name}
                           </span>
                         )}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-4 min-w-[220px] break-words text-[var(--text-primary)]">
-                      {item.message || '—'}
-                    </td>
-                  </tr>
-                ))
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
+                        <div className="flex flex-col gap-0.5">
+                          <span>{item.model || '—'}</span>
+                          {item.endpoint && (
+                            <span className="text-[11px] text-[var(--text-tertiary)]">
+                              {item.endpoint}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <div className="flex flex-col gap-1">
+                          <div className="inline-flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`font-mono-num text-[11px] font-medium px-2 py-0.5 rounded-full ${diagnosticToneBadgeClass(catMeta.tone)}`}
+                            >
+                              {item.status_code ?? '—'} · {catMeta.label}
+                            </span>
+                            {typeof item.duration_ms === 'number' && item.duration_ms > 0 && (
+                              <span className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                                {formatDurationMs(item.duration_ms)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="inline-flex items-center gap-1.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                            <span>{item.error_phase ? phaseMeta.label : item.category || 'error'}</span>
+                            <span>· {catCode}</span>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 min-w-[240px] break-words">
+                        <div className="text-[var(--text-primary)]">{item.message || '—'}</div>
+                        <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                          {catMeta.userHint}
+                        </div>
+                        {(item.request_id || uaSummary) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-2 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                            {item.request_id && (
+                              <button
+                                type="button"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  void copyToClipboard(item.request_id).then((ok) => {
+                                    if (ok) toast.success('已复制 Request ID');
+                                    else toast.error('复制失败');
+                                  });
+                                }}
+                                title="点击复制 Request ID"
+                                className="inline-flex items-center gap-1 hover:text-[var(--brand-primary)] cursor-pointer"
+                              >
+                                <span>{item.request_id}</span>
+                                <Copy className="w-3 h-3" />
+                              </button>
+                            )}
+                            {uaSummary && <span>· {uaSummary}</span>}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            setSelectedErr(item);
+                          }}
+                          aria-label={`查看错误 ${item.request_id || item.id} 详情`}
+                          className="g-btn-outline px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Eye className="w-3 h-3" />
+                          详情
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -758,6 +952,18 @@ export function MemberUsageErrorsPage() {
           )}
         </div>
       )}
+
+      <ErrorDiagnosticModal
+        item={selectedErr}
+        audience="member"
+        onClose={() => setSelectedErr(null)}
+        resolvedApiKeyLabel={
+          selectedErr?.api_key_name ||
+          (selectedErr?.api_key_id != null
+            ? apiKeyNameMap.get(selectedErr.api_key_id) || `#${selectedErr.api_key_id}`
+            : undefined)
+        }
+      />
     </div>
   );
 }

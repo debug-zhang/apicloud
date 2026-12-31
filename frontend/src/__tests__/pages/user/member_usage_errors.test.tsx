@@ -277,13 +277,20 @@ describe('MemberUsageErrorsPage', () => {
 
     await user.click(screen.getByRole('button', { name: '重试' }));
     expect(await screen.findByText('Error message page 1')).toBeInTheDocument();
-    expect(screen.getByText('429 · rate_limit')).toBeInTheDocument();
+    expect(screen.getByText('429 · 速率或并发限流')).toBeInTheDocument();
     expect(screen.getByText('第 1 / 2 页（共 40 条）')).toBeInTheDocument();
+
+    // Open error diagnostic modal and verify safe details + copy report
+    await user.click(screen.getByRole('button', { name: /查看错误 .* 详情/ }));
+    const errDlg = await screen.findByRole('dialog', { name: '异常诊断详情' });
+    expect(within(errDlg).getByText('归因解读与排查建议')).toBeInTheDocument();
+    expect(within(errDlg).getByText('Error message page 1')).toBeInTheDocument();
+    await user.click(within(errDlg).getAllByRole('button', { name: '关闭' })[0]);
 
     // Go to error page 2
     await user.click(screen.getByRole('button', { name: /下一页/ }));
     expect(await screen.findByText('Error message page 2')).toBeInTheDocument();
-    expect(screen.getByText('502 · error')).toBeInTheDocument();
+    expect(screen.getByText('502 · 速率或并发限流')).toBeInTheDocument();
 
     // Manual refresh button
     const beforeRefresh = router.callsFor('/api/v1/me/errors', 'GET').length;
@@ -363,7 +370,7 @@ describe('MemberUsageErrorsPage', () => {
     expect(await screen.findByText('$0.0000')).toBeInTheDocument();
 
     await user.click(screen.getByRole('tab', { name: /错误诊断/ }));
-    expect(await screen.findByText('— · rate_or_capacity')).toBeInTheDocument();
+    expect(await screen.findByText('— · 速率或并发限流')).toBeInTheDocument();
 
     // Omitted items on usage & errors
     router.get('/api/v1/me/usage', () => jsonResponse({ total: 0 }));

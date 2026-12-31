@@ -668,11 +668,19 @@ pub async fn team_error_logs(
     if let Some(ref s) = q.endpoint {
         reject_nul_bytes("endpoint", s)?;
     }
+    if let Some(ref s) = q.request_id {
+        reject_nul_bytes("request_id", s)?;
+    }
+    if let Some(ref s) = q.error_category {
+        reject_nul_bytes("error_category", s)?;
+    }
 
     let user_like = normalize_opt_like(q.user_q.as_deref());
     let key_like = normalize_opt_like(q.api_key_name.as_deref());
     let model_exact = normalize_opt_exact(q.model.as_deref());
     let endpoint_exact = normalize_opt_exact(q.endpoint.as_deref());
+    let request_id_like = normalize_opt_like(q.request_id.as_deref());
+    let error_category_exact = normalize_opt_exact(q.error_category.as_deref());
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
     let now_ts = Utc::now();
     let since_ts = since_days.map(|d| now_ts - chrono::Duration::days(i64::from(d)));
@@ -692,6 +700,9 @@ pub async fn team_error_logs(
               AND ($6::text IS NULL OR k.name ILIKE $6 ESCAPE '\')
               AND ($7::text IS NULL OR e.model = $7)
               AND ($8::text IS NULL OR e.endpoint = $8)
+              AND ($10::int IS NULL OR e.status_code = $10)
+              AND ($11::text IS NULL OR e.request_id ILIKE $11 ESCAPE '\')
+              AND ($12::text IS NULL OR e.error_category = $12)
             "#,
         )
         .bind(team_id)
@@ -703,16 +714,22 @@ pub async fn team_error_logs(
         .bind(&model_exact)
         .bind(&endpoint_exact)
         .bind(upper_ts)
+        .bind(q.status_code)
+        .bind(&request_id_like)
+        .bind(&error_category_exact)
         .fetch_one(&state.db);
 
         let rows_fut = sqlx::query(
             r#"
-            SELECT e.id, e.request_id, e.user_id, u.email AS user_email, e.api_key_id,
-                   e.model, e.endpoint, e.status_code, e.user_safe_category, e.user_safe_message,
-                   e.duration_ms, e.created_at
+            SELECT e.id, e.request_id, e.user_id, u.username AS username, u.email AS user_email,
+                   e.api_key_id, k.name AS api_key_name, e.group_id, g.name AS group_name,
+                   e.model, e.endpoint, e.status_code, e.error_phase, e.error_category,
+                   e.user_safe_category, e.user_safe_message,
+                   e.duration_ms, e.user_agent, e.created_at
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
             LEFT JOIN api_keys k ON k.id = e.api_key_id
+            LEFT JOIN groups g ON g.id = e.group_id
             WHERE e.team_id = $1 AND e.created_at >= $2 AND e.created_at <= $11 AND e.count_in_sla = TRUE
               AND ($3::bigint IS NULL OR e.user_id = $3)
               AND ($4::text IS NULL OR u.email ILIKE $4 ESCAPE '\' OR u.username ILIKE $4 ESCAPE '\')
@@ -720,6 +737,9 @@ pub async fn team_error_logs(
               AND ($6::text IS NULL OR k.name ILIKE $6 ESCAPE '\')
               AND ($7::text IS NULL OR e.model = $7)
               AND ($8::text IS NULL OR e.endpoint = $8)
+              AND ($12::int IS NULL OR e.status_code = $12)
+              AND ($13::text IS NULL OR e.request_id ILIKE $13 ESCAPE '\')
+              AND ($14::text IS NULL OR e.error_category = $14)
             ORDER BY e.created_at DESC, e.id DESC
             LIMIT $9 OFFSET $10
             "#,
@@ -735,6 +755,9 @@ pub async fn team_error_logs(
         .bind(limit)
         .bind(offset)
         .bind(upper_ts)
+        .bind(q.status_code)
+        .bind(&request_id_like)
+        .bind(&error_category_exact)
         .fetch_all(&state.db);
         tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
     } else {
@@ -751,6 +774,9 @@ pub async fn team_error_logs(
               AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
               AND ($6::text IS NULL OR e.model = $6)
               AND ($7::text IS NULL OR e.endpoint = $7)
+              AND ($8::int IS NULL OR e.status_code = $8)
+              AND ($9::text IS NULL OR e.request_id ILIKE $9 ESCAPE '\')
+              AND ($10::text IS NULL OR e.error_category = $10)
             "#,
         )
         .bind(team_id)
@@ -760,16 +786,22 @@ pub async fn team_error_logs(
         .bind(&key_like)
         .bind(&model_exact)
         .bind(&endpoint_exact)
+        .bind(q.status_code)
+        .bind(&request_id_like)
+        .bind(&error_category_exact)
         .fetch_one(&state.db);
 
         let rows_fut = sqlx::query(
             r#"
-            SELECT e.id, e.request_id, e.user_id, u.email AS user_email, e.api_key_id,
-                   e.model, e.endpoint, e.status_code, e.user_safe_category, e.user_safe_message,
-                   e.duration_ms, e.created_at
+            SELECT e.id, e.request_id, e.user_id, u.username AS username, u.email AS user_email,
+                   e.api_key_id, k.name AS api_key_name, e.group_id, g.name AS group_name,
+                   e.model, e.endpoint, e.status_code, e.error_phase, e.error_category,
+                   e.user_safe_category, e.user_safe_message,
+                   e.duration_ms, e.user_agent, e.created_at
             FROM ops_error_logs e
             LEFT JOIN users u ON u.id = e.user_id
             LEFT JOIN api_keys k ON k.id = e.api_key_id
+            LEFT JOIN groups g ON g.id = e.group_id
             WHERE e.team_id = $1 AND e.count_in_sla = TRUE
               AND ($2::bigint IS NULL OR e.user_id = $2)
               AND ($3::text IS NULL OR u.email ILIKE $3 ESCAPE '\' OR u.username ILIKE $3 ESCAPE '\')
@@ -777,6 +809,9 @@ pub async fn team_error_logs(
               AND ($5::text IS NULL OR k.name ILIKE $5 ESCAPE '\')
               AND ($6::text IS NULL OR e.model = $6)
               AND ($7::text IS NULL OR e.endpoint = $7)
+              AND ($10::int IS NULL OR e.status_code = $10)
+              AND ($11::text IS NULL OR e.request_id ILIKE $11 ESCAPE '\')
+              AND ($12::text IS NULL OR e.error_category = $12)
             ORDER BY e.created_at DESC, e.id DESC
             LIMIT $8 OFFSET $9
             "#,
@@ -790,6 +825,9 @@ pub async fn team_error_logs(
         .bind(&endpoint_exact)
         .bind(limit)
         .bind(offset)
+        .bind(q.status_code)
+        .bind(&request_id_like)
+        .bind(&error_category_exact)
         .fetch_all(&state.db);
         tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
     };
@@ -801,14 +839,21 @@ pub async fn team_error_logs(
                 "id": r.get::<uuid::Uuid, _>("id"),
                 "request_id": r.get::<String, _>("request_id"),
                 "user_id": r.get::<Option<i64>, _>("user_id"),
+                "username": r.get::<Option<String>, _>("username"),
                 "user_email": r.get::<Option<String>, _>("user_email"),
                 "api_key_id": r.get::<Option<i64>, _>("api_key_id"),
+                "api_key_name": r.get::<Option<String>, _>("api_key_name"),
+                "group_id": r.get::<Option<i64>, _>("group_id"),
+                "group_name": r.get::<Option<String>, _>("group_name"),
                 "model": r.get::<Option<String>, _>("model"),
                 "endpoint": r.get::<String, _>("endpoint"),
                 "status_code": r.get::<i32, _>("status_code"),
+                "error_phase": r.get::<String, _>("error_phase"),
+                "error_category": r.get::<String, _>("error_category"),
                 "category": r.get::<String, _>("user_safe_category"),
                 "message": r.get::<String, _>("user_safe_message"),
                 "duration_ms": r.get::<i32, _>("duration_ms"),
+                "user_agent": r.get::<Option<String>, _>("user_agent"),
                 "created_at": r.get::<DateTime<Utc>, _>("created_at"),
             })
         })

@@ -817,7 +817,9 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
       expect(router.callsFor('/api/v1/admin/settings')).toHaveLength(1);
       expect(router.callsFor('/api/v1/admin/usage')).toHaveLength(1);
       expect(router.callsFor('/api/v1/admin/errors')).toHaveLength(1);
-      expect(adminAccountsQc?.getQueryData(['admin-account-errors', 1, '7d', '', '', ''])).toEqual({
+      expect(
+        adminAccountsQc?.getQueryData(['admin-account-errors', 1, '7d', '', '', '', '', '']),
+      ).toEqual({
         items: [],
         total: 0,
       });
@@ -869,7 +871,7 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
     const qcErr = createPrefetchQc();
     prefetchRouteData(qcErr, 'me-usage', member);
     await vi.waitFor(() => {
-      expect(qcErr.getQueryData(['member-errors', 3, '7d', '', '', ''])).toBeDefined();
+      expect(qcErr.getQueryData(['member-errors', 3, '7d', '', '', '', '', '', ''])).toBeDefined();
     });
     expect(router.callsFor('/api/v1/me/errors')).toHaveLength(1);
     expect(router.lastCall('/api/v1/me/errors')?.searchParams.get('page')).toBe('3');
@@ -883,7 +885,7 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
     prefetchRouteData(qcUsage, 'me-usage', member);
     await vi.waitFor(() => {
       expect(qcUsage.getQueryData(['member-usage', 2, '30d', '', '', '', 'all'])).toBeDefined();
-      expect(qcUsage.getQueryData(['member-errors', 1, '30d', '', '', ''])).toBeDefined();
+      expect(qcUsage.getQueryData(['member-errors', 1, '30d', '', '', '', '', '', ''])).toBeDefined();
     });
     const lastUsage = router.lastCall('/api/v1/me/usage');
     expect(lastUsage?.searchParams.get('range')).toBe('30d');
@@ -971,7 +973,10 @@ describe('utils/prefetch: chunk preloading, route data prefetch & RBAC guards', 
     const qcAdminErr = createPrefetchQc();
     prefetchRouteData(qcAdminErr, 'admin-logs', createAdminUser());
     await vi.waitFor(() => {
-      expect(qcAdminErr.getQueryData(['admin-errors', 1, '7d', '', ''])).toEqual({ items: [], total: 0 });
+      expect(qcAdminErr.getQueryData(['admin-errors', 1, '7d', '', '', '', ''])).toEqual({
+        items: [],
+        total: 0,
+      });
     });
     expect(router.callsFor('/api/v1/admin/errors')).toHaveLength(1);
     expect(router.callsFor('/api/v1/admin/usage')).toHaveLength(0);

@@ -299,7 +299,7 @@ export function prefetchRouteData(
     );
     prefetchPrivate(
       qc,
-      ['member-errors', errPage, range, '', '', ''],
+      ['member-errors', errPage, range, '', '', '', '', '', ''],
       `/api/v1/me/errors?page=${errPage}&page_size=30&range=${range}`,
       15_000,
     );
@@ -328,7 +328,7 @@ export function prefetchRouteData(
       );
       prefetchPrivate(
         qc,
-        ['team-errors', teamId, 1, '7d', '', '', ''],
+        ['team-errors', teamId, 1, '7d', '', '', '', '', '', ''],
         `/api/v1/team/${teamId}/errors?page=1&page_size=30&range=7d`,
         15_000,
       );
@@ -412,7 +412,7 @@ export function prefetchRouteData(
     );
     prefetchPrivate(
       qc,
-      ['admin-account-errors', 1, '7d', '', '', ''],
+      ['admin-account-errors', 1, '7d', '', '', '', '', ''],
       '/api/v1/admin/errors?page=1&page_size=30&range=7d&has_account=true',
       15_000,
     );
@@ -444,7 +444,7 @@ export function prefetchRouteData(
     if (logTab === 'errors') {
       prefetchPrivate(
         qc,
-        ['admin-errors', 1, '7d', '', ''],
+        ['admin-errors', 1, '7d', '', '', '', ''],
         '/api/v1/admin/errors?page=1&page_size=50&range=7d',
         15_000,
       );

@@ -6,8 +6,10 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Cpu,
   DollarSign,
+  Eye,
   RefreshCw,
   RotateCcw,
   Search,
@@ -16,9 +18,11 @@ import {
 } from 'lucide-react';
 import { apiFetch, getStoredToken } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
+import { ErrorDiagnosticModal } from '../components/ErrorDiagnosticModal';
 import { KpiCard } from '../components/KpiCard';
 import { QuotaBar } from '../components/QuotaBar';
 import { RelativeTime } from '../components/RelativeTime';
+import { useToast } from '../components/ToastProvider';
 import type {
   ErrorLogItem,
   TeamMemberItem,
@@ -26,6 +30,17 @@ import type {
   UsageLogItem,
 } from '../types';
 import {
+  DIAGNOSTIC_CATEGORY_OPTIONS,
+  DIAGNOSTIC_STATUS_OPTIONS,
+  diagnosticToneBadgeClass,
+  getErrorCategoryMeta,
+  getErrorPhaseMeta,
+  hasActiveTextSelection,
+  resolveErrorCategoryCode,
+  summarizeUserAgent,
+} from '../utils/errorDiagnostics';
+import {
+  copyToClipboard,
   formatCompactNumber,
   formatDurationMs,
   formatUsd,
@@ -120,8 +135,24 @@ export function TeamPortalPage({
   const [logRange, setLogRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
   const [logPage, setLogPage] = useState(1);
   const [errPage, setErrPage] = useState(1);
+  const [errStatusCode, setErrStatusCode] = useState('');
+  const [errCategory, setErrCategory] = useState('');
+  const [errRequestId, setErrRequestId] = useState('');
+  const [debouncedErrRequestId, setDebouncedErrRequestId] = useState('');
+  const [selectedErr, setSelectedErr] = useState<ErrorLogItem | null>(null);
   const [cachedLogModels, setCachedLogModels] = useState<string[]>([]);
   const [cachedLogEndpoints, setCachedLogEndpoints] = useState<string[]>([]);
+  const toast = useToast();
+
+  useEffect(() => {
+    const trimmed = errRequestId.trim();
+    if (trimmed === debouncedErrRequestId) return;
+    const timer = setTimeout(() => {
+      setDebouncedErrRequestId(trimmed);
+      setErrPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [errRequestId, debouncedErrRequestId]);
 
   useEffect(() => {
     setMemberSearch('');
@@ -136,11 +167,20 @@ export function TeamPortalPage({
     setLogRange('7d');
     setLogPage(1);
     setErrPage(1);
+    setErrStatusCode('');
+    setErrCategory('');
+    setErrRequestId('');
+    setDebouncedErrRequestId('');
+    setSelectedErr(null);
   }, [teamId]);
 
   // Read `?tab=errors` from URL when entering /team/logs or navigating browser history
   useEffect(() => {
-    if (tab !== 'logs' || typeof window === 'undefined') return;
+    if (tab !== 'logs') {
+      setSelectedErr(null);
+      return;
+    }
+    if (typeof window === 'undefined') return;
     const syncFromLocation = () => setLogSubTab(readLogSubTabFromLocation());
     syncFromLocation();
     window.addEventListener('popstate', syncFromLocation);
@@ -202,6 +242,9 @@ export function TeamPortalPage({
     if (logUserId) p.set('user_id', logUserId);
     if (logModel) p.set('model', logModel);
     if (logEndpoint) p.set('endpoint', logEndpoint);
+    if (errStatusCode) p.set('status_code', errStatusCode);
+    if (errCategory) p.set('error_category', errCategory);
+    if (debouncedErrRequestId) p.set('request_id', debouncedErrRequestId);
     return p.toString();
   };
 
@@ -256,13 +299,26 @@ export function TeamPortalPage({
     items: ErrorLogItem[];
     total?: number;
   }>({
-    queryKey: ['team-errors', teamId, errPage, logRange, logUserId, logModel, logEndpoint],
+    queryKey: [
+      'team-errors',
+      teamId,
+      errPage,
+      logRange,
+      logUserId,
+      logModel,
+      logEndpoint,
+      errStatusCode,
+      errCategory,
+      debouncedErrRequestId,
+    ],
     queryFn: ({ signal }) =>
       apiFetch(`/api/v1/team/${teamId}/errors?${buildTeamErrorParams()}`, { signal }),
     enabled: hasToken && tab === 'logs',
     placeholderData: (prev, prevQuery) =>
       prevQuery?.queryKey[1] === teamId ? prev : undefined,
   });
+
+  const hasHiddenTeamErrFilter = Boolean(errStatusCode || errCategory || debouncedErrRequestId);
 
   const hasUsageData = usageRes !== undefined;
   const hasErrData = errRes !== undefined;
@@ -1016,6 +1072,61 @@ export function TeamPortalPage({
                 </select>
               </label>
             </div>
+            {logSubTab === 'errors' && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[var(--border-hairline)]">
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  状态码
+                  <select
+                    aria-label="按团队错误状态码筛选"
+                    value={errStatusCode}
+                    onChange={(e) => {
+                      setErrStatusCode(e.target.value);
+                      setErrPage(1);
+                    }}
+                    className="g-input text-[13px]"
+                  >
+                    <option value="">全部状态码</option>
+                    {DIAGNOSTIC_STATUS_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  错误分类
+                  <select
+                    aria-label="按团队错误分类筛选"
+                    value={errCategory}
+                    onChange={(e) => {
+                      setErrCategory(e.target.value);
+                      setErrPage(1);
+                    }}
+                    className="g-input text-[13px]"
+                  >
+                    <option value="">全部错误分类</option>
+                    {DIAGNOSTIC_CATEGORY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                  Request ID 追踪
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      aria-label="按团队错误 Request ID 搜索"
+                      value={errRequestId}
+                      onChange={(e) => setErrRequestId(e.target.value)}
+                      placeholder="粘贴 req_... 快速定位"
+                      className="g-input w-full pl-8 text-[13px] font-mono-num"
+                    />
+                  </div>
+                </label>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-tertiary)] font-mono-num">
                 <span>
@@ -1038,7 +1149,7 @@ export function TeamPortalPage({
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-sans font-medium bg-[var(--sem-red-bg)] text-[var(--sem-red)] hover:opacity-85 cursor-pointer"
                   >
                     <AlertCircle className="w-3 h-3" />
-                    查看 {teamErrTotal} 条错误诊断
+                    查看 {teamErrTotal} 条错误诊断{hasHiddenTeamErrFilter ? '（已筛选）' : ''}
                   </button>
                 )}
                 {logSubTab === 'usage' && errBadgeIsError && (
@@ -1074,6 +1185,10 @@ export function TeamPortalPage({
                     setLogRange('7d');
                     setLogPage(1);
                     setErrPage(1);
+                    setErrStatusCode('');
+                    setErrCategory('');
+                    setErrRequestId('');
+                    setDebouncedErrRequestId('');
                   }}
                   className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
                 >
@@ -1205,7 +1320,7 @@ export function TeamPortalPage({
                 <div className="flex flex-wrap items-baseline gap-2">
                   <span>团队错误诊断</span>
                   <span className="text-[11px] font-normal text-[var(--text-tertiary)]">
-                    按上方「成员」「模型」「端点」与「时间范围」筛选
+                    按上方「成员」「模型」「端点」与「时间范围」筛选，点击任意行查看完整诊断详情
                   </span>
                 </div>
                 <span className="text-[12px] font-normal font-mono-num text-[var(--text-tertiary)]">
@@ -1216,16 +1331,17 @@ export function TeamPortalPage({
                 <thead>
                   <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                     <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
-                    <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium">成员 / 密钥</th>
                     <th scope="col" className="py-2.5 px-4 font-medium">模型 / 端点</th>
-                    <th scope="col" className="py-2.5 px-4 font-medium">状态与分类</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium">状态与归因</th>
                     <th scope="col" className="py-2.5 px-4 font-medium">诊断信息</th>
+                    <th scope="col" className="py-2.5 px-4 font-medium text-right">详情</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
                   {errError ? (
                     <tr>
-                      <td colSpan={5} className="py-8 text-center text-[var(--sem-red)]">
+                      <td colSpan={6} className="py-8 text-center text-[var(--sem-red)]">
                         加载团队错误记录失败：{errErrObj instanceof Error ? errErrObj.message : '请重试'}{' '}
                         <button type="button" onClick={() => void refetchTeamErrors()} className="underline ml-2 cursor-pointer">
                           重试
@@ -1234,13 +1350,13 @@ export function TeamPortalPage({
                     </tr>
                   ) : errLoading ? (
                     <tr>
-                      <td colSpan={5} className="py-8 text-center text-[var(--text-secondary)]">
+                      <td colSpan={6} className="py-8 text-center text-[var(--text-secondary)]">
                         加载团队错误记录中…
                       </td>
                     </tr>
                   ) : (errRes?.items ?? []).length === 0 ? (
                     <tr>
-                      <td colSpan={5}>
+                      <td colSpan={6}>
                         <EmptyState
                           icon={<CheckCircle2 className="w-5 h-5 text-[var(--sem-green)]" />}
                           title="无错误记录"
@@ -1249,35 +1365,124 @@ export function TeamPortalPage({
                       </td>
                     </tr>
                   ) : (
-                    (errRes?.items ?? []).map((e) => (
-                      <tr key={e.id} className="hover:bg-[var(--bg-surface-hover)]">
-                        <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
-                          <RelativeTime iso={e.created_at} />
-                        </td>
-                        <td className="py-2.5 px-4 font-mono-num text-[12px]">{e.user_email || '—'}</td>
-                        <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
-                          <div className="flex flex-col gap-0.5">
-                            <span>{e.model || '—'}</span>
-                            {e.endpoint && (
-                              <span className="text-[11px] text-[var(--text-tertiary)]">{e.endpoint}</span>
+                    (errRes?.items ?? []).map((e) => {
+                      const catCode = resolveErrorCategoryCode(e);
+                      const catMeta = getErrorCategoryMeta(catCode, e.status_code);
+                      const phaseMeta = getErrorPhaseMeta(e.error_phase);
+                      const keyLabel =
+                        e.api_key_name || (e.api_key_id != null ? `Key #${e.api_key_id}` : null);
+                      const uaSummary = e.user_agent ? summarizeUserAgent(e.user_agent) : null;
+                      return (
+                        <tr
+                          key={e.id}
+                          onClick={() => {
+                            if (hasActiveTextSelection()) return;
+                            setSelectedErr(e);
+                          }}
+                          className="hover:bg-[var(--bg-surface-hover)] cursor-pointer align-top"
+                        >
+                          <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                            <RelativeTime iso={e.created_at} />
+                          </td>
+                          <td className="py-2.5 px-4 text-[12px]">
+                            <div className="font-medium text-[var(--text-primary)]">
+                              {e.username || e.user_email || '—'}
+                            </div>
+                            {e.username && e.user_email && (
+                              <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                                {e.user_email}
+                              </div>
                             )}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-4 whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
-                            <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
-                              {e.status_code ?? '—'} · {e.category || 'error'}
-                            </span>
-                            {typeof e.duration_ms === 'number' && e.duration_ms > 0 && (
-                              <span className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                                {formatDurationMs(e.duration_ms)}
-                              </span>
+                            {(keyLabel || e.group_name) && (
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
+                                {keyLabel && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                                    {keyLabel}
+                                  </span>
+                                )}
+                                {e.group_name && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--brand-primary-subtle)] text-[var(--brand-primary)]">
+                                    {e.group_name}
+                                  </span>
+                                )}
+                              </div>
                             )}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-4 min-w-[220px] break-words">{e.message || '—'}</td>
-                      </tr>
-                    ))
+                          </td>
+                          <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
+                            <div className="flex flex-col gap-0.5">
+                              <span>{e.model || '—'}</span>
+                              {e.endpoint && (
+                                <span className="text-[11px] text-[var(--text-tertiary)]">
+                                  {e.endpoint}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-4 whitespace-nowrap">
+                            <div className="flex flex-col gap-1">
+                              <div className="inline-flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`font-mono-num text-[11px] font-medium px-2 py-0.5 rounded-full ${diagnosticToneBadgeClass(catMeta.tone)}`}
+                                >
+                                  {e.status_code ?? '—'} · {catMeta.label}
+                                </span>
+                                {typeof e.duration_ms === 'number' && e.duration_ms > 0 && (
+                                  <span className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                                    {formatDurationMs(e.duration_ms)}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="inline-flex items-center gap-1.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                                <span>{e.error_phase ? phaseMeta.label : e.category || 'error'}</span>
+                                <span>· {catCode}</span>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-4 min-w-[240px] break-words">
+                            <div className="text-[var(--text-primary)]">{e.message || '—'}</div>
+                            <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                              {catMeta.userHint}
+                            </div>
+                            {(e.request_id || uaSummary) && (
+                              <div className="mt-1 flex flex-wrap items-center gap-2 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                                {e.request_id && (
+                                  <button
+                                    type="button"
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      void copyToClipboard(e.request_id).then((ok) => {
+                                        if (ok) toast.success('已复制 Request ID');
+                                        else toast.error('复制失败');
+                                      });
+                                    }}
+                                    title="点击复制 Request ID"
+                                    className="inline-flex items-center gap-1 hover:text-[var(--brand-primary)] cursor-pointer"
+                                  >
+                                    <span>{e.request_id}</span>
+                                    <Copy className="w-3 h-3" />
+                                  </button>
+                                )}
+                                {uaSummary && <span>· {uaSummary}</span>}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setSelectedErr(e);
+                              }}
+                              aria-label={`查看团队错误 ${e.request_id || e.id} 详情`}
+                              className="g-btn-outline px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3" />
+                              详情
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1310,6 +1515,12 @@ export function TeamPortalPage({
           )}
         </div>
       )}
+
+      <ErrorDiagnosticModal
+        item={selectedErr}
+        audience="team"
+        onClose={() => setSelectedErr(null)}
+      />
     </div>
   );
 }

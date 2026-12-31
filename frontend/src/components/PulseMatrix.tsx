@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, RefreshCw, ShieldAlert } from 'lucide-react';
 import type { ChannelMonitorResponse, ChannelTimelineSlot } from '../types';
+import { diagnosticToneBadgeClass, getErrorCategoryMeta } from '../utils/errorDiagnostics';
 import {
   formatCompactNumber,
   formatDurationMs,
@@ -267,16 +268,22 @@ export function PulseMatrix({ data, error, isFetching, onRetry }: PulseMatrixPro
       {aggregatedErrors.length > 0 && (
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5 flex flex-wrap items-center gap-2 text-[12px]">
           <span className="font-medium text-[var(--text-secondary)]">窗口内错误分类：</span>
-          {aggregatedErrors.map((errItem) => (
-            <span
-              key={errItem.category}
-              title={errItem.details.join(' · ')}
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)] font-mono-num text-[11px]"
-            >
-              <span>{errItem.category}</span>
-              <span className="font-semibold">{formatCompactNumber(errItem.count)}</span>
-            </span>
-          ))}
+          {aggregatedErrors.map((errItem) => {
+            const catMeta = getErrorCategoryMeta(errItem.category);
+            return (
+              <span
+                key={errItem.category}
+                title={`${catMeta.label} (${errItem.category}) — ${errItem.details.join(' · ')}\n${catMeta.userHint}`}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] ${diagnosticToneBadgeClass(catMeta.tone)}`}
+              >
+                <span className="font-medium">{catMeta.label}</span>
+                <span className="font-mono-num opacity-75">{errItem.category}</span>
+                <span className="font-mono-num font-semibold">
+                  {formatCompactNumber(errItem.count)}
+                </span>
+              </span>
+            );
+          })}
         </div>
       )}
     </div>

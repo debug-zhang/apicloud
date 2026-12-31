@@ -3182,23 +3182,37 @@ async fn test_wave2b_control_plane_credentials_safety_observability_and_partial_
     assert_eq!(acc_90d["window_7d_usage"]["requests"], 0);
 
     // -------------------------------------------------------------------------
-    // 6. P1-2: `list_admin_errors` filtering by `count_in_sla` & `error_category`
+    // 6. P1-2: `list_admin_errors`, `list_member_errors` & `team_error_logs` enriched diagnostics & filters
     // -------------------------------------------------------------------------
+    let diag_tid: i64 = sqlx::query_scalar(
+        "INSERT INTO teams (name, slug, description, join_policy) VALUES ('DiagTeam', 'diag-team', 'd', 'open') RETURNING id",
+    )
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    let diag_gid: i64 = sqlx::query_scalar("SELECT group_id FROM api_keys WHERE id = $1")
+        .bind(key_id)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
     sqlx::query(
         r#"
         INSERT INTO ops_error_logs (
-            request_id, user_id, api_key_id, account_id, model, endpoint,
+            request_id, user_id, team_id, api_key_id, group_id, account_id, model, endpoint,
             status_code, upstream_status_code, error_phase, error_category,
-            user_safe_category, user_safe_message, internal_message, duration_ms, count_in_sla
+            user_safe_category, user_safe_message, internal_message, duration_ms,
+            client_ip, user_agent, cf_ray, count_in_sla
         ) VALUES
-        ('err_w2b_shed', $1, $2, $3, 'gpt-5.4', '/v1/responses', 503, 503, 'upstream', 'capacity_shed', 'upstream', 'busy', 'shed', 200, FALSE),
-        ('err_w2b_timeout', $1, $2, $3, 'gpt-5.4', '/v1/responses', 504, 200, 'upstream', 'timeout', 'upstream', 'timeout', 'timeout', 45000, TRUE),
-        ('err_w2b_client', $1, $2, NULL, 'gpt-5.4', '/v1/responses', 429, NULL, 'client', 'rate_or_capacity', 'rate_limit', 'limited', 'limited', 10, TRUE)
+        ('err_w2b_shed', $1, $4, $2, $5, $3, 'gpt-5.4', '/v1/responses', 503, 503, 'upstream', 'capacity_shed', 'upstream', 'busy', 'shed_raw_marker', 200, '203.0.113.10', 'codex_cli_rs/0.180.0', 'ray-w2b-1', FALSE),
+        ('err_w2b_timeout', $1, $4, $2, $5, $3, 'gpt-5.4', '/v1/responses', 504, 200, 'upstream', 'timeout', 'upstream', 'timeout', 'timeout_raw_marker', 45000, '203.0.113.11', 'codex_cli_rs/0.180.0', 'ray-w2b-2', TRUE),
+        ('err_w2b_client', $1, $4, $2, $5, NULL, 'gpt-5.4', '/v1/responses', 429, NULL, 'client', 'rate_or_capacity', 'rate_limit', 'limited', 'limited_raw_marker', 10, '203.0.113.12', 'OpenAI/Python 1.99.0', NULL, TRUE)
         "#,
     )
     .bind(admin_id)
     .bind(key_id)
     .bind(oauth_id)
+    .bind(diag_tid)
+    .bind(diag_gid)
     .execute(&h.state.db)
     .await
     .unwrap();
@@ -3215,6 +3229,98 @@ async fn test_wave2b_control_plane_credentials_safety_observability_and_partial_
     assert_eq!(e_nonsla["total"], 1);
     assert_eq!(e_nonsla["items"][0]["error_category"], "capacity_shed");
     assert_eq!(e_nonsla["items"][0]["count_in_sla"], false);
+    assert_eq!(e_nonsla["items"][0]["team_name"], "DiagTeam");
+    assert!(e_nonsla["items"][0]["api_key_name"].as_str().is_some());
+    assert!(e_nonsla["items"][0]["group_name"].as_str().is_some());
+    assert!(e_nonsla["items"][0]["username"].as_str().is_some());
+    assert!(e_nonsla["items"][0]["user_email"].as_str().is_some());
+    assert_eq!(e_nonsla["items"][0]["user_agent"], "codex_cli_rs/0.180.0");
+    assert_eq!(e_nonsla["items"][0]["category"], "upstream");
+
+    // Admin universal diagnostic search (`q`) + `request_id` filter (both ranged & range=all)
+    let (st, e_q_ray) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?q=ray-w2b-2",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_q_ray["total"], 1);
+    assert_eq!(e_q_ray["items"][0]["request_id"], "err_w2b_timeout");
+
+    let (st, e_q_all) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?range=all&q=shed_raw_marker",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_q_all["total"], 1);
+    assert_eq!(e_q_all["items"][0]["request_id"], "err_w2b_shed");
+
+    let (st, e_req_id) = h
+        .req(
+            Method::GET,
+            "/api/v1/admin/errors?request_id=err_w2b_client",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(e_req_id["total"], 1);
+    assert_eq!(e_req_id["items"][0]["status_code"], 429);
+
+    // Member & Team enriched safe diagnostics + status_code / error_category / request_id filters
+    let (st, me_diag) = h
+        .req(
+            Method::GET,
+            "/api/v1/me/errors?status_code=504&error_category=timeout&request_id=err_w2b_timeout",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "me/errors filter failed: {me_diag}");
+    assert_eq!(me_diag["total"], 1);
+    let me_item = &me_diag["items"][0];
+    assert_eq!(me_item["error_phase"], "upstream");
+    assert_eq!(me_item["error_category"], "timeout");
+    assert_eq!(me_item["user_agent"], "codex_cli_rs/0.180.0");
+    assert_eq!(me_item["client_ip"], "203.0.113.11");
+    assert!(me_item["api_key_name"].as_str().is_some());
+    assert!(me_item["group_name"].as_str().is_some());
+    // Strict member isolation: NEVER leak upstream account, proxy, internal message, or cf_ray
+    assert!(me_item.get("account_id").is_none());
+    assert!(me_item.get("account_name").is_none());
+    assert!(me_item.get("proxy_name").is_none());
+    assert!(me_item.get("internal_message").is_none());
+    assert!(me_item.get("cf_ray").is_none());
+
+    let (st, team_diag) = h
+        .req(
+            Method::GET,
+            &format!("/api/v1/team/{diag_tid}/errors?range=all&status_code=429&error_category=rate_or_capacity&request_id=err_w2b_client"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "team/errors filter failed: {team_diag}");
+    assert_eq!(team_diag["total"], 1);
+    let team_item = &team_diag["items"][0];
+    assert_eq!(team_item["error_phase"], "client");
+    assert_eq!(team_item["error_category"], "rate_or_capacity");
+    assert_eq!(team_item["user_agent"], "OpenAI/Python 1.99.0");
+    assert!(team_item["username"].as_str().is_some());
+    assert!(team_item["api_key_name"].as_str().is_some());
+    assert!(team_item["group_name"].as_str().is_some());
+    // Strict TL isolation: NEVER leak upstream account/proxy/internal/cf_ray/client_ip
+    assert!(team_item.get("account_id").is_none());
+    assert!(team_item.get("internal_message").is_none());
+    assert!(team_item.get("cf_ray").is_none());
+    assert!(team_item.get("client_ip").is_none());
 
     let (st, e_sla) = h
         .req(

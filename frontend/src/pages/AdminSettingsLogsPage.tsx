@@ -5,17 +5,22 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Copy,
+  Eye,
   FileText,
   Info,
   Mail,
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Shield,
   Sliders,
+  X,
 } from 'lucide-react';
 import { apiFetch, getStoredToken, removeSnapshot } from '../api/client';
 import { EmptyState } from '../components/EmptyState';
+import { ErrorDiagnosticModal } from '../components/ErrorDiagnosticModal';
 import { RelativeTime } from '../components/RelativeTime';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
@@ -28,7 +33,18 @@ import type {
   RuntimeSettingsResponse,
   UsageLogItem,
 } from '../types';
-import { formatCompactNumber, formatDurationMs, formatUsd } from '../utils/format';
+import {
+  classifySlaBadge,
+  DIAGNOSTIC_CATEGORY_OPTIONS,
+  DIAGNOSTIC_STATUS_OPTIONS,
+  diagnosticToneBadgeClass,
+  getErrorCategoryMeta,
+  getErrorPhaseMeta,
+  hasActiveTextSelection,
+  resolveErrorCategoryCode,
+  summarizeUserAgent,
+} from '../utils/errorDiagnostics';
+import { copyToClipboard, formatCompactNumber, formatDurationMs, formatUsd } from '../utils/format';
 import { META_STALE_TIME } from '../utils/prefetch';
 
 interface SimAccount {
@@ -969,6 +985,7 @@ function AdminSettingsView() {
 
 function AdminLogsView() {
   const hasToken = Boolean(getStoredToken());
+  const toast = useToast();
 
   // Logs tab & filters
   const [logTab, setLogTab] = useState<AdminLogTab>(() => readAdminLogTabFromLocation());
@@ -988,7 +1005,21 @@ function AdminLogsView() {
   const [errPage, setErrPage] = useState(1);
   const [errStatusFilter, setErrStatusFilter] = useState('');
   const [errSlaFilter, setErrSlaFilter] = useState<'' | 'true' | 'false'>('');
+  const [errCategoryFilter, setErrCategoryFilter] = useState('');
+  const [errSearch, setErrSearch] = useState('');
+  const [debouncedErrSearch, setDebouncedErrSearch] = useState('');
   const [errRange, setErrRange] = useState<'all' | '24h' | '7d' | '30d'>('7d');
+  const [selectedErr, setSelectedErr] = useState<ErrorLogItem | null>(null);
+
+  useEffect(() => {
+    const trimmed = errSearch.trim();
+    if (trimmed === debouncedErrSearch) return;
+    const timer = setTimeout(() => {
+      setDebouncedErrSearch(trimmed);
+      setErrPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [errSearch, debouncedErrSearch]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1160,6 +1191,8 @@ function AdminLogsView() {
     p.set('range', errRange);
     if (errStatusFilter) p.set('status_code', errStatusFilter);
     if (errSlaFilter) p.set('count_in_sla', errSlaFilter);
+    if (errCategoryFilter) p.set('error_category', errCategoryFilter);
+    if (debouncedErrSearch) p.set('q', debouncedErrSearch);
     return p.toString();
   };
 
@@ -1175,7 +1208,15 @@ function AdminLogsView() {
     items: ErrorLogItem[];
     total?: number;
   }>({
-    queryKey: ['admin-errors', errPage, errRange, errStatusFilter, errSlaFilter],
+    queryKey: [
+      'admin-errors',
+      errPage,
+      errRange,
+      errStatusFilter,
+      errSlaFilter,
+      errCategoryFilter,
+      debouncedErrSearch,
+    ],
     queryFn: ({ signal }) => apiFetch(`/api/v1/admin/errors?${buildErrorParams()}`, { signal }),
     enabled: hasToken && logTab === 'errors',
     placeholderData: keepPreviousData,
@@ -1424,7 +1465,7 @@ function AdminLogsView() {
       )}
 
       {logTab === 'errors' && (
-        <div className="g-card p-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="g-card p-3.5 flex flex-col gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
             <select
               aria-label="按错误时间范围筛选"
@@ -1444,12 +1485,24 @@ function AdminLogsView() {
               className="g-input py-1.5 px-3 text-[13px]"
             >
               <option value="">全部状态码</option>
-              <option value="401">401 鉴权失败</option>
-              <option value="403">403 拒绝访问</option>
-              <option value="429">429 配额/限流</option>
-              <option value="502">502 上游网关错误</option>
-              <option value="503">503 上游过载/无可用号</option>
-              <option value="504">504 上游超时</option>
+              {DIAGNOSTIC_STATUS_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="按错误分类筛选"
+              value={errCategoryFilter}
+              onChange={(e) => { setErrCategoryFilter(e.target.value); setErrPage(1); }}
+              className="g-input py-1.5 px-3 text-[13px]"
+            >
+              <option value="">全部错误分类</option>
+              {DIAGNOSTIC_CATEGORY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
             <select
               aria-label="按 SLA 归类筛选"
@@ -1459,23 +1512,65 @@ function AdminLogsView() {
             >
               <option value="">全部错误</option>
               <option value="true">终端失败（计入 SLA）</option>
-              <option value="false">自动重试跳（非 SLA）</option>
+              <option value="false">非 SLA（重试跳 / 客户端中断 / 限流）</option>
             </select>
+            <div className="relative flex-1 min-w-[220px] max-w-md">
+              <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                aria-label="搜索全局异常诊断"
+                value={errSearch}
+                onChange={(e) => setErrSearch(e.target.value)}
+                placeholder="搜索 Request ID、CF-Ray、用户、账号或错误信息…"
+                className="g-input w-full pl-8 pr-7 py-1.5 text-[13px]"
+              />
+              {errSearch && (
+                <button
+                  type="button"
+                  aria-label="清空异常搜索"
+                  onClick={() => {
+                    setErrSearch('');
+                    setDebouncedErrSearch('');
+                    setErrPage(1);
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[12px] text-[var(--text-tertiary)] inline-flex items-center gap-1">
               <Info className="w-3.5 h-3.5 shrink-0" />
-              异常日志按系统分区保留策略滚动清理（默认保留 12 个月）
+              异常日志按系统分区保留策略滚动清理（默认保留 12 个月），点击任意行可查看完整诊断报告
             </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[12px] font-mono-num text-[var(--text-tertiary)]">共 {errTotal} 条</span>
-            <button
-              type="button"
-              onClick={() => void refetchErrLogs()}
-              className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${errFetching ? 'animate-spin' : ''}`} />
-              刷新
-            </button>
+            <div className="flex items-center gap-2">
+              <span className="text-[12px] font-mono-num text-[var(--text-tertiary)]">共 {errTotal} 条</span>
+              <button
+                type="button"
+                onClick={() => void refetchErrLogs()}
+                className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${errFetching ? 'animate-spin' : ''}`} />
+                刷新
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setErrRange('7d');
+                  setErrStatusFilter('');
+                  setErrSlaFilter('');
+                  setErrCategoryFilter('');
+                  setErrSearch('');
+                  setDebouncedErrSearch('');
+                  setErrPage(1);
+                }}
+                className="g-btn-outline px-3 py-1.5 text-[12px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                重置
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1639,16 +1734,18 @@ function AdminLogsView() {
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                   <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">调用方 / 密钥</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">账号 / 代理</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium">状态与分类</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">状态与归因</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">端点 / 模型</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">内部诊断详情</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
                 {errError ? (
                   <tr>
-                    <td colSpan={5} className="py-10 text-center text-[var(--sem-red)]">
+                    <td colSpan={7} className="py-10 text-center text-[var(--sem-red)]">
                       加载异常诊断失败：{errErrObj instanceof Error ? errErrObj.message : '请重试'}{' '}
                       <button type="button" onClick={() => void refetchErrLogs()} className="underline ml-2 cursor-pointer">
                         重试
@@ -1657,13 +1754,13 @@ function AdminLogsView() {
                   </tr>
                 ) : errLoading ? (
                   <tr>
-                    <td colSpan={5} className="py-10 text-center text-[var(--text-secondary)]">
+                    <td colSpan={7} className="py-10 text-center text-[var(--text-secondary)]">
                       加载异常诊断中…
                     </td>
                   </tr>
                 ) : (errLogs?.items ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={5}>
+                    <td colSpan={7}>
                       <EmptyState
                         icon={<FileText className="w-5 h-5" />}
                         title="暂无异常记录"
@@ -1673,16 +1770,61 @@ function AdminLogsView() {
                   </tr>
                 ) : (
                   (errLogs?.items ?? []).map((e) => {
+                    const callerLabel =
+                      e.username || e.user_email || (e.user_id != null ? `用户 #${e.user_id}` : '—');
+                    const keyLabel =
+                      e.api_key_name || (e.api_key_id != null ? `Key #${e.api_key_id}` : null);
                     const accLabel =
                       e.account_name || (e.account_id != null ? `#${e.account_id}` : '—');
                     const proxyLabel =
                       e.proxy_name ||
                       (e.proxy_id != null ? `代理 #${e.proxy_id}` : e.account_id != null ? '直连' : '—');
-                    const catLabel = e.error_category || e.error_phase || e.category || 'error';
+                    const rawCatLabel = e.error_category || e.error_phase || e.category || 'error';
+                    const catCode = resolveErrorCategoryCode(e);
+                    const catMeta = getErrorCategoryMeta(catCode, e.status_code);
+                    const phaseMeta = getErrorPhaseMeta(e.error_phase);
+                    const slaMeta = classifySlaBadge(e);
+                    const uaSummary = e.user_agent ? summarizeUserAgent(e.user_agent) : null;
                     return (
-                      <tr key={e.id} className="hover:bg-[var(--bg-surface-hover)]">
+                      <tr
+                        key={e.id}
+                        onClick={() => {
+                          if (hasActiveTextSelection()) return;
+                          setSelectedErr(e);
+                        }}
+                        className="hover:bg-[var(--bg-surface-hover)] cursor-pointer align-top"
+                      >
                         <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
                           <RelativeTime iso={e.created_at} />
+                        </td>
+                        <td className="py-2.5 px-4 text-[12px]">
+                          <div className="font-medium text-[var(--text-primary)] whitespace-nowrap">
+                            {callerLabel}
+                          </div>
+                          {e.username && e.user_email && (
+                            <div className="font-mono-num text-[11px] text-[var(--text-tertiary)] truncate max-w-[160px]">
+                              {e.user_email}
+                            </div>
+                          )}
+                          {(keyLabel || e.group_name || e.team_name) && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
+                              {e.team_name && (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                                  {e.team_name}
+                                </span>
+                              )}
+                              {keyLabel && (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                                  {keyLabel}
+                                </span>
+                              )}
+                              {e.group_name && (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--brand-primary-subtle)] text-[var(--brand-primary)]">
+                                  {e.group_name}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-4 text-[12px] whitespace-nowrap">
                           <div className="font-medium text-[var(--text-primary)]">{accLabel}</div>
@@ -1693,17 +1835,16 @@ function AdminLogsView() {
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           <div className="flex flex-col gap-1">
                             <div className="inline-flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
-                                {e.status_code} · {catLabel}
+                              <span
+                                className={`font-mono-num text-[11px] font-medium px-2 py-0.5 rounded-full ${diagnosticToneBadgeClass(catMeta.tone)}`}
+                              >
+                                {e.status_code ?? '—'} · {catMeta.label}
                               </span>
                               <span
-                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
-                                  e.count_in_sla === false
-                                    ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]'
-                                    : 'bg-[var(--sem-red-bg)] text-[var(--sem-red)]'
-                                }`}
+                                title={slaMeta.description}
+                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${diagnosticToneBadgeClass(slaMeta.tone)}`}
                               >
-                                {e.count_in_sla === false ? '自动重试跳（非 SLA）' : '终端失败'}
+                                {slaMeta.shortLabel}
                               </span>
                               {e.upstream_status_code != null && e.upstream_status_code !== e.status_code && (
                                 <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
@@ -1711,8 +1852,9 @@ function AdminLogsView() {
                                 </span>
                               )}
                             </div>
-                            <div className="inline-flex items-center gap-1.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                              <span>{e.error_phase || '—'}</span>
+                            <div className="inline-flex flex-wrap items-center gap-1.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                              <span>{e.error_phase ? phaseMeta.label : '—'}</span>
+                              <span>· {rawCatLabel}</span>
                               {typeof e.duration_ms === 'number' && e.duration_ms > 0 && (
                                 <span>· {formatDurationMs(e.duration_ms)}</span>
                               )}
@@ -1725,15 +1867,46 @@ function AdminLogsView() {
                             {e.model || '—'}
                           </div>
                         </td>
-                        <td className="py-2.5 px-4 text-[12px] font-mono-num break-all">
+                        <td className="py-2.5 px-4 text-[12px] font-mono-num break-all min-w-[240px]">
                           <div>{e.internal_message || e.user_safe_message || e.message || '—'}</div>
-                          {(e.request_id || e.cf_ray) && (
-                            <div className="mt-0.5 text-[11px] text-[var(--text-tertiary)]">
-                              {[e.request_id, e.cf_ray ? `CF-Ray ${e.cf_ray}` : null]
-                                .filter(Boolean)
-                                .join(' · ')}
+                          {(e.request_id || e.cf_ray || e.client_ip || uaSummary) && (
+                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-tertiary)]">
+                              {e.request_id && (
+                                <button
+                                  type="button"
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    void copyToClipboard(e.request_id).then((ok) => {
+                                      if (ok) toast.success('已复制 Request ID');
+                                      else toast.error('复制失败');
+                                    });
+                                  }}
+                                  title="点击复制 Request ID"
+                                  className="inline-flex items-center gap-1 hover:text-[var(--brand-primary)] cursor-pointer"
+                                >
+                                  <span>{e.request_id}</span>
+                                  <Copy className="w-3 h-3" />
+                                </button>
+                              )}
+                              {e.cf_ray && <span>· CF-Ray {e.cf_ray}</span>}
+                              {e.client_ip && <span>· {e.client_ip}</span>}
+                              {uaSummary && <span>· {uaSummary}</span>}
                             </div>
                           )}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              setSelectedErr(e);
+                            }}
+                            aria-label={`查看全局异常 ${e.request_id || e.id} 详情`}
+                            className="g-btn-outline px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3" />
+                            详情
+                          </button>
                         </td>
                       </tr>
                     );
@@ -1870,6 +2043,12 @@ function AdminLogsView() {
           </>
         )}
       </div>
+
+      <ErrorDiagnosticModal
+        item={selectedErr}
+        audience="admin"
+        onClose={() => setSelectedErr(null)}
+      />
     </div>
   );
 }

@@ -1502,6 +1502,8 @@ pub struct PageQuery {
     pub has_account: Option<bool>,
     pub group_id: Option<i64>,
     pub status_code: Option<i32>,
+    pub request_id: Option<String>,
+    pub error_category: Option<String>,
     pub action: Option<String>,
 }
 
@@ -1859,8 +1861,16 @@ pub async fn list_member_errors(
     if let Some(ref s) = q.endpoint {
         reject_nul_bytes("endpoint", s)?;
     }
+    if let Some(ref s) = q.request_id {
+        reject_nul_bytes("request_id", s)?;
+    }
+    if let Some(ref s) = q.error_category {
+        reject_nul_bytes("error_category", s)?;
+    }
     let model_exact = normalize_opt_exact(q.model.as_deref());
     let endpoint_exact = normalize_opt_exact(q.endpoint.as_deref());
+    let request_id_like = normalize_opt_like(q.request_id.as_deref());
+    let error_category_exact = normalize_opt_exact(q.error_category.as_deref());
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(7))?;
     let now_ts = Utc::now();
     let since_ts = since_days.map(|d| now_ts - chrono::Duration::days(i64::from(d)));
@@ -1870,11 +1880,14 @@ pub async fn list_member_errors(
         let count_fut = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT COUNT(*)::bigint
-            FROM ops_error_logs
-            WHERE user_id = $1 AND created_at >= $2 AND created_at <= $6 AND count_in_sla = TRUE
-              AND ($3::bigint IS NULL OR api_key_id = $3)
-              AND ($4::text IS NULL OR model = $4)
-              AND ($5::text IS NULL OR endpoint = $5)
+            FROM ops_error_logs e
+            WHERE e.user_id = $1 AND e.created_at >= $2 AND e.created_at <= $6 AND e.count_in_sla = TRUE
+              AND ($3::bigint IS NULL OR e.api_key_id = $3)
+              AND ($4::text IS NULL OR e.model = $4)
+              AND ($5::text IS NULL OR e.endpoint = $5)
+              AND ($7::int IS NULL OR e.status_code = $7)
+              AND ($8::text IS NULL OR e.request_id ILIKE $8 ESCAPE '\')
+              AND ($9::text IS NULL OR e.error_category = $9)
             "#,
         )
         .bind(user.user_id)
@@ -1883,17 +1896,28 @@ pub async fn list_member_errors(
         .bind(&model_exact)
         .bind(&endpoint_exact)
         .bind(upper_ts)
+        .bind(q.status_code)
+        .bind(&request_id_like)
+        .bind(&error_category_exact)
         .fetch_one(&state.db);
         let rows_fut = sqlx::query(
             r#"
-            SELECT id, request_id, model, endpoint, status_code,
-                   user_safe_category, user_safe_message, duration_ms, created_at
-            FROM ops_error_logs
-            WHERE user_id = $1 AND created_at >= $2 AND created_at <= $8 AND count_in_sla = TRUE
-              AND ($3::bigint IS NULL OR api_key_id = $3)
-              AND ($4::text IS NULL OR model = $4)
-              AND ($5::text IS NULL OR endpoint = $5)
-            ORDER BY created_at DESC, id DESC
+            SELECT e.id, e.request_id, e.api_key_id, k.name AS api_key_name,
+                   e.group_id, g.name AS group_name,
+                   e.model, e.endpoint, e.status_code, e.error_phase, e.error_category,
+                   e.user_safe_category, e.user_safe_message, e.duration_ms,
+                   e.client_ip, e.user_agent, e.created_at
+            FROM ops_error_logs e
+            LEFT JOIN api_keys k ON k.id = e.api_key_id
+            LEFT JOIN groups g ON g.id = e.group_id
+            WHERE e.user_id = $1 AND e.created_at >= $2 AND e.created_at <= $8 AND e.count_in_sla = TRUE
+              AND ($3::bigint IS NULL OR e.api_key_id = $3)
+              AND ($4::text IS NULL OR e.model = $4)
+              AND ($5::text IS NULL OR e.endpoint = $5)
+              AND ($9::int IS NULL OR e.status_code = $9)
+              AND ($10::text IS NULL OR e.request_id ILIKE $10 ESCAPE '\')
+              AND ($11::text IS NULL OR e.error_category = $11)
+            ORDER BY e.created_at DESC, e.id DESC
             LIMIT $6 OFFSET $7
             "#,
         )
@@ -1905,34 +1929,51 @@ pub async fn list_member_errors(
         .bind(limit)
         .bind(offset)
         .bind(upper_ts)
+        .bind(q.status_code)
+        .bind(&request_id_like)
+        .bind(&error_category_exact)
         .fetch_all(&state.db);
         tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
     } else {
         let count_fut = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT COUNT(*)::bigint
-            FROM ops_error_logs
-            WHERE user_id = $1 AND count_in_sla = TRUE
-              AND ($2::bigint IS NULL OR api_key_id = $2)
-              AND ($3::text IS NULL OR model = $3)
-              AND ($4::text IS NULL OR endpoint = $4)
+            FROM ops_error_logs e
+            WHERE e.user_id = $1 AND e.count_in_sla = TRUE
+              AND ($2::bigint IS NULL OR e.api_key_id = $2)
+              AND ($3::text IS NULL OR e.model = $3)
+              AND ($4::text IS NULL OR e.endpoint = $4)
+              AND ($5::int IS NULL OR e.status_code = $5)
+              AND ($6::text IS NULL OR e.request_id ILIKE $6 ESCAPE '\')
+              AND ($7::text IS NULL OR e.error_category = $7)
             "#,
         )
         .bind(user.user_id)
         .bind(q.api_key_id)
         .bind(&model_exact)
         .bind(&endpoint_exact)
+        .bind(q.status_code)
+        .bind(&request_id_like)
+        .bind(&error_category_exact)
         .fetch_one(&state.db);
         let rows_fut = sqlx::query(
             r#"
-            SELECT id, request_id, model, endpoint, status_code,
-                   user_safe_category, user_safe_message, duration_ms, created_at
-            FROM ops_error_logs
-            WHERE user_id = $1 AND count_in_sla = TRUE
-              AND ($2::bigint IS NULL OR api_key_id = $2)
-              AND ($3::text IS NULL OR model = $3)
-              AND ($4::text IS NULL OR endpoint = $4)
-            ORDER BY created_at DESC, id DESC
+            SELECT e.id, e.request_id, e.api_key_id, k.name AS api_key_name,
+                   e.group_id, g.name AS group_name,
+                   e.model, e.endpoint, e.status_code, e.error_phase, e.error_category,
+                   e.user_safe_category, e.user_safe_message, e.duration_ms,
+                   e.client_ip, e.user_agent, e.created_at
+            FROM ops_error_logs e
+            LEFT JOIN api_keys k ON k.id = e.api_key_id
+            LEFT JOIN groups g ON g.id = e.group_id
+            WHERE e.user_id = $1 AND e.count_in_sla = TRUE
+              AND ($2::bigint IS NULL OR e.api_key_id = $2)
+              AND ($3::text IS NULL OR e.model = $3)
+              AND ($4::text IS NULL OR e.endpoint = $4)
+              AND ($7::int IS NULL OR e.status_code = $7)
+              AND ($8::text IS NULL OR e.request_id ILIKE $8 ESCAPE '\')
+              AND ($9::text IS NULL OR e.error_category = $9)
+            ORDER BY e.created_at DESC, e.id DESC
             LIMIT $5 OFFSET $6
             "#,
         )
@@ -1942,6 +1983,9 @@ pub async fn list_member_errors(
         .bind(&endpoint_exact)
         .bind(limit)
         .bind(offset)
+        .bind(q.status_code)
+        .bind(&request_id_like)
+        .bind(&error_category_exact)
         .fetch_all(&state.db);
         tokio::try_join!(count_fut, rows_fut).map_err(|e| AppError::Database(e.to_string()))?
     };
@@ -1952,12 +1996,20 @@ pub async fn list_member_errors(
             json!({
                 "id": r.get::<uuid::Uuid, _>("id"),
                 "request_id": r.get::<String, _>("request_id"),
+                "api_key_id": r.get::<Option<i64>, _>("api_key_id"),
+                "api_key_name": r.get::<Option<String>, _>("api_key_name"),
+                "group_id": r.get::<Option<i64>, _>("group_id"),
+                "group_name": r.get::<Option<String>, _>("group_name"),
                 "model": r.get::<Option<String>, _>("model"),
                 "endpoint": r.get::<String, _>("endpoint"),
                 "status_code": r.get::<i32, _>("status_code"),
+                "error_phase": r.get::<String, _>("error_phase"),
+                "error_category": r.get::<String, _>("error_category"),
                 "category": r.get::<String, _>("user_safe_category"),
                 "message": r.get::<String, _>("user_safe_message"),
                 "duration_ms": r.get::<i32, _>("duration_ms"),
+                "client_ip": r.get::<Option<String>, _>("client_ip"),
+                "user_agent": r.get::<Option<String>, _>("user_agent"),
                 "created_at": r.get::<DateTime<Utc>, _>("created_at"),
             })
         })

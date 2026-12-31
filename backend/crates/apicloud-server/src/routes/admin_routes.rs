@@ -8253,6 +8253,8 @@ pub struct AdminErrorsQuery {
     pub status_code: Option<i32>,
     pub count_in_sla: Option<bool>,
     pub error_category: Option<String>,
+    pub request_id: Option<String>,
+    pub q: Option<String>,
 }
 
 pub async fn list_admin_errors(
@@ -8269,13 +8271,17 @@ pub async fn list_admin_errors(
     let endpoint_exact = normalize_filter_exact("endpoint", q.endpoint.as_deref())?;
     let error_category_exact =
         normalize_filter_exact("error_category", q.error_category.as_deref())?;
+    let request_id_like = normalize_filter_like("request_id", q.request_id.as_deref())?;
+    let search_like = normalize_filter_like("q", q.q.as_deref())?;
     let since_days = parse_range_days_strict(q.range.as_deref(), Some(30))?;
     let now_ts = Utc::now();
     let since_ts = since_days.map(|d| now_ts - Duration::days(i64::from(d)));
     let upper_ts = now_ts + Duration::seconds(60);
 
-    let needs_join_in_count =
-        user_like.is_some() || key_like.is_some() || account_like.is_some();
+    let needs_join_in_count = user_like.is_some()
+        || key_like.is_some()
+        || account_like.is_some()
+        || search_like.is_some();
 
     let count_fut = async {
         if !needs_join_in_count {
@@ -8294,6 +8300,7 @@ pub async fn list_admin_errors(
                       AND ($9::bool IS NULL OR ($9 AND e.account_id IS NOT NULL) OR (NOT $9 AND e.account_id IS NULL))
                       AND ($10::bool IS NULL OR e.count_in_sla = $10)
                       AND ($11::text IS NULL OR e.error_category = $11)
+                      AND ($12::text IS NULL OR e.request_id ILIKE $12 ESCAPE '\')
                     "#,
                 )
                 .bind(q.user_id)
@@ -8307,6 +8314,7 @@ pub async fn list_admin_errors(
                 .bind(q.has_account)
                 .bind(q.count_in_sla)
                 .bind(&error_category_exact)
+                .bind(&request_id_like)
                 .fetch_one(&state.db)
                 .await
             } else {
@@ -8322,6 +8330,7 @@ pub async fn list_admin_errors(
                       AND ($7::bool IS NULL OR ($7 AND e.account_id IS NOT NULL) OR (NOT $7 AND e.account_id IS NULL))
                       AND ($8::bool IS NULL OR e.count_in_sla = $8)
                       AND ($9::text IS NULL OR e.error_category = $9)
+                      AND ($10::text IS NULL OR e.request_id ILIKE $10 ESCAPE '\')
                     "#,
                 )
                 .bind(q.user_id)
@@ -8333,6 +8342,7 @@ pub async fn list_admin_errors(
                 .bind(q.has_account)
                 .bind(q.count_in_sla)
                 .bind(&error_category_exact)
+                .bind(&request_id_like)
                 .fetch_one(&state.db)
                 .await
             }
@@ -8343,6 +8353,7 @@ pub async fn list_admin_errors(
                 LEFT JOIN users u ON u.id = e.user_id
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
                 LEFT JOIN accounts a ON a.id = e.account_id
+                LEFT JOIN proxies p ON p.id = e.proxy_id
                 WHERE e.created_at >= $9
                   AND e.created_at <= $11
                   AND ($1::bigint IS NULL OR e.user_id = $1)
@@ -8357,6 +8368,21 @@ pub async fn list_admin_errors(
                   AND ($12::bool IS NULL OR ($12 AND e.account_id IS NOT NULL) OR (NOT $12 AND e.account_id IS NULL))
                   AND ($13::bool IS NULL OR e.count_in_sla = $13)
                   AND ($14::text IS NULL OR e.error_category = $14)
+                  AND ($15::text IS NULL OR e.request_id ILIKE $15 ESCAPE '\')
+                  AND (
+                    $16::text IS NULL
+                    OR e.request_id ILIKE $16 ESCAPE '\'
+                    OR e.internal_message ILIKE $16 ESCAPE '\'
+                    OR e.user_safe_message ILIKE $16 ESCAPE '\'
+                    OR COALESCE(e.cf_ray, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(e.client_ip, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(e.user_agent, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(u.email, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(u.username, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(k.name, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(a.name, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(p.name, '') ILIKE $16 ESCAPE '\'
+                  )
                 "#,
             )
             .bind(q.user_id)
@@ -8373,6 +8399,8 @@ pub async fn list_admin_errors(
             .bind(q.has_account)
             .bind(q.count_in_sla)
             .bind(&error_category_exact)
+            .bind(&request_id_like)
+            .bind(&search_like)
             .fetch_one(&state.db)
             .await
         } else {
@@ -8382,6 +8410,7 @@ pub async fn list_admin_errors(
                 LEFT JOIN users u ON u.id = e.user_id
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
                 LEFT JOIN accounts a ON a.id = e.account_id
+                LEFT JOIN proxies p ON p.id = e.proxy_id
                 WHERE ($1::bigint IS NULL OR e.user_id = $1)
                   AND ($2::text IS NULL OR u.email ILIKE $2 ESCAPE '\' OR u.username ILIKE $2 ESCAPE '\')
                   AND ($3::bigint IS NULL OR e.api_key_id = $3)
@@ -8394,6 +8423,21 @@ pub async fn list_admin_errors(
                   AND ($10::bool IS NULL OR ($10 AND e.account_id IS NOT NULL) OR (NOT $10 AND e.account_id IS NULL))
                   AND ($11::bool IS NULL OR e.count_in_sla = $11)
                   AND ($12::text IS NULL OR e.error_category = $12)
+                  AND ($13::text IS NULL OR e.request_id ILIKE $13 ESCAPE '\')
+                  AND (
+                    $14::text IS NULL
+                    OR e.request_id ILIKE $14 ESCAPE '\'
+                    OR e.internal_message ILIKE $14 ESCAPE '\'
+                    OR e.user_safe_message ILIKE $14 ESCAPE '\'
+                    OR COALESCE(e.cf_ray, '') ILIKE $14 ESCAPE '\'
+                    OR COALESCE(e.client_ip, '') ILIKE $14 ESCAPE '\'
+                    OR COALESCE(e.user_agent, '') ILIKE $14 ESCAPE '\'
+                    OR COALESCE(u.email, '') ILIKE $14 ESCAPE '\'
+                    OR COALESCE(u.username, '') ILIKE $14 ESCAPE '\'
+                    OR COALESCE(k.name, '') ILIKE $14 ESCAPE '\'
+                    OR COALESCE(a.name, '') ILIKE $14 ESCAPE '\'
+                    OR COALESCE(p.name, '') ILIKE $14 ESCAPE '\'
+                  )
                 "#,
             )
             .bind(q.user_id)
@@ -8408,6 +8452,8 @@ pub async fn list_admin_errors(
             .bind(q.has_account)
             .bind(q.count_in_sla)
             .bind(&error_category_exact)
+            .bind(&request_id_like)
+            .bind(&search_like)
             .fetch_one(&state.db)
             .await
         }
@@ -8417,14 +8463,21 @@ pub async fn list_admin_errors(
         if let Some(ts) = since_ts {
             sqlx::query(
                 r#"
-                SELECT e.id, e.request_id, e.user_id, e.team_id, e.api_key_id, e.account_id,
-                       a.name AS account_name, e.proxy_id, p.name AS proxy_name,
+                SELECT e.id, e.request_id, e.user_id, u.username AS username, u.email AS user_email,
+                       e.team_id, t.name AS team_name,
+                       e.api_key_id, k.name AS api_key_name,
+                       e.group_id, g.name AS group_name,
+                       e.account_id, a.name AS account_name,
+                       e.proxy_id, p.name AS proxy_name,
                        e.model, e.endpoint, e.status_code, e.upstream_status_code,
-                       e.error_phase, e.error_category, e.user_safe_message, e.internal_message,
-                       e.duration_ms, e.client_ip, e.cf_ray, e.created_at, e.count_in_sla
+                       e.error_phase, e.error_category, e.user_safe_category,
+                       e.user_safe_message, e.internal_message,
+                       e.duration_ms, e.client_ip, e.user_agent, e.cf_ray, e.created_at, e.count_in_sla
                 FROM ops_error_logs e
                 LEFT JOIN users u ON u.id = e.user_id
+                LEFT JOIN teams t ON t.id = e.team_id
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
+                LEFT JOIN groups g ON g.id = e.group_id
                 LEFT JOIN accounts a ON a.id = e.account_id
                 LEFT JOIN proxies p ON p.id = e.proxy_id
                 WHERE e.created_at >= $9
@@ -8441,6 +8494,21 @@ pub async fn list_admin_errors(
                   AND ($14::bool IS NULL OR ($14 AND e.account_id IS NOT NULL) OR (NOT $14 AND e.account_id IS NULL))
                   AND ($15::bool IS NULL OR e.count_in_sla = $15)
                   AND ($16::text IS NULL OR e.error_category = $16)
+                  AND ($17::text IS NULL OR e.request_id ILIKE $17 ESCAPE '\')
+                  AND (
+                    $18::text IS NULL
+                    OR e.request_id ILIKE $18 ESCAPE '\'
+                    OR e.internal_message ILIKE $18 ESCAPE '\'
+                    OR e.user_safe_message ILIKE $18 ESCAPE '\'
+                    OR COALESCE(e.cf_ray, '') ILIKE $18 ESCAPE '\'
+                    OR COALESCE(e.client_ip, '') ILIKE $18 ESCAPE '\'
+                    OR COALESCE(e.user_agent, '') ILIKE $18 ESCAPE '\'
+                    OR COALESCE(u.email, '') ILIKE $18 ESCAPE '\'
+                    OR COALESCE(u.username, '') ILIKE $18 ESCAPE '\'
+                    OR COALESCE(k.name, '') ILIKE $18 ESCAPE '\'
+                    OR COALESCE(a.name, '') ILIKE $18 ESCAPE '\'
+                    OR COALESCE(p.name, '') ILIKE $18 ESCAPE '\'
+                  )
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT $11 OFFSET $12
                 "#,
@@ -8461,19 +8529,28 @@ pub async fn list_admin_errors(
             .bind(q.has_account)
             .bind(q.count_in_sla)
             .bind(&error_category_exact)
+            .bind(&request_id_like)
+            .bind(&search_like)
             .fetch_all(&state.db)
             .await
         } else {
             sqlx::query(
                 r#"
-                SELECT e.id, e.request_id, e.user_id, e.team_id, e.api_key_id, e.account_id,
-                       a.name AS account_name, e.proxy_id, p.name AS proxy_name,
+                SELECT e.id, e.request_id, e.user_id, u.username AS username, u.email AS user_email,
+                       e.team_id, t.name AS team_name,
+                       e.api_key_id, k.name AS api_key_name,
+                       e.group_id, g.name AS group_name,
+                       e.account_id, a.name AS account_name,
+                       e.proxy_id, p.name AS proxy_name,
                        e.model, e.endpoint, e.status_code, e.upstream_status_code,
-                       e.error_phase, e.error_category, e.user_safe_message, e.internal_message,
-                       e.duration_ms, e.client_ip, e.cf_ray, e.created_at, e.count_in_sla
+                       e.error_phase, e.error_category, e.user_safe_category,
+                       e.user_safe_message, e.internal_message,
+                       e.duration_ms, e.client_ip, e.user_agent, e.cf_ray, e.created_at, e.count_in_sla
                 FROM ops_error_logs e
                 LEFT JOIN users u ON u.id = e.user_id
+                LEFT JOIN teams t ON t.id = e.team_id
                 LEFT JOIN api_keys k ON k.id = e.api_key_id
+                LEFT JOIN groups g ON g.id = e.group_id
                 LEFT JOIN accounts a ON a.id = e.account_id
                 LEFT JOIN proxies p ON p.id = e.proxy_id
                 WHERE ($1::bigint IS NULL OR e.user_id = $1)
@@ -8488,6 +8565,21 @@ pub async fn list_admin_errors(
                   AND ($12::bool IS NULL OR ($12 AND e.account_id IS NOT NULL) OR (NOT $12 AND e.account_id IS NULL))
                   AND ($13::bool IS NULL OR e.count_in_sla = $13)
                   AND ($14::text IS NULL OR e.error_category = $14)
+                  AND ($15::text IS NULL OR e.request_id ILIKE $15 ESCAPE '\')
+                  AND (
+                    $16::text IS NULL
+                    OR e.request_id ILIKE $16 ESCAPE '\'
+                    OR e.internal_message ILIKE $16 ESCAPE '\'
+                    OR e.user_safe_message ILIKE $16 ESCAPE '\'
+                    OR COALESCE(e.cf_ray, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(e.client_ip, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(e.user_agent, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(u.email, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(u.username, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(k.name, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(a.name, '') ILIKE $16 ESCAPE '\'
+                    OR COALESCE(p.name, '') ILIKE $16 ESCAPE '\'
+                  )
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT $10 OFFSET $11
                 "#,
@@ -8506,6 +8598,8 @@ pub async fn list_admin_errors(
             .bind(q.has_account)
             .bind(q.count_in_sla)
             .bind(&error_category_exact)
+            .bind(&request_id_like)
+            .bind(&search_like)
             .fetch_all(&state.db)
             .await
         }
@@ -8521,8 +8615,14 @@ pub async fn list_admin_errors(
                 "id": r.get::<uuid::Uuid, _>("id"),
                 "request_id": r.get::<String, _>("request_id"),
                 "user_id": r.get::<Option<i64>, _>("user_id"),
+                "username": r.get::<Option<String>, _>("username"),
+                "user_email": r.get::<Option<String>, _>("user_email"),
                 "team_id": r.get::<Option<i64>, _>("team_id"),
+                "team_name": r.get::<Option<String>, _>("team_name"),
                 "api_key_id": r.get::<Option<i64>, _>("api_key_id"),
+                "api_key_name": r.get::<Option<String>, _>("api_key_name"),
+                "group_id": r.get::<Option<i64>, _>("group_id"),
+                "group_name": r.get::<Option<String>, _>("group_name"),
                 "account_id": r.get::<Option<i64>, _>("account_id"),
                 "account_name": r.get::<Option<String>, _>("account_name"),
                 "proxy_id": r.get::<Option<i64>, _>("proxy_id"),
@@ -8533,10 +8633,12 @@ pub async fn list_admin_errors(
                 "upstream_status_code": r.get::<Option<i32>, _>("upstream_status_code"),
                 "error_phase": r.get::<String, _>("error_phase"),
                 "error_category": r.get::<String, _>("error_category"),
+                "category": r.get::<String, _>("user_safe_category"),
                 "user_safe_message": r.get::<String, _>("user_safe_message"),
                 "internal_message": r.get::<String, _>("internal_message"),
                 "duration_ms": r.get::<i32, _>("duration_ms"),
                 "client_ip": r.get::<Option<String>, _>("client_ip"),
+                "user_agent": r.get::<Option<String>, _>("user_agent"),
                 "cf_ray": r.get::<Option<String>, _>("cf_ray"),
                 "created_at": r.get::<DateTime<Utc>, _>("created_at"),
                 "count_in_sla": r.get::<bool, _>("count_in_sla"),

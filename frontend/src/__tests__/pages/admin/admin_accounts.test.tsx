@@ -1393,7 +1393,8 @@ describe('AdminAccountsPage', () => {
     expect(within(errTable).getByText('tokyo-01')).toBeInTheDocument();
     expect(within(errTable).getByText('上游 529')).toBeInTheDocument();
     expect(within(errTable).getByText('Upstream SSE stream overloaded')).toBeInTheDocument();
-    expect(within(errTable).getByText(/req_pool_01 · CF-Ray ray-sin-001/)).toBeInTheDocument();
+    expect(within(errTable).getByText('req_pool_01')).toBeInTheDocument();
+    expect(within(errTable).getByText(/CF-Ray ray-sin-001/)).toBeInTheDocument();
     expect(within(errTable).getByText('汉连')).toBeInTheDocument();
     expect(within(errTable).getByText('直连')).toBeInTheDocument();
     expect(within(errTable).getByText('Rate limited')).toBeInTheDocument();

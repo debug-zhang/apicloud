@@ -425,8 +425,12 @@ export interface ErrorLogItem {
   user_id?: number | null;
   user_email?: string | null;
   username?: string | null;
+  team_id?: number | null;
+  team_name?: string | null;
   api_key_id?: number | null;
   api_key_name?: string | null;
+  group_id?: number | null;
+  group_name?: string | null;
   account_id?: number | null;
   account_name?: string | null;
   proxy_id?: number | null;
@@ -443,6 +447,7 @@ export interface ErrorLogItem {
   internal_message?: string;
   duration_ms: number;
   client_ip?: string | null;
+  user_agent?: string | null;
   cf_ray?: string | null;
   count_in_sla?: boolean;
   created_at: string;

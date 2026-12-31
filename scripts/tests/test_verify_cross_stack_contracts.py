@@ -431,6 +431,8 @@ def _c7_base_files() -> Dict[str, str]:
                     "id": "e1",
                     "request_id": "r1",
                     "team_id": 1,
+                    "username": "alice",
+                    "api_key_name": "main-key",
                     "status_code": 502,
                     "error_phase": "upstream",
                     "error_category": "upstream_5xx",
@@ -556,6 +558,7 @@ def _c7_base_files() -> Dict[str, str]:
             export interface ErrorLogItem {
               id: string;
               request_id: string;
+              team_id?: number | null;
               status_code: number;
               error_phase?: string;
               error_category?: string;

@@ -599,7 +599,7 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
     });
     expect(await logsSparse.findByText('$0.0000')).toBeInTheDocument();
     await logsSparse.user.click(logsSparse.getByRole('tab', { name: /团队错误诊断/ }));
-    expect(await logsSparse.findByText('— · rate_or_capacity')).toBeInTheDocument();
+    expect(await logsSparse.findByText('— · 速率或并发限流')).toBeInTheDocument();
     await logsSparse.user.click(logsSparse.getByRole('tab', { name: /团队调用明细/ }));
 
     router.get('/api/v1/team/33/usage', () => jsonResponse({ total: 0 }));
@@ -758,7 +758,7 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
     renderWithProviders(<TeamPortalPage teamId={10} tab="logs" />, { token: 'tok-tl-scope' });
     expect(screen.getByRole('tab', { name: /团队错误诊断/ })).toHaveAttribute('aria-selected', 'true');
     expect(
-      await screen.findByText('按上方「成员」「模型」「端点」与「时间范围」筛选'),
+      await screen.findByText(/按上方「成员」「模型」「端点」与「时间范围」筛选/),
     ).toBeInTheDocument();
   });
 });

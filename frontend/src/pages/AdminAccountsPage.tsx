@@ -10,6 +10,7 @@ import {
   Coins,
   Copy,
   ExternalLink,
+  Eye,
   Gauge,
   KeyRound,
   Pencil,
@@ -26,12 +27,24 @@ import { ApiError, apiFetch, getStoredToken } from '../api/client';
 import { AccountStatusBadge } from '../components/AccountStatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
+import { ErrorDiagnosticModal } from '../components/ErrorDiagnosticModal';
 import { ModalDialog } from '../components/ModalDialog';
 import { TableRowsSkeleton } from '../components/PageSkeleton';
 import { RelativeTime } from '../components/RelativeTime';
 import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
 import type { AccountItem, ErrorLogItem, GroupItem, ProxyItem } from '../types';
+import {
+  classifySlaBadge,
+  DIAGNOSTIC_CATEGORY_OPTIONS,
+  DIAGNOSTIC_STATUS_OPTIONS,
+  diagnosticToneBadgeClass,
+  getErrorCategoryMeta,
+  getErrorPhaseMeta,
+  hasActiveTextSelection,
+  resolveErrorCategoryCode,
+  summarizeUserAgent,
+} from '../utils/errorDiagnostics';
 import {
   copyToClipboard,
   formatCompactNumber,
@@ -269,8 +282,22 @@ export function AdminAccountsPage({
   const [errAccountId, setErrAccountId] = useState('');
   const [errStatusCode, setErrStatusCode] = useState('');
   const [errSlaFilter, setErrSlaFilter] = useState<'' | 'true' | 'false'>('');
+  const [errCategory, setErrCategory] = useState('');
+  const [errSearch, setErrSearch] = useState('');
+  const [debouncedErrSearch, setDebouncedErrSearch] = useState('');
   const [errRange, setErrRange] = useState<PoolErrRange>('7d');
   const [errPage, setErrPage] = useState(1);
+  const [selectedPoolErr, setSelectedPoolErr] = useState<ErrorLogItem | null>(null);
+
+  useEffect(() => {
+    const trimmed = errSearch.trim();
+    if (trimmed === debouncedErrSearch) return;
+    const timer = setTimeout(() => {
+      setDebouncedErrSearch(trimmed);
+      setErrPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [errSearch, debouncedErrSearch]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -398,6 +425,8 @@ export function AdminAccountsPage({
     if (errAccountId) p.set('account_id', errAccountId);
     if (errStatusCode) p.set('status_code', errStatusCode);
     if (errSlaFilter) p.set('count_in_sla', errSlaFilter);
+    if (errCategory) p.set('error_category', errCategory);
+    if (debouncedErrSearch) p.set('q', debouncedErrSearch);
     return p.toString();
   };
 
@@ -410,7 +439,16 @@ export function AdminAccountsPage({
     error: poolErrObj,
     refetch: refetchPoolErrors,
   } = useQuery<{ items: ErrorLogItem[]; total?: number }>({
-    queryKey: ['admin-account-errors', errPage, errRange, errAccountId, errStatusCode, errSlaFilter],
+    queryKey: [
+      'admin-account-errors',
+      errPage,
+      errRange,
+      errAccountId,
+      errStatusCode,
+      errSlaFilter,
+      errCategory,
+      debouncedErrSearch,
+    ],
     queryFn: ({ signal }) => apiFetch(`/api/v1/admin/errors?${buildPoolErrorParams()}`, { signal }),
     enabled: hasToken,
     placeholderData: keepPreviousData,
@@ -418,7 +456,9 @@ export function AdminAccountsPage({
   });
 
   const hasPoolErrData = poolErrData !== undefined;
-  const hasPoolErrFilter = Boolean(errAccountId || errStatusCode || errSlaFilter);
+  const hasPoolErrFilter = Boolean(
+    errAccountId || errStatusCode || errSlaFilter || errCategory || debouncedErrSearch,
+  );
   const poolErrTotal = poolErrData?.total ?? (poolErrData?.items?.length ?? 0);
   const poolErrTotalPages = Math.max(1, Math.ceil(poolErrTotal / POOL_ERR_PAGE_SIZE));
 
@@ -1803,7 +1843,7 @@ export function AdminAccountsPage({
         >
           {/* Pool Error Diagnostics Filter Toolbar */}
           <div className="g-card p-4 flex flex-col gap-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 账号
                 <select
@@ -1836,13 +1876,30 @@ export function AdminAccountsPage({
                   className="g-input text-[13px]"
                 >
                   <option value="">全部状态码</option>
-                  <option value="429">429 速率限流</option>
-                  <option value="503">503 上游过载</option>
-                  <option value="502">502 网关异常</option>
-                  <option value="504">504 上游超时</option>
-                  <option value="401">401 鉴权失效</option>
-                  <option value="403">403 权限拒绝</option>
-                  <option value="500">500 内部错误</option>
+                  {DIAGNOSTIC_STATUS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                错误分类
+                <select
+                  aria-label="错误分类"
+                  value={errCategory}
+                  onChange={(e) => {
+                    setErrCategory(e.target.value);
+                    setErrPage(1);
+                  }}
+                  className="g-input text-[13px]"
+                >
+                  <option value="">全部错误分类</option>
+                  {DIAGNOSTIC_CATEGORY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
@@ -1858,7 +1915,7 @@ export function AdminAccountsPage({
                 >
                   <option value="">全部错误</option>
                   <option value="true">终端失败（计入 SLA）</option>
-                  <option value="false">自动重试跳（非 SLA）</option>
+                  <option value="false">非 SLA（重试跳 / 客户端中断 / 限流）</option>
                 </select>
               </label>
               <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
@@ -1879,13 +1936,39 @@ export function AdminAccountsPage({
               </label>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <span className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
-                {hasPoolErrData
-                  ? `共 ${poolErrTotal} 条号池错误记录（${POOL_ERR_RANGE_LABELS[errRange]}）`
-                  : poolErrError
-                    ? '号池错误记录加载失败'
-                    : '号池错误记录加载中…'}
-              </span>
+              <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[220px]">
+                <div className="relative flex-1 min-w-[220px] max-w-md">
+                  <Search className="w-3.5 h-3.5 text-[var(--text-tertiary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    aria-label="搜索号池错误详情"
+                    value={errSearch}
+                    onChange={(e) => setErrSearch(e.target.value)}
+                    placeholder="搜索 Request ID、CF-Ray、用户、代理或错误关键词…"
+                    className="g-input w-full pl-8 pr-7 py-1.5 text-[12px]"
+                  />
+                  {errSearch && (
+                    <button
+                      type="button"
+                      aria-label="清空号池错误搜索"
+                      onClick={() => {
+                        setErrSearch('');
+                        setDebouncedErrSearch('');
+                        setErrPage(1);
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                <span className="text-[12px] text-[var(--text-tertiary)] font-mono-num">
+                  {hasPoolErrData
+                    ? `共 ${poolErrTotal} 条号池错误记录（${POOL_ERR_RANGE_LABELS[errRange]}）`
+                    : poolErrError
+                      ? '号池错误记录加载失败'
+                      : '号池错误记录加载中…'}
+                </span>
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1903,6 +1986,9 @@ export function AdminAccountsPage({
                     setErrAccountId('');
                     setErrStatusCode('');
                     setErrSlaFilter('');
+                    setErrCategory('');
+                    setErrSearch('');
+                    setDebouncedErrSearch('');
                     setErrRange('7d');
                     setErrPage(1);
                   }}
@@ -1920,7 +2006,7 @@ export function AdminAccountsPage({
               <div className="flex flex-wrap items-baseline gap-2">
                 <span>号池错误诊断</span>
                 <span className="text-[11px] font-normal text-[var(--text-tertiary)]">
-                  展示关联至 OpenAI 账号池的上游错误与内部诊断明细
+                  展示关联至 OpenAI 账号池的上游错误、调用方归属与内部诊断明细（点击任意行查看完整诊断报告）
                 </span>
               </div>
               <span className="text-[12px] font-normal font-mono-num text-[var(--text-tertiary)]">
@@ -1932,15 +2018,17 @@ export function AdminAccountsPage({
                 <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
                   <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">账号 / 代理</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">调用方 / 密钥</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">模型 / 端点</th>
-                  <th scope="col" className="py-2.5 px-4 font-medium">状态与阶段</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium">状态与归因</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">诊断详情</th>
+                  <th scope="col" className="py-2.5 px-4 font-medium text-right">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
                 {poolErrError ? (
                   <tr>
-                    <td colSpan={5} className="py-8 text-center text-[var(--sem-red)]">
+                    <td colSpan={7} className="py-8 text-center text-[var(--sem-red)]">
                       加载号池错误记录失败：{poolErrObj instanceof Error ? poolErrObj.message : '请重试'}{' '}
                       <button
                         type="button"
@@ -1953,13 +2041,13 @@ export function AdminAccountsPage({
                   </tr>
                 ) : poolErrLoading ? (
                   <tr>
-                    <td colSpan={5} className="py-8 text-center text-[var(--text-secondary)]">
+                    <td colSpan={7} className="py-8 text-center text-[var(--text-secondary)]">
                       加载号池错误记录中…
                     </td>
                   </tr>
                 ) : (poolErrData?.items ?? []).length === 0 ? (
                   <tr>
-                    <td colSpan={5}>
+                    <td colSpan={7}>
                       <EmptyState
                         icon={<CheckCircle2 className="w-5 h-5 text-[var(--sem-green)]" />}
                         title="无号池错误记录"
@@ -1975,9 +2063,25 @@ export function AdminAccountsPage({
                     const proxyLabel =
                       e.proxy_name ||
                       (e.proxy_id != null ? proxyNameMap.get(e.proxy_id) || `代理 #${e.proxy_id}` : '直连');
+                    const callerLabel =
+                      e.username || e.user_email || (e.user_id != null ? `用户 #${e.user_id}` : '—');
+                    const keyLabel =
+                      e.api_key_name || (e.api_key_id != null ? `Key #${e.api_key_id}` : null);
+                    const catCode = resolveErrorCategoryCode(e);
+                    const catMeta = getErrorCategoryMeta(catCode, e.status_code);
+                    const phaseMeta = getErrorPhaseMeta(e.error_phase || 'upstream');
+                    const slaMeta = classifySlaBadge(e);
                     const detailText = e.internal_message || e.user_safe_message || e.message || '—';
+                    const uaSummary = e.user_agent ? summarizeUserAgent(e.user_agent) : null;
                     return (
-                      <tr key={e.id} className="hover:bg-[var(--bg-surface-hover)]">
+                      <tr
+                        key={e.id}
+                        onClick={() => {
+                          if (hasActiveTextSelection()) return;
+                          setSelectedPoolErr(e);
+                        }}
+                        className="hover:bg-[var(--bg-surface-hover)] cursor-pointer align-top"
+                      >
                         <td className="py-2.5 px-4 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
                           <RelativeTime iso={e.created_at} />
                         </td>
@@ -1986,6 +2090,30 @@ export function AdminAccountsPage({
                           <div className="font-mono-num text-[11px] text-[var(--text-tertiary)]">
                             {proxyLabel}
                           </div>
+                        </td>
+                        <td className="py-2.5 px-4 text-[12px]">
+                          <div className="font-medium text-[var(--text-primary)] whitespace-nowrap">
+                            {callerLabel}
+                          </div>
+                          {e.username && e.user_email && (
+                            <div className="font-mono-num text-[11px] text-[var(--text-tertiary)] truncate max-w-[160px]">
+                              {e.user_email}
+                            </div>
+                          )}
+                          {(keyLabel || e.group_name) && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[10px]">
+                              {keyLabel && (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
+                                  {keyLabel}
+                                </span>
+                              )}
+                              {e.group_name && (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--brand-primary-subtle)] text-[var(--brand-primary)]">
+                                  {e.group_name}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-4 font-mono-num text-[12px] whitespace-nowrap">
                           <div className="flex flex-col gap-0.5">
@@ -1998,17 +2126,16 @@ export function AdminAccountsPage({
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           <div className="flex flex-col gap-1">
                             <div className="inline-flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono-num text-[11px] px-2 py-0.5 rounded-full bg-[var(--sem-red-bg)] text-[var(--sem-red)]">
-                                {e.status_code ?? '—'} · {e.error_category || e.category || 'error'}
+                              <span
+                                className={`font-mono-num text-[11px] font-medium px-2 py-0.5 rounded-full ${diagnosticToneBadgeClass(catMeta.tone)}`}
+                              >
+                                {e.status_code ?? '—'} · {catMeta.label}
                               </span>
                               <span
-                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
-                                  e.count_in_sla === false
-                                    ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]'
-                                    : 'bg-[var(--sem-red-bg)] text-[var(--sem-red)]'
-                                }`}
+                                title={slaMeta.description}
+                                className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${diagnosticToneBadgeClass(slaMeta.tone)}`}
                               >
-                                {e.count_in_sla === false ? '自动重试跳（非 SLA）' : '终端失败'}
+                                {slaMeta.shortLabel}
                               </span>
                               {e.upstream_status_code != null && e.upstream_status_code !== e.status_code && (
                                 <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]">
@@ -2016,8 +2143,9 @@ export function AdminAccountsPage({
                                 </span>
                               )}
                             </div>
-                            <div className="inline-flex items-center gap-1.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                              <span>{e.error_phase || 'upstream'}</span>
+                            <div className="inline-flex flex-wrap items-center gap-1.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                              <span>{phaseMeta.label}</span>
+                              <span>· {e.error_category || e.category || 'error'}</span>
                               {typeof e.duration_ms === 'number' && e.duration_ms > 0 && (
                                 <span>· {formatDurationMs(e.duration_ms)}</span>
                               )}
@@ -2026,13 +2154,44 @@ export function AdminAccountsPage({
                         </td>
                         <td className="py-2.5 px-4 min-w-[240px] break-words">
                           <div className="text-[var(--text-primary)]">{detailText}</div>
-                          {(e.request_id || e.cf_ray) && (
-                            <div className="mt-0.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
-                              {[e.request_id, e.cf_ray ? `CF-Ray ${e.cf_ray}` : null]
-                                .filter(Boolean)
-                                .join(' · ')}
+                          {(e.request_id || e.cf_ray || e.client_ip || uaSummary) && (
+                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-num text-[11px] text-[var(--text-tertiary)]">
+                              {e.request_id && (
+                                <button
+                                  type="button"
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    void copyToClipboard(e.request_id).then((ok) => {
+                                      if (ok) toast.success('已复制 Request ID');
+                                      else toast.error('复制失败');
+                                    });
+                                  }}
+                                  title="点击复制 Request ID"
+                                  className="inline-flex items-center gap-1 hover:text-[var(--brand-primary)] cursor-pointer"
+                                >
+                                  <span>{e.request_id}</span>
+                                  <Copy className="w-3 h-3" />
+                                </button>
+                              )}
+                              {e.cf_ray && <span>· CF-Ray {e.cf_ray}</span>}
+                              {e.client_ip && <span>· {e.client_ip}</span>}
+                              {uaSummary && <span>· {uaSummary}</span>}
                             </div>
                           )}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              setSelectedPoolErr(e);
+                            }}
+                            aria-label={`查看号池错误 ${e.request_id || e.id} 详情`}
+                            className="g-btn-outline px-2.5 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3" />
+                            详情
+                          </button>
                         </td>
                       </tr>
                     );
@@ -2070,6 +2229,24 @@ export function AdminAccountsPage({
       )}
 
       {/* Edit Account Modal */}
+      <ErrorDiagnosticModal
+        item={selectedPoolErr}
+        audience="admin"
+        onClose={() => setSelectedPoolErr(null)}
+        resolvedAccountLabel={
+          selectedPoolErr?.account_name ||
+          (selectedPoolErr?.account_id != null
+            ? accountNameMap.get(selectedPoolErr.account_id) || `#${selectedPoolErr.account_id}`
+            : undefined)
+        }
+        resolvedProxyLabel={
+          selectedPoolErr?.proxy_name ||
+          (selectedPoolErr?.proxy_id != null
+            ? proxyNameMap.get(selectedPoolErr.proxy_id) || `代理 #${selectedPoolErr.proxy_id}`
+            : undefined)
+        }
+      />
+
       <ModalDialog
         open={Boolean(editAcc)}
         onClose={() => setEditAcc(null)}

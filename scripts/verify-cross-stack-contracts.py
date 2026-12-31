@@ -218,8 +218,8 @@ C7_CORE_DTO_CONTRACTS = [
                 {"request_id", "status_code", "category"},
             ),
         ],
-        {"team_id"},
-        {"api_key_name", "username"},
+        set(),
+        set(),
     ),
 ]
 

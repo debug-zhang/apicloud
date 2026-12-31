@@ -1041,18 +1041,22 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
     expect(window.location.search).toBe('?tab=errors');
     expect(await screen.findByText('raw upstream TLS reset')).toBeInTheDocument();
     expect(screen.getByText('Rate limit exceeded')).toBeInTheDocument();
-    expect(screen.getByText('502 · capacity_shed')).toBeInTheDocument();
+    expect(screen.getByText('502 · 上游并发降载')).toBeInTheDocument();
+    expect(screen.getByText('· capacity_shed')).toBeInTheDocument();
     expect(screen.getByText('上游 529')).toBeInTheDocument();
     expect(screen.getByText('oa-edge-1')).toBeInTheDocument();
     expect(screen.getByText('tokyo-01')).toBeInTheDocument();
-    expect(screen.getByText(/req-err-1 · CF-Ray ray-nrt-99/)).toBeInTheDocument();
+    expect(screen.getByText('req-err-1')).toBeInTheDocument();
+    expect(screen.getByText(/CF-Ray ray-nrt-99/)).toBeInTheDocument();
     expect(screen.getByText('· 820ms')).toBeInTheDocument();
     expect(screen.getByText('#101')).toBeInTheDocument();
     expect(screen.getByText('直连')).toBeInTheDocument();
     expect(screen.getByText('代理 #22')).toBeInTheDocument();
     const errTable = screen.getByRole('table', { name: '全局异常诊断日志' });
-    expect(within(errTable).getByText('429 · rate_limit')).toBeInTheDocument();
-    expect(within(errTable).getByText('500 · error')).toBeInTheDocument();
+    expect(within(errTable).getByText('429 · 请求限流')).toBeInTheDocument();
+    expect(within(errTable).getByText('· rate_limit')).toBeInTheDocument();
+    expect(within(errTable).getByText('500 · 其他异常')).toBeInTheDocument();
+    expect(within(errTable).getByText('· error')).toBeInTheDocument();
     expect(within(errTable).getByText('自动重试跳（非 SLA）')).toBeInTheDocument();
     expect(within(errTable).getAllByText('终端失败').length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/默认保留 12 个月/)).toBeInTheDocument();
@@ -1065,16 +1069,28 @@ describe('AdminSettingsLogsPage (logs mode)', () => {
     });
     await user.click(screen.getByRole('button', { name: /上一页/ }));
 
-    // Filter errors by range=all, status_code=429, count_in_sla=true (CRITICAL REGRESSION)
+    // Filter errors by range=all, status_code=429, count_in_sla=true, error_category=timeout, and search q
     await user.selectOptions(screen.getByLabelText('按错误时间范围筛选'), 'all');
     await user.selectOptions(screen.getByLabelText('按状态码筛选'), '429');
     await user.selectOptions(screen.getByLabelText('按 SLA 归类筛选'), 'true');
+    await user.selectOptions(screen.getByLabelText('按错误分类筛选'), 'timeout');
+    await user.type(screen.getByLabelText('搜索全局异常诊断'), 'req-err-1');
     await waitFor(() => {
       const last = router.lastCall('/api/v1/admin/errors');
       expect(last?.searchParams.get('range')).toBe('all');
       expect(last?.searchParams.get('status_code')).toBe('429');
       expect(last?.searchParams.get('count_in_sla')).toBe('true');
+      expect(last?.searchParams.get('error_category')).toBe('timeout');
+      expect(last?.searchParams.get('q')).toBe('req-err-1');
     });
+
+    // Clear search and open error diagnostic modal by clicking row detail button
+    await user.click(screen.getByRole('button', { name: '清空异常搜索' }));
+    await user.click(screen.getByRole('button', { name: '查看全局异常 req-err-1 详情' }));
+    const errDlg = await screen.findByRole('dialog', { name: '异常诊断详情' });
+    expect(within(errDlg).getByText('内部完整诊断信息')).toBeInTheDocument();
+    expect(within(errDlg).getByText('raw upstream TLS reset')).toBeInTheDocument();
+    await user.click(within(errDlg).getAllByRole('button', { name: '关闭' })[0]);
 
     // Refresh errors tab
     const errCountBefore = router.callsFor('/api/v1/admin/errors').length;
