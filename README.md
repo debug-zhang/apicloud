@@ -132,10 +132,10 @@ Verify service health and readiness:
 
 ```bash
 curl -fsS http://127.0.0.1:8080/health
-# {"service":"apicloud","status":"ok","version":"0.1.2"}
+# {"service":"apicloud","status":"ok","version":"0.2.0"}
 
 curl -fsS http://127.0.0.1:8080/readyz
-# {"postgres":"ok","redis":"ok","status":"ready","version":"0.1.2"}
+# {"postgres":"ok","redis":"ok","status":"ready","version":"0.2.0"}
 ```
 
 ### Initial Team Setup Checklist
