@@ -281,6 +281,28 @@ impl AccountScheduler {
         }
     }
 
+    /// Filter out accounts whose proxy is in WAF/IP collateral cooldown with fail-open fallback:
+    /// when every eligible account shares a cooled-down proxy, return the unfiltered pool so
+    /// a proxy-wide WAF event never causes an artificial whole-pool 503.
+    fn apply_proxy_waf_filter(
+        &self,
+        eligible: Vec<Arc<AccountSnapshot>>,
+    ) -> (Vec<Arc<AccountSnapshot>>, bool) {
+        if eligible.is_empty() {
+            return (eligible, false);
+        }
+        let filtered: Vec<Arc<AccountSnapshot>> = eligible
+            .iter()
+            .filter(|a| !a.proxy_id.is_some_and(|pid| self.ewma.is_proxy_waf_cooled_down(pid)))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            (eligible, true)
+        } else {
+            (filtered, false)
+        }
+    }
+
     /// Evaluate Sticky Escape for a pinned account (BE-02).
     /// - Hard degradation (`overload_streak >= 2` or `error_rate > sticky_escape_error_rate`) escapes unconditionally.
     /// - Pure TTFT escape (`overload_streak < 2 && error_rate <= threshold`) requires a meaningfully healthier
@@ -362,7 +384,7 @@ impl AccountScheduler {
             ));
         }
 
-        let (mut eligible, model_transient_fail_open) =
+        let (eligible, model_transient_fail_open) =
             self.apply_model_transient_filter(eligible, &req.model);
         if model_transient_fail_open {
             debug!(
@@ -371,6 +393,17 @@ impl AccountScheduler {
                 model = %req.model,
                 candidates = eligible.len(),
                 "All eligible accounts tripped by model transient circuit breaker; failing open"
+            );
+        }
+
+        let (mut eligible, proxy_waf_fail_open) = self.apply_proxy_waf_filter(eligible);
+        if proxy_waf_fail_open {
+            debug!(
+                req_id = %req.req_id,
+                group_id = req.group_id,
+                model = %req.model,
+                candidates = eligible.len(),
+                "All eligible accounts on WAF-cooled proxies; failing open"
             );
         }
 
@@ -472,6 +505,18 @@ impl AccountScheduler {
                     model = %req.model,
                     candidates = eligible.len(),
                     "Post-wait pool fully tripped by model transient circuit breaker; failing open"
+                );
+            }
+            let (proxy_filtered_after_wait, proxy_fail_open_after_wait) =
+                self.apply_proxy_waf_filter(eligible);
+            eligible = proxy_filtered_after_wait;
+            if proxy_fail_open_after_wait {
+                debug!(
+                    req_id = %req.req_id,
+                    group_id = req.group_id,
+                    model = %req.model,
+                    candidates = eligible.len(),
+                    "Post-wait pool entirely on WAF-cooled proxies; failing open"
                 );
             }
         }
@@ -1014,17 +1059,47 @@ pub fn compute_pool_scores_with_waits(
     let max_p = candidates.iter().map(|a| a.priority).max().unwrap_or(1) as f64;
     let p_span = max_p - min_p;
 
-    let mut items = Vec::with_capacity(candidates.len());
+    // Pre-pass: cache per-account EWMA/load_rate and aggregate per-proxy concurrency
+    // so multi-account shared proxies mildly spread load toward less-loaded peers.
+    let mut cached_stats = Vec::with_capacity(candidates.len());
+    let mut proxy_acc_count: HashMap<i64, usize> = HashMap::new();
+    let mut proxy_active: HashMap<i64, f64> = HashMap::new();
+    let mut proxy_cap: HashMap<i64, f64> = HashMap::new();
     for acc in candidates {
+        let ewma = ewma_tracker.get(acc.id);
+        let eff_conc = ewma.effective_concurrency(acc.concurrency, cfg.adaptive_concurrency_enabled);
+        let lr = load_rate(acc, eff_conc, conc_map);
+        if let Some(pid) = acc.proxy_id {
+            let active = (*conc_map.get(&acc.id).unwrap_or(&0)).max(0) as f64;
+            let cap =
+                (eff_conc.max(1) as f64) * acc.load_factor.to_f64().unwrap_or(1.0).max(0.1);
+            *proxy_acc_count.entry(pid).or_insert(0) += 1;
+            *proxy_active.entry(pid).or_insert(0.0) += active;
+            *proxy_cap.entry(pid).or_insert(0.0) += cap;
+        }
+        cached_stats.push((ewma, lr));
+    }
+
+    let mut items = Vec::with_capacity(candidates.len());
+    for (acc, (ewma, lr)) in candidates.iter().zip(cached_stats) {
         let priority_factor = if p_span > 0.0 {
             1.0 - ((acc.priority as f64 - min_p) / p_span)
         } else {
             1.0
         };
-        let ewma = ewma_tracker.get(acc.id);
-        let eff_conc = ewma.effective_concurrency(acc.concurrency, cfg.adaptive_concurrency_enabled);
-        let lr = load_rate(acc, eff_conc, conc_map);
-        let load_factor = 1.0 - (lr / 100.0);
+        let acc_load_factor = 1.0 - (lr / 100.0);
+        let load_factor = match acc.proxy_id {
+            Some(pid)
+                if proxy_acc_count.get(&pid).copied().unwrap_or(0) >= 2
+                    && proxy_active.get(&pid).copied().unwrap_or(0.0) > 0.0 =>
+            {
+                let p_active = proxy_active.get(&pid).copied().unwrap_or(0.0);
+                let p_cap = proxy_cap.get(&pid).copied().unwrap_or(0.0).max(f64::EPSILON);
+                let proxy_load_factor = 1.0 - (p_active / p_cap).clamp(0.0, 1.0);
+                0.85 * acc_load_factor + 0.15 * proxy_load_factor
+            }
+            _ => acc_load_factor,
+        };
         let error_factor = (1.0 - ewma.error_rate).clamp(0.0, 1.0);
         let ttft_factor = (1.0 - (ewma.ttft_ms / 20_000.0)).clamp(0.0, 1.0);
         // R2-070: Real queue depth factor instead of hardcoded 1.0
@@ -2662,5 +2737,145 @@ mod tests {
             assert!(open_flag, "round={round}: fully tripped pool must fail open");
             assert_eq!(open_filtered.len(), pool_size);
         }
+    }
+
+    #[tokio::test]
+    async fn test_select_and_acquire_proxy_waf_filter_and_fail_open() {
+        let redis = connect_test_redis().await;
+        let aid1 = next_unique_aid();
+        let aid2 = next_unique_aid();
+        let aid3 = next_unique_aid();
+        for id in [aid1, aid2, aid3] {
+            let _ = cleanup_account_redis_keys(&redis, id).await;
+        }
+
+        let mut proxies = HashMap::new();
+        proxies.insert(701, mk_proxy(701, "active", None));
+        proxies.insert(702, mk_proxy(702, "active", None));
+
+        let mut a1 = (*mk_acc(aid1, 1)).clone();
+        a1.proxy_id = Some(701);
+        a1.concurrency = 2;
+        let mut a2 = (*mk_acc(aid2, 1)).clone();
+        a2.proxy_id = Some(701); // sibling sharing proxy 701
+        a2.concurrency = 2;
+        let mut a3 = (*mk_acc(aid3, 3)).clone();
+        a3.proxy_id = Some(702); // isolated proxy 702
+        a3.concurrency = 2;
+
+        let store = Arc::new(SnapshotStore::new());
+        store.swap(SchedulerPoolSnapshot::build(
+            vec![a1.clone(), a2.clone(), a3.clone()],
+            proxies,
+        ));
+        let ewma = Arc::new(EwmaTracker::new());
+        let sched = AccountScheduler::new(
+            store,
+            ewma.clone(),
+            redis.clone(),
+            Arc::new(GatewayCaches::new()),
+        );
+        let mut cfg = apicloud_core::config::RuntimeSettings::default().scheduler;
+        cfg.sticky_session_wait_timeout_seconds = 0;
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+
+        // Cool down proxy 701: both aid1 AND its sibling aid2 must be bypassed in favor of aid3!
+        ewma.record_proxy_waf_cooldown(701, 60);
+        for i in 0..5 {
+            let mut req = base_req(1, unique_req(&format!("pwaf-bypass-{i}")));
+            req.sticky_account_id = Some(aid1);
+            let got = sched.select_and_acquire(&req, &cfg, &quota_cfg).await.unwrap();
+            assert_eq!(got.account.id, aid3, "must bypass sibling accounts on cooled proxy 701");
+            drop(got);
+            wait_until_redis_slots_zero(&redis, &[aid3]).await;
+        }
+
+        // Cool down proxy 702 as well -> entire pool on cooled proxies -> MUST fail open (no 503!)
+        ewma.record_proxy_waf_cooldown(702, 60);
+        let got_open = sched
+            .select_and_acquire(&base_req(1, unique_req("pwaf-open")), &cfg, &quota_cfg)
+            .await
+            .unwrap();
+        let open_id = got_open.account.id;
+        assert!(open_id == aid1 || open_id == aid2 || open_id == aid3);
+        drop(got_open);
+        wait_until_redis_slots_zero(&redis, &[open_id]).await;
+
+        // Empty input short-circuit
+        let (empty_out, empty_flag) = sched.apply_proxy_waf_filter(vec![]);
+        assert!(empty_out.is_empty());
+        assert!(!empty_flag);
+
+        for id in [aid1, aid2, aid3] {
+            let _ = cleanup_account_redis_keys(&redis, id).await;
+        }
+    }
+
+    #[test]
+    fn test_compute_pool_scores_shared_proxy_concurrency_spread() {
+        let now = Utc::now();
+        let ewma = EwmaTracker::new();
+        let quota_cfg = apicloud_core::config::RuntimeSettings::default().quota_auto_pause;
+        let load_only_cfg = SchedulerSettings {
+            weight_priority: 0.0,
+            weight_load: 10.0,
+            weight_queue: 0.0,
+            weight_error_rate: 0.0,
+            weight_ttft: 0.0,
+            weight_reset: 0.0,
+            weight_quota_headroom: 0.0,
+            weight_upstream_cost: 0.0,
+            ..apicloud_core::config::RuntimeSettings::default().scheduler
+        };
+
+        // Shared proxy 100 hosts aid1 (busy) and aid2 (idle); isolated proxy 200 hosts aid3 (idle)
+        let mut a1 = (*mk_acc(1, 1)).clone();
+        a1.proxy_id = Some(100);
+        a1.concurrency = 6;
+        let mut a2 = (*mk_acc(2, 1)).clone();
+        a2.proxy_id = Some(100);
+        a2.concurrency = 6;
+        let mut a3 = (*mk_acc(3, 1)).clone();
+        a3.proxy_id = Some(200);
+        a3.concurrency = 6;
+
+        let accounts = vec![Arc::new(a1), Arc::new(a2), Arc::new(a3)];
+
+        // Zero concurrency -> shared proxy formula is strictly identical to per-account load_factor (1.0)
+        let scored_idle = compute_pool_scores_with_waits(
+            &accounts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &ewma,
+            &load_only_cfg,
+            &quota_cfg,
+            now,
+        );
+        for item in &scored_idle {
+            assert!((item.base_score - 10.0).abs() < 1e-9);
+        }
+
+        // aid1 has active=6 (100% loaded), aid2 & aid3 have active=0.
+        // Shared proxy 100: proxy_active=6, proxy_cap=12 -> proxy_load_factor=0.5.
+        //   aid1: acc_lf=0.0 -> 0.85*0.0 + 0.15*0.5 = 0.075 -> score 0.75
+        //   aid2: acc_lf=1.0 -> 0.85*1.0 + 0.15*0.5 = 0.925 -> score 9.25
+        // Isolated proxy 200 (count==1):
+        //   aid3: unchanged acc_lf=1.0 -> score 10.0
+        let mut conc_map = HashMap::new();
+        conc_map.insert(1, 6);
+        let scored_busy = compute_pool_scores_with_waits(
+            &accounts,
+            &conc_map,
+            &HashMap::new(),
+            &ewma,
+            &load_only_cfg,
+            &quota_cfg,
+            now,
+        );
+        assert!((scored_busy[0].base_score - 0.75).abs() < 1e-9);
+        assert!((scored_busy[1].base_score - 9.25).abs() < 1e-9);
+        assert!((scored_busy[2].base_score - 10.0).abs() < 1e-9);
+        assert!(scored_busy[2].base_score > scored_busy[1].base_score);
+        assert!(scored_busy[1].base_score > scored_busy[0].base_score);
     }
 }

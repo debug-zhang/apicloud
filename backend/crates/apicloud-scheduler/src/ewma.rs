@@ -19,6 +19,20 @@ pub const MODEL_TRANSIENT_COOLDOWN_STREAK_3: Duration = Duration::from_secs(45);
 /// Hard cap for in-memory `(account_id, model)` transient state table.
 const MAX_MODEL_TRANSIENTS: usize = 4096;
 
+/// Streak TTL for proxy-level WAF/IP collateral cooldown escalation (15 min).
+pub const PROXY_WAF_STREAK_TTL: Duration = Duration::from_secs(15 * 60);
+/// Hard cap on proxy-level WAF cooldown duration in seconds.
+pub const MAX_PROXY_WAF_COOLDOWN_SECS: u64 = 600;
+/// Hard cap for in-memory proxy WAF cooldown table.
+const MAX_PROXY_WAF_ENTRIES: usize = 2048;
+
+#[derive(Debug, Clone, Copy)]
+struct ProxyWafCooldownState {
+    streak: u32,
+    last_event: Instant,
+    cooldown_until: Instant,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct AccountModelTransientState {
     streak: u32,
@@ -139,6 +153,8 @@ pub struct EwmaTracker {
     map: DashMap<i64, AccountEwma>,
     model_transients: DashMap<(i64, String), AccountModelTransientState>,
     pruning_model_transients: AtomicBool,
+    proxy_waf_cooldowns: DashMap<i64, ProxyWafCooldownState>,
+    pruning_proxy_waf: AtomicBool,
 }
 
 impl EwmaTracker {
@@ -168,7 +184,7 @@ impl EwmaTracker {
         entry.samples += 1;
         entry.overload_streak = 0;
         entry.recent_stream_timeouts.clear();
-        entry.recent_forbidden_403s.clear();
+        prune_window(&mut entry.recent_forbidden_403s, now, FORBIDDEN_403_WINDOW);
         prune_rpm_window(&mut entry.recent_request_timestamps, now);
         entry.recent_request_timestamps.push_back(now);
     }
@@ -188,7 +204,7 @@ impl EwmaTracker {
         entry.samples += 1;
         entry.overload_streak = 0;
         entry.recent_stream_timeouts.clear();
-        entry.recent_forbidden_403s.clear();
+        prune_window(&mut entry.recent_forbidden_403s, now, FORBIDDEN_403_WINDOW);
         prune_rpm_window(&mut entry.recent_request_timestamps, now);
         entry.recent_request_timestamps.push_back(now);
     }
@@ -251,6 +267,136 @@ impl EwmaTracker {
         self.map.remove(&account_id);
         self.model_transients
             .retain(|(aid, _), _| *aid != account_id);
+    }
+
+    /// Record a proxy-level WAF/IP block event with bounded exponential backoff (1x/2x/4x, cap 600s).
+    /// Streak decays back to 1 after `PROXY_WAF_STREAK_TTL` (15 min) of quiet time.
+    pub fn record_proxy_waf_cooldown(&self, proxy_id: i64, base_secs: u64) -> u64 {
+        self.record_proxy_waf_cooldown_at(proxy_id, base_secs, Instant::now())
+    }
+
+    pub(crate) fn record_proxy_waf_cooldown_at(
+        &self,
+        proxy_id: i64,
+        base_secs: u64,
+        now: Instant,
+    ) -> u64 {
+        let cd = {
+            let mut entry = self
+                .proxy_waf_cooldowns
+                .entry(proxy_id)
+                .or_insert(ProxyWafCooldownState {
+                    streak: 0,
+                    last_event: now,
+                    cooldown_until: now,
+                });
+            if now.saturating_duration_since(entry.last_event) > PROXY_WAF_STREAK_TTL {
+                entry.streak = 0;
+            }
+            entry.streak = entry.streak.saturating_add(1);
+            let cd = base_secs
+                .max(15)
+                .saturating_mul(1u64 << entry.streak.saturating_sub(1).min(2))
+                .min(MAX_PROXY_WAF_COOLDOWN_SECS);
+            entry.last_event = now;
+            entry.cooldown_until = now + Duration::from_secs(cd);
+            cd
+        };
+        self.prune_proxy_waf_if_needed(now);
+        cd
+    }
+
+    /// Returns `true` while `proxy_id` is inside an active proxy-level WAF cooldown window.
+    /// Entries past `PROXY_WAF_STREAK_TTL` are lazily evicted; recently expired cooldowns keep
+    /// their streak state until the TTL elapses.
+    pub fn is_proxy_waf_cooled_down(&self, proxy_id: i64) -> bool {
+        self.is_proxy_waf_cooled_down_at(proxy_id, Instant::now())
+    }
+
+    pub(crate) fn is_proxy_waf_cooled_down_at(&self, proxy_id: i64, now: Instant) -> bool {
+        if self.proxy_waf_cooldowns.is_empty() {
+            return false;
+        }
+        let stale_event = {
+            let Some(st) = self.proxy_waf_cooldowns.get(&proxy_id) else {
+                return false;
+            };
+            if now < st.cooldown_until {
+                return true;
+            }
+            if now.saturating_duration_since(st.last_event) > PROXY_WAF_STREAK_TTL {
+                Some(st.last_event)
+            } else {
+                None
+            }
+        };
+        if let Some(ev) = stale_event {
+            self.proxy_waf_cooldowns.remove_if(&proxy_id, |_, s| {
+                s.last_event == ev && now.saturating_duration_since(s.last_event) > PROXY_WAF_STREAK_TTL
+            });
+        }
+        false
+    }
+
+    /// Clear proxy-level WAF cooldown and streak after a clean request through `proxy_id`.
+    pub fn record_proxy_success(&self, proxy_id: i64) {
+        self.proxy_waf_cooldowns.remove(&proxy_id);
+    }
+
+    /// Reset proxy-level WAF cooldown and streak (admin proxy update/eviction).
+    pub fn reset_proxy(&self, proxy_id: i64) {
+        self.proxy_waf_cooldowns.remove(&proxy_id);
+    }
+
+    fn prune_proxy_waf_if_needed(&self, now: Instant) {
+        if self.proxy_waf_cooldowns.len() <= MAX_PROXY_WAF_ENTRIES {
+            return;
+        }
+        if self
+            .pruning_proxy_waf
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetGuard<'a>(&'a AtomicBool);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetGuard(&self.pruning_proxy_waf);
+
+        // Pass 1: drop entries whose streak TTL has elapsed (and cooldown expired).
+        self.proxy_waf_cooldowns.retain(|_, st| {
+            let stale = now.saturating_duration_since(st.last_event) > PROXY_WAF_STREAK_TTL;
+            !(stale && now >= st.cooldown_until)
+        });
+        if self.proxy_waf_cooldowns.len() <= MAX_PROXY_WAF_ENTRIES {
+            return;
+        }
+
+        // Pass 2: drop entries whose cooldown already expired even if within streak TTL.
+        self.proxy_waf_cooldowns
+            .retain(|_, st| now < st.cooldown_until);
+        let cur_len = self.proxy_waf_cooldowns.len();
+        if cur_len <= MAX_PROXY_WAF_ENTRIES {
+            return;
+        }
+
+        // Pass 3: evict earliest-expiring / oldest entries to strictly bound memory usage.
+        let overflow = cur_len - MAX_PROXY_WAF_ENTRIES;
+        let mut entries: Vec<(i64, Instant, Instant)> = self
+            .proxy_waf_cooldowns
+            .iter()
+            .map(|r| (*r.key(), r.value().cooldown_until, r.value().last_event))
+            .collect();
+        entries.sort_by_key(|(_, cd_until, last_ev)| (*cd_until, *last_ev));
+        for (pid, cd_until, last_ev) in entries.into_iter().take(overflow) {
+            self.proxy_waf_cooldowns.remove_if(&pid, |_, st| {
+                st.cooldown_until == cd_until && st.last_event == last_ev
+            });
+        }
     }
 
     /// Record a transient model-scoped failure for `(account_id, model)`.
@@ -561,28 +707,70 @@ mod tests {
         );
         assert_eq!(tracker.get_at(7, t0 + Duration::from_secs(21_602)).forbidden_403_3h, 0);
 
-        // record_success clears both sliding windows
+        // record_success clears stream timeouts, while 403 sliding window MUST survive a single success (F-10)
+        // and only prune expired entries (>3h). At t0+10_802, t0 expired while t0+10_800 and t0+10_801 remain (2).
         tracker.record_success_at(7, 500.0, t0 + Duration::from_secs(10_802));
         assert_eq!(tracker.get_at(7, t0 + Duration::from_secs(10_802)).stream_timeout_10m, 0);
-        assert_eq!(tracker.get_at(7, t0 + Duration::from_secs(10_802)).forbidden_403_3h, 0);
+        assert_eq!(tracker.get_at(7, t0 + Duration::from_secs(10_802)).forbidden_403_3h, 2);
         assert_eq!(
             tracker.record_stream_timeout_at(7, t0 + Duration::from_secs(10_803)),
             1
         );
+        // 3rd live 403 still hits >=3 threshold despite intervening success!
         assert_eq!(
             tracker.record_forbidden_403_at(7, t0 + Duration::from_secs(10_803)),
-            1
+            3
         );
 
-        // record_success_no_ttft also clears both sliding windows
+        // record_success_no_ttft also clears stream timeouts while preserving live 403 window events
         tracker.record_success_no_ttft_at(7, t0 + Duration::from_secs(10_804));
+        assert_eq!(
+            tracker.get_at(7, t0 + Duration::from_secs(10_804)).stream_timeout_10m,
+            0
+        );
+        assert_eq!(
+            tracker.get_at(7, t0 + Duration::from_secs(10_804)).forbidden_403_3h,
+            3
+        );
         assert_eq!(
             tracker.record_stream_timeout_at(7, t0 + Duration::from_secs(10_805)),
             1
         );
         assert_eq!(
             tracker.record_forbidden_403_at(7, t0 + Duration::from_secs(10_805)),
-            1
+            4
+        );
+
+        // Natural 3h TTL expiry clears all 403s
+        assert_eq!(
+            tracker.get_at(7, t0 + Duration::from_secs(10_805 + 10_801)).forbidden_403_3h,
+            0
+        );
+
+        // Clean sequence for both record_success and record_success_no_ttft: 2 x 403 -> 200 -> 3rd 403 == 3
+        assert_eq!(tracker.record_forbidden_403_at(77, t0), 1);
+        assert_eq!(tracker.record_forbidden_403_at(77, t0 + Duration::from_secs(10)), 2);
+        tracker.record_success_at(77, 400.0, t0 + Duration::from_secs(20));
+        assert_eq!(tracker.get_at(77, t0 + Duration::from_secs(20)).forbidden_403_3h, 2);
+        assert_eq!(
+            tracker.record_forbidden_403_at(77, t0 + Duration::from_secs(30)),
+            3
+        );
+        // reset_account clears live 403 sliding window immediately
+        tracker.reset_account(77);
+        assert_eq!(tracker.get_at(77, t0 + Duration::from_secs(31)).forbidden_403_3h, 0);
+
+        assert_eq!(tracker.record_forbidden_403_at(78, t0), 1);
+        assert_eq!(tracker.record_forbidden_403_at(78, t0 + Duration::from_secs(10)), 2);
+        tracker.record_success_no_ttft_at(78, t0 + Duration::from_secs(20));
+        assert_eq!(tracker.get_at(78, t0 + Duration::from_secs(20)).forbidden_403_3h, 2);
+        assert_eq!(
+            tracker.record_forbidden_403_at(78, t0 + Duration::from_secs(30)),
+            3
+        );
+        assert_eq!(
+            tracker.get_at(78, t0 + FORBIDDEN_403_WINDOW + Duration::from_secs(31)).forbidden_403_3h,
+            0
         );
 
         // Hard cap MAX_WINDOW_EVENTS = 64 prevents unbounded deque growth under bursts
@@ -811,5 +999,104 @@ mod tests {
         }
         assert_eq!(tracker.model_transients.len(), MAX_MODEL_TRANSIENTS);
         assert!(tracker.model_transients.contains_key(&(20_049, "newer-model".into())));
+    }
+
+    #[test]
+    fn test_proxy_waf_cooldown_backoff_decay_reset_and_eviction() {
+        let tracker = EwmaTracker::new();
+        let t0 = Instant::now();
+
+        // Unknown proxy is not cooled down
+        assert!(!tracker.is_proxy_waf_cooled_down_at(10, t0));
+
+        // Exponential backoff 1x / 2x / 4x (shift capped at 2) with floor 15s and cap 600s
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(10, 20, t0), 20);
+        assert!(tracker.is_proxy_waf_cooled_down_at(10, t0));
+        assert!(tracker.is_proxy_waf_cooled_down_at(10, t0 + Duration::from_secs(19)));
+        assert!(!tracker.is_proxy_waf_cooled_down_at(10, t0 + Duration::from_secs(20)));
+        // Other proxy unaffected
+        assert!(!tracker.is_proxy_waf_cooled_down_at(11, t0));
+
+        // Second event within 15m TTL -> 2x = 40s (streak history was preserved after cooldown expiry!)
+        let t1 = t0 + Duration::from_secs(60);
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(10, 20, t1), 40);
+        assert!(tracker.is_proxy_waf_cooled_down_at(10, t1 + Duration::from_secs(39)));
+        assert!(!tracker.is_proxy_waf_cooled_down_at(10, t1 + Duration::from_secs(40)));
+
+        // Third event within TTL -> 4x = 80s
+        let t2 = t1 + Duration::from_secs(60);
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(10, 20, t2), 80);
+
+        // Fourth event stays capped at 4x = 80s
+        let t3 = t2 + Duration::from_secs(60);
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(10, 20, t3), 80);
+
+        // Boundary: at exactly +PROXY_WAF_STREAK_TTL (15m), streak continues (still 4x)
+        let t_exact = t3 + PROXY_WAF_STREAK_TTL;
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(10, 20, t_exact), 80);
+
+        // Strictly past >PROXY_WAF_STREAK_TTL resets streak back to 1 (1x = 20s)
+        let t_decayed = t_exact + PROXY_WAF_STREAK_TTL + Duration::from_secs(1);
+        assert!(!tracker.is_proxy_waf_cooled_down_at(10, t_decayed));
+        // Lazy eviction removed stale entry
+        assert!(!tracker.proxy_waf_cooldowns.contains_key(&10));
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(10, 20, t_decayed), 20);
+
+        // Base floor (max 15s) and hard cap (MAX_PROXY_WAF_COOLDOWN_SECS = 600s)
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(20, 1, t0), 15);
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(20, 1, t0), 30);
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(20, 1, t0), 60);
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(21, 200, t0), 200);
+        assert_eq!(tracker.record_proxy_waf_cooldown_at(21, 200, t0), 400);
+        assert_eq!(
+            tracker.record_proxy_waf_cooldown_at(21, 200, t0),
+            MAX_PROXY_WAF_COOLDOWN_SECS
+        );
+        assert_eq!(
+            tracker.record_proxy_waf_cooldown_at(22, u64::MAX, t0),
+            MAX_PROXY_WAF_COOLDOWN_SECS
+        );
+
+        // record_proxy_success and reset_proxy clear state immediately
+        tracker.record_proxy_success(20);
+        assert!(!tracker.is_proxy_waf_cooled_down_at(20, t0));
+        assert!(!tracker.proxy_waf_cooldowns.contains_key(&20));
+
+        tracker.reset_proxy(21);
+        assert!(!tracker.is_proxy_waf_cooled_down_at(21, t0));
+        assert!(!tracker.proxy_waf_cooldowns.contains_key(&21));
+
+        // Public wrappers work cleanly
+        assert_eq!(tracker.record_proxy_waf_cooldown(30, 15), 15);
+        assert!(tracker.is_proxy_waf_cooled_down(30));
+        tracker.reset_proxy(30);
+        assert!(!tracker.is_proxy_waf_cooled_down(30));
+
+        // Bounded eviction at MAX_PROXY_WAF_ENTRIES
+        let ev_tracker = EwmaTracker::new();
+        let ev_t0 = Instant::now();
+        // 100 stale entries (>15m) + 100 recently expired cooldown entries
+        for pid in 0..100i64 {
+            ev_tracker.record_proxy_waf_cooldown_at(pid, 15, ev_t0);
+        }
+        let ev_mid = ev_t0 + PROXY_WAF_STREAK_TTL - Duration::from_secs(60);
+        for pid in 100..200i64 {
+            ev_tracker.record_proxy_waf_cooldown_at(pid, 15, ev_mid);
+        }
+        let ev_now = ev_t0 + PROXY_WAF_STREAK_TTL + Duration::from_secs(30);
+        for pid in 10_000..(10_000 + MAX_PROXY_WAF_ENTRIES as i64) {
+            ev_tracker.record_proxy_waf_cooldown_at(pid, 60, ev_now);
+        }
+        assert_eq!(ev_tracker.proxy_waf_cooldowns.len(), MAX_PROXY_WAF_ENTRIES);
+        assert!(!ev_tracker.proxy_waf_cooldowns.contains_key(&0));
+        assert!(!ev_tracker.proxy_waf_cooldowns.contains_key(&100));
+
+        // Overflowing with active entries evicts earliest-expiring entries first
+        let ev_later = ev_now + Duration::from_secs(10);
+        for pid in 20_000..20_050i64 {
+            ev_tracker.record_proxy_waf_cooldown_at(pid, 300, ev_later);
+        }
+        assert_eq!(ev_tracker.proxy_waf_cooldowns.len(), MAX_PROXY_WAF_ENTRIES);
+        assert!(ev_tracker.proxy_waf_cooldowns.contains_key(&20_049));
     }
 }
