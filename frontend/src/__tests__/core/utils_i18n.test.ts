@@ -24,19 +24,23 @@ import {
 } from '../../test/testUtils';
 import {
   accountSortTier,
+  addDaysToDatetimeLocal,
   copyToClipboard,
+  datetimeLocalInputToIso,
   formatCompactNumber,
   formatCreditsBalance,
   formatDurationMs,
   formatExactTime,
   formatMultiplier,
   formatPct,
+  formatProxyExpiry,
   formatQuotaUsd,
   formatRelativeTime,
   formatResetCountdown,
   formatSubscriptionExpiry,
   formatUsd,
   isLikelyPrivateOrReservedHost,
+  isoToDatetimeLocalInput,
   parseLimit,
   parseQuickProxyLines,
   pulseColorVar,
@@ -204,6 +208,82 @@ describe('utils/format: numeric, currency, duration & time formatters', () => {
       tone: 'normal',
       label: expect.stringContaining('2027/01/15'),
     });
+
+    // Proxy expiry badges & datetime-local conversion helpers
+    expect(formatProxyExpiry(null, 7, now)).toBeNull();
+    expect(formatProxyExpiry('invalid', 7, now)).toBeNull();
+    // Sub-second boundary: +500ms is still upcoming (not expired), 0ms and -86399.5s do not round up to 1 day
+    expect(formatProxyExpiry(new Date(now + 500).toISOString(), 7, now)).toMatchObject({
+      tone: 'urgent',
+      badgeText: '1 小时后到期',
+      remainingMs: 500,
+    });
+    expect(formatProxyExpiry(new Date(now).toISOString(), 7, now)).toMatchObject({
+      tone: 'expired',
+      badgeText: '已过期',
+      remainingMs: 0,
+    });
+    expect(formatProxyExpiry(new Date(now - 86_399_500).toISOString(), 7, now)).toMatchObject({
+      tone: 'expired',
+      badgeText: '已过期',
+    });
+    expect(formatProxyExpiry(new Date(now - 86_400_000).toISOString(), 7, now)).toMatchObject({
+      tone: 'expired',
+      badgeText: '已过期 1 天',
+    });
+    expect(formatProxyExpiry(new Date(now - 3600_000).toISOString(), 7, now)).toMatchObject({
+      tone: 'expired',
+      badgeText: '已过期',
+    });
+    expect(formatProxyExpiry(new Date(now - 3 * 86400_000 - 1000).toISOString(), 7, now)).toMatchObject({
+      tone: 'expired',
+      badgeText: '已过期 3 天',
+    });
+    expect(formatProxyExpiry(new Date(now + 5 * 3600_000).toISOString(), 7, now)).toMatchObject({
+      tone: 'urgent',
+      badgeText: '5 小时后到期',
+    });
+    expect(formatProxyExpiry(new Date(now + 3 * 86400_000).toISOString(), 7, now)).toMatchObject({
+      tone: 'urgent',
+      badgeText: '3 天后到期',
+    });
+    expect(formatProxyExpiry(new Date(now + 7 * 86400_000).toISOString(), 7, now)).toMatchObject({
+      tone: 'warn',
+      badgeText: '7 天后到期',
+    });
+    // Invalid warnDays (< 1 or NaN) falls back to 7 days
+    expect(formatProxyExpiry(new Date(now + 7 * 86400_000).toISOString(), 0, now)).toMatchObject({
+      tone: 'warn',
+      badgeText: '7 天后到期',
+    });
+    expect(formatProxyExpiry(new Date(now + 7 * 86400_000).toISOString(), Number.NaN, now)).toMatchObject({
+      tone: 'warn',
+      badgeText: '7 天后到期',
+    });
+    expect(formatProxyExpiry(new Date(now + 12 * 86400_000).toISOString(), 7, now)).toMatchObject({
+      tone: 'normal',
+      badgeText: '剩余 12 天',
+    });
+    expect(isoToDatetimeLocalInput(null)).toBe('');
+    expect(isoToDatetimeLocalInput('bad')).toBe('');
+    expect(isoToDatetimeLocalInput('0099-05-06T08:09:00.000Z')).toMatch(/^0099-\d{2}-\d{2}T\d{2}:\d{2}$/);
+    const localVal = isoToDatetimeLocalInput('2027-01-12T00:00:00.000Z');
+    expect(localVal).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+    expect(datetimeLocalInputToIso('')).toBeNull();
+    expect(datetimeLocalInputToIso('not-a-date')).toBeUndefined();
+    expect(datetimeLocalInputToIso(localVal)).toBe('2027-01-12T00:00:00.000Z');
+    const extendedFromNow = addDaysToDatetimeLocal('', 30, now);
+    expect(Date.parse(datetimeLocalInputToIso(extendedFromNow)!)).toBeGreaterThan(now + 29 * 86400_000);
+    const extendedFromFuture = addDaysToDatetimeLocal(extendedFromNow, 30, now);
+    expect(Date.parse(datetimeLocalInputToIso(extendedFromFuture)!)).toBeGreaterThan(
+      Date.parse(datetimeLocalInputToIso(extendedFromNow)!) + 29 * 86400_000,
+    );
+    // Expired input renews from nowMs rather than from the stale past timestamp
+    const expiredInput = isoToDatetimeLocalInput(new Date(now - 10 * 86400_000).toISOString());
+    const renewedFromExpired = addDaysToDatetimeLocal(expiredInput, 30, now);
+    const renewedMs = Date.parse(datetimeLocalInputToIso(renewedFromExpired)!);
+    expect(renewedMs).toBeGreaterThan(now + 29 * 86400_000);
+    expect(renewedMs).toBeLessThan(now + 31 * 86400_000);
 
     // Credits balance
     expect(formatCreditsBalance(null, true)).toBe('∞');

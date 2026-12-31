@@ -106,6 +106,96 @@ export interface SubscriptionExpiryBadge {
   tone: 'normal' | 'warn' | 'expired';
 }
 
+export interface ProxyExpiryBadge {
+  exactTime: string;
+  badgeText: string;
+  tone: 'normal' | 'warn' | 'urgent' | 'expired';
+  remainingMs: number;
+}
+
+export function formatProxyExpiry(
+  iso: string | null | undefined,
+  warnDays = 7,
+  nowMs = Date.now(),
+): ProxyExpiryBadge | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return null;
+  const exactTime = formatExactTime(iso);
+  const remainingMs = ts - nowMs;
+  const DAY_MS = 86_400_000;
+  const HOUR_MS = 3_600_000;
+  if (remainingMs <= 0) {
+    const expiredDays = Math.floor(Math.abs(remainingMs) / DAY_MS);
+    return {
+      exactTime,
+      badgeText: expiredDays >= 1 ? `已过期 ${expiredDays} 天` : '已过期',
+      tone: 'expired',
+      remainingMs,
+    };
+  }
+  const safeWarnDays = Number.isFinite(warnDays) && warnDays >= 1 ? Math.floor(warnDays) : 7;
+  if (remainingMs < DAY_MS) {
+    const hours = Math.max(1, Math.ceil(remainingMs / HOUR_MS));
+    return {
+      exactTime,
+      badgeText: `${hours} 小时后到期`,
+      tone: 'urgent',
+      remainingMs,
+    };
+  }
+  const days = Math.ceil(remainingMs / DAY_MS);
+  const urgentThreshold = Math.min(3, safeWarnDays);
+  if (days <= urgentThreshold) {
+    return {
+      exactTime,
+      badgeText: `${days} 天后到期`,
+      tone: 'urgent',
+      remainingMs,
+    };
+  }
+  if (days <= safeWarnDays) {
+    return {
+      exactTime,
+      badgeText: `${days} 天后到期`,
+      tone: 'warn',
+      remainingMs,
+    };
+  }
+  return {
+    exactTime,
+    badgeText: `剩余 ${days} 天`,
+    tone: 'normal',
+    remainingMs,
+  };
+}
+
+export function isoToDatetimeLocalInput(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${String(d.getFullYear()).padStart(4, '0')}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function datetimeLocalInputToIso(raw: string | null | undefined): string | null | undefined {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) return undefined;
+  return d.toISOString();
+}
+
+export function addDaysToDatetimeLocal(
+  currentRaw: string | null | undefined,
+  days: number,
+  nowMs = Date.now(),
+): string {
+  const parsedExisting = currentRaw?.trim() ? Date.parse(currentRaw.trim()) : Number.NaN;
+  const baseMs = Number.isFinite(parsedExisting) && parsedExisting > nowMs ? parsedExisting : nowMs;
+  return isoToDatetimeLocalInput(new Date(baseMs + days * 86_400_000).toISOString());
+}
+
 export function formatSubscriptionExpiry(
   iso: string | null | undefined,
 ): SubscriptionExpiryBadge | null {

@@ -4405,6 +4405,7 @@ pub struct CreateProxyReq {
     pub password: Option<String>,
     pub max_accounts: Option<i32>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub expiry_warn_days: Option<i32>,
     pub backup_proxy_id: Option<i64>,
     #[serde(default = "default_fallback")]
     pub fallback_mode: String,
@@ -4428,6 +4429,7 @@ pub struct UpdateProxyReq {
     pub backup_proxy_id: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub expiry_warn_days: Option<i32>,
 }
 
 fn default_proto() -> String {
@@ -4506,6 +4508,7 @@ pub async fn create_proxy(
         None => None,
     };
     let max_accounts = req.max_accounts.unwrap_or(5).clamp(1, 100);
+    let expiry_warn_days = req.expiry_warn_days.unwrap_or(7).clamp(1, 90);
 
     let mut tx = state
         .db
@@ -4532,8 +4535,8 @@ pub async fn create_proxy(
 
     let r = sqlx::query(
         r#"
-        INSERT INTO proxies (name, protocol, host, port, username, password_encrypted, max_accounts, expires_at, fallback_mode, backup_proxy_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        INSERT INTO proxies (name, protocol, host, port, username, password_encrypted, max_accounts, expires_at, expiry_warn_days, fallback_mode, backup_proxy_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
         RETURNING id
         "#,
     )
@@ -4545,6 +4548,7 @@ pub async fn create_proxy(
     .bind(&pw_enc)
     .bind(max_accounts)
     .bind(req.expires_at)
+    .bind(expiry_warn_days)
     .bind(fallback_mode)
     .bind(req.backup_proxy_id)
     .fetch_one(&mut *tx)
@@ -4630,7 +4634,7 @@ pub async fn update_proxy(
     let cur = sqlx::query(
         r#"
         SELECT name, protocol, host, port, status, username, password_encrypted,
-               max_accounts, fallback_mode, backup_proxy_id, expires_at
+               max_accounts, fallback_mode, backup_proxy_id, expires_at, expiry_warn_days
         FROM proxies
         WHERE id = $1 AND deleted_at IS NULL
         FOR UPDATE
@@ -4798,6 +4802,10 @@ pub async fn update_proxy(
         Some(v) => v,
         None => cur.get("expires_at"),
     };
+    let expiry_warn_days: i32 = req
+        .expiry_warn_days
+        .map(|d| d.clamp(1, 90))
+        .unwrap_or_else(|| cur.get("expiry_warn_days"));
 
     let res = sqlx::query(
         r#"
@@ -4813,6 +4821,7 @@ pub async fn update_proxy(
             fallback_mode = $10,
             backup_proxy_id = $11,
             expires_at = $12,
+            expiry_warn_days = $13,
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
         "#,
@@ -4829,6 +4838,7 @@ pub async fn update_proxy(
     .bind(&fallback_mode)
     .bind(backup_proxy_id)
     .bind(expires_at)
+    .bind(expiry_warn_days)
     .execute(&mut *tx)
     .await
     .map_err(|e| map_pg_unique_or_db(e, "PROXY_ALREADY_EXISTS", "Proxy name already exists"))?;

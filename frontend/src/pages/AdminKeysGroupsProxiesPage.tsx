@@ -3,11 +3,15 @@ import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-quer
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Ban,
   Calculator,
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Globe,
   KeyRound,
   Layers,
@@ -33,7 +37,11 @@ import { Switch } from '../components/Switch';
 import { useToast } from '../components/ToastProvider';
 import type { AccountItem, ApiKeyItem, GroupItem, ProxyItem } from '../types';
 import {
+  addDaysToDatetimeLocal,
+  datetimeLocalInputToIso,
   formatMultiplier,
+  formatProxyExpiry,
+  isoToDatetimeLocalInput,
   parseLimit,
   parseQuickProxyLines,
   sortApiKeysByUsage,
@@ -1046,7 +1054,8 @@ function AdminProxiesView() {
 
   // Proxies create/edit/search/pagination/probe
   const [proxySearch, setProxySearch] = useState('');
-  const [proxyFilter, setProxyFilter] = useState<'all' | 'high_density' | 'unprobed'>('all');
+  const [proxyFilter, setProxyFilter] = useState<'all' | 'high_density' | 'unprobed' | 'expiring'>('all');
+  const [expirySort, setExpirySort] = useState<'none' | 'asc' | 'desc'>('none');
   const [proxyPage, setProxyPage] = useState(1);
   const [proxyModalOpen, setProxyModalOpen] = useState(false);
   const [proxyTab, setProxyTab] = useState<'quick' | 'standard'>('quick');
@@ -1054,6 +1063,8 @@ function AdminProxiesView() {
   const standardTabRef = useRef<HTMLButtonElement>(null);
   const keyboardTabSwitchRef = useRef(false);
   const [quickText, setQuickText] = useState('');
+  const [quickExpiresAt, setQuickExpiresAt] = useState('');
+  const [quickWarnDays, setQuickWarnDays] = useState('7');
   const [quickImporting, setQuickImporting] = useState(false);
   const quickImportingRef = useRef(false);
   const quickTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1066,6 +1077,8 @@ function AdminProxiesView() {
   const [pUser, setPUser] = useState('');
   const [pPass, setPPass] = useState('');
   const [pMaxAccounts, setPMaxAccounts] = useState('5');
+  const [pExpiresAt, setPExpiresAt] = useState('');
+  const [pWarnDays, setPWarnDays] = useState('7');
   const [creatingProxy, setCreatingProxy] = useState(false);
   const creatingProxyRef = useRef(false);
 
@@ -1078,6 +1091,8 @@ function AdminProxiesView() {
   const [ePass, setEPass] = useState('');
   const [eClearPass, setEClearPass] = useState(false);
   const [eMaxAccounts, setEMaxAccounts] = useState('5');
+  const [eExpiresAt, setEExpiresAt] = useState('');
+  const [eWarnDays, setEWarnDays] = useState('7');
   const [eFallbackMode, setEFallbackMode] = useState<'none' | 'proxy' | 'direct'>('none');
   const [eBackupProxyId, setEBackupProxyId] = useState('');
   const [eSaving, setESaving] = useState(false);
@@ -1123,6 +1138,10 @@ function AdminProxiesView() {
   const closeProxyCreateModal = () => {
     setProxyModalOpen(false);
     setPPass('');
+    setPExpiresAt('');
+    setPWarnDays('7');
+    setQuickExpiresAt('');
+    setQuickWarnDays('7');
   };
 
   const handleProxyTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
@@ -1151,6 +1170,8 @@ function AdminProxiesView() {
     setEditProxy(null);
     setEPass('');
     setEClearPass(false);
+    setEExpiresAt('');
+    setEWarnDays('7');
   };
 
   const {
@@ -1167,20 +1188,49 @@ function AdminProxiesView() {
     staleTime: META_STALE_TIME,
   });
 
+  const expiringProxyCount = useMemo(() => {
+    let count = 0;
+    for (const p of proxies) {
+      const exp = formatProxyExpiry(p.expires_at, p.expiry_warn_days ?? 7);
+      if (exp && exp.tone !== 'normal') count += 1;
+    }
+    return count;
+  }, [proxies]);
+
   const filteredProxies = useMemo(() => {
     const q = proxySearch.trim().toLowerCase();
-    return proxies.filter((p) => {
+    const matched = proxies.filter((p) => {
       if (proxyFilter === 'high_density' && (p.account_count ?? 0) <= (p.max_accounts ?? 5)) {
         return false;
       }
       if (proxyFilter === 'unprobed' && p.last_quality_grade) return false;
+      if (proxyFilter === 'expiring') {
+        const exp = formatProxyExpiry(p.expires_at, p.expiry_warn_days ?? 7);
+        if (!exp || exp.tone === 'normal') return false;
+      }
       if (!q) return true;
       return [p.name, p.host, p.protocol, p.last_exit_ip ?? '', p.last_geo ?? '']
         .join(' ')
         .toLowerCase()
         .includes(q);
     });
-  }, [proxies, proxySearch, proxyFilter]);
+    if (expirySort === 'none') return matched;
+    return [...matched].sort((a, b) => {
+      const ta = a.expires_at ? Date.parse(a.expires_at) : Number.NaN;
+      const tb = b.expires_at ? Date.parse(b.expires_at) : Number.NaN;
+      const validA = Number.isFinite(ta);
+      const validB = Number.isFinite(tb);
+      if (!validA && !validB) return a.name.localeCompare(b.name);
+      if (!validA) return 1;
+      if (!validB) return -1;
+      return expirySort === 'asc' ? ta - tb : tb - ta;
+    });
+  }, [proxies, proxySearch, proxyFilter, expirySort]);
+
+  const toggleExpirySort = () => {
+    setExpirySort((cur) => (cur === 'none' ? 'asc' : cur === 'asc' ? 'desc' : 'none'));
+    setProxyPage(1);
+  };
 
   const proxyTotalPages = Math.max(1, Math.ceil(filteredProxies.length / PAGE_SIZE));
   useEffect(() => {
@@ -1204,26 +1254,41 @@ function AdminProxiesView() {
       toast.error(new Error('绑定账号密度上限需为 1 至 100 的整数'));
       return;
     }
+    const expiresIso = datetimeLocalInputToIso(pExpiresAt);
+    if (expiresIso === undefined) {
+      toast.error(new Error('到期时间格式无效'));
+      return;
+    }
+    const warnDaysNum = Number(pWarnDays.trim());
+    if (!Number.isInteger(warnDaysNum) || warnDaysNum < 1 || warnDaysNum > 90) {
+      toast.error(new Error('到期预警天数需为 1 至 90 的整数'));
+      return;
+    }
     creatingProxyRef.current = true;
     setCreatingProxy(true);
     try {
+      const payload: Record<string, unknown> = {
+        name: pName.trim(),
+        protocol: pProto,
+        host: pHost.trim(),
+        port: portNum,
+        username: pUser.trim() || null,
+        password: pPass || null,
+        max_accounts: maxAccNum,
+      };
+      if (expiresIso !== null) payload.expires_at = expiresIso;
+      if (warnDaysNum !== 7) payload.expiry_warn_days = warnDaysNum;
       await apiFetch('/api/v1/admin/proxies', {
         method: 'POST',
-        body: JSON.stringify({
-          name: pName.trim(),
-          protocol: pProto,
-          host: pHost.trim(),
-          port: portNum,
-          username: pUser.trim() || null,
-          password: pPass || null,
-          max_accounts: maxAccNum,
-        }),
+        body: JSON.stringify(payload),
       });
       setPName('');
       setPHost('');
       setPUser('');
       setPPass('');
       setPMaxAccounts('5');
+      setPExpiresAt('');
+      setPWarnDays('7');
       closeProxyCreateModal();
       invalidateAll();
       toast.success('静态出口代理已添加');
@@ -1245,6 +1310,8 @@ function AdminProxiesView() {
     setEPass('');
     setEClearPass(false);
     setEMaxAccounts(String(p.max_accounts ?? 5));
+    setEExpiresAt(isoToDatetimeLocalInput(p.expires_at));
+    setEWarnDays(String(p.expiry_warn_days ?? 7));
     setEFallbackMode((p.fallback_mode as 'none' | 'proxy' | 'direct') || 'none');
     setEBackupProxyId(p.backup_proxy_id ? String(p.backup_proxy_id) : '');
   };
@@ -1262,6 +1329,16 @@ function AdminProxiesView() {
       toast.error(new Error('绑定账号密度上限需为 1 至 100 的整数'));
       return;
     }
+    const expiresIso = datetimeLocalInputToIso(eExpiresAt);
+    if (expiresIso === undefined) {
+      toast.error(new Error('到期时间格式无效'));
+      return;
+    }
+    const warnDaysNum = Number(eWarnDays.trim());
+    if (!Number.isInteger(warnDaysNum) || warnDaysNum < 1 || warnDaysNum > 90) {
+      toast.error(new Error('到期预警天数需为 1 至 90 的整数'));
+      return;
+    }
     if (eFallbackMode === 'proxy' && !eBackupProxyId) {
       toast.error(new Error('容灾回退模式选择「切换备用代理」时必须指定备用代理'));
       return;
@@ -1269,19 +1346,28 @@ function AdminProxiesView() {
     eSavingRef.current = true;
     setESaving(true);
     try {
+      const origExpiresInput = isoToDatetimeLocalInput(editProxy.expires_at);
+      const origWarnDays = editProxy.expiry_warn_days ?? 7;
+      const payload: Record<string, unknown> = {
+        name: eName.trim(),
+        protocol: eProto,
+        host: eHost.trim(),
+        port: portNum,
+        username: eUser.trim() || null,
+        password: eClearPass ? '' : ePass || undefined,
+        max_accounts: maxAccNum,
+        fallback_mode: eFallbackMode,
+        backup_proxy_id: eFallbackMode === 'proxy' && eBackupProxyId ? Number(eBackupProxyId) : null,
+      };
+      if (eExpiresAt.trim() !== origExpiresInput) {
+        payload.expires_at = expiresIso;
+      }
+      if (warnDaysNum !== origWarnDays) {
+        payload.expiry_warn_days = warnDaysNum;
+      }
       await apiFetch(`/api/v1/admin/proxies/${editProxy.id}`, {
         method: 'PUT',
-        body: JSON.stringify({
-          name: eName.trim(),
-          protocol: eProto,
-          host: eHost.trim(),
-          port: portNum,
-          username: eUser.trim() || null,
-          password: eClearPass ? '' : ePass || undefined,
-          max_accounts: maxAccNum,
-          fallback_mode: eFallbackMode,
-          backup_proxy_id: eFallbackMode === 'proxy' && eBackupProxyId ? Number(eBackupProxyId) : null,
-        }),
+        body: JSON.stringify(payload),
       });
       closeEditProxyModal();
       invalidateAll();
@@ -1373,6 +1459,16 @@ function AdminProxiesView() {
   const handleQuickImportProxies = async (e: FormEvent) => {
     e.preventDefault();
     if (quickImportingRef.current || parsedQuick.valid.length === 0) return;
+    const expiresIso = datetimeLocalInputToIso(quickExpiresAt);
+    if (expiresIso === undefined) {
+      toast.error(new Error('统一到期时间格式无效'));
+      return;
+    }
+    const warnDaysNum = Number(quickWarnDays.trim());
+    if (!Number.isInteger(warnDaysNum) || warnDaysNum < 1 || warnDaysNum > 90) {
+      toast.error(new Error('到期预警天数需为 1 至 90 的整数'));
+      return;
+    }
     quickImportAbortRef.current?.abort();
     const ctrl = new AbortController();
     quickImportAbortRef.current = ctrl;
@@ -1385,10 +1481,13 @@ function AdminProxiesView() {
       for (const item of parsedQuick.valid) {
         if (ctrl.signal.aborted) break;
         try {
+          const itemPayload: Record<string, unknown> = { ...item };
+          if (expiresIso !== null) itemPayload.expires_at = expiresIso;
+          if (warnDaysNum !== 7) itemPayload.expiry_warn_days = warnDaysNum;
           await apiFetch('/api/v1/admin/proxies', {
             method: 'POST',
             signal: ctrl.signal,
-            body: JSON.stringify(item),
+            body: JSON.stringify(itemPayload),
           });
           okCount += 1;
         } catch (ex) {
@@ -1504,13 +1603,31 @@ function AdminProxiesView() {
         <select
           aria-label="按代理状态筛选"
           value={proxyFilter}
-          onChange={(e) => { setProxyFilter(e.target.value as 'all' | 'high_density' | 'unprobed'); setProxyPage(1); }}
+          onChange={(e) => {
+            setProxyFilter(e.target.value as 'all' | 'high_density' | 'unprobed' | 'expiring');
+            setProxyPage(1);
+          }}
           className="g-input py-1.5 px-3 text-[13px]"
         >
           <option value="all">全部代理</option>
+          <option value="expiring">临期 / 已过期</option>
           <option value="high_density">超密度预警</option>
           <option value="unprobed">尚未探测</option>
         </select>
+        {expiringProxyCount > 0 && proxyFilter !== 'expiring' && (
+          <button
+            type="button"
+            onClick={() => {
+              setProxyFilter('expiring');
+              setExpirySort('asc');
+              setProxyPage(1);
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] hover:opacity-85 cursor-pointer"
+          >
+            <Clock className="w-3 h-3" />
+            {expiringProxyCount} 个临期或已过期
+          </button>
+        )}
         <span className="text-[12px] font-mono-num text-[var(--text-tertiary)] ml-auto">
           {filteredProxies.length} / {proxies.length} 个代理
         </span>
@@ -1524,13 +1641,40 @@ function AdminProxiesView() {
               <th scope="col" className="py-2.5 px-4 font-medium">地址</th>
               <th scope="col" className="py-2.5 px-4 font-medium">出口 IP 与质量画像</th>
               <th scope="col" className="py-2.5 px-4 font-medium">绑定账号密度</th>
+              <th
+                scope="col"
+                aria-sort={
+                  expirySort === 'asc'
+                    ? 'ascending'
+                    : expirySort === 'desc'
+                      ? 'descending'
+                      : 'none'
+                }
+                className="py-2.5 px-4 font-medium whitespace-nowrap"
+              >
+                <button
+                  type="button"
+                  onClick={toggleExpirySort}
+                  className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-[var(--text-primary)] cursor-pointer"
+                  title="点击按有效期排序（未设置排在末尾）"
+                >
+                  <span>有效期</span>
+                  {expirySort === 'asc' ? (
+                    <ArrowUp className="w-3 h-3 text-[var(--brand-primary)]" />
+                  ) : expirySort === 'desc' ? (
+                    <ArrowDown className="w-3 h-3 text-[var(--brand-primary)]" />
+                  ) : (
+                    <ArrowUpDown className="w-3 h-3 opacity-60" />
+                  )}
+                </button>
+              </th>
               <th scope="col" className="py-2.5 px-4 font-medium text-right">操作</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-hairline)]">
             {proxiesError ? (
               <tr>
-                <td colSpan={5} className="py-10 text-center text-[var(--sem-red)]">
+                <td colSpan={6} className="py-10 text-center text-[var(--sem-red)]">
                   加载出口代理失败：{proxiesErrObj instanceof Error ? proxiesErrObj.message : '请重试'}{' '}
                   <button type="button" onClick={() => void refetchProxies()} className="underline ml-2 cursor-pointer">
                     重试
@@ -1539,13 +1683,13 @@ function AdminProxiesView() {
               </tr>
             ) : proxiesLoading ? (
               <tr>
-                <td colSpan={5} className="py-10 text-center text-[var(--text-secondary)]">
+                <td colSpan={6} className="py-10 text-center text-[var(--text-secondary)]">
                   加载出口代理列表中…
                 </td>
               </tr>
             ) : pagedProxies.length === 0 ? (
               <tr>
-                <td colSpan={5}>
+                <td colSpan={6}>
                   <EmptyState
                     icon={<Globe className="w-5 h-5" />}
                     title={proxies.length === 0 ? '暂未配置出口代理' : '未找到匹配的出口代理'}
@@ -1675,6 +1819,38 @@ function AdminProxiesView() {
                         {highDensity && <AlertTriangle className="w-3.5 h-3.5" />}
                         {cnt} / {maxAcc} 账号
                       </span>
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      {(() => {
+                        const exp = formatProxyExpiry(p.expires_at, p.expiry_warn_days ?? 7);
+                        if (!exp) {
+                          return (
+                            <span className="text-[12px] text-[var(--text-tertiary)]">长期有效</span>
+                          );
+                        }
+                        return (
+                          <div className="flex flex-col items-start gap-1">
+                            <span className="font-mono-num text-[12px] text-[var(--text-primary)]">
+                              {exp.exactTime}
+                            </span>
+                            {exp.tone === 'normal' ? (
+                              <span className="text-[11px] font-mono-num text-[var(--text-tertiary)]">
+                                {exp.badgeText}
+                              </span>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono-num font-medium ${
+                                  exp.tone === 'warn'
+                                    ? 'bg-[var(--sem-amber-bg)] text-[var(--sem-amber)]'
+                                    : 'bg-[var(--sem-red-bg)] text-[var(--sem-red)]'
+                                }`}
+                              >
+                                {exp.badgeText}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
@@ -1831,6 +2007,52 @@ function AdminProxiesView() {
             <div className="text-[12px] text-[var(--text-secondary)]">
               支持 http、https、socks5、socks5h 协议，格式：<code className="font-mono-num">协议://[用户名:密码@]公网主机:端口</code>（服务端安全策略默认拦截内网/回环 IP）
             </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              <div className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="proxy-quick-expires">统一到期时间（可选，留空长期有效）</label>
+                  <div className="inline-flex items-center gap-1">
+                    {([30, 90, 365] as const).map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => setQuickExpiresAt(addDaysToDatetimeLocal(quickExpiresAt, d))}
+                        className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer"
+                      >
+                        {d === 365 ? '+1年' : `+${d}天`}
+                      </button>
+                    ))}
+                    {quickExpiresAt && (
+                      <button
+                        type="button"
+                        onClick={() => setQuickExpiresAt('')}
+                        className="px-1.5 py-0.5 rounded text-[10px] text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  id="proxy-quick-expires"
+                  type="datetime-local"
+                  value={quickExpiresAt}
+                  onChange={(e) => setQuickExpiresAt(e.target.value)}
+                  className="g-input text-[13px] font-mono-num"
+                />
+              </div>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                提前预警天数（1–90）
+                <input
+                  type="number"
+                  min="1"
+                  max="90"
+                  value={quickWarnDays}
+                  onChange={(e) => setQuickWarnDays(e.target.value)}
+                  className="g-input text-[13px] font-mono-num"
+                />
+              </label>
+            </div>
             {parsedQuick.warnings.length > 0 && (
               <div className="rounded-xl bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] px-3.5 py-2 text-[12px] flex flex-col gap-0.5">
                 {parsedQuick.warnings.slice(0, 3).map((w) => (
@@ -1904,10 +2126,47 @@ function AdminProxiesView() {
                 密码（可选）
                 <input type="password" autoComplete="new-password" value={pPass} onChange={(e) => setPPass(e.target.value)} placeholder="鉴权密码" className="g-input text-[13px]" />
               </label>
-              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] sm:col-span-2">
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                 绑定账号密度上限（默认 5，超过自动预警）
                 <input type="number" min="1" max="100" value={pMaxAccounts} onChange={(e) => setPMaxAccounts(e.target.value)} className="g-input text-[13px] font-mono-num" />
               </label>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                提前预警天数（默认 7，1–90）
+                <input type="number" min="1" max="90" value={pWarnDays} onChange={(e) => setPWarnDays(e.target.value)} className="g-input text-[13px] font-mono-num" />
+              </label>
+              <div className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="proxy-std-expires">到期时间（可选，留空长期有效）</label>
+                  <div className="inline-flex items-center gap-1">
+                    {([30, 90, 365] as const).map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => setPExpiresAt(addDaysToDatetimeLocal(pExpiresAt, d))}
+                        className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer"
+                      >
+                        {d === 365 ? '+1年' : `+${d}天`}
+                      </button>
+                    ))}
+                    {pExpiresAt && (
+                      <button
+                        type="button"
+                        onClick={() => setPExpiresAt('')}
+                        className="px-1.5 py-0.5 rounded text-[10px] text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  id="proxy-std-expires"
+                  type="datetime-local"
+                  value={pExpiresAt}
+                  onChange={(e) => setPExpiresAt(e.target.value)}
+                  className="g-input text-[13px] font-mono-num"
+                />
+              </div>
             </div>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button type="button" disabled={creatingProxy} onClick={closeProxyCreateModal} className="g-btn-outline px-4 py-2 text-[13px] cursor-pointer">
@@ -2004,6 +2263,51 @@ function AdminProxiesView() {
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
             绑定账号密度上限（1–100）
             <input required type="number" min="1" max="100" value={eMaxAccounts} onChange={(e) => setEMaxAccounts(e.target.value)} className="g-input text-[13px] font-mono-num" />
+          </label>
+          <div className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] sm:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="proxy-edit-expires">到期时间（可选，留空为长期有效）</label>
+              <div className="inline-flex items-center gap-1">
+                {([30, 90, 365] as const).map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setEExpiresAt(addDaysToDatetimeLocal(eExpiresAt, d))}
+                    className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer"
+                  >
+                    {d === 365 ? '+1年' : `+${d}天`}
+                  </button>
+                ))}
+                {eExpiresAt && (
+                  <button
+                    type="button"
+                    onClick={() => setEExpiresAt('')}
+                    className="px-1.5 py-0.5 rounded text-[10px] text-[var(--text-tertiary)] hover:text-[var(--sem-red)] cursor-pointer"
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+            </div>
+            <input
+              id="proxy-edit-expires"
+              type="datetime-local"
+              value={eExpiresAt}
+              onChange={(e) => setEExpiresAt(e.target.value)}
+              className="g-input text-[13px] font-mono-num"
+            />
+          </div>
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] sm:col-span-2">
+            到期提前预警天数（1–90，默认 7 天）
+            <input
+              required
+              type="number"
+              min="1"
+              max="90"
+              value={eWarnDays}
+              onChange={(e) => setEWarnDays(e.target.value)}
+              className="g-input text-[13px] font-mono-num"
+            />
           </label>
           {eFallbackMode === 'proxy' && (
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)] sm:col-span-2">

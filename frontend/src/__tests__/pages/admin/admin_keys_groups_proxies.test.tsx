@@ -1325,4 +1325,160 @@ describe('AdminKeysGroupsProxiesPage (proxies mode)', () => {
     ).toBeInTheDocument();
     expect(router.callsFor('/api/v1/admin/proxies', 'POST')).toHaveLength(1);
   });
+
+  it('displays proxy expiry column with tiered countdown badges, sorting, expiring filter, and create/edit expiry payloads', async () => {
+    const now = Date.now();
+    const proxies = [
+      createProxyItem({
+        id: 61,
+        name: 'my-permanent',
+        expires_at: null,
+        expiry_warn_days: 7,
+      }),
+      createProxyItem({
+        id: 62,
+        name: 'my-normal-12d',
+        expires_at: new Date(now + 12 * 86_400_000 + 37_456).toISOString(),
+        expiry_warn_days: 7,
+      }),
+      createProxyItem({
+        id: 63,
+        name: 'my-warn-7d',
+        expires_at: new Date(now + 7 * 86_400_000).toISOString(),
+        expiry_warn_days: 7,
+      }),
+      createProxyItem({
+        id: 64,
+        name: 'my-urgent-3d',
+        expires_at: new Date(now + 3 * 86_400_000).toISOString(),
+        expiry_warn_days: 7,
+      }),
+      createProxyItem({
+        id: 65,
+        name: 'my-expired',
+        expires_at: new Date(now - 2 * 86_400_000 - 1000).toISOString(),
+        expiry_warn_days: 7,
+      }),
+    ];
+
+    const { router } = installFetchMock([
+      { method: 'GET', path: '/api/v1/admin/proxies', handler: { proxies } },
+      { method: 'POST', path: '/api/v1/admin/proxies', handler: { id: 66 } },
+      { method: 'PUT', path: '/api/v1/admin/proxies/62', handler: { ok: true } },
+      { method: 'PUT', path: '/api/v1/admin/proxies/63', handler: { ok: true } },
+    ]);
+
+    const { user } = renderWithProviders(<AdminKeysGroupsProxiesPage mode="proxies" />, {
+      token: 'admin-token',
+    });
+
+    expect(await screen.findByText('my-permanent')).toBeInTheDocument();
+    const table = screen.getByRole('table', { name: '静态代理与出口 IP 列表' });
+    expect(within(table).getByText('长期有效')).toBeInTheDocument();
+    expect(within(table).getByText('剩余 13 天')).toBeInTheDocument();
+    expect(within(table).getByText('7 天后到期')).toBeInTheDocument();
+    expect(within(table).getByText('3 天后到期')).toBeInTheDocument();
+    expect(within(table).getByText('已过期 2 天')).toBeInTheDocument();
+
+    // Sort by expiry asc (earliest first, null last) -> desc (latest first, null last) -> none, verifying aria-sort
+    const sortBtn = within(table).getByRole('button', { name: '有效期' });
+    const expiryTh = sortBtn.closest('th')!;
+    expect(expiryTh).toHaveAttribute('aria-sort', 'none');
+
+    await user.click(sortBtn);
+    expect(expiryTh).toHaveAttribute('aria-sort', 'ascending');
+    const ascRows = within(table).getAllByRole('row').slice(1);
+    expect(ascRows[0].textContent).toContain('my-expired');
+    expect(ascRows[1].textContent).toContain('my-urgent-3d');
+    expect(ascRows[ascRows.length - 1].textContent).toContain('my-permanent');
+
+    await user.click(sortBtn);
+    expect(expiryTh).toHaveAttribute('aria-sort', 'descending');
+    const descRows = within(table).getAllByRole('row').slice(1);
+    expect(descRows[0].textContent).toContain('my-normal-12d');
+    expect(descRows[descRows.length - 1].textContent).toContain('my-permanent');
+
+    await user.click(sortBtn);
+    expect(expiryTh).toHaveAttribute('aria-sort', 'none');
+
+    // Quick expiring pill switches filter to expiring (3 items: warn, urgent, expired)
+    await user.click(screen.getByRole('button', { name: /3 个临期或已过期/ }));
+    expect(screen.getByText('3 / 5 个代理')).toBeInTheDocument();
+    expect(screen.queryByText('my-normal-12d')).not.toBeInTheDocument();
+    expect(screen.queryByText('my-permanent')).not.toBeInTheDocument();
+
+    // Reset filter to all and test creating proxy with expiry + custom warn days + out-of-range warnDays guard
+    await user.selectOptions(screen.getByLabelText('按代理状态筛选'), 'all');
+    await user.click(screen.getByRole('button', { name: /添加代理/ }));
+    const createDlg = await screen.findByRole('dialog', { name: '添加代理' });
+
+    // Quick import: out-of-range warnDays fails fast without POST, then valid +30天 + 14 succeeds
+    const quickForm = within(createDlg).getByLabelText('代理列表').closest('form')!;
+    fireEvent.change(within(createDlg).getByLabelText('代理列表'), {
+      target: { value: 'http://q-exp.example.com:8080 #q-exp' },
+    });
+    const quickWarnInput = within(createDlg).getByLabelText(/提前预警天数/);
+    fireEvent.change(quickWarnInput, { target: { value: '91' } });
+    fireEvent.submit(quickForm);
+    expect(await screen.findByText('到期预警天数需为 1 至 90 的整数')).toBeInTheDocument();
+    expect(router.callsFor('/api/v1/admin/proxies', 'POST')).toHaveLength(0);
+
+    await user.click(within(createDlg).getByRole('button', { name: '+30天' }));
+    fireEvent.change(quickWarnInput, { target: { value: '14' } });
+    fireEvent.submit(quickForm);
+    expect(await screen.findByText('已成功导入 1 个出口代理')).toBeInTheDocument();
+    const quickPost = router.lastCall('/api/v1/admin/proxies', 'POST')?.json() as Record<string, unknown>;
+    expect(typeof quickPost.expires_at).toBe('string');
+    expect(quickPost.expiry_warn_days).toBe(14);
+
+    // Standard add: out-of-range warnDays fails fast without POST, then valid +90天 + 10 succeeds
+    await user.click(screen.getByRole('button', { name: /添加代理/ }));
+    const createDlg2 = await screen.findByRole('dialog', { name: '添加代理' });
+    await user.click(within(createDlg2).getByRole('tab', { name: /标准添加/ }));
+    const stdForm = within(createDlg2).getByLabelText('代理别名').closest('form')!;
+    fireEvent.change(within(createDlg2).getByLabelText('代理别名'), { target: { value: 'std-exp-01' } });
+    fireEvent.change(within(createDlg2).getByLabelText('公网 Host / IP'), { target: { value: 'std.example.com' } });
+    fireEvent.change(within(createDlg2).getByLabelText(/提前预警天数/), { target: { value: '0' } });
+    fireEvent.submit(stdForm);
+    expect((await screen.findAllByText('到期预警天数需为 1 至 90 的整数')).length).toBeGreaterThanOrEqual(1);
+    expect(router.callsFor('/api/v1/admin/proxies', 'POST')).toHaveLength(1);
+
+    await user.click(within(createDlg2).getByRole('button', { name: '+90天' }));
+    fireEvent.change(within(createDlg2).getByLabelText(/提前预警天数/), { target: { value: '10' } });
+    fireEvent.submit(stdForm);
+    expect(await screen.findByText('静态出口代理已添加')).toBeInTheDocument();
+    const stdPost = router.lastCall('/api/v1/admin/proxies', 'POST')?.json() as Record<string, unknown>;
+    expect(typeof stdPost.expires_at).toBe('string');
+    expect(stdPost.expiry_warn_days).toBe(10);
+
+    // Edit proxy with sub-minute seconds in expires_at without touching expiry: PUT omits expires_at & expiry_warn_days
+    const normalRow = screen.getByText('my-normal-12d').closest('tr')!;
+    await user.click(within(normalRow).getByRole('button', { name: '编辑' }));
+    const editDlgKeep = await screen.findByRole('dialog', { name: '编辑出口代理' });
+    const editFormKeep = editDlgKeep.querySelector('form')!;
+    fireEvent.change(within(editDlgKeep).getByLabelText('代理名称'), { target: { value: 'my-normal-12d-renamed' } });
+    fireEvent.change(within(editDlgKeep).getByLabelText(/到期提前预警天数/), { target: { value: '99' } });
+    fireEvent.submit(editFormKeep);
+    expect(router.callsFor('/api/v1/admin/proxies/62', 'PUT')).toHaveLength(0);
+    fireEvent.change(within(editDlgKeep).getByLabelText(/到期提前预警天数/), { target: { value: '7' } });
+    fireEvent.submit(editFormKeep);
+    expect(await screen.findByText('已更新代理「my-normal-12d-renamed」')).toBeInTheDocument();
+    const keepPut = router.lastCall('/api/v1/admin/proxies/62', 'PUT')?.json() as Record<string, unknown>;
+    expect(keepPut).not.toHaveProperty('expires_at');
+    expect(keepPut).not.toHaveProperty('expiry_warn_days');
+
+    // Edit proxy: clear existing expiry -> sends expires_at: null & updated expiry_warn_days
+    const warnRow = screen.getByText('my-warn-7d').closest('tr')!;
+    await user.click(within(warnRow).getByRole('button', { name: '编辑' }));
+    const editDlg = await screen.findByRole('dialog', { name: '编辑出口代理' });
+    const editForm = editDlg.querySelector('form')!;
+    await user.click(within(editDlg).getByRole('button', { name: '清空' }));
+    fireEvent.change(within(editDlg).getByLabelText(/到期提前预警天数/), { target: { value: '15' } });
+    fireEvent.submit(editForm);
+    expect(await screen.findByText('已更新代理「my-warn-7d」')).toBeInTheDocument();
+    expect(router.lastCall('/api/v1/admin/proxies/63', 'PUT')?.json()).toMatchObject({
+      expires_at: null,
+      expiry_warn_days: 15,
+    });
+  });
 });

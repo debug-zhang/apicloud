@@ -959,6 +959,7 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
     assert_eq!(v["error"]["code"], "BACKUP_PROXY_REQUIRED");
 
     // Create 2 valid public-IP proxies (no external network call on create)
+    let p1_exp = (Utc::now() + chrono::Duration::days(12)).to_rfc3339();
     let (st, p1) = h
         .req(
             Method::POST,
@@ -971,12 +972,20 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
                 "port": 1080,
                 "username": "u1",
                 "password": "secret-proxy-password",
-                "max_accounts": 1
+                "max_accounts": 1,
+                "expires_at": p1_exp,
+                "expiry_warn_days": 14
             })),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "create proxy A failed: {p1}");
     let p1_id = p1["id"].as_i64().unwrap();
+
+    let (st, plist_init) = h.req(Method::GET, "/api/v1/admin/proxies", Some(&admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let p1_init = plist_init["proxies"].as_array().unwrap().iter().find(|p| p["id"] == p1_id).unwrap();
+    assert!(p1_init["expires_at"].is_string());
+    assert_eq!(p1_init["expiry_warn_days"], 14);
 
     let (st, p2) = h
         .req(
@@ -989,12 +998,41 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
                 "host": "1.1.1.1",
                 "port": 443,
                 "fallback_mode": "proxy",
-                "backup_proxy_id": p1_id
+                "backup_proxy_id": p1_id,
+                "expiry_warn_days": 0
             })),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "create proxy B failed: {p2}");
     let p2_id = p2["id"].as_i64().unwrap();
+
+    // Verify create_proxy clamps expiry_warn_days into 1..=90 (0 -> 1, 999 -> 90)
+    let (st, p_clamp_hi) = h
+        .req(
+            Method::POST,
+            "/api/v1/admin/proxies",
+            Some(&admin_tok),
+            Some(json!({
+                "name": "ProxyClampHi",
+                "protocol": "http",
+                "host": "8.8.4.4",
+                "port": 8080,
+                "expiry_warn_days": 999
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "create proxy clamp hi failed: {p_clamp_hi}");
+    let p_clamp_hi_id = p_clamp_hi["id"].as_i64().unwrap();
+    let (st, plist_clamp) = h.req(Method::GET, "/api/v1/admin/proxies", Some(&admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let p2_row = plist_clamp["proxies"].as_array().unwrap().iter().find(|p| p["id"] == p2_id).unwrap();
+    assert_eq!(p2_row["expiry_warn_days"], 1);
+    let p_hi_row = plist_clamp["proxies"].as_array().unwrap().iter().find(|p| p["id"] == p_clamp_hi_id).unwrap();
+    assert_eq!(p_hi_row["expiry_warn_days"], 90);
+    let (st, _) = h
+        .req(Method::DELETE, &format!("/api/v1/admin/proxies/{p_clamp_hi_id}"), Some(&admin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
 
     // Backup proxy cycle detection (self cycle & 2-node cycle A->B->A, R2-195)
     let (st, v) = h
@@ -1026,7 +1064,7 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(v["error"]["code"], "PROXY_REFERENCED_AS_BACKUP");
 
-    // Update ProxyB to clear backup reference, update ProxyA password clear & public host, verify invalid inputs + SSRF on update
+    // Update ProxyB to clear backup reference, verify omit-preserves & clamp on ProxyA, then clear expires_at
     let (st, _) = h
         .req(
             Method::PUT,
@@ -1036,6 +1074,41 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+
+    // Omitting expires_at & expiry_warn_days preserves existing DB values
+    let (st, _) = h
+        .req(
+            Method::PUT,
+            &format!("/api/v1/admin/proxies/{p1_id}"),
+            Some(&admin_tok),
+            Some(json!({ "name": "ProxyA-Preserve" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, plist_keep) = h.req(Method::GET, "/api/v1/admin/proxies", Some(&admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let p1_keep = plist_keep["proxies"].as_array().unwrap().iter().find(|p| p["id"] == p1_id).unwrap();
+    assert_eq!(p1_keep["expires_at"], p1_init["expires_at"]);
+    assert_eq!(p1_keep["expiry_warn_days"], 14);
+
+    // update_proxy clamps out-of-range expiry_warn_days (-5 -> 1, 999 -> 90)
+    for (raw_warn, expected_warn) in [(-5, 1), (999, 90)] {
+        let (st, _) = h
+            .req(
+                Method::PUT,
+                &format!("/api/v1/admin/proxies/{p1_id}"),
+                Some(&admin_tok),
+                Some(json!({ "expiry_warn_days": raw_warn })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, plist_c) = h.req(Method::GET, "/api/v1/admin/proxies", Some(&admin_tok), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let p1_c = plist_c["proxies"].as_array().unwrap().iter().find(|p| p["id"] == p1_id).unwrap();
+        assert_eq!(p1_c["expiry_warn_days"], expected_warn);
+        assert_eq!(p1_c["expires_at"], p1_init["expires_at"]);
+    }
+
     let (st, _) = h
         .req(
             Method::PUT,
@@ -1048,11 +1121,18 @@ async fn test_admin_groups_proxies_ssrf_accounts_oauth_pkce_and_state_methods() 
                 "port": 1081,
                 "username": null,
                 "clear_password": true,
-                "max_accounts": 1
+                "max_accounts": 1,
+                "expires_at": null,
+                "expiry_warn_days": 5
             })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+    let (st, plist_upd) = h.req(Method::GET, "/api/v1/admin/proxies", Some(&admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let p1_upd = plist_upd["proxies"].as_array().unwrap().iter().find(|p| p["id"] == p1_id).unwrap();
+    assert!(p1_upd["expires_at"].is_null());
+    assert_eq!(p1_upd["expiry_warn_days"], 5);
     for bad_proxy_upd in [
         json!({ "host": "127.0.0.1" }),
         json!({ "protocol": "ftp" }),
