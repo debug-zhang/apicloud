@@ -1,8 +1,39 @@
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use http::{HeaderMap, header};
 use serde_json::Value;
 
 const MAX_RETRY_AFTER_SECS: u64 = 86_400; // 24h cap (R2-250)
+const MAX_X_ERROR_JSON_HEADER_BYTES: usize = 4096;
+
+/// Safely decode base64 `x-error-json` response header (<= 4096B) and extract lowercase
+/// `$.error.code` or `$.code`. Returns `None` for missing, oversized, or malformed values.
+pub fn extract_x_error_json_code(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("x-error-json")?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > MAX_X_ERROR_JSON_HEADER_BYTES {
+        return None;
+    }
+    let decoded = STANDARD
+        .decode(raw)
+        .or_else(|_| STANDARD_NO_PAD.decode(raw))
+        .or_else(|_| URL_SAFE.decode(raw))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(raw))
+        .ok()?;
+    let val: Value = serde_json::from_slice(&decoded).ok()?;
+    let code = val
+        .pointer("/error/code")
+        .or_else(|| val.get("code"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    if code.is_empty() {
+        None
+    } else {
+        Some(code.to_ascii_lowercase())
+    }
+}
 
 /// Precise classification of non-2xx OpenAI / ChatGPT upstream responses so the gateway
 /// applies the exact right account recovery action without false-positive bans.
@@ -251,11 +282,16 @@ pub fn classify_upstream_error(
     let err_obj = parsed
         .as_ref()
         .and_then(|v| v.pointer("/response/error").or_else(|| v.get("error")));
-    let err_code = err_obj
+    let body_err_code = err_obj
         .and_then(|o| o.get("code"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let err_code = if body_err_code.is_empty() {
+        extract_x_error_json_code(headers).unwrap_or_default()
+    } else {
+        body_err_code
+    };
     let err_type = err_obj
         .and_then(|o| o.get("type"))
         .and_then(|v| v.as_str())
@@ -345,6 +381,7 @@ pub fn classify_upstream_error(
                 | "model_at_capacity"
                 | "slow_down"
                 | "policy_capacity_unavailable"
+                | "flex_unavailable"
         ) || err_type == "overloaded_error")
     {
         return UpstreamErrorAction::CapacityShed {
@@ -355,7 +392,14 @@ pub fn classify_upstream_error(
     // 6. Rate limits & quota exhaustion (R2-250: never let 400 trigger quota cooldown).
     let structured_quota_code = matches!(
         err_code.as_str(),
-        "usage_limit_reached" | "insufficient_quota" | "rate_limit_exceeded"
+        "usage_limit_reached"
+            | "insufficient_quota"
+            | "rate_limit_exceeded"
+            | "route_rate_limit_exceeded"
+            | "spend_limit_reached"
+            | "credit_balance_exhausted"
+            | "organization_usage_limit_exceeded"
+            | "usage_not_included"
     ) || matches!(
         err_type.as_str(),
         "usage_limit_reached" | "insufficient_quota" | "rate_limit_error"

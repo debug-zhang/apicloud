@@ -7,6 +7,73 @@ use uuid::Uuid;
 pub const CODEX_FINGERPRINT_MODE_KEY: &str = "codex_fingerprint_mode";
 pub const CODEX_FINGERPRINT_SEED_KEY: &str = "codex_fingerprint_seed";
 pub const CODEX_DEVICE_ID_KEY: &str = "codex_device_id";
+pub const CODEX_OS_PROFILE_KEY: &str = "codex_os_profile";
+pub const MAX_TURN_METADATA_BYTES: usize = 8096;
+
+/// Pool of realistic mainstream Codex CLI OS/terminal User-Agent profile suffixes.
+pub const CODEX_OS_PROFILE_POOL: &[&str] = &[
+    "(Mac OS 15.3.0; arm64) Ghostty",
+    "(Mac OS 15.2.0; arm64) iTerm.app",
+    "(Mac OS 14.7.0; arm64) Apple_Terminal",
+    "(Ubuntu 24.04; x86_64) xterm-256color",
+    "(Ubuntu 22.04; x86_64) xterm-256color",
+    "(Windows 11; x86_64) WindowsTerminal",
+];
+
+/// Deterministically select an OS profile from `CODEX_OS_PROFILE_POOL` for a given seed.
+pub fn derive_os_profile_for_seed(seed: &str) -> &'static str {
+    let digest = Sha256::digest(format!("apicloud:codex-os-profile:v1:{seed}").as_bytes());
+    CODEX_OS_PROFILE_POOL[(digest[0] as usize) % CODEX_OS_PROFILE_POOL.len()]
+}
+
+/// Validate `extra.codex_os_profile` as a safe ASCII printable header suffix without CRLF/NUL/control chars.
+pub fn validate_safe_os_profile(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if !(8..=128).contains(&trimmed.len()) {
+        return None;
+    }
+    if !trimmed.starts_with('(') || !trimmed.contains(')') {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Resolve an account's explicitly persisted `codex_os_profile`.
+/// Returns `None` when absent/invalid so existing accounts never suffer fingerprint mutation.
+pub fn resolve_account_os_profile(account: &AccountSnapshot) -> Option<String> {
+    account
+        .extra
+        .get(CODEX_OS_PROFILE_KEY)
+        .and_then(|v| v.as_str())
+        .and_then(validate_safe_os_profile)
+}
+
+/// Ensure `extra` contains a derived `codex_os_profile` when a canonical `codex_fingerprint_seed` is present.
+/// Preserves (and normalizes) any existing valid profile and returns `None`; otherwise derives and writes
+/// one from the seed and returns `Some(profile)`. Returns `None` when no valid seed exists.
+pub fn ensure_os_profile_in_extra(extra: &mut Map<String, Value>) -> Option<String> {
+    if let Some(existing) = extra
+        .get(CODEX_OS_PROFILE_KEY)
+        .and_then(|v| v.as_str())
+        .and_then(validate_safe_os_profile)
+    {
+        extra.insert(CODEX_OS_PROFILE_KEY.into(), Value::String(existing));
+        return None;
+    }
+    let seed = extra
+        .get(CODEX_FINGERPRINT_SEED_KEY)
+        .and_then(|v| v.as_str())
+        .and_then(validate_canonical_uuid)?;
+    let profile = derive_os_profile_for_seed(&seed).to_string();
+    extra.insert(CODEX_OS_PROFILE_KEY.into(), Value::String(profile.clone()));
+    Some(profile)
+}
 
 /// Controls outbound Codex OAuth device/session fingerprint convergence strength.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,11 +364,75 @@ fn set_header_pair(headers: &mut Vec<(String, String)>, name: &str, value: Strin
     headers.push((name.to_string(), value));
 }
 
+fn build_compact_turn_metadata(ids: &CodexFingerprintIds) -> Map<String, Value> {
+    let mut compact = Map::new();
+    compact.insert(
+        "installation_id".into(),
+        Value::String(ids.installation_id.clone()),
+    );
+    if matches!(
+        ids.mode,
+        CodexFingerprintMode::Session | CodexFingerprintMode::Full
+    ) {
+        if let Some(sid) = &ids.session_id {
+            compact.insert("session_id".into(), Value::String(sid.clone()));
+        }
+        if let Some(tid) = &ids.thread_id {
+            compact.insert("thread_id".into(), Value::String(tid.clone()));
+        }
+        if let Some(turn) = &ids.turn_id {
+            compact.insert("turn_id".into(), Value::String(turn.clone()));
+        }
+        if let Some(win) = &ids.window_id {
+            compact.insert("window_id".into(), Value::String(win.clone()));
+        }
+        compact.insert(
+            "turn_started_at_unix_ms".into(),
+            Value::from(ids.turn_started_at_unix_ms),
+        );
+    }
+    compact
+}
+
 fn rewrite_turn_metadata_json(raw: &str, ids: &CodexFingerprintIds) -> Option<String> {
     let mut obj = serde_json::from_str::<Value>(raw)
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+
+    // Strip local environment & cross-member identifying fields in ALL convergence modes.
+    for key in [
+        "workspaces",
+        "sandbox",
+        "sandbox_mode",
+        "auto_review_enabled",
+        "analytics_enabled",
+        "tool_namespaces_info",
+    ] {
+        obj.remove(key);
+    }
+
+    if matches!(
+        ids.mode,
+        CodexFingerprintMode::Session | CodexFingerprintMode::Full
+    ) {
+        // Strict allowlist in Session / Full mode.
+        obj.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "installation_id"
+                    | "session_id"
+                    | "thread_id"
+                    | "turn_id"
+                    | "window_id"
+                    | "window_number"
+                    | "request_kind"
+                    | "turn_started_at_unix_ms"
+                    | "compaction"
+            )
+        });
+    }
+
     obj.insert(
         "installation_id".into(),
         Value::String(ids.installation_id.clone()),
@@ -327,11 +458,24 @@ fn rewrite_turn_metadata_json(raw: &str, ids: &CodexFingerprintIds) -> Option<St
             Value::from(ids.turn_started_at_unix_ms),
         );
     }
-    serde_json::to_string(&Value::Object(obj)).ok()
+
+    let serialized = serde_json::to_string(&Value::Object(obj)).ok()?;
+    if serialized.len() <= MAX_TURN_METADATA_BYTES {
+        return Some(serialized);
+    }
+    serde_json::to_string(&Value::Object(build_compact_turn_metadata(ids))).ok()
 }
 
 /// Apply converged Codex identity fields to outbound HTTP / WebSocket headers (R2-062, R2-232).
 pub fn apply_fingerprint_headers(headers: &mut Vec<(String, String)>, ids: &CodexFingerprintIds) {
+    // Strip heterogeneous / contradictory tracing & attestation headers in all convergence modes.
+    headers.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case("x-oai-attestation")
+            && !k.eq_ignore_ascii_case("traceparent")
+            && !k.eq_ignore_ascii_case("tracestate")
+            && !k.eq_ignore_ascii_case("x-responsesapi-include-timing-metrics")
+    });
+
     set_header_pair(
         headers,
         "x-codex-installation-id",
@@ -342,6 +486,7 @@ pub fn apply_fingerprint_headers(headers: &mut Vec<(String, String)>, ids: &Code
         ids.mode,
         CodexFingerprintMode::Session | CodexFingerprintMode::Full
     ) {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-codex-parent-thread-id"));
         if let Some(win) = &ids.window_id {
             set_header_pair(headers, "x-codex-window-id", win.clone());
         }
@@ -396,6 +541,27 @@ pub fn apply_fingerprint_body(val: &mut Value, ids: &CodexFingerprintIds) {
         *cm_entry = Value::Object(Map::new());
     }
     if let Some(cm) = cm_entry.as_object_mut() {
+        if matches!(
+            ids.mode,
+            CodexFingerprintMode::Session | CodexFingerprintMode::Full
+        ) {
+            cm.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "x-codex-installation-id"
+                        | "originator"
+                        | "session_id"
+                        | "thread_id"
+                        | "turn_id"
+                        | "x-codex-window-id"
+                        | "x-codex-turn-metadata"
+                        | "x-openai-subagent"
+                        | "x-codex-turn-state"
+                        | "x-codex-ws-stream-request-start-ms"
+                        | "ws_request_header_x_openai_internal_codex_responses_lite"
+                )
+            });
+        }
         cm.insert(
             "x-codex-installation-id".into(),
             Value::String(ids.installation_id.clone()),
@@ -649,6 +815,244 @@ mod tests {
             Some("u"),
             Some("a"),
         ));
+    }
+
+    #[test]
+    fn test_os_profile_derivation_validation_and_persistence() {
+        assert_eq!(CODEX_OS_PROFILE_POOL.len(), 6);
+        let seed = generate_fingerprint_seed();
+        let p1 = derive_os_profile_for_seed(&seed);
+        let p2 = derive_os_profile_for_seed(&seed);
+        assert_eq!(p1, p2);
+        assert!(CODEX_OS_PROFILE_POOL.contains(&p1));
+        assert!(validate_safe_os_profile(p1).is_some());
+
+        // Validation accepts safe ASCII profiles and rejects unsafe/malformed values
+        assert_eq!(
+            validate_safe_os_profile("  (Mac OS 15.3.0; arm64) Ghostty  "),
+            Some("(Mac OS 15.3.0; arm64) Ghostty".into())
+        );
+        for bad in [
+            "",
+            "(short)",
+            "Ubuntu 22.04; x86_64) xterm",
+            "(Ubuntu 22.04; x86_64 xterm",
+            "(Mac OS 15.3.0; arm64) Ghostty\r\nX-Inject: 1",
+            "(Mac OS 15.3.0; arm64) Ghostty\0",
+            "(Mac OS 15.3.0; arm64) 中文终端",
+        ] {
+            assert_eq!(validate_safe_os_profile(bad), None, "must reject {bad:?}");
+        }
+        assert!(validate_safe_os_profile(&format!("({})", "a".repeat(127))).is_none());
+
+        // resolve_account_os_profile returns None when missing (zero mutation for existing accounts)
+        let mut acc = mk_oauth_account(11, "device", &seed);
+        assert_eq!(resolve_account_os_profile(&acc), None);
+        acc.extra[CODEX_OS_PROFILE_KEY] = Value::String(p1.into());
+        assert_eq!(resolve_account_os_profile(&acc).as_deref(), Some(p1));
+        acc.extra[CODEX_OS_PROFILE_KEY] = Value::String("bad\r\nprofile".into());
+        assert_eq!(resolve_account_os_profile(&acc), None);
+
+        // ensure_os_profile_in_extra skips without valid seed, writes with seed, normalizes existing
+        let mut no_seed = Map::new();
+        assert!(ensure_os_profile_in_extra(&mut no_seed).is_none());
+        assert!(!no_seed.contains_key(CODEX_OS_PROFILE_KEY));
+
+        let mut with_seed = Map::new();
+        with_seed.insert(CODEX_FINGERPRINT_SEED_KEY.into(), Value::String(seed.clone()));
+        let written = ensure_os_profile_in_extra(&mut with_seed).expect("must derive profile");
+        assert_eq!(written, p1);
+        assert_eq!(with_seed[CODEX_OS_PROFILE_KEY], p1);
+        assert!(ensure_os_profile_in_extra(&mut with_seed).is_none());
+
+        let mut padded = Map::new();
+        padded.insert(CODEX_FINGERPRINT_SEED_KEY.into(), Value::String(seed));
+        padded.insert(
+            CODEX_OS_PROFILE_KEY.into(),
+            Value::String("  (Windows 11; x86_64) WindowsTerminal  ".into()),
+        );
+        assert!(ensure_os_profile_in_extra(&mut padded).is_none());
+        assert_eq!(
+            padded[CODEX_OS_PROFILE_KEY],
+            "(Windows 11; x86_64) WindowsTerminal"
+        );
+    }
+
+    #[test]
+    fn test_headers_turn_metadata_sanitization_size_cap_and_client_metadata_allowlist() {
+        let seed = generate_fingerprint_seed();
+        let hdrs = http::HeaderMap::new();
+
+        // Device mode: strips tracing/attestation headers & sensitive turn_metadata keys, keeps other keys
+        let dev_acc = mk_oauth_account(21, "device", &seed);
+        let dev_ids = resolve_codex_fingerprint_ids(&dev_acc, &hdrs, "off").unwrap();
+        let mut dev_hdrs = vec![
+            ("x-oai-attestation".into(), "att-1".into()),
+            ("TraceParent".into(), "00-abc".into()),
+            ("tracestate".into(), "vendor=1".into()),
+            ("x-responsesapi-include-timing-metrics".into(), "true".into()),
+            ("x-codex-parent-thread-id".into(), "parent-1".into()),
+            (
+                "x-codex-turn-metadata".into(),
+                r#"{"workspaces":{"/secret/path":{}},"sandbox":"danger","sandbox_mode":"full","auto_review_enabled":true,"analytics_enabled":false,"tool_namespaces_info":["x"],"request_kind":"user","custom_dev_key":"ok"}"#.into(),
+            ),
+        ];
+        apply_fingerprint_headers(&mut dev_hdrs, &dev_ids);
+        for stripped in [
+            "x-oai-attestation",
+            "traceparent",
+            "tracestate",
+            "x-responsesapi-include-timing-metrics",
+        ] {
+            assert!(
+                !dev_hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(stripped)),
+                "must strip {stripped} in device mode"
+            );
+        }
+        assert!(
+            dev_hdrs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-codex-parent-thread-id"))
+        );
+        let dev_tm: Value = serde_json::from_str(
+            &dev_hdrs
+                .iter()
+                .find(|(k, _)| k == "x-codex-turn-metadata")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        for removed in [
+            "workspaces",
+            "sandbox",
+            "sandbox_mode",
+            "auto_review_enabled",
+            "analytics_enabled",
+            "tool_namespaces_info",
+        ] {
+            assert!(dev_tm.get(removed).is_none(), "must remove {removed}");
+        }
+        assert_eq!(dev_tm["request_kind"], "user");
+        assert_eq!(dev_tm["custom_dev_key"], "ok");
+
+        // Device mode body also sanitizes embedded turn_metadata
+        let mut dev_body = serde_json::json!({
+            "client_metadata": {
+                "x-codex-turn-metadata": r#"{"workspaces":{"/tmp/repo":{}},"sandbox":"off","keep_me":1}"#,
+                "extra_dev_key": "keep"
+            }
+        });
+        apply_fingerprint_body(&mut dev_body, &dev_ids);
+        let dev_body_tm: Value = serde_json::from_str(
+            dev_body["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dev_body_tm.get("workspaces").is_none());
+        assert!(dev_body_tm.get("sandbox").is_none());
+        assert_eq!(dev_body_tm["keep_me"], 1);
+        assert_eq!(dev_body["client_metadata"]["extra_dev_key"], "keep");
+
+        // Session / Full mode: also strips x-codex-parent-thread-id, enforces strict turn_metadata & client_metadata allowlists
+        let full_acc = mk_oauth_account(22, "full", &seed);
+        let full_ids = resolve_codex_fingerprint_ids(&full_acc, &hdrs, "off").unwrap();
+        let mut full_hdrs = vec![
+            ("x-oai-attestation".into(), "att".into()),
+            ("x-codex-parent-thread-id".into(), "parent-x".into()),
+            (
+                "x-codex-turn-metadata".into(),
+                r#"{"installation_id":"old","window_number":2,"request_kind":"turn","compaction":{"enabled":true},"workspaces":{"/a":{}},"unknown_key":"drop"}"#.into(),
+            ),
+        ];
+        apply_fingerprint_headers(&mut full_hdrs, &full_ids);
+        assert!(
+            !full_hdrs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-codex-parent-thread-id"))
+        );
+        let full_tm: Value = serde_json::from_str(
+            &full_hdrs
+                .iter()
+                .find(|(k, _)| k == "x-codex-turn-metadata")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(full_tm["window_number"], 2);
+        assert_eq!(full_tm["request_kind"], "turn");
+        assert_eq!(full_tm["compaction"]["enabled"], true);
+        assert!(full_tm.get("workspaces").is_none());
+        assert!(full_tm.get("unknown_key").is_none());
+
+        // Oversized turn_metadata (> 8096B) falls back to compact core identity JSON
+        let huge = serde_json::json!({
+            "request_kind": "x".repeat(MAX_TURN_METADATA_BYTES + 100),
+            "compaction": true
+        })
+        .to_string();
+        let compact = rewrite_turn_metadata_json(&huge, &full_ids).unwrap();
+        assert!(compact.len() <= MAX_TURN_METADATA_BYTES);
+        let compact_val: Value = serde_json::from_str(&compact).unwrap();
+        assert_eq!(compact_val["installation_id"], full_ids.installation_id);
+        assert_eq!(
+            compact_val["session_id"],
+            full_ids.session_id.as_deref().unwrap()
+        );
+        assert_eq!(
+            compact_val["thread_id"],
+            full_ids.thread_id.as_deref().unwrap()
+        );
+        assert_eq!(compact_val["turn_id"], full_ids.turn_id.as_deref().unwrap());
+        assert_eq!(
+            compact_val["window_id"],
+            full_ids.window_id.as_deref().unwrap()
+        );
+        assert_eq!(
+            compact_val["turn_started_at_unix_ms"],
+            full_ids.turn_started_at_unix_ms
+        );
+        assert!(compact_val.get("request_kind").is_none());
+        assert!(compact_val.get("compaction").is_none());
+
+        // client_metadata strict allowlist in Full mode
+        let mut full_body = serde_json::json!({
+            "client_metadata": {
+                "originator": "codex_cli_rs",
+                "x-openai-subagent": "sub",
+                "x-codex-turn-state": "st",
+                "x-codex-ws-stream-request-start-ms": "123",
+                "ws_request_header_x_openai_internal_codex_responses_lite": "1",
+                "x-codex-parent-thread-id": "drop-parent",
+                "parent_turn_id": "drop-pt",
+                "root_turn_id": "drop-rt",
+                "unknown_custom": "drop-unknown"
+            }
+        });
+        apply_fingerprint_body(&mut full_body, &full_ids);
+        let cm = full_body["client_metadata"].as_object().unwrap();
+        for kept in [
+            "originator",
+            "x-openai-subagent",
+            "x-codex-turn-state",
+            "x-codex-ws-stream-request-start-ms",
+            "ws_request_header_x_openai_internal_codex_responses_lite",
+            "x-codex-installation-id",
+            "session_id",
+            "thread_id",
+            "turn_id",
+            "x-codex-window-id",
+        ] {
+            assert!(cm.contains_key(kept), "must keep allowlisted key {kept}");
+        }
+        for dropped in [
+            "x-codex-parent-thread-id",
+            "parent_turn_id",
+            "root_turn_id",
+            "unknown_custom",
+        ] {
+            assert!(!cm.contains_key(dropped), "must drop key {dropped}");
+        }
     }
 }
 

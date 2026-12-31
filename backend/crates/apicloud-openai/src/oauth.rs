@@ -30,10 +30,34 @@ const OAUTH_MAX_BODY_BYTES: usize = 512 * 1024; // 512 KiB (R2-121)
 const MIN_OAUTH_EXPIRES_IN_SECS: i64 = 60;
 const MAX_OAUTH_EXPIRES_IN_SECS: i64 = 86_400 * 365;
 
+pub const DEFAULT_CODEX_OS_PROFILE: &str = "(Ubuntu 22.04; x86_64) xterm-256color";
+
+/// Reason for initiating an OpenAI OAuth token refresh (sent in refresh request JSON body).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthRefreshReason {
+    ProactiveExpiry,
+    UnauthorizedRecovery,
+    Scheduled,
+    Forced,
+}
+
+impl OAuthRefreshReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProactiveExpiry => "proactive_expiry",
+            Self::UnauthorizedRecovery => "unauthorized_recovery",
+            Self::Scheduled => "scheduled",
+            Self::Forced => "forced",
+        }
+    }
+}
+
 /// Build canonical Codex OAuth client headers (`version`, `originator`, `User-Agent`)
-/// from runtime `CodexClientPolicy` (falling back to policy defaults when `None` or blank).
-pub fn build_codex_oauth_client_headers(
+/// from runtime `CodexClientPolicy` and an optional account-scoped `codex_os_profile`.
+/// Invalid/missing profiles safely fall back to `DEFAULT_CODEX_OS_PROFILE`.
+pub fn build_codex_oauth_client_headers_for_profile(
     codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
 ) -> [(&'static str, String); 3] {
     let defaults = CodexClientPolicy::default();
     let version = codex_cfg
@@ -46,7 +70,10 @@ pub fn build_codex_oauth_client_headers(
         .filter(|s| !s.is_empty())
         .unwrap_or(&defaults.canonical_originator)
         .to_string();
-    let user_agent = format!("{originator}/{version} (Ubuntu 22.04; x86_64) xterm-256color");
+    let profile = os_profile
+        .and_then(crate::fingerprint::validate_safe_os_profile)
+        .unwrap_or_else(|| DEFAULT_CODEX_OS_PROFILE.to_string());
+    let user_agent = format!("{originator}/{version} {profile}");
     [
         ("version", version),
         ("originator", originator),
@@ -54,17 +81,27 @@ pub fn build_codex_oauth_client_headers(
     ]
 }
 
-fn with_codex_wham_headers(
+/// Build canonical Codex OAuth client headers (`version`, `originator`, `User-Agent`)
+/// from runtime `CodexClientPolicy` (falling back to policy defaults when `None` or blank).
+pub fn build_codex_oauth_client_headers(
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> [(&'static str, String); 3] {
+    build_codex_oauth_client_headers_for_profile(codex_cfg, None)
+}
+
+fn with_codex_wham_headers_for_profile(
     mut req: wreq::RequestBuilder,
     access_token: &str,
     chatgpt_account_id: Option<&str>,
     include_account_header: bool,
     codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+    cookie_header: Option<&str>,
 ) -> wreq::RequestBuilder {
     req = req
         .header("Authorization", format!("Bearer {access_token}"))
         .header("Accept", "application/json");
-    for (k, v) in build_codex_oauth_client_headers(codex_cfg) {
+    for (k, v) in build_codex_oauth_client_headers_for_profile(codex_cfg, os_profile) {
         req = req.header(k, v);
     }
     if include_account_header
@@ -73,7 +110,31 @@ fn with_codex_wham_headers(
     {
         req = req.header("chatgpt-account-id", cid);
     }
+    if let Some(cookie) = cookie_header
+        && !cookie.is_empty()
+    {
+        req = req.header("Cookie", cookie);
+    }
     req
+}
+
+#[allow(dead_code)]
+fn with_codex_wham_headers(
+    req: wreq::RequestBuilder,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    include_account_header: bool,
+    codex_cfg: Option<&CodexClientPolicy>,
+) -> wreq::RequestBuilder {
+    with_codex_wham_headers_for_profile(
+        req,
+        access_token,
+        chatgpt_account_id,
+        include_account_header,
+        codex_cfg,
+        None,
+        None,
+    )
 }
 
 /// Record HTTP/2 protocol failures, evict only the affected `(account_id, proxy_id)` client,
@@ -219,8 +280,11 @@ pub struct ResetCreditConsumeResult {
     pub windows_reset: Option<i64>,
 }
 
-/// Generate PKCE S256 OpenAI OAuth authorization URL.
-pub fn generate_pkce_auth_url(redirect_uri: Option<&str>) -> PkceAuthChallenge {
+/// Generate PKCE S256 OpenAI OAuth authorization URL with optional custom `originator`.
+pub fn generate_pkce_auth_url_with_originator(
+    redirect_uri: Option<&str>,
+    originator: Option<&str>,
+) -> PkceAuthChallenge {
     let mut verifier_bytes = [0u8; 48];
     let mut state_bytes = [0u8; 24];
     rand::rng().fill_bytes(&mut verifier_bytes);
@@ -237,6 +301,10 @@ pub fn generate_pkce_auth_url(redirect_uri: Option<&str>) -> PkceAuthChallenge {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(OPENAI_OAUTH_DEFAULT_REDIRECT_URI)
         .to_string();
+    let orig = originator
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("codex_cli_rs");
 
     let mut url = url::Url::parse(OPENAI_OAUTH_AUTHORIZE_URL).expect("valid authorize URL");
     url.query_pairs_mut()
@@ -252,7 +320,7 @@ pub fn generate_pkce_auth_url(redirect_uri: Option<&str>) -> PkceAuthChallenge {
         .append_pair("state", &state)
         .append_pair("id_token_add_organizations", "true")
         .append_pair("codex_cli_simplified_flow", "true")
-        .append_pair("originator", "codex_cli_rs");
+        .append_pair("originator", orig);
 
     PkceAuthChallenge {
         auth_url: url.to_string(),
@@ -260,6 +328,11 @@ pub fn generate_pkce_auth_url(redirect_uri: Option<&str>) -> PkceAuthChallenge {
         code_verifier,
         redirect_uri: redir,
     }
+}
+
+/// Generate PKCE S256 OpenAI OAuth authorization URL.
+pub fn generate_pkce_auth_url(redirect_uri: Option<&str>) -> PkceAuthChallenge {
+    generate_pkce_auth_url_with_originator(redirect_uri, None)
 }
 
 /// Decode JWT payload claims from OpenAI `id_token` with basic `iss`/`aud`/`exp` checks (R2-124, R2-219).
@@ -369,7 +442,32 @@ pub async fn exchange_oauth_code(
     code_verifier: &str,
     redirect_uri: &str,
 ) -> AppResult<OAuthTokenResponse> {
-    exchange_oauth_code_at(
+    exchange_oauth_code_with_policy(
+        pool,
+        account_id,
+        proxy,
+        code,
+        code_verifier,
+        redirect_uri,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Exchange OAuth authorization code with explicit runtime `CodexClientPolicy` and OS profile.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_oauth_code_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<OAuthTokenResponse> {
+    exchange_oauth_code_at_with_policy(
         pool,
         account_id,
         proxy,
@@ -378,6 +476,8 @@ pub async fn exchange_oauth_code(
         redirect_uri,
         OPENAI_OAUTH_TOKEN_URL,
         OAUTH_REQUEST_TIMEOUT,
+        codex_cfg,
+        os_profile,
     )
     .await
 }
@@ -394,6 +494,35 @@ pub async fn exchange_oauth_code_at(
     token_url: &str,
     timeout: Duration,
 ) -> AppResult<OAuthTokenResponse> {
+    exchange_oauth_code_at_with_policy(
+        pool,
+        account_id,
+        proxy,
+        code,
+        code_verifier,
+        redirect_uri,
+        token_url,
+        timeout,
+        None,
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_oauth_code_at_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    token_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<OAuthTokenResponse> {
     validate_oauth_endpoint_url(token_url, OPENAI_OAUTH_TOKEN_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let form = [
@@ -403,7 +532,15 @@ pub async fn exchange_oauth_code_at(
         ("code_verifier", code_verifier),
         ("redirect_uri", redirect_uri),
     ];
-    let resp = tokio::time::timeout(timeout, guard.client().post(token_url).form(&form).send())
+    let mut req = guard
+        .client()
+        .post(token_url)
+        .header("Accept", "application/json")
+        .form(&form);
+    for (k, v) in build_codex_oauth_client_headers_for_profile(codex_cfg, os_profile) {
+        req = req.header(k, v);
+    }
+    let resp = tokio::time::timeout(timeout, req.send())
         .await
         .map_err(|_| {
             AppError::gateway_timeout("OAUTH_EXCHANGE_TIMEOUT", "OAuth token exchange timed out")
@@ -454,13 +591,38 @@ pub async fn refresh_oauth_token(
     proxy: Option<&ProxySnapshot>,
     refresh_token: &str,
 ) -> AppResult<OAuthTokenResponse> {
-    refresh_oauth_token_at(
+    refresh_oauth_token_with_policy(
+        pool,
+        account_id,
+        proxy,
+        refresh_token,
+        None,
+        None,
+        OAuthRefreshReason::UnauthorizedRecovery,
+    )
+    .await
+}
+
+/// Refresh OpenAI OAuth access token with explicit runtime `CodexClientPolicy`, OS profile, and refresh reason.
+pub async fn refresh_oauth_token_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    refresh_token: &str,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+    refresh_reason: OAuthRefreshReason,
+) -> AppResult<OAuthTokenResponse> {
+    refresh_oauth_token_at_with_policy(
         pool,
         account_id,
         proxy,
         refresh_token,
         OPENAI_OAUTH_TOKEN_URL,
         OAUTH_REQUEST_TIMEOUT,
+        codex_cfg,
+        os_profile,
+        refresh_reason,
     )
     .await
 }
@@ -474,6 +636,33 @@ pub async fn refresh_oauth_token_at(
     token_url: &str,
     timeout: Duration,
 ) -> AppResult<OAuthTokenResponse> {
+    refresh_oauth_token_at_with_policy(
+        pool,
+        account_id,
+        proxy,
+        refresh_token,
+        token_url,
+        timeout,
+        None,
+        None,
+        OAuthRefreshReason::UnauthorizedRecovery,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_oauth_token_at_with_policy(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    refresh_token: &str,
+    token_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+    refresh_reason: OAuthRefreshReason,
+) -> AppResult<OAuthTokenResponse> {
     validate_oauth_endpoint_url(token_url, OPENAI_OAUTH_TOKEN_URL)?;
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let body = serde_json::json!({
@@ -481,9 +670,18 @@ pub async fn refresh_oauth_token_at(
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
         // R2-124: Include offline_access to preserve refresh token rotation.
-        "scope": "openid profile email offline_access"
+        "scope": "openid profile email offline_access",
+        "refresh_reason": refresh_reason.as_str(),
     });
-    let resp = tokio::time::timeout(timeout, guard.client().post(token_url).json(&body).send())
+    let mut req = guard
+        .client()
+        .post(token_url)
+        .header("Accept", "application/json")
+        .json(&body);
+    for (k, v) in build_codex_oauth_client_headers_for_profile(codex_cfg, os_profile) {
+        req = req.header(k, v);
+    }
+    let resp = tokio::time::timeout(timeout, req.send())
         .await
         .map_err(|_| {
             AppError::service_unavailable(
@@ -554,7 +752,29 @@ pub async fn fetch_wham_usage_with_policy(
     chatgpt_account_id: Option<&str>,
     codex_cfg: Option<&CodexClientPolicy>,
 ) -> AppResult<CodexQuotaSnapshot> {
-    fetch_wham_usage_at_with_policy(
+    fetch_wham_usage_with_profile(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        codex_cfg,
+        None,
+    )
+    .await
+}
+
+/// Fetch live 5h/7d quota & credits from `chatgpt.com/backend-api/wham/usage` with explicit policy and OS profile.
+pub async fn fetch_wham_usage_with_profile(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<CodexQuotaSnapshot> {
+    fetch_wham_usage_at_with_profile(
         pool,
         account_id,
         proxy,
@@ -563,6 +783,7 @@ pub async fn fetch_wham_usage_with_policy(
         CHATGPT_WHAM_USAGE_URL,
         OAUTH_REQUEST_TIMEOUT,
         codex_cfg,
+        os_profile,
     )
     .await
 }
@@ -603,14 +824,45 @@ pub async fn fetch_wham_usage_at_with_policy(
     timeout: Duration,
     codex_cfg: Option<&CodexClientPolicy>,
 ) -> AppResult<CodexQuotaSnapshot> {
+    fetch_wham_usage_at_with_profile(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        wham_url,
+        timeout,
+        codex_cfg,
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_wham_usage_at_with_profile(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    wham_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<CodexQuotaSnapshot> {
     validate_oauth_endpoint_url(wham_url, CHATGPT_WHAM_USAGE_URL)?;
+    let proxy_id = proxy.map(|p| p.id);
+    let cookie_hdr = pool.infra_cookie_header_for_request(account_id, proxy_id, wham_url);
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
-    let req = with_codex_wham_headers(
+    let req = with_codex_wham_headers_for_profile(
         guard.client().get(wham_url),
         access_token,
         chatgpt_account_id,
         true,
         codex_cfg,
+        os_profile,
+        cookie_hdr.as_deref(),
     );
     let resp = tokio::time::timeout(timeout, req.send())
         .await
@@ -627,6 +879,7 @@ pub async fn fetch_wham_usage_at_with_policy(
                 Some(30),
             )
         })?;
+    pool.record_infra_cookies_from_response(account_id, proxy_id, wham_url, resp.headers());
     let status = resp.status();
     let text = read_response_text_bounded(resp, 1024 * 1024, timeout).await?;
     if !status.is_success() {
@@ -784,7 +1037,29 @@ pub async fn fetch_wham_reset_credits_with_policy(
     chatgpt_account_id: Option<&str>,
     codex_cfg: Option<&CodexClientPolicy>,
 ) -> AppResult<ResetCreditsSnapshot> {
-    fetch_wham_reset_credits_at_with_policy(
+    fetch_wham_reset_credits_with_profile(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        codex_cfg,
+        None,
+    )
+    .await
+}
+
+/// Fetch banked rate-limit reset credits with explicit runtime `CodexClientPolicy` and OS profile.
+pub async fn fetch_wham_reset_credits_with_profile(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<ResetCreditsSnapshot> {
+    fetch_wham_reset_credits_at_with_profile(
         pool,
         account_id,
         proxy,
@@ -793,6 +1068,7 @@ pub async fn fetch_wham_reset_credits_with_policy(
         CHATGPT_WHAM_RESET_CREDITS_URL,
         OAUTH_REQUEST_TIMEOUT,
         codex_cfg,
+        os_profile,
     )
     .await
 }
@@ -833,14 +1109,45 @@ pub async fn fetch_wham_reset_credits_at_with_policy(
     timeout: Duration,
     codex_cfg: Option<&CodexClientPolicy>,
 ) -> AppResult<ResetCreditsSnapshot> {
+    fetch_wham_reset_credits_at_with_profile(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        reset_credits_url,
+        timeout,
+        codex_cfg,
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_wham_reset_credits_at_with_profile(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    reset_credits_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<ResetCreditsSnapshot> {
     validate_oauth_endpoint_url(reset_credits_url, CHATGPT_WHAM_RESET_CREDITS_URL)?;
+    let proxy_id = proxy.map(|p| p.id);
+    let cookie_hdr = pool.infra_cookie_header_for_request(account_id, proxy_id, reset_credits_url);
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
-    let req = with_codex_wham_headers(
+    let req = with_codex_wham_headers_for_profile(
         guard.client().get(reset_credits_url),
         access_token,
         chatgpt_account_id,
         true,
         codex_cfg,
+        os_profile,
+        cookie_hdr.as_deref(),
     );
     let resp = tokio::time::timeout(timeout, req.send())
         .await
@@ -860,6 +1167,12 @@ pub async fn fetch_wham_reset_credits_at_with_policy(
                 Some(30),
             )
         })?;
+    pool.record_infra_cookies_from_response(
+        account_id,
+        proxy_id,
+        reset_credits_url,
+        resp.headers(),
+    );
     let status = resp.status();
     let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout).await?;
     if !status.is_success() {
@@ -1015,7 +1328,34 @@ pub async fn consume_wham_reset_credit_with_policy(
     redeem_request_id: &str,
     codex_cfg: Option<&CodexClientPolicy>,
 ) -> AppResult<ResetCreditConsumeResult> {
-    consume_wham_reset_credit_at_with_policy(
+    consume_wham_reset_credit_with_profile(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        credit_id,
+        redeem_request_id,
+        codex_cfg,
+        None,
+    )
+    .await
+}
+
+/// Consume one banked rate-limit reset credit with explicit runtime `CodexClientPolicy` and OS profile.
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_wham_reset_credit_with_profile(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    credit_id: Option<&str>,
+    redeem_request_id: &str,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<ResetCreditConsumeResult> {
+    consume_wham_reset_credit_at_with_profile(
         pool,
         account_id,
         proxy,
@@ -1026,6 +1366,7 @@ pub async fn consume_wham_reset_credit_with_policy(
         CHATGPT_WHAM_RESET_CREDITS_CONSUME_URL,
         OAUTH_REQUEST_TIMEOUT,
         codex_cfg,
+        os_profile,
     )
     .await
 }
@@ -1072,7 +1413,40 @@ pub async fn consume_wham_reset_credit_at_with_policy(
     timeout: Duration,
     codex_cfg: Option<&CodexClientPolicy>,
 ) -> AppResult<ResetCreditConsumeResult> {
+    consume_wham_reset_credit_at_with_profile(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        credit_id,
+        redeem_request_id,
+        consume_url,
+        timeout,
+        codex_cfg,
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_wham_reset_credit_at_with_profile(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    credit_id: Option<&str>,
+    redeem_request_id: &str,
+    consume_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<ResetCreditConsumeResult> {
     validate_oauth_endpoint_url(consume_url, CHATGPT_WHAM_RESET_CREDITS_CONSUME_URL)?;
+    let proxy_id = proxy.map(|p| p.id);
+    let cookie_hdr = pool.infra_cookie_header_for_request(account_id, proxy_id, consume_url);
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let mut payload = serde_json::Map::new();
     let trimmed_cid = credit_id.map(str::trim).filter(|s| !s.is_empty());
@@ -1084,7 +1458,7 @@ pub async fn consume_wham_reset_credit_at_with_policy(
         serde_json::Value::String(redeem_request_id.to_string()),
     );
 
-    let req = with_codex_wham_headers(
+    let req = with_codex_wham_headers_for_profile(
         guard
             .client()
             .post(consume_url)
@@ -1093,6 +1467,8 @@ pub async fn consume_wham_reset_credit_at_with_policy(
         chatgpt_account_id,
         true,
         codex_cfg,
+        os_profile,
+        cookie_hdr.as_deref(),
     );
 
     let resp = tokio::time::timeout(timeout, req.send())
@@ -1113,6 +1489,7 @@ pub async fn consume_wham_reset_credit_at_with_policy(
                 Some(30),
             )
         })?;
+    pool.record_infra_cookies_from_response(account_id, proxy_id, consume_url, resp.headers());
     let status = resp.status();
     let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout).await?;
     if !status.is_success() {
@@ -1173,7 +1550,29 @@ pub async fn fetch_subscription_expiry_with_policy(
     chatgpt_account_id: Option<&str>,
     codex_cfg: Option<&CodexClientPolicy>,
 ) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
-    fetch_subscription_expiry_at_with_policy(
+    fetch_subscription_expiry_with_profile(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        codex_cfg,
+        None,
+    )
+    .await
+}
+
+/// Fetch subscription expiry timestamp & plan type with explicit runtime `CodexClientPolicy` and OS profile.
+pub async fn fetch_subscription_expiry_with_profile(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
+    fetch_subscription_expiry_at_with_profile(
         pool,
         account_id,
         proxy,
@@ -1182,6 +1581,7 @@ pub async fn fetch_subscription_expiry_with_policy(
         CHATGPT_SUBSCRIPTIONS_URL,
         OAUTH_REQUEST_TIMEOUT,
         codex_cfg,
+        os_profile,
     )
     .await
 }
@@ -1222,7 +1622,36 @@ pub async fn fetch_subscription_expiry_at_with_policy(
     timeout: Duration,
     codex_cfg: Option<&CodexClientPolicy>,
 ) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
+    fetch_subscription_expiry_at_with_profile(
+        pool,
+        account_id,
+        proxy,
+        access_token,
+        chatgpt_account_id,
+        subscriptions_url,
+        timeout,
+        codex_cfg,
+        None,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_subscription_expiry_at_with_profile(
+    pool: &UpstreamClientPool,
+    account_id: i64,
+    proxy: Option<&ProxySnapshot>,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+    subscriptions_url: &str,
+    timeout: Duration,
+    codex_cfg: Option<&CodexClientPolicy>,
+    os_profile: Option<&str>,
+) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
     validate_oauth_endpoint_url(subscriptions_url, CHATGPT_SUBSCRIPTIONS_URL)?;
+    let proxy_id = proxy.map(|p| p.id);
+    let cookie_hdr = pool.infra_cookie_header_for_request(account_id, proxy_id, subscriptions_url);
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let mut url = url::Url::parse(subscriptions_url).expect("valid subscriptions URL");
     // R2-124: Properly percent-encode account_id query parameter.
@@ -1231,12 +1660,14 @@ pub async fn fetch_subscription_expiry_at_with_policy(
     {
         url.query_pairs_mut().append_pair("account_id", cid);
     }
-    let req = with_codex_wham_headers(
+    let req = with_codex_wham_headers_for_profile(
         guard.client().get(url.as_str()),
         access_token,
         chatgpt_account_id,
         false,
         codex_cfg,
+        os_profile,
+        cookie_hdr.as_deref(),
     );
     let resp = tokio::time::timeout(timeout, req.send())
         .await
@@ -1253,6 +1684,7 @@ pub async fn fetch_subscription_expiry_at_with_policy(
                 Some(30),
             )
         })?;
+    pool.record_infra_cookies_from_response(account_id, proxy_id, url.as_str(), resp.headers());
     if !resp.status().is_success() {
         return Ok((None, None));
     }

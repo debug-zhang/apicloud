@@ -5,6 +5,7 @@ use apicloud_core::validation::is_forbidden_outbound_ip;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use futures_util::StreamExt;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
@@ -258,10 +259,85 @@ pub fn format_redacted_error_source_chain(err: &(dyn std::error::Error + 'static
     }
 }
 
+const INFRA_COOKIE_DEFAULT_TTL: Duration = Duration::from_secs(1800);
+const INFRA_COOKIE_MAX_TTL_SECS: i64 = 1800;
+const INFRA_COOKIE_MAX_VALUE_BYTES: usize = 8192;
+const INFRA_COOKIE_MAX_PER_KEY: usize = 16;
+const INFRA_COOKIE_MAX_TOTAL: usize = 4096;
+
+#[derive(Debug, Clone)]
+struct StoredInfraCookie {
+    value: String,
+    expires_at: Instant,
+}
+
+/// Strictly allow only Cloudflare / ChatGPT load-balancer infrastructure cookies (ASCII case-insensitive).
+/// Never stores auth/session/identity cookies.
+pub fn is_allowed_chatgpt_infra_cookie_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "__cf_bm"
+            | "__cflb"
+            | "__cfruid"
+            | "__cfseq"
+            | "__cfwaitingroom"
+            | "__oailb"
+            | "_cfuvid"
+            | "cf_clearance"
+            | "cf_ob_info"
+            | "cf_use_ob"
+    ) || lower.starts_with("cf_chl_")
+}
+
+/// Allow storing/replaying infra cookies only for `chatgpt.com` (`*.chatgpt.com`), `chat.openai.com`
+/// over `https`/`wss`, or strict loopback IP literals (`127.0.0.1` / `[::1]`) for local tests.
+pub fn is_trusted_chatgpt_cookie_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "ws" | "wss") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(host)) => {
+            if !matches!(scheme, "https" | "wss") {
+                return false;
+            }
+            let hl = host.to_ascii_lowercase();
+            hl == "chatgpt.com"
+                || (hl.ends_with(".chatgpt.com") && hl.len() > ".chatgpt.com".len())
+                || hl == "chat.openai.com"
+        }
+        None => false,
+    }
+}
+
+fn parse_cookie_expires_datetime(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    for fmt in [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%a, %d-%b-%Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(ndt.and_utc());
+        }
+    }
+    None
+}
+
 /// Strictly account+proxy+mode isolated HTTP/2 + WebSocket connection pool.
 pub struct UpstreamClientPool {
     clients: DashMap<PoolKey, Arc<PooledClient>>,
     h2_fallbacks: DashMap<i64, H2FallbackState>,
+    infra_cookies: DashMap<(i64, Option<i64>), HashMap<String, StoredInfraCookie>>,
 }
 
 impl Default for UpstreamClientPool {
@@ -275,6 +351,7 @@ impl UpstreamClientPool {
         Self {
             clients: DashMap::new(),
             h2_fallbacks: DashMap::new(),
+            infra_cookies: DashMap::new(),
         }
     }
 
@@ -296,25 +373,227 @@ impl UpstreamClientPool {
                     let recent_window = now_inst.duration_since(st.window_start) < Duration::from_secs(3600);
                     in_fallback || recent_window
                 });
+                self.prune_expired_infra_cookies(now_inst);
             }
         })
     }
 
-    /// Evict all pooled clients for an account (e.g., immediately after `proxy_id` changes).
-    pub fn evict_account(&self, account_id: i64) {
-        self.clients.retain(|k, _| k.account_id != account_id);
+    fn prune_expired_infra_cookies(&self, now: Instant) {
+        self.infra_cookies.retain(|_, bucket| {
+            bucket.retain(|_, c| c.expires_at > now);
+            !bucket.is_empty()
+        });
     }
 
-    /// Evict pooled clients matching both `account_id` and `proxy_id`, leaving other
+    fn enforce_global_infra_cookie_cap(&self, now: Instant) {
+        let mut total: usize = self.infra_cookies.iter().map(|r| r.value().len()).sum();
+        if total <= INFRA_COOKIE_MAX_TOTAL {
+            return;
+        }
+        self.prune_expired_infra_cookies(now);
+        total = self.infra_cookies.iter().map(|r| r.value().len()).sum();
+        if total <= INFRA_COOKIE_MAX_TOTAL {
+            return;
+        }
+        let excess = total - INFRA_COOKIE_MAX_TOTAL;
+        let mut candidates: Vec<((i64, Option<i64>), String, Instant)> = Vec::with_capacity(total);
+        for entry in self.infra_cookies.iter() {
+            let key = *entry.key();
+            for (name, c) in entry.value() {
+                candidates.push((key, name.clone(), c.expires_at));
+            }
+        }
+        candidates.sort_unstable_by_key(|(_, _, exp)| *exp);
+        for (key, name, _) in candidates.into_iter().take(excess) {
+            let mut remove_bucket = false;
+            if let Some(mut bucket) = self.infra_cookies.get_mut(&key) {
+                bucket.remove(&name);
+                remove_bucket = bucket.is_empty();
+            }
+            if remove_bucket {
+                self.infra_cookies.remove_if(&key, |_, m| m.is_empty());
+            }
+        }
+    }
+
+    /// Store allowlisted Cloudflare/ChatGPT infra cookies scoped strictly to `(account_id, proxy_id)`.
+    pub fn record_infra_cookies_from_response(
+        &self,
+        account_id: i64,
+        proxy_id: Option<i64>,
+        url: &str,
+        headers: &http::HeaderMap,
+    ) {
+        if !is_trusted_chatgpt_cookie_url(url) {
+            return;
+        }
+        let now = Instant::now();
+        let now_utc = chrono::Utc::now();
+        let bucket_key = (account_id, proxy_id);
+        let mut inserted_any = false;
+
+        for val in headers.get_all(http::header::SET_COOKIE) {
+            let Ok(raw) = val.to_str() else {
+                continue;
+            };
+            if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+                continue;
+            }
+            let mut parts = raw.split(';');
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            let Some((raw_name, raw_val)) = first.split_once('=') else {
+                continue;
+            };
+            let name_trimmed = raw_name.trim();
+            if !is_allowed_chatgpt_infra_cookie_name(name_trimmed) {
+                continue;
+            }
+            let value = raw_val.trim();
+            if value.len() > INFRA_COOKIE_MAX_VALUE_BYTES
+                || value
+                    .bytes()
+                    .any(|b| matches!(b, b'\r' | b'\n' | b';' | b'\t' | 0))
+            {
+                continue;
+            }
+
+            let mut max_age: Option<i64> = None;
+            let mut expires: Option<chrono::DateTime<chrono::Utc>> = None;
+            for attr in parts {
+                let attr = attr.trim();
+                if let Some((ak, av)) = attr.split_once('=') {
+                    let ak_lower = ak.trim().to_ascii_lowercase();
+                    if ak_lower == "max-age" {
+                        if let Ok(secs) = av.trim().parse::<i64>() {
+                            max_age = Some(secs);
+                        }
+                    } else if ak_lower == "expires" {
+                        expires = parse_cookie_expires_datetime(av);
+                    }
+                }
+            }
+
+            let ttl_opt: Option<Duration> = if value.is_empty() {
+                None
+            } else if let Some(ma) = max_age {
+                if ma <= 0 {
+                    None
+                } else {
+                    Some(Duration::from_secs(ma.min(INFRA_COOKIE_MAX_TTL_SECS) as u64))
+                }
+            } else if let Some(exp_dt) = expires {
+                let delta = exp_dt.signed_duration_since(now_utc).num_seconds();
+                if delta <= 0 {
+                    None
+                } else {
+                    Some(Duration::from_secs(delta.min(INFRA_COOKIE_MAX_TTL_SECS) as u64))
+                }
+            } else {
+                Some(INFRA_COOKIE_DEFAULT_TTL)
+            };
+
+            let cookie_name = name_trimmed.to_ascii_lowercase();
+            let Some(ttl) = ttl_opt else {
+                let mut remove_bucket = false;
+                if let Some(mut bucket) = self.infra_cookies.get_mut(&bucket_key) {
+                    bucket.remove(&cookie_name);
+                    remove_bucket = bucket.is_empty();
+                }
+                if remove_bucket {
+                    self.infra_cookies.remove_if(&bucket_key, |_, m| m.is_empty());
+                }
+                continue;
+            };
+
+            {
+                let mut bucket = self.infra_cookies.entry(bucket_key).or_default();
+                bucket.retain(|_, c| c.expires_at > now);
+                if !bucket.contains_key(&cookie_name) && bucket.len() >= INFRA_COOKIE_MAX_PER_KEY
+                    && let Some(oldest_key) = bucket
+                        .iter()
+                        .min_by_key(|(_, c)| c.expires_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    bucket.remove(&oldest_key);
+                }
+                bucket.insert(
+                    cookie_name,
+                    StoredInfraCookie {
+                        value: value.to_string(),
+                        expires_at: now + ttl,
+                    },
+                );
+            }
+            inserted_any = true;
+        }
+
+        if inserted_any {
+            self.enforce_global_infra_cookie_cap(now);
+        }
+    }
+
+    /// Build a deterministic `Cookie` header from non-expired infra cookies for `(account_id, proxy_id)`
+    /// if `url` is a trusted ChatGPT/loopback endpoint.
+    pub fn infra_cookie_header_for_request(
+        &self,
+        account_id: i64,
+        proxy_id: Option<i64>,
+        url: &str,
+    ) -> Option<String> {
+        if !is_trusted_chatgpt_cookie_url(url) {
+            return None;
+        }
+        let now = Instant::now();
+        let bucket_key = (account_id, proxy_id);
+        let result = {
+            let mut bucket = self.infra_cookies.get_mut(&bucket_key)?;
+            bucket.retain(|_, c| c.expires_at > now);
+            if bucket.is_empty() {
+                None
+            } else {
+                let mut pairs: Vec<(&str, &str)> = bucket
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.value.as_str()))
+                    .collect();
+                pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                let mut out = String::new();
+                for (idx, (k, v)) in pairs.into_iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str("; ");
+                    }
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(v);
+                }
+                Some(out)
+            }
+        };
+        if result.is_none() {
+            self.infra_cookies.remove_if(&bucket_key, |_, m| m.is_empty());
+        }
+        result
+    }
+
+    /// Evict all pooled clients and infra cookies for an account (e.g., immediately after `proxy_id` changes).
+    pub fn evict_account(&self, account_id: i64) {
+        self.clients.retain(|k, _| k.account_id != account_id);
+        self.infra_cookies.retain(|(aid, _), _| *aid != account_id);
+    }
+
+    /// Evict pooled clients and infra cookies matching both `account_id` and `proxy_id`, leaving other
     /// accounts and other proxies bound to the same account intact.
     pub fn evict_account_for_proxy(&self, account_id: i64, proxy_id: Option<i64>) {
         self.clients
             .retain(|k, _| !(k.account_id == account_id && k.proxy_id == proxy_id));
+        self.infra_cookies.remove(&(account_id, proxy_id));
     }
 
-    /// Evict all pooled clients using a specific proxy (e.g., immediately after proxy config/password changes).
+    /// Evict all pooled clients and infra cookies using a specific proxy (e.g., immediately after proxy config/password changes).
     pub fn evict_proxy(&self, proxy_id: i64) {
         self.clients.retain(|k, _| k.proxy_id != Some(proxy_id));
+        self.infra_cookies.retain(|(_, pid), _| *pid != Some(proxy_id));
         self.h2_fallbacks.remove(&proxy_id);
     }
 

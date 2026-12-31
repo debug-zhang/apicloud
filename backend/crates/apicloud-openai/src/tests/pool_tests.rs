@@ -725,3 +725,173 @@ fn test_format_redacted_error_source_chain_boundary_over_400_chars() {
         "sibling (account=2, proxy=10) client must remain untouched"
     );
 }
+
+#[test]
+fn test_infra_cookie_allowlist_url_trust_isolation_ttl_eviction_and_caps() {
+    // 1. Allowlist exact names + cf_chl_ prefix (ASCII case-insensitive) and reject sensitive cookies
+    for allowed in [
+        "__cf_bm",
+        "__CF_BM",
+        "__cflb",
+        "__cfruid",
+        "__cfseq",
+        "__cfwaitingroom",
+        "__oailb",
+        "_cfuvid",
+        "cf_clearance",
+        "cf_ob_info",
+        "cf_use_ob",
+        "cf_chl_2",
+        "CF_CHL_rc_ni",
+    ] {
+        assert!(
+            is_allowed_chatgpt_infra_cookie_name(allowed),
+            "must allow infra cookie: {allowed}"
+        );
+    }
+    for denied in [
+        "__Secure-next-auth.session-token",
+        "session_id",
+        "oai-did",
+        "_puid",
+        "cf_fake",
+        "my_cf_chl_x",
+        "",
+    ] {
+        assert!(
+            !is_allowed_chatgpt_infra_cookie_name(denied),
+            "must reject non-infra cookie: {denied}"
+        );
+    }
+
+    // 2. Trusted URL validation
+    for ok_url in [
+        "https://chatgpt.com/backend-api/wham/usage",
+        "wss://chatgpt.com/backend-api/codex/responses",
+        "https://api.chatgpt.com/v1/test",
+        "https://chat.openai.com/backend-api/wham/usage",
+        "http://127.0.0.1:18080/test",
+        "https://127.0.0.1:8443/test",
+        "ws://[::1]:18080/ws",
+        "wss://[::1]:8443/ws",
+    ] {
+        assert!(is_trusted_chatgpt_cookie_url(ok_url), "must trust {ok_url}");
+    }
+    for bad_url in [
+        "not-a-url",
+        "http://chatgpt.com/backend-api/wham/usage",
+        "ws://chat.openai.com/ws",
+        "https://evilchatgpt.com/",
+        "https://chatgpt.com.evil.com/",
+        "https://.chatgpt.com/",
+        "https://api.openai.com/v1/responses",
+        "https://localhost/test",
+        "ftp://chatgpt.com/",
+    ] {
+        assert!(!is_trusted_chatgpt_cookie_url(bad_url), "must reject {bad_url}");
+    }
+
+    // 3. Isolation, deterministic sorting, Max-Age/Expires handling, size/char rejection
+    let pool = UpstreamClientPool::new();
+    let url = "https://chatgpt.com/backend-api/wham/usage";
+    let untrusted = "https://evil.example.com/backend-api/wham/usage";
+
+    let future_exp = (chrono::Utc::now() + chrono::TimeDelta::seconds(600)).to_rfc2822();
+    let past_exp = (chrono::Utc::now() - chrono::TimeDelta::seconds(60)).to_rfc2822();
+
+    let mut hdrs = http::HeaderMap::new();
+    hdrs.append(http::header::SET_COOKIE, "__oailb=lb1; Max-Age=300".parse().unwrap());
+    hdrs.append(http::header::SET_COOKIE, "__cf_bm=bm1; Max-Age=99999".parse().unwrap());
+    hdrs.append(
+        http::header::SET_COOKIE,
+        format!("cf_clearance=clr1; Expires={future_exp}").parse().unwrap(),
+    );
+    hdrs.append(
+        http::header::SET_COOKIE,
+        "__Secure-next-auth.session-token=SECRET; Max-Age=300".parse().unwrap(),
+    );
+    hdrs.append(
+        http::header::SET_COOKIE,
+        format!("__cfruid=huge_{}", "a".repeat(INFRA_COOKIE_MAX_VALUE_BYTES)).parse().unwrap(),
+    );
+    hdrs.append(
+        http::header::SET_COOKIE,
+        "__cfruid=bad\tval; Max-Age=300".parse().unwrap(),
+    );
+    hdrs.append(http::header::SET_COOKIE, "_cfuvid=ok_val; val; Max-Age=300".parse().unwrap());
+
+    // Untrusted URL is ignored
+    pool.record_infra_cookies_from_response(1, Some(10), untrusted, &hdrs);
+    assert_eq!(pool.infra_cookie_header_for_request(1, Some(10), url), None);
+
+    pool.record_infra_cookies_from_response(1, Some(10), url, &hdrs);
+    let header_a1_p10 = pool
+        .infra_cookie_header_for_request(1, Some(10), url)
+        .expect("must return cookies");
+    // Unrecognized `; val` attribute is ignored and never injected into cookie value
+    assert_eq!(header_a1_p10, "__cf_bm=bm1; __oailb=lb1; _cfuvid=ok_val; cf_clearance=clr1");
+    // Untrusted URL never receives cookies
+    assert_eq!(pool.infra_cookie_header_for_request(1, Some(10), untrusted), None);
+    // Strict cross-account and cross-proxy isolation
+    assert_eq!(pool.infra_cookie_header_for_request(2, Some(10), url), None);
+    assert_eq!(pool.infra_cookie_header_for_request(1, Some(20), url), None);
+    assert_eq!(pool.infra_cookie_header_for_request(1, None, url), None);
+
+    // Max-Age=0 deletes cookie (even if Expires is future), and past Expires deletes cookie
+    let mut del_hdrs = http::HeaderMap::new();
+    del_hdrs.append(
+        http::header::SET_COOKIE,
+        format!("__oailb=gone; Max-Age=0; Expires={future_exp}").parse().unwrap(),
+    );
+    del_hdrs.append(
+        http::header::SET_COOKIE,
+        format!("cf_clearance=old; Expires={past_exp}").parse().unwrap(),
+    );
+    del_hdrs.append(
+        http::header::SET_COOKIE,
+        "_cfuvid=; Max-Age=300".parse().unwrap(),
+    );
+    pool.record_infra_cookies_from_response(1, Some(10), url, &del_hdrs);
+    assert_eq!(
+        pool.infra_cookie_header_for_request(1, Some(10), url).as_deref(),
+        Some("__cf_bm=bm1")
+    );
+
+    // Eviction methods: evict_account_for_proxy, evict_proxy, evict_account
+    pool.record_infra_cookies_from_response(1, Some(20), url, &hdrs);
+    pool.record_infra_cookies_from_response(2, Some(10), url, &hdrs);
+    pool.record_infra_cookies_from_response(2, Some(30), url, &hdrs);
+
+    pool.evict_account_for_proxy(1, Some(10));
+    assert_eq!(pool.infra_cookie_header_for_request(1, Some(10), url), None);
+    assert!(pool.infra_cookie_header_for_request(1, Some(20), url).is_some());
+    assert!(pool.infra_cookie_header_for_request(2, Some(10), url).is_some());
+
+    pool.evict_proxy(10);
+    assert_eq!(pool.infra_cookie_header_for_request(2, Some(10), url), None);
+    assert!(pool.infra_cookie_header_for_request(2, Some(30), url).is_some());
+
+    pool.evict_account(1);
+    assert_eq!(pool.infra_cookie_header_for_request(1, Some(20), url), None);
+    assert!(pool.infra_cookie_header_for_request(2, Some(30), url).is_some());
+
+    // 4. Per-key cap (16) and global cap (4096)
+    let cap_pool = UpstreamClientPool::new();
+    let mut many_hdrs = http::HeaderMap::new();
+    for i in 0..20 {
+        many_hdrs.append(
+            http::header::SET_COOKIE,
+            format!("cf_chl_{i}=v{i}; Max-Age={}", 100 + i).parse().unwrap(),
+        );
+    }
+    cap_pool.record_infra_cookies_from_response(1, None, url, &many_hdrs);
+    assert_eq!(cap_pool.infra_cookies.get(&(1, None)).unwrap().len(), INFRA_COOKIE_MAX_PER_KEY);
+
+    let mut one_cookie = http::HeaderMap::new();
+    one_cookie.append(http::header::SET_COOKIE, "__cf_bm=v; Max-Age=300".parse().unwrap());
+    for acc in 1..=(INFRA_COOKIE_MAX_TOTAL as i64 + 10) {
+        cap_pool.record_infra_cookies_from_response(acc, None, url, &one_cookie);
+    }
+    let total_cookies: usize = cap_pool.infra_cookies.iter().map(|r| r.value().len()).sum();
+    assert!(total_cookies <= INFRA_COOKIE_MAX_TOTAL, "global cap exceeded: {total_cookies}");
+}

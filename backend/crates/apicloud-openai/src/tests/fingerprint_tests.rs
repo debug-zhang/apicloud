@@ -287,7 +287,7 @@ fn test_three_channel_http_ws_body_convergence_and_edge_cases() {
         ("X-Codex-Turn-Metadata".into(), "not-json-at-all".into()),
         (
             "x-codex-turn-metadata".into(),
-            r#"{"installation_id":"leak","custom":"keep"}"#.into(),
+            r#"{"installation_id":"leak","request_kind":"user_turn","custom":"keep"}"#.into(),
         ),
     ];
     apply_fingerprint_headers(&mut http_hdrs, &ids);
@@ -364,7 +364,8 @@ fn test_three_channel_http_ws_body_convergence_and_edge_cases() {
     assert_eq!(tm_json["turn_id"], ids.turn_id.as_deref().unwrap());
     assert_eq!(tm_json["window_id"], ids.window_id.as_deref().unwrap());
     assert_eq!(tm_json["turn_started_at_unix_ms"], ids.turn_started_at_unix_ms);
-    assert_eq!(tm_json["custom"], "keep");
+    assert_eq!(tm_json["request_kind"], "user_turn");
+    assert!(tm_json.get("custom").is_none(), "non-allowlisted key must be stripped in Full mode");
 
     // Non-object root value in apply_fingerprint_body is a safe no-op
     let mut non_obj = json!([1, 2, 3]);

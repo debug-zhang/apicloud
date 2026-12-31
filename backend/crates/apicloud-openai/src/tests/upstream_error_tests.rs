@@ -941,6 +941,9 @@ fn test_wave1_account_bound_prefix_and_json_403_policy_rejections() {
     for gate_body in [
         r#"{"error":{"code":"daybreak_red_strong_session_required","message":"strong session required"}}"#,
         r#"{"error":{"code":"access_program_not_enabled","message":"program disabled"}}"#,
+        r#"{"error":{"code":"invalid_workspace_selected","message":"bad workspace"}}"#,
+        r#"{"error":{"code":"codex_workspace_access_denied","message":"workspace denied"}}"#,
+        r#"{"error":{"code":"request_authorization_denied","message":"auth denied"}}"#,
         r#"{"error":{"code":"org_access_denied","message":"organization lacks access"}}"#,
         r#"{"error":{"type":"permission_error","message":"forbidden"}}"#,
     ] {
@@ -950,6 +953,112 @@ fn test_wave1_account_bound_prefix_and_json_403_policy_rejections() {
                 UpstreamErrorAction::ForbiddenAccount { cooldown_secs: 300, .. }
             ),
             "account access gate 403 must stay ForbiddenAccount: {gate_body}"
+        );
+    }
+}
+
+#[test]
+fn test_x_error_json_decoding_and_codex_cfbdbdc_error_codes() {
+    let payload_nested = r#"{"error":{"code":"  FLEX_Unavailable  "}}"#;
+    let payload_top = r#"{"code":"Route_Rate_Limit_Exceeded"}"#;
+
+    for (raw, expected) in [
+        (STANDARD.encode(payload_nested), Some("flex_unavailable")),
+        (STANDARD_NO_PAD.encode(payload_nested), Some("flex_unavailable")),
+        (URL_SAFE.encode(payload_top), Some("route_rate_limit_exceeded")),
+        (URL_SAFE_NO_PAD.encode(payload_top), Some("route_rate_limit_exceeded")),
+        (String::new(), None),
+        ("!!!not-base64!!!".to_string(), None),
+        (STANDARD.encode(b"{not-json"), None),
+        (STANDARD.encode(br#"{"error":{"code":"   "}}"#), None),
+        (STANDARD.encode(br#"{"foo":"bar"}"#), None),
+        ("A".repeat(MAX_X_ERROR_JSON_HEADER_BYTES + 1), None),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert("x-error-json", HeaderValue::from_str(&raw).unwrap());
+        assert_eq!(extract_x_error_json_code(&h).as_deref(), expected, "raw len={}", raw.len());
+    }
+
+    // Header absent -> None
+    assert_eq!(extract_x_error_json_code(&HeaderMap::new()), None);
+
+    // classify_upstream_error falls back to x-error-json when body lacks err_code,
+    // while body err_code still takes priority.
+    let mut x_flex = HeaderMap::new();
+    x_flex.insert(
+        "x-error-json",
+        HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(payload_nested)).unwrap(),
+    );
+    assert_eq!(
+        classify_upstream_error(429, &x_flex, r#"{"error":{"message":"capacity"}}"#),
+        UpstreamErrorAction::CapacityShed { retry_after_secs: None }
+    );
+    assert_eq!(
+        classify_upstream_error(429, &x_flex, r#"{"error":{"code":"rate_limit_exceeded"}}"#),
+        UpstreamErrorAction::UsageLimitOrQuota { retry_after_secs: None }
+    );
+
+    // HTML 403 Rule 0 still protects against false deactivation even if x-error-json says account_deactivated
+    let mut html_deact = HeaderMap::new();
+    html_deact.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+    html_deact.insert(
+        "x-error-json",
+        HeaderValue::from_str(&STANDARD.encode(br#"{"error":{"code":"account_deactivated"}}"#))
+            .unwrap(),
+    );
+    assert_eq!(
+        classify_upstream_error(403, &html_deact, "<html>Just a moment</html>"),
+        UpstreamErrorAction::CloudflareHtml403 { cooldown_secs: 60 }
+    );
+
+    // x-error-json supplying structured account_deactivated on JSON 403 with empty err_code works
+    let mut json_deact = HeaderMap::new();
+    json_deact.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    json_deact.insert(
+        "x-error-json",
+        HeaderValue::from_str(&STANDARD.encode(br#"{"error":{"code":"account_deactivated"}}"#))
+            .unwrap(),
+    );
+    assert!(matches!(
+        classify_upstream_error(403, &json_deact, r#"{"error":{"message":"denied"}}"#),
+        UpstreamErrorAction::AccountDeactivated { .. }
+    ));
+
+    // flex_unavailable -> Rule 5 CapacityShed (never HTTP 400)
+    let empty = HeaderMap::new();
+    assert_eq!(
+        classify_upstream_error(503, &empty, r#"{"error":{"code":"flex_unavailable"}}"#),
+        UpstreamErrorAction::CapacityShed { retry_after_secs: None }
+    );
+    assert_eq!(
+        classify_upstream_error(429, &empty, r#"{"error":{"code":"flex_unavailable"}}"#),
+        UpstreamErrorAction::CapacityShed { retry_after_secs: None }
+    );
+    assert_eq!(
+        classify_upstream_error(400, &empty, r#"{"error":{"code":"flex_unavailable"}}"#),
+        UpstreamErrorAction::ClientOrPolicyError
+    );
+
+    // 5 new structured quota codes -> Rule 6 UsageLimitOrQuota (403/429/5xx, never HTTP 400)
+    for quota_code in [
+        "route_rate_limit_exceeded",
+        "spend_limit_reached",
+        "credit_balance_exhausted",
+        "organization_usage_limit_exceeded",
+        "usage_not_included",
+    ] {
+        let body = format!(r#"{{"error":{{"code":"{quota_code}","message":"limit"}}}}"#);
+        for status in [403u16, 429, 500] {
+            assert_eq!(
+                classify_upstream_error(status, &empty, &body),
+                UpstreamErrorAction::UsageLimitOrQuota { retry_after_secs: None },
+                "status={status} quota_code={quota_code}"
+            );
+        }
+        assert_eq!(
+            classify_upstream_error(400, &empty, &body),
+            UpstreamErrorAction::ClientOrPolicyError,
+            "400 must never penalize for {quota_code}"
         );
     }
 }

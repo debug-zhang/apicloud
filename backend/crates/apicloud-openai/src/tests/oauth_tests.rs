@@ -1137,3 +1137,316 @@ async fn test_wham_with_policy_propagates_custom_codex_client_headers_across_all
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn test_oauth_and_wham_profile_headers_refresh_reason_and_infra_cookies() {
+    assert_eq!(OAuthRefreshReason::ProactiveExpiry.as_str(), "proactive_expiry");
+    assert_eq!(
+        OAuthRefreshReason::UnauthorizedRecovery.as_str(),
+        "unauthorized_recovery"
+    );
+    assert_eq!(OAuthRefreshReason::Scheduled.as_str(), "scheduled");
+    assert_eq!(OAuthRefreshReason::Forced.as_str(), "forced");
+
+    // PKCE originator customization & blank fallback
+    let pkce_custom = generate_pkce_auth_url_with_originator(None, Some("  my_codex_origin  "));
+    let parsed_c = url::Url::parse(&pkce_custom.auth_url).unwrap();
+    let qs_c: HashMap<String, String> = parsed_c.query_pairs().into_owned().collect();
+    assert_eq!(qs_c.get("originator").map(String::as_str), Some("my_codex_origin"));
+    let pkce_blank = generate_pkce_auth_url_with_originator(None, Some("   "));
+    let parsed_b = url::Url::parse(&pkce_blank.auth_url).unwrap();
+    let qs_b: HashMap<String, String> = parsed_b.query_pairs().into_owned().collect();
+    assert_eq!(qs_b.get("originator").map(String::as_str), Some("codex_cli_rs"));
+
+    // Profile-aware header helper: valid profile vs invalid fallback
+    let policy = CodexClientPolicy {
+        canonical_client_version: "0.300.0".into(),
+        canonical_originator: "codex_cli_rs".into(),
+        ..Default::default()
+    };
+    let custom_os = "(Mac OS 15.3.0; arm64) Ghostty";
+    let h_prof = build_codex_oauth_client_headers_for_profile(Some(&policy), Some(custom_os));
+    assert_eq!(
+        h_prof[2],
+        ("User-Agent", format!("codex_cli_rs/0.300.0 {custom_os}"))
+    );
+    let h_bad_prof =
+        build_codex_oauth_client_headers_for_profile(Some(&policy), Some("bad\r\nprofile"));
+    assert_eq!(
+        h_bad_prof[2],
+        (
+            "User-Agent",
+            format!("codex_cli_rs/0.300.0 {DEFAULT_CODEX_OS_PROFILE}")
+        )
+    );
+
+    let captured_hdrs: Arc<Mutex<HashMap<String, HashMap<String, String>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let captured_bodies: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    let ch_srv = captured_hdrs.clone();
+    let cb_srv = captured_bodies.clone();
+
+    let server = spawn_mock_http_server(move |req| {
+        let path = req.path.split('?').next().unwrap_or("").to_string();
+        ch_srv.lock().unwrap().insert(path.clone(), req.headers.clone());
+        cb_srv
+            .lock()
+            .unwrap()
+            .insert(path.clone(), String::from_utf8_lossy(&req.body).into_owned());
+        match path.as_str() {
+            "/oauth-exchange" | "/oauth-refresh" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: json!({
+                    "access_token": "at_p",
+                    "refresh_token": "rt_p",
+                    "expires_in": 3600
+                })
+                .to_string()
+                .into_bytes(),
+            },
+            "/wham-usage" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![
+                    ("Set-Cookie".into(), "__cf_bm=bm_val_1; Max-Age=300".into()),
+                    ("Set-Cookie".into(), "session_secret=NEVER_STORE; Max-Age=300".into()),
+                ],
+                body: json!({"plan_type": "pro"}).to_string().into_bytes(),
+            },
+            "/wham-credits" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![("Set-Cookie".into(), "__oailb=lb_val_1; Max-Age=300".into())],
+                body: json!({"available_count": 0, "credits": []})
+                    .to_string()
+                    .into_bytes(),
+            },
+            "/wham-consume" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({"code": "ok", "windows_reset": 1})
+                    .to_string()
+                    .into_bytes(),
+            },
+            "/wham-sub" => MockHttpAction::Respond {
+                status: 200,
+                headers: vec![],
+                body: json!({"plan_type": "team"}).to_string().into_bytes(),
+            },
+            _ => MockHttpAction::Respond {
+                status: 404,
+                headers: vec![],
+                body: b"{}".to_vec(),
+            },
+        }
+    })
+    .await;
+
+    let pool = UpstreamClientPool::new();
+    let to = Duration::from_secs(5);
+    let expected_ua = format!("codex_cli_rs/0.300.0 {custom_os}");
+
+    // 1. OAuth exchange & refresh send matching UA/originator/version/Accept and refresh_reason
+    let _ = exchange_oauth_code_at_with_policy(
+        &pool,
+        41,
+        None,
+        "code_1",
+        "verifier_1",
+        OPENAI_OAUTH_DEFAULT_REDIRECT_URI,
+        &server.http_url("/oauth-exchange"),
+        to,
+        Some(&policy),
+        Some(custom_os),
+    )
+    .await
+    .unwrap();
+    let _ = refresh_oauth_token_at_with_policy(
+        &pool,
+        41,
+        None,
+        "rt_1",
+        &server.http_url("/oauth-refresh"),
+        to,
+        Some(&policy),
+        Some(custom_os),
+        OAuthRefreshReason::ProactiveExpiry,
+    )
+    .await
+    .unwrap();
+
+    // 2. WHAM endpoints propagate os_profile AND record/replay allowlisted infra cookies
+    let _ = fetch_wham_usage_at_with_profile(
+        &pool,
+        41,
+        None,
+        "at",
+        Some("cid"),
+        &server.http_url("/wham-usage"),
+        to,
+        Some(&policy),
+        Some(custom_os),
+    )
+    .await
+    .unwrap();
+    let _ = fetch_wham_reset_credits_at_with_profile(
+        &pool,
+        41,
+        None,
+        "at",
+        Some("cid"),
+        &server.http_url("/wham-credits"),
+        to,
+        Some(&policy),
+        Some(custom_os),
+    )
+    .await
+    .unwrap();
+    let _ = consume_wham_reset_credit_at_with_profile(
+        &pool,
+        41,
+        None,
+        "at",
+        Some("cid"),
+        Some("rc_1"),
+        "req-41",
+        &server.http_url("/wham-consume"),
+        to,
+        Some(&policy),
+        Some(custom_os),
+    )
+    .await
+    .unwrap();
+    let (plan, _) = fetch_subscription_expiry_at_with_profile(
+        &pool,
+        41,
+        None,
+        "at",
+        Some("cid"),
+        &server.http_url("/wham-sub"),
+        to,
+        Some(&policy),
+        Some(custom_os),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.as_deref(), Some("team"));
+
+    {
+        let cap = captured_hdrs.lock().unwrap();
+        for path in [
+            "/oauth-exchange",
+            "/oauth-refresh",
+            "/wham-usage",
+            "/wham-credits",
+            "/wham-consume",
+            "/wham-sub",
+        ] {
+            let h = cap.get(path).unwrap();
+            assert_eq!(h.get("version").map(String::as_str), Some("0.300.0"), "path={path}");
+            assert_eq!(
+                h.get("originator").map(String::as_str),
+                Some("codex_cli_rs"),
+                "path={path}"
+            );
+            assert_eq!(
+                h.get("user-agent").map(String::as_str),
+                Some(expected_ua.as_str()),
+                "path={path}"
+            );
+            assert_eq!(
+                h.get("accept").map(String::as_str),
+                Some("application/json"),
+                "path={path}"
+            );
+        }
+        assert_eq!(
+            cap["/wham-credits"].get("cookie").map(String::as_str),
+            Some("__cf_bm=bm_val_1")
+        );
+        assert_eq!(
+            cap["/wham-consume"].get("cookie").map(String::as_str),
+            Some("__cf_bm=bm_val_1; __oailb=lb_val_1")
+        );
+        assert_eq!(
+            cap["/wham-sub"].get("cookie").map(String::as_str),
+            Some("__cf_bm=bm_val_1; __oailb=lb_val_1")
+        );
+        // Ensure forbidden session cookie was never replayed
+        assert!(!cap["/wham-sub"]["cookie"].contains("session_secret"));
+    }
+    {
+        let body_json: serde_json::Value =
+            serde_json::from_str(&captured_bodies.lock().unwrap()["/oauth-refresh"]).unwrap();
+        assert_eq!(body_json["refresh_reason"], "proactive_expiry");
+        assert_eq!(body_json["grant_type"], "refresh_token");
+        assert_eq!(body_json["scope"], "openid profile email offline_access");
+    }
+
+    // Exercise public non-`_at` wrappers with invalid proxy (no external network traffic)
+    let bad_proxy = mk_test_proxy(97, "http", "bad host\r\n", -1, None, None);
+    assert!(
+        exchange_oauth_code_with_policy(
+            &pool,
+            42,
+            Some(&bad_proxy),
+            "c",
+            "v",
+            OPENAI_OAUTH_DEFAULT_REDIRECT_URI,
+            Some(&policy),
+            Some(custom_os),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        refresh_oauth_token_with_policy(
+            &pool,
+            42,
+            Some(&bad_proxy),
+            "rt",
+            Some(&policy),
+            Some(custom_os),
+            OAuthRefreshReason::Scheduled,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        fetch_wham_usage_with_profile(&pool, 42, Some(&bad_proxy), "t", None, Some(&policy), Some(custom_os))
+            .await
+            .is_err()
+    );
+    assert!(
+        fetch_wham_reset_credits_with_profile(&pool, 42, Some(&bad_proxy), "t", None, Some(&policy), Some(custom_os))
+            .await
+            .is_err()
+    );
+    assert!(
+        consume_wham_reset_credit_with_profile(
+            &pool,
+            42,
+            Some(&bad_proxy),
+            "t",
+            None,
+            Some("rc_1"),
+            "req_1",
+            Some(&policy),
+            Some(custom_os),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        fetch_subscription_expiry_with_profile(
+            &pool,
+            42,
+            Some(&bad_proxy),
+            "t",
+            None,
+            Some(&policy),
+            Some(custom_os),
+        )
+        .await
+        .is_err()
+    );
+}

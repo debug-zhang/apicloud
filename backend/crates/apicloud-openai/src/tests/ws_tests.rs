@@ -936,3 +936,143 @@ fn test_rewrite_capacity_shed_ws_frame() {
         );
     }
 }
+
+#[test]
+fn test_outbound_handshake_compat_key_semantics_and_isolation() {
+    let base_out = vec![
+        ("X-Codex-Installation-Id".into(), "inst-1".into()),
+        ("User-Agent".into(), "codex_cli_rs/0.1 (Mac OS 15.3.0; arm64) Ghostty".into()),
+        ("session_id".into(), "s-old".into()),
+        ("SESSION_ID".into(), "  s-final  ".into()),
+        ("x-unrelated".into(), "ignored-1".into()),
+    ];
+    let key_base = compute_outbound_handshake_compat_key(
+        7,
+        &base_out,
+        "wss://chatgpt.com/backend-api/codex/responses",
+        "full",
+        "tok-1",
+    );
+    assert_eq!(key_base.len(), 32);
+
+    // Same effective values in different order / casing / unrelated header produce identical key
+    let reordered = vec![
+        ("session_id".into(), "s-final".into()),
+        ("user-agent".into(), "codex_cli_rs/0.1 (Mac OS 15.3.0; arm64) Ghostty".into()),
+        ("x-codex-installation-id".into(), "inst-1".into()),
+        ("x-unrelated".into(), "ignored-2".into()),
+    ];
+    assert_eq!(
+        key_base,
+        compute_outbound_handshake_compat_key(
+            7,
+            &reordered,
+            "wss://chatgpt.com/backend-api/codex/responses",
+            "full",
+            "tok-1",
+        )
+    );
+
+    // Matches HeaderMap-based compute_handshake_compat_key for equivalent header map
+    let mut hm = HeaderMap::new();
+    hm.insert("x-codex-installation-id", HeaderValue::from_static("inst-1"));
+    hm.insert(
+        "user-agent",
+        HeaderValue::from_static("codex_cli_rs/0.1 (Mac OS 15.3.0; arm64) Ghostty"),
+    );
+    hm.insert("session_id", HeaderValue::from_static("s-final"));
+    assert_eq!(
+        key_base,
+        compute_handshake_compat_key(
+            7,
+            &hm,
+            "wss://chatgpt.com/backend-api/codex/responses",
+            "full",
+            "tok-1",
+        )
+    );
+
+    // Duplicate header override semantics: using last value differs from first value
+    let first_only = vec![
+        ("x-codex-installation-id".into(), "inst-1".into()),
+        ("user-agent".into(), "codex_cli_rs/0.1 (Mac OS 15.3.0; arm64) Ghostty".into()),
+        ("session_id".into(), "s-old".into()),
+    ];
+    assert_ne!(
+        key_base,
+        compute_outbound_handshake_compat_key(
+            7,
+            &first_only,
+            "wss://chatgpt.com/backend-api/codex/responses",
+            "full",
+            "tok-1",
+        )
+    );
+
+    // Isolates api_key_id, ws_url, fingerprint_mode, bearer_token, and tracked headers
+    assert_ne!(
+        key_base,
+        compute_outbound_handshake_compat_key(
+            8,
+            &reordered,
+            "wss://chatgpt.com/backend-api/codex/responses",
+            "full",
+            "tok-1",
+        )
+    );
+    assert_ne!(
+        key_base,
+        compute_outbound_handshake_compat_key(
+            7,
+            &reordered,
+            "wss://api.openai.com/v1/responses",
+            "full",
+            "tok-1",
+        )
+    );
+    assert_ne!(
+        key_base,
+        compute_outbound_handshake_compat_key(
+            7,
+            &reordered,
+            "wss://chatgpt.com/backend-api/codex/responses",
+            "device",
+            "tok-1",
+        )
+    );
+    assert_ne!(
+        key_base,
+        compute_outbound_handshake_compat_key(
+            7,
+            &reordered,
+            "wss://chatgpt.com/backend-api/codex/responses",
+            "full",
+            "tok-2",
+        )
+    );
+    for tracked in [
+        "session-id",
+        "session_id",
+        "conversation_id",
+        "x-codex-installation-id",
+        "x-codex-beta-features",
+        "x-openai-internal-codex-responses-lite",
+        "openai-beta",
+        "originator",
+        "user-agent",
+    ] {
+        let mut h = reordered.clone();
+        h.push((tracked.into(), "mutated-value".into()));
+        assert_ne!(
+            key_base,
+            compute_outbound_handshake_compat_key(
+                7,
+                &h,
+                "wss://chatgpt.com/backend-api/codex/responses",
+                "full",
+                "tok-1",
+            ),
+            "tracked header {tracked} must isolate compat key"
+        );
+    }
+}

@@ -49,13 +49,24 @@ pub struct WsPoolKey {
     pub handshake_compat_key: String,
 }
 
-/// Compute handshake compatibility key including `ws_url`, `fingerprint_mode`, and token digest (R2-060).
-pub fn compute_handshake_compat_key(
+const COMPAT_KEY_HEADERS: &[&str] = &[
+    "session-id",
+    "session_id",
+    "conversation_id",
+    "x-codex-installation-id",
+    "x-codex-beta-features",
+    "x-openai-internal-codex-responses-lite",
+    "openai-beta",
+    "originator",
+    "user-agent",
+];
+
+fn compute_compat_key_with_lookup<'a>(
     api_key_id: i64,
-    headers: &http::HeaderMap,
     ws_url: &str,
     fingerprint_mode: &str,
     bearer_token: &str,
+    mut lookup: impl FnMut(&str) -> Option<&'a str>,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"api_key_id=");
@@ -68,20 +79,10 @@ pub fn compute_handshake_compat_key(
     let tok_digest = Sha256::digest(bearer_token.as_bytes());
     hasher.update(&tok_digest[..8]);
     hasher.update(b"\n");
-    for name in [
-        "session-id",
-        "session_id",
-        "conversation_id",
-        "x-codex-installation-id",
-        "x-codex-beta-features",
-        "x-openai-internal-codex-responses-lite",
-        "openai-beta",
-        "originator",
-        "user-agent",
-    ] {
+    for &name in COMPAT_KEY_HEADERS {
         hasher.update(name.as_bytes());
         hasher.update(b"=");
-        if let Some(v) = headers.get(name).and_then(|h| h.to_str().ok()) {
+        if let Some(v) = lookup(name) {
             hasher.update(v.trim().as_bytes());
         }
         hasher.update(b"\n");
@@ -92,6 +93,38 @@ pub fn compute_handshake_compat_key(
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+/// Compute handshake compatibility key including `ws_url`, `fingerprint_mode`, and token digest (R2-060).
+pub fn compute_handshake_compat_key(
+    api_key_id: i64,
+    headers: &http::HeaderMap,
+    ws_url: &str,
+    fingerprint_mode: &str,
+    bearer_token: &str,
+) -> String {
+    compute_compat_key_with_lookup(api_key_id, ws_url, fingerprint_mode, bearer_token, |name| {
+        headers.get(name).and_then(|h| h.to_str().ok())
+    })
+}
+
+/// Compute handshake compatibility key from the converged/sanitized outbound header list.
+/// Matches headers ASCII case-insensitively and uses the last value on duplicate header names
+/// to mirror HTTP override semantics.
+pub fn compute_outbound_handshake_compat_key(
+    api_key_id: i64,
+    outbound_headers: &[(String, String)],
+    ws_url: &str,
+    fingerprint_mode: &str,
+    bearer_token: &str,
+) -> String {
+    compute_compat_key_with_lookup(api_key_id, ws_url, fingerprint_mode, bearer_token, |name| {
+        outbound_headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    })
 }
 
 struct IdleWsEntry {
