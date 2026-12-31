@@ -438,9 +438,59 @@ fn test_session_mode_with_absent_optional_ids_handles_none_branches_safely() {
     assert!(hdrs.iter().any(|(k, v)| k == "x-codex-installation-id" && v == "inst-only"));
     assert!(!hdrs.iter().any(|(k, _)| k == "session_id"));
 
-    let mut body = json!({ "model": "gpt-5.4" });
+    let mut body = json!({ "model": "gpt-5.4", "request_country": "US" });
     apply_fingerprint_body(&mut body, &sparse);
     assert_eq!(body["client_metadata"]["x-codex-installation-id"], "inst-only");
     assert!(body.get("prompt_cache_key").is_none());
+    assert!(body.get("request_country").is_none());
     assert!(body["client_metadata"].get("x-codex-turn-metadata").is_none());
+}
+
+#[test]
+fn test_request_country_stripped_in_session_and_full_but_kept_in_device() {
+    let seed = generate_fingerprint_seed();
+    let hdrs = HeaderMap::new();
+
+    for mode in ["session", "full"] {
+        let acc = mk_test_account(
+            30,
+            AccountAuthType::Oauth,
+            json!({}),
+            json!({
+                CODEX_FINGERPRINT_MODE_KEY: mode,
+                CODEX_FINGERPRINT_SEED_KEY: seed,
+            }),
+        );
+        let ids = resolve_codex_fingerprint_ids(&acc, &hdrs, "off").unwrap();
+        let mut body = json!({
+            "model": "gpt-5.4",
+            "request_country": "JP"
+        });
+        apply_fingerprint_body(&mut body, &ids);
+        assert!(
+            body.get("request_country").is_none(),
+            "request_country must be stripped in {mode} mode"
+        );
+    }
+
+    let dev_acc = mk_test_account(
+        31,
+        AccountAuthType::Oauth,
+        json!({}),
+        json!({
+            CODEX_FINGERPRINT_MODE_KEY: "device",
+            CODEX_FINGERPRINT_SEED_KEY: seed,
+        }),
+    );
+    let dev_ids = resolve_codex_fingerprint_ids(&dev_acc, &hdrs, "off").unwrap();
+    let mut dev_body = json!({
+        "model": "gpt-5.4",
+        "request_country": "JP"
+    });
+    apply_fingerprint_body(&mut dev_body, &dev_ids);
+    assert_eq!(
+        dev_body.get("request_country").and_then(Value::as_str),
+        Some("JP"),
+        "request_country must be retained in device mode"
+    );
 }

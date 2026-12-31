@@ -8,6 +8,22 @@ use serde_json::Value;
 
 const MAX_RETRY_AFTER_SECS: u64 = 86_400; // 24h cap (R2-250)
 const MAX_X_ERROR_JSON_HEADER_BYTES: usize = 4096;
+const MAX_ERROR_SUBREASON_CHARS: usize = 64;
+
+/// Extract trimmed upstream error subreason from JSON `$.response.error.subreason` or
+/// `$.error.subreason`, char-safely truncated to 64 characters.
+pub fn extract_upstream_error_subreason(body_text: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(body_text).ok()?;
+    let raw = val
+        .pointer("/response/error/subreason")
+        .or_else(|| val.pointer("/error/subreason"))
+        .and_then(Value::as_str)?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.chars().take(MAX_ERROR_SUBREASON_CHARS).collect())
+}
 
 /// Safely decode base64 `x-error-json` response header (<= 4096B) and extract lowercase
 /// `$.error.code` or `$.code`. Returns `None` for missing, oversized, or malformed values.
@@ -397,6 +413,9 @@ pub fn classify_upstream_error(
             | "rate_limit_exceeded"
             | "route_rate_limit_exceeded"
             | "spend_limit_reached"
+            | "api_key_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "organization_spend_limit_exceeded"
             | "credit_balance_exhausted"
             | "organization_usage_limit_exceeded"
             | "usage_not_included"

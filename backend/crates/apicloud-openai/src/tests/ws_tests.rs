@@ -445,6 +445,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
         q.push_back(IdleWsEntry {
             created_at: Instant::now(),
             checkout_tx: tx,
+            max_message_bytes: None,
         });
         ws_pool.idle.insert(stale_key, Arc::new(Mutex::new(q)));
     }
@@ -478,6 +479,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
         Arc::new(Mutex::new(VecDeque::from([IdleWsEntry {
             created_at: Instant::now(),
             checkout_tx: tx_p,
+            max_message_bytes: None,
         }]))),
     );
     ws_pool.evict_account(3);
@@ -499,6 +501,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
         Arc::new(Mutex::new(VecDeque::from([IdleWsEntry {
             created_at: Instant::now(),
             checkout_tx: stall_tx,
+            max_message_bytes: None,
         }]))),
     );
     let recovered = ws_pool
@@ -1056,6 +1059,8 @@ fn test_outbound_handshake_compat_key_semantics_and_isolation() {
         "conversation_id",
         "x-codex-installation-id",
         "x-codex-beta-features",
+        "x-codex-exclude",
+        "x-codex-exclude-stream-fields",
         "x-openai-internal-codex-responses-lite",
         "openai-beta",
         "originator",
@@ -1075,4 +1080,116 @@ fn test_outbound_handshake_compat_key_semantics_and_isolation() {
             "tracked header {tracked} must isolate compat key"
         );
     }
+}
+
+#[test]
+fn test_parse_ws_max_message_bytes_and_exclude_header_isolation() {
+    // 1. HeaderMap compat key isolates x-codex-exclude and x-codex-exclude-stream-fields
+    let base_hdrs = HeaderMap::new();
+    let base_key = compute_handshake_compat_key(1, &base_hdrs, "wss://up/v1", "full", "tok");
+    for name in ["x-codex-exclude", "x-codex-exclude-stream-fields"] {
+        let mut h = base_hdrs.clone();
+        h.insert(name, HeaderValue::from_static("reasoning.encrypted_content"));
+        assert_ne!(
+            base_key,
+            compute_handshake_compat_key(1, &h, "wss://up/v1", "full", "tok"),
+            "compat key must isolate {name}"
+        );
+    }
+
+    // 2. parse_ws_max_message_bytes boundary checks
+    assert_eq!(parse_ws_max_message_bytes(&HeaderMap::new()), None);
+    for (raw, expected) in [
+        ("", None),
+        ("   ", None),
+        ("abc", None),
+        ("-1024", None),
+        ("0", None),
+        ("4095", None),
+        ("4096", Some(4096)),
+        ("  65536  ", Some(65536)),
+        ("33554432", Some(UPSTREAM_WS_MAX_MESSAGE_SIZE)),
+        ("99999999", Some(UPSTREAM_WS_MAX_MESSAGE_SIZE)),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-codex-websocket-max-message-bytes",
+            HeaderValue::from_str(raw).unwrap(),
+        );
+        assert_eq!(parse_ws_max_message_bytes(&h), expected, "raw={raw:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_ws_pool_preserves_max_message_bytes_across_reuse() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let mut len = 0usize;
+        while len < buf.len() {
+            let n = stream.read(&mut buf[len..]).await.unwrap();
+            if n == 0 {
+                return;
+            }
+            len += n;
+            if buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let req_text = String::from_utf8_lossy(&buf[..len]);
+        let ws_key = req_text
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let accept = crate::test_support::ws_accept_key(&ws_key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\
+             x-codex-websocket-max-message-bytes: 16384\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        while let Some(frame) = read_ws_frame(&mut stream).await {
+            if frame.opcode == 0x8 {
+                let _ = write_ws_frame(&mut stream, &RawWsFrame::close(1000, "")).await;
+                break;
+            }
+        }
+    });
+
+    let http_pool = UpstreamClientPool::new();
+    let ws_pool = UpstreamWsPool::new();
+    let key = UpstreamWsPool::make_key(42, None, "max-msg-reuse".into());
+    let ws_url = format!("ws://{addr}/v1/responses");
+
+    let conn1 = ws_pool
+        .checkout_or_dial(&http_pool, key.clone(), false, None, &ws_url, "tok", &[], false)
+        .await
+        .unwrap();
+    assert!(!conn1.reused);
+    assert_eq!(conn1.max_message_bytes, Some(16384));
+
+    ws_pool.checkin(conn1).await;
+
+    let conn2 = ws_pool
+        .checkout_or_dial(&http_pool, key, false, None, &ws_url, "tok", &[], false)
+        .await
+        .unwrap();
+    assert!(conn2.reused);
+    assert_eq!(conn2.max_message_bytes, Some(16384));
+
+    ws_close_with_timeout(conn2.ws);
+    ws_pool.evict_all();
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
 }

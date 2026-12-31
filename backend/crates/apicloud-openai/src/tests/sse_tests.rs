@@ -599,6 +599,163 @@ fn test_parse_codex_ratelimit_headers_all_branches_and_edge_values() {
 }
 
 #[test]
+fn test_parse_codex_ratelimit_headers_state_and_extra_families() {
+    // 1. State-only headers (`x-codex-rate-limit-reached-type`, `x-codex-active-limit`) return Some with timestamp
+    let mut state_only = HeaderMap::new();
+    state_only.insert(
+        "x-codex-rate-limit-reached-type",
+        HeaderValue::from_static("  primary_window-v2  "),
+    );
+    state_only.insert(
+        "x-codex-active-limit",
+        HeaderValue::from_static("codex_bengalfox"),
+    );
+    let sp = parse_codex_ratelimit_headers(&state_only).expect("state headers must return Some");
+    assert!(sp["codex_usage_updated_at"].is_string());
+    assert_eq!(sp["codex_rate_limit_reached_type"], "primary_window-v2");
+    assert_eq!(sp["codex_active_limit"], "codex_bengalfox");
+    assert!(sp.get("codex_extra_limits").is_none());
+
+    // 2. Reject invalid chars / empty / over-length (>64) state tokens
+    for bad in ["", "   ", "bad space", "bad/slash", "bad;semi", "中文"] {
+        let mut h = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(bad) {
+            h.insert("x-codex-rate-limit-reached-type", v.clone());
+            h.insert("x-codex-active-limit", v);
+            assert!(
+                parse_codex_ratelimit_headers(&h).is_none(),
+                "must reject invalid token {bad:?}"
+            );
+        }
+    }
+    let mut over64 = HeaderMap::new();
+    let too_long = "a".repeat(65);
+    over64.insert(
+        "x-codex-rate-limit-reached-type",
+        HeaderValue::from_str(&too_long).unwrap(),
+    );
+    over64.insert(
+        "x-codex-active-limit",
+        HeaderValue::from_str(&too_long).unwrap(),
+    );
+    assert!(parse_codex_ratelimit_headers(&over64).is_none());
+
+    // Boundary: exact length 64 is accepted
+    let mut exact64 = HeaderMap::new();
+    let ok64 = "b".repeat(64);
+    exact64.insert(
+        "x-codex-active-limit",
+        HeaderValue::from_str(&ok64).unwrap(),
+    );
+    let ep = parse_codex_ratelimit_headers(&exact64).unwrap();
+    assert_eq!(ep["codex_active_limit"], ok64);
+
+    // 3. Multi-family dynamic parsing, skipping standard x-codex-primary/secondary, clamping, NaN/Inf filtering
+    let mut multi = HeaderMap::new();
+    multi.insert("x-codex-primary-used-percent", HeaderValue::from_static("10"));
+    multi.insert("x-codex-secondary-used-percent", HeaderValue::from_static("20"));
+    multi.insert(
+        "x-codex-secondary-primary-used-percent",
+        HeaderValue::from_static("120.5"),
+    );
+    multi.insert(
+        "x-codex-secondary-secondary-used-percent",
+        HeaderValue::from_static("-3.5"),
+    );
+    multi.insert(
+        "x-codex-secondary-primary-reset-at",
+        HeaderValue::from_static("1700000000"),
+    );
+    multi.insert(
+        "x-codex-secondary-secondary-reset-at",
+        HeaderValue::from_static("1700003600"),
+    );
+    multi.insert(
+        "x-codex-bengalfox-primary-used-percent",
+        HeaderValue::from_static("42.25"),
+    );
+    multi.insert(
+        "x-codex-bengalfox-primary-reset-after-seconds",
+        HeaderValue::from_static("300"),
+    );
+    multi.insert(
+        "x-codex-bengalfox-secondary-reset-after-seconds",
+        HeaderValue::from_static("7200"),
+    );
+    multi.insert(
+        "x-codex-bengalfox-primary-window-minutes",
+        HeaderValue::from_static("60"),
+    );
+    multi.insert(
+        "x-codex-bengalfox-secondary-window-minutes",
+        HeaderValue::from_static("10080"),
+    );
+    // NaN/Inf-only family must be ignored cleanly
+    multi.insert("x-ghost-primary-used-percent", HeaderValue::from_static("NaN"));
+    multi.insert("x-ghost-secondary-used-percent", HeaderValue::from_static("inf"));
+    // Invalid family name (contains underscore is valid; length > 48 is invalid)
+    let long_fam = format!("x-{}-primary-used-percent", "f".repeat(49));
+    multi.insert(
+        http::header::HeaderName::from_bytes(long_fam.as_bytes()).unwrap(),
+        HeaderValue::from_static("50"),
+    );
+    // Underscore inside family name is valid
+    multi.insert("x-codex_alt-primary-used-percent", HeaderValue::from_static("33.0"));
+    // Non-ASCII/invalid chars cannot form HeaderName, test invalid dot char in family name
+    multi.insert("x-bad.fam-primary-used-percent", HeaderValue::from_static("50"));
+
+    let mp = parse_codex_ratelimit_headers(&multi).unwrap();
+    assert_eq!(mp["codex_5h_used_percent"], 10.0);
+    assert_eq!(mp["codex_7d_used_percent"], 20.0);
+    let extra = mp["codex_extra_limits"].as_object().unwrap();
+    assert!(!extra.contains_key("codex"));
+    assert!(!extra.contains_key("ghost"));
+    assert!(!extra.contains_key("bad.fam"));
+    assert!(!extra.contains_key(&"f".repeat(49)));
+    assert_eq!(extra["codex-secondary"]["primary_used_percent"], 100.0);
+    assert_eq!(extra["codex-secondary"]["secondary_used_percent"], 0.0);
+    assert_eq!(extra["codex-secondary"]["primary_reset_at"], 1700000000);
+    assert_eq!(extra["codex-secondary"]["secondary_reset_at"], 1700003600);
+    assert_eq!(extra["codex-bengalfox"]["primary_used_percent"], 42.25);
+    assert_eq!(extra["codex-bengalfox"]["primary_reset_after_seconds"], 300);
+    assert_eq!(extra["codex-bengalfox"]["secondary_reset_after_seconds"], 7200);
+    assert_eq!(extra["codex-bengalfox"]["primary_window_minutes"], 60);
+    assert_eq!(extra["codex-bengalfox"]["secondary_window_minutes"], 10080);
+    assert_eq!(extra["codex_alt"]["primary_used_percent"], 33.0);
+
+    // 4. Extra-only header (no standard x-codex-primary/secondary/credits) returns Some with updated_at
+    let mut extra_only = HeaderMap::new();
+    extra_only.insert(
+        "x-codex-bengalfox-primary-used-percent",
+        HeaderValue::from_static("55.5"),
+    );
+    let xo = parse_codex_ratelimit_headers(&extra_only).unwrap();
+    assert!(xo["codex_usage_updated_at"].is_string());
+    assert_eq!(xo["codex_extra_limits"]["codex-bengalfox"]["primary_used_percent"], 55.5);
+
+    // 5. 8-family deterministic sorted truncation cap
+    let mut cap = HeaderMap::new();
+    for i in (0..12).rev() {
+        let name = format!("x-fam-{i:02}-primary-used-percent");
+        cap.insert(
+            http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            HeaderValue::from_str(&format!("{i}")).unwrap(),
+        );
+    }
+    let cp = parse_codex_ratelimit_headers(&cap).unwrap();
+    let cap_obj = cp["codex_extra_limits"].as_object().unwrap();
+    assert_eq!(cap_obj.len(), 8);
+    let mut keys: Vec<&str> = cap_obj.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "fam-00", "fam-01", "fam-02", "fam-03", "fam-04", "fam-05", "fam-06", "fam-07"
+        ]
+    );
+}
+
+#[test]
 fn test_low_level_scanner_helpers_edge_cases() {
     assert!(!contains_subslice(b"abc", b""));
     assert!(!contains_subslice(b"ab", b"abc"));

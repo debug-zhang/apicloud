@@ -1250,7 +1250,12 @@ impl FirstOutputStage {
     }
 }
 
-/// Extract Codex 5h/7d rate-limit and credits headers into JSON patch for `accounts.extra` (R2-033).
+const MAX_EXTRA_LIMIT_FAMILIES: usize = 8;
+const MAX_LIMIT_FAMILY_NAME_LEN: usize = 48;
+const MAX_LIMIT_HEADER_TOKEN_LEN: usize = 64;
+
+/// Extract Codex 5h/7d rate-limit, credits, limit-state, and dynamic extra limit-family headers
+/// into a JSON patch for `accounts.extra` (R2-033).
 pub fn parse_codex_ratelimit_headers(headers: &http::HeaderMap) -> Option<Value> {
     let p_used = header_f64(headers, "x-codex-primary-used-percent");
     let p_reset_at = header_i64(headers, "x-codex-primary-reset-at");
@@ -1265,11 +1270,26 @@ pub fn parse_codex_ratelimit_headers(headers: &http::HeaderMap) -> Option<Value>
     let credits_unlimited = header_bool(headers, "x-codex-credits-unlimited");
     let credits_balance = header_f64(headers, "x-codex-credits-balance");
 
+    let reached_type = header_safe_token(
+        headers,
+        "x-codex-rate-limit-reached-type",
+        MAX_LIMIT_HEADER_TOKEN_LEN,
+    );
+    let active_limit = header_safe_token(
+        headers,
+        "x-codex-active-limit",
+        MAX_LIMIT_HEADER_TOKEN_LEN,
+    );
+    let extra_limits = parse_extra_limit_families(headers);
+
     if p_used.is_none()
         && s_used.is_none()
         && credits_has.is_none()
         && credits_unlimited.is_none()
         && credits_balance.is_none()
+        && reached_type.is_none()
+        && active_limit.is_none()
+        && extra_limits.is_empty()
     {
         return None;
     }
@@ -1333,8 +1353,103 @@ pub fn parse_codex_ratelimit_headers(headers: &http::HeaderMap) -> Option<Value>
     if let Some(v) = credits_balance {
         map.insert("codex_credits_balance".into(), serde_json::json!(v));
     }
+    if let Some(v) = reached_type {
+        map.insert("codex_rate_limit_reached_type".into(), Value::String(v));
+    }
+    if let Some(v) = active_limit {
+        map.insert("codex_active_limit".into(), Value::String(v));
+    }
+    if !extra_limits.is_empty() {
+        let mut extra_obj = serde_json::Map::new();
+        for (family, fields) in extra_limits.into_iter().take(MAX_EXTRA_LIMIT_FAMILIES) {
+            extra_obj.insert(family, Value::Object(fields));
+        }
+        map.insert("codex_extra_limits".into(), Value::Object(extra_obj));
+    }
 
     Some(Value::Object(map))
+}
+
+fn is_valid_limit_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn header_safe_token(headers: &http::HeaderMap, name: &str, max_len: usize) -> Option<String> {
+    let s = headers.get(name)?.to_str().ok()?.trim();
+    is_valid_limit_token(s, max_len).then(|| s.to_string())
+}
+
+fn parse_extra_limit_families(
+    headers: &http::HeaderMap,
+) -> std::collections::BTreeMap<String, serde_json::Map<String, Value>> {
+    const SUFFIX_SPECS: &[(&str, &str, bool)] = &[
+        ("-primary-used-percent", "primary_used_percent", true),
+        ("-secondary-used-percent", "secondary_used_percent", true),
+        ("-primary-reset-at", "primary_reset_at", false),
+        ("-secondary-reset-at", "secondary_reset_at", false),
+        (
+            "-primary-reset-after-seconds",
+            "primary_reset_after_seconds",
+            false,
+        ),
+        (
+            "-secondary-reset-after-seconds",
+            "secondary_reset_after_seconds",
+            false,
+        ),
+        ("-primary-window-minutes", "primary_window_minutes", false),
+        (
+            "-secondary-window-minutes",
+            "secondary_window_minutes",
+            false,
+        ),
+    ];
+
+    let mut families: std::collections::BTreeMap<String, serde_json::Map<String, Value>> =
+        std::collections::BTreeMap::new();
+
+    for (name, raw_val) in headers.iter() {
+        let Some(after_prefix) = name.as_str().strip_prefix("x-") else {
+            continue;
+        };
+        let Some((family, field_key, is_percent)) = SUFFIX_SPECS.iter().find_map(|&(suf, key, pct)| {
+            after_prefix
+                .strip_suffix(suf)
+                .map(|fam| (fam, key, pct))
+        }) else {
+            continue;
+        };
+        // Skip standard x-codex-primary-* / x-codex-secondary-* headers.
+        if family == "codex" || !is_valid_limit_token(family, MAX_LIMIT_FAMILY_NAME_LEN) {
+            continue;
+        }
+        let Ok(raw_str) = raw_val.to_str() else {
+            continue;
+        };
+        let trimmed = raw_str.trim();
+        let parsed = if is_percent {
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(|f| serde_json::json!(f.clamp(0.0, 100.0)))
+        } else {
+            trimmed.parse::<i64>().ok().map(|n| serde_json::json!(n))
+        };
+        let Some(val) = parsed else {
+            continue;
+        };
+        families
+            .entry(family.to_string())
+            .or_default()
+            .entry(field_key.to_string())
+            .or_insert(val);
+    }
+
+    families
 }
 
 fn header_bool(headers: &http::HeaderMap, name: &str) -> Option<bool> {

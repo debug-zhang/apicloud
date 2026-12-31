@@ -29,6 +29,23 @@ const WS_REJECTION_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const UPSTREAM_WS_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 pub const UPSTREAM_WS_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32 MiB
 pub const UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+const MIN_WS_MAX_MESSAGE_BYTES: usize = 4096;
+
+/// Parse `x-codex-websocket-max-message-bytes` response header into a validated message-size cap.
+/// Values below `MIN_WS_MAX_MESSAGE_BYTES` or malformed values return `None`; values above
+/// `UPSTREAM_WS_MAX_MESSAGE_SIZE` are clamped down to `UPSTREAM_WS_MAX_MESSAGE_SIZE`.
+pub fn parse_ws_max_message_bytes(headers: &http::HeaderMap) -> Option<usize> {
+    let raw = headers
+        .get("x-codex-websocket-max-message-bytes")?
+        .to_str()
+        .ok()?
+        .trim();
+    let parsed = raw.parse::<usize>().ok()?;
+    if parsed < MIN_WS_MAX_MESSAGE_BYTES {
+        return None;
+    }
+    Some(parsed.min(UPSTREAM_WS_MAX_MESSAGE_SIZE))
+}
 
 /// Structured upstream WS handshake failure preserving HTTP status, headers, and body
 /// so gateway callers can run `classify_upstream_error` accurately (R2-061).
@@ -55,6 +72,8 @@ const COMPAT_KEY_HEADERS: &[&str] = &[
     "conversation_id",
     "x-codex-installation-id",
     "x-codex-beta-features",
+    "x-codex-exclude",
+    "x-codex-exclude-stream-fields",
     "x-openai-internal-codex-responses-lite",
     "openai-beta",
     "originator",
@@ -130,6 +149,7 @@ pub fn compute_outbound_handshake_compat_key(
 struct IdleWsEntry {
     created_at: Instant,
     checkout_tx: oneshot::Sender<oneshot::Sender<Option<WreqWebSocket>>>,
+    pub max_message_bytes: Option<usize>,
 }
 
 pub struct CheckedOutWs {
@@ -138,6 +158,7 @@ pub struct CheckedOutWs {
     pub key: WsPoolKey,
     pub reused: bool,
     pub response_headers: http::HeaderMap,
+    pub max_message_bytes: Option<usize>,
 }
 
 impl CheckedOutWs {
@@ -277,6 +298,7 @@ impl UpstreamWsPool {
                         key,
                         reused: true,
                         response_headers: http::HeaderMap::new(),
+                        max_message_bytes: entry.max_message_bytes,
                     });
                 }
             }
@@ -430,12 +452,14 @@ impl UpstreamWsPool {
                 })
             })?;
 
+        let max_message_bytes = parse_ws_max_message_bytes(&up_headers);
         Ok(CheckedOutWs {
             ws,
             created_at: Instant::now(),
             key,
             reused: false,
             response_headers: up_headers,
+            max_message_bytes,
         })
     }
 
@@ -467,6 +491,7 @@ impl UpstreamWsPool {
         }
         let created_at = conn.created_at;
         let key = conn.key;
+        let max_message_bytes = conn.max_message_bytes;
         let mut ws = conn.ws;
 
         let (checkout_tx, mut checkout_rx) =
@@ -574,6 +599,7 @@ impl UpstreamWsPool {
         guard.push_back(IdleWsEntry {
             created_at,
             checkout_tx,
+            max_message_bytes,
         });
     }
 

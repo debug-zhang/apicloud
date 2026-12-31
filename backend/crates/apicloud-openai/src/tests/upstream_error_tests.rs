@@ -1062,3 +1062,63 @@ fn test_x_error_json_decoding_and_codex_cfbdbdc_error_codes() {
         );
     }
 }
+
+#[test]
+fn test_tiered_spend_limit_codes_and_extract_subreason() {
+    let empty = HeaderMap::new();
+
+    // 1. 3 tiered spend limit codes -> Rule 6 UsageLimitOrQuota (403/429/5xx, never HTTP 400)
+    for code in [
+        "api_key_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded",
+    ] {
+        let body = format!(r#"{{"error":{{"code":"{code}","message":"spend limit hit"}}}}"#);
+        for status in [403u16, 429, 500, 503] {
+            assert_eq!(
+                classify_upstream_error(status, &empty, &body),
+                UpstreamErrorAction::UsageLimitOrQuota { retry_after_secs: None },
+                "status={status} code={code}"
+            );
+        }
+        assert_eq!(
+            classify_upstream_error(400, &empty, &body),
+            UpstreamErrorAction::ClientOrPolicyError,
+            "HTTP 400 must never penalize for {code}"
+        );
+    }
+
+    // 2. extract_upstream_error_subreason: normal, priority, missing, invalid JSON, multibyte truncation
+    assert_eq!(
+        extract_upstream_error_subreason(r#"{"error":{"subreason":"  workspace_quota_cap  "}}"#)
+            .as_deref(),
+        Some("workspace_quota_cap")
+    );
+    assert_eq!(
+        extract_upstream_error_subreason(
+            r#"{"response":{"error":{"subreason":"nested_reason"}},"error":{"subreason":"outer_reason"}}"#
+        )
+        .as_deref(),
+        Some("nested_reason")
+    );
+    for none_case in [
+        "",
+        "not json at all",
+        r#"{"error":{}}"#,
+        r#"{"error":{"subreason":""}}"#,
+        r#"{"error":{"subreason":"   "}}"#,
+        r#"{"error":{"subreason":123}}"#,
+        r#"{"response":{"error":{"subreason":null}}}"#,
+    ] {
+        assert_eq!(
+            extract_upstream_error_subreason(none_case),
+            None,
+            "expected None for {none_case:?}"
+        );
+    }
+    let long_mb = "超".repeat(80);
+    let body_mb = format!(r#"{{"response":{{"error":{{"subreason":"{long_mb}"}}}}}}"#);
+    let extracted = extract_upstream_error_subreason(&body_mb).expect("must extract multibyte subreason");
+    assert_eq!(extracted.chars().count(), 64);
+    assert_eq!(extracted, "超".repeat(64));
+}

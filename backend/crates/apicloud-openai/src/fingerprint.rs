@@ -593,14 +593,17 @@ pub fn apply_fingerprint_body(val: &mut Value, ids: &CodexFingerprintIds) {
         }
     }
 
-    // R2-062: In Session/Full convergence mode, always converge `prompt_cache_key` to the
-    // account-scoped session/thread identity so member-specific sticky hashes do not leak upstream.
+    // R2-062: In Session/Full convergence mode, strip geo-identifying `request_country` and
+    // always converge `prompt_cache_key` to the account-scoped session/thread identity so
+    // member-specific sticky hashes do not leak upstream.
     if matches!(
         ids.mode,
         CodexFingerprintMode::Session | CodexFingerprintMode::Full
-    ) && let Some(new_key) = ids.session_id.as_ref()
-    {
-        root.insert("prompt_cache_key".into(), Value::String(new_key.clone()));
+    ) {
+        root.remove("request_country");
+        if let Some(new_key) = ids.session_id.as_ref() {
+            root.insert("prompt_cache_key".into(), Value::String(new_key.clone()));
+        }
     }
 }
 
