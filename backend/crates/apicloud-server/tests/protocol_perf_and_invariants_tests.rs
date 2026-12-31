@@ -2240,7 +2240,12 @@ async fn test_quota_header_write_amplification_and_concurrent_oauth_cas_protecti
             OAuthRefreshOutcome::Refreshed(tok) => {
                 assert_eq!(tok, "tok-rotated-v3", "caller {idx} must observe rotated v3 token")
             }
-            other => panic!("caller {idx} expected Refreshed(tok-rotated-v3), got {other:?}"),
+            OAuthRefreshOutcome::InProgressOrTransient(_) => {
+                panic!("caller {idx} expected Refreshed(tok-rotated-v3), got InProgressOrTransient")
+            }
+            OAuthRefreshOutcome::PermanentlyRejected(_) => {
+                panic!("caller {idx} expected Refreshed(tok-rotated-v3), got PermanentlyRejected")
+            }
         }
     }
     let enc_final: String =

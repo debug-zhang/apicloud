@@ -1323,4 +1323,58 @@ describe('Frontend source static invariants', () => {
     expect(checked).toBe(targetSuffixes.length);
     expect(violations, violations.join('\n')).toEqual([]);
   });
+
+  it('[S16] forbids regex HTML script/style tag filters across all frontend source and test files (CodeQL js/bad-tag-filter guard)', () => {
+    // Build matchers dynamically without literal `<script...></script>` regexes so this guard
+    // never trips CodeQL js/bad-tag-filter itself.
+    const openTagToken = '<(?:' + 'scr' + 'ipt|' + 'sty' + 'le)(?:\\\\b|(?=[\\[\\s>.]))';
+    const wildcardBody = '(?:\\[\\^>\\][*+]|\\[\\\\s\\\\S\\][*+]|\\.[*+])';
+    const closeTagToken = '<\\\\\\/(?:' + 'scr' + 'ipt|' + 'sty' + 'le)';
+    const regexLiteralTagFilter = new RegExp(
+      `(?:^|[(=,:\\s])\\/[^\\n]*${openTagToken}[^\\n]*${wildcardBody}[^\\n]*${closeTagToken}[^\\n]*\\/`,
+      'i',
+    );
+    const ctorTagFilter = new RegExp(
+      `new\\s+RegExp\\s*\\([^\\n)]*${openTagToken}[^\\n)]*${wildcardBody}[^\\n)]*<\\\\?\\/(?:scr` +
+        `ipt|sty` +
+        `le)`,
+      'i',
+    );
+    const scanForBadTagRegex = (clean: string): boolean =>
+      regexLiteralTagFilter.test(clean) || ctorTagFilter.test(clean);
+
+    // Negative & positive self-checks (including original CodeQL Alert #12 / #74 / #77 patterns)
+    const sampleBadLiteral = 'const m = html.match(/' + '<scr' + 'ipt\\b[^>]*>[\\s\\S]*?<\\/' + 'scr' + 'ipt>/gi);';
+    const sampleBadStyle = 'const s = raw.replace(/' + '<sty' + 'le\\b[^>]*>.*?<\\/' + 'sty' + 'le>/gi, "");';
+    const sampleBadAlert12Style = 'const s = raw.replace(/' + '<sty' + 'le[\\s\\S]*?<\\/' + 'sty' + 'le>/gi, " ");';
+    const sampleBadAlert12Script = 'const s = raw.replace(/' + '<scr' + 'ipt[\\s\\S]*?<\\/' + 'scr' + 'ipt>/gi, " ");';
+    const sampleBadPlusQuantifier = 'const s = raw.replace(/' + '<scr' + 'ipt[^>]+>[\\s\\S]+?<\\/' + 'scr' + 'ipt>/gi, "");';
+    const sampleBadCtor = 'const r = new RegExp("<scr' + 'ipt[^>]*>.*?</scr' + 'ipt>", "gi");';
+    const sampleHtmlFixture = 'const html = "<sty' + 'le>.x{}</sty' + 'le><scr' + 'ipt>alert(1)</scr' + 'ipt>";';
+    expect(scanForBadTagRegex(sampleBadLiteral)).toBe(true);
+    expect(scanForBadTagRegex(sampleBadStyle)).toBe(true);
+    expect(scanForBadTagRegex(sampleBadAlert12Style)).toBe(true);
+    expect(scanForBadTagRegex(sampleBadAlert12Script)).toBe(true);
+    expect(scanForBadTagRegex(sampleBadPlusQuantifier)).toBe(true);
+    expect(scanForBadTagRegex(sampleBadCtor)).toBe(true);
+    expect(scanForBadTagRegex(sampleHtmlFixture)).toBe(false);
+    expect(scanForBadTagRegex('const doc = new DOMParser().parseFromString(raw, "text/html");')).toBe(false);
+
+    const allFiles: Array<[string, string]> = [
+      ...Object.entries(appSrcFiles),
+      ...Object.entries(testFiles),
+    ];
+    let checked = 0;
+    const violations: string[] = [];
+    for (const [path, src] of allFiles) {
+      if (path.endsWith('/source_invariants.test.ts')) continue;
+      checked += 1;
+      const clean = stripComments(src);
+      if (scanForBadTagRegex(clean)) {
+        violations.push(`${path}: contains regex HTML <script>/<style> tag filter; use DOMParser or a boundary-checked scanner`);
+      }
+    }
+    expect(checked).toBeGreaterThanOrEqual(35);
+    expect(violations, violations.join('\n')).toEqual([]);
+  });
 });

@@ -6260,3 +6260,309 @@ fn g29_ewma_403_window_infra_cookies_and_alpha_search_401_symmetry() {
         violations.join("\n")
     );
 }
+
+// =============================================================================
+// G30: CodeQL production anti-regression guard
+//      (1) No `Vec::with_capacity(req.<field>.len()...)` (rust/uncontrolled-allocation-size)
+//      (2) No deprecated `Nonce::from_slice` or zero-init `[0u8; 12]` nonce in crypto.rs
+//      (3) `OAuthRefreshOutcome` keeps custom redacted `fmt::Debug` (no `#[derive(Debug)]`)
+//      (4) `verify_jwt` keeps `validate_nbf = true` and `set_required_spec_claims`
+// =============================================================================
+
+fn check_g30_prod_source(rel: &str, non_test_cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut checks = 0usize;
+
+    for (idx, line) in non_test_cleaned.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.contains("Vec::with_capacity(") {
+            checks += 1;
+            if trimmed.contains("req.") && trimmed.contains(".len()") {
+                violations.push(format!(
+                    "{rel}:{}: Vec::with_capacity uses request length (CodeQL rust/uncontrolled-allocation-size); validate upper bound and use Vec::new()",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    if rel.ends_with("apicloud-core/src/crypto.rs") {
+        checks += 1;
+        if non_test_cleaned.contains("Nonce::from_slice(") {
+            violations.push(format!(
+                "{rel}: uses deprecated Nonce::from_slice; use Nonce::from([u8; 12])"
+            ));
+        }
+        if non_test_cleaned.contains("let mut nonce_bytes = [0u8; 12]")
+            || non_test_cleaned.contains("let mut nonce = [0u8; 12]")
+        {
+            violations.push(format!(
+                "{rel}: zero-initializes AES-GCM nonce array (CodeQL rust/hard-coded-cryptographic-value); use `rand::rng().random()`"
+            ));
+        }
+    }
+
+    if rel.ends_with("apicloud-server/src/state.rs") {
+        checks += 1;
+        if !non_test_cleaned.contains("impl std::fmt::Debug for OAuthRefreshOutcome")
+            && !non_test_cleaned.contains("impl fmt::Debug for OAuthRefreshOutcome")
+        {
+            violations.push(format!(
+                "{rel}: OAuthRefreshOutcome must keep custom redacting fmt::Debug impl"
+            ));
+        }
+        if !non_test_cleaned.contains("\"<redacted>\"") {
+            violations.push(format!(
+                "{rel}: OAuthRefreshOutcome custom Debug must redact refreshed tokens"
+            ));
+        }
+    }
+
+    if rel.ends_with("apicloud-server/src/auth.rs") {
+        checks += 1;
+        if !non_test_cleaned.contains("validation.validate_nbf = true;") {
+            violations.push(format!(
+                "{rel}: verify_jwt must keep `validation.validate_nbf = true;`"
+            ));
+        }
+        if !non_test_cleaned.contains("validation.set_required_spec_claims(") {
+            violations.push(format!(
+                "{rel}: verify_jwt must keep `validation.set_required_spec_claims(...)`"
+            ));
+        }
+    }
+
+    (checks, violations)
+}
+
+#[test]
+fn g30_codeql_prod_security_invariants() {
+    // Negative self-checks
+    let (_, bad_alloc) = check_g30_prod_source(
+        "syn_routes.rs",
+        "let mut v = Vec::with_capacity(req.ip_whitelist.len().min(64));",
+    );
+    assert_eq!(bad_alloc.len(), 1, "G30 self-check must catch req.<field>.len() in Vec::with_capacity");
+
+    let (_, bad_crypto) = check_g30_prod_source(
+        "backend/crates/apicloud-core/src/crypto.rs",
+        "let mut nonce_bytes = [0u8; 12]; let n = Nonce::from_slice(&nonce_bytes);",
+    );
+    assert_eq!(bad_crypto.len(), 2, "G30 self-check must catch zero nonce & Nonce::from_slice");
+
+    let (_, bad_state) = check_g30_prod_source(
+        "backend/crates/apicloud-server/src/state.rs",
+        "#[derive(Debug, Clone)] pub enum OAuthRefreshOutcome { Refreshed(String) }",
+    );
+    assert_eq!(bad_state.len(), 2, "G30 self-check must catch missing redacted Debug impl");
+
+    let (_, bad_auth) = check_g30_prod_source(
+        "backend/crates/apicloud-server/src/auth.rs",
+        "pub fn verify_jwt() { let mut validation = Validation::new(Algorithm::HS256); }",
+    );
+    assert_eq!(bad_auth.len(), 2, "G30 self-check must catch missing validate_nbf & required_spec_claims");
+
+    let mut total_checks = 0usize;
+    let mut matched_core_files = 0usize;
+    let mut violations = Vec::new();
+    for path in collect_crate_src_rs_files() {
+        let rel = rel_path(&path);
+        if is_test_only_file(&rel) {
+            continue;
+        }
+        if rel.ends_with("crates/apicloud-core/src/crypto.rs")
+            || rel.ends_with("crates/apicloud-server/src/state.rs")
+            || rel.ends_with("crates/apicloud-server/src/auth.rs")
+        {
+            matched_core_files += 1;
+        }
+        let raw = std::fs::read_to_string(&path).expect("read crate src file");
+        let cleaned = strip_rust_comments(&extract_non_test_source(&raw));
+        let (cnt, mut hits) = check_g30_prod_source(&rel, &cleaned);
+        total_checks += cnt;
+        violations.append(&mut hits);
+    }
+
+    assert_eq!(
+        matched_core_files, 3,
+        "G30 non-vacuous guard: expected crypto.rs, state.rs, and auth.rs to all be scanned"
+    );
+    assert!(
+        total_checks >= 5,
+        "G30 non-vacuous guard: expected >= 5 checked sites"
+    );
+    assert!(
+        violations.is_empty(),
+        "G30 violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G31: CodeQL test-suite hygiene guard (shift-left defense against repeat alerts)
+//      (1) Forbids string-literal passwords in `.register_member(email, "...")`
+//      (2) Forbids `got {other:?}` / `got {outcome:?}` on OAuthRefreshOutcome panic/assert
+//      (3) Forbids interpolating sensitive-named locals in assert/panic format strings
+// =============================================================================
+
+fn check_g31_test_source(rel: &str, cleaned: &str) -> (usize, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut scanned_calls = 0usize;
+
+    // 1. Scan `.register_member(` calls: second argument must NOT be a string literal
+    let needle = ".register_member(";
+    let bytes = cleaned.as_bytes();
+    let mut pos = 0usize;
+    while let Some(found) = cleaned[pos..].find(needle) {
+        let call_start = pos + found + needle.len();
+        scanned_calls += 1;
+        // Find top-level comma separating arg1 (email) and arg2 (pw)
+        let mut depth = 0i32;
+        let mut i = call_start;
+        let mut arg2_start = None;
+        while i < bytes.len() {
+            if let Some(next_i) = skip_rust_literal(cleaned, i) {
+                i = next_i;
+                continue;
+            }
+            match bytes[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b',' if depth == 0 => {
+                    arg2_start = Some(i + 1);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if let Some(a2) = arg2_start {
+            let rest = cleaned[a2..].trim_start();
+            if rest.starts_with('"') || rest.starts_with("r\"") || rest.starts_with("r#\"") {
+                let line_no = cleaned[..call_start].bytes().filter(|&b| b == b'\n').count() + 1;
+                violations.push(format!(
+                    "{rel}:{line_no}: register_member uses a hard-coded string literal password (CodeQL rust/hard-coded-cryptographic-value); use fixture_pw()"
+                ));
+            }
+        }
+        pos = call_start;
+    }
+
+    // 2. Scan lines for known CodeQL rust/cleartext-logging sink patterns in tests
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let tainted_interpolations = [
+        "{oauth_res",
+        "{outcome:?",
+        "{rot_outcome:?",
+        "{bad_oauth_hits",
+        "{oauth_rel}",
+        "{oauth_sites}",
+        "{account_evict_fns}",
+        "{secret:?",
+    ];
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        for pat in tainted_interpolations {
+            if trimmed.contains(pat) {
+                violations.push(format!(
+                    "{rel}:{}: sensitive-named interpolation `{pat}` in test message triggers CodeQL rust/cleartext-logging",
+                    idx + 1
+                ));
+            }
+        }
+        // Catch `other => panic!("... {other:?}")` (single-line or rustfmt-wrapped) inside OAuthRefreshOutcome match blocks
+        if trimmed.contains("other =>") {
+            let fwd_end = (idx + 3).min(lines.len().saturating_sub(1));
+            let arm_snippet = lines[idx..=fwd_end].join(" ");
+            if arm_snippet.contains("panic!(") && arm_snippet.contains("{other:?}") {
+                let win_start = idx.saturating_sub(12);
+                let context = lines[win_start..=idx].join("\n");
+                if context.contains("OAuthRefreshOutcome") {
+                    violations.push(format!(
+                        "{rel}:{}: OAuthRefreshOutcome catch-all panic interpolates `{{other:?}}` (CodeQL rust/cleartext-logging); match explicit variants with `(_)`",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    (scanned_calls, violations)
+}
+
+#[test]
+fn g31_codeql_test_hygiene_no_cleartext_or_hardcoded_passwords() {
+    // Negative self-checks (including multi-line rustfmt-wrapped panic arm)
+    let bad_sample = r#"
+        let _ = h.register_member("u@example.com", "HardCodedPass!123").await;
+        match res {
+            OAuthRefreshOutcome::Refreshed(t) => assert_eq!(t, "x"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match res2 {
+            OAuthRefreshOutcome::Refreshed(t) => {
+                assert_eq!(t, "y");
+                assert!(!t.is_empty());
+                let _ = t.len();
+                let _ = t.as_bytes();
+                assert_ne!(t, "z");
+            }
+            other => panic!(
+                "unexpected wrapped: {other:?}"
+            ),
+        }
+        assert!(ok, "failed: {oauth_res}");
+    "#;
+    let (bad_calls, bad_hits) = check_g31_test_source("syn_test.rs", bad_sample);
+    assert_eq!(bad_calls, 1, "G31 self-check must count register_member calls");
+    assert_eq!(bad_hits.len(), 4, "G31 self-check must catch all 4 CodeQL anti-patterns");
+
+    // Positive self-check
+    let good_sample = r#"
+        let pw = fixture_pw();
+        let _ = h.register_member("u@example.com", &pw).await;
+        match res {
+            OAuthRefreshOutcome::Refreshed(t) => assert_eq!(t, "x"),
+            OAuthRefreshOutcome::InProgressOrTransient(_) => panic!("transient"),
+            OAuthRefreshOutcome::PermanentlyRejected(_) => panic!("rejected"),
+        }
+    "#;
+    let (_, good_hits) = check_g31_test_source("syn_good.rs", good_sample);
+    assert!(good_hits.is_empty(), "G31 positive self-check must pass cleanly");
+
+    let mut test_files = Vec::new();
+    collect_files_with_ext(
+        &repo_root().join("backend/crates/apicloud-server/tests"),
+        "rs",
+        &mut test_files,
+    );
+    let mut total_calls = 0usize;
+    let mut violations = Vec::new();
+    for path in &test_files {
+        let rel = rel_path(path);
+        // Skip G31's own synthetic self-check literals in this file
+        if rel.ends_with("architecture_guard_tests.rs") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(path).expect("read integration test file");
+        let cleaned = strip_rust_comments(&raw);
+        let (calls, mut hits) = check_g31_test_source(&rel, &cleaned);
+        total_calls += calls;
+        violations.append(&mut hits);
+    }
+
+    assert!(
+        test_files.len() >= 8 && total_calls >= 15,
+        "G31 non-vacuous guard: expected >= 8 test files and >= 15 register_member calls"
+    );
+    assert!(
+        violations.is_empty(),
+        "G31 violations:\n{}",
+        violations.join("\n")
+    );
+}

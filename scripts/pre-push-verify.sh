@@ -62,13 +62,24 @@ if [ -n "${forbidden}" ]; then
 fi
 git diff --check
 
+if command -v shellcheck >/dev/null 2>&1; then
+  printf "==> [Step 1.5] ShellCheck (-S warning) on repository shell scripts...\n"
+  shellcheck -S warning \
+    backend/crates/apicloud-server/assets/codex-apicloud-setup.sh \
+    scripts/coverage-report.sh \
+    scripts/pre-push-verify.sh
+fi
+
 printf "==> [Step 2] Contract verifier unit tests & cross-stack checks...\n"
 python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 python3 scripts/verify-cross-stack-contracts.py
 
-printf "==> [Step 3] Backend cargo clippy...\n"
+printf "==> [Step 3] Backend cargo clippy & optional RustSec cargo-audit...\n"
 (
   cd "${ROOT_DIR}/backend" || exit 1
+  if command -v cargo-audit >/dev/null 2>&1; then
+    cargo audit
+  fi
   cargo clippy --locked --workspace --all-targets -- -D warnings
 )
 
@@ -96,7 +107,8 @@ else
 fi
 
 if [ "${RUN_FRONTEND}" -eq 1 ]; then
-  printf "==> [Frontend] typecheck, test, build & C6 dist check...\n"
+  printf "==> [Frontend] audit, typecheck, test, build & C6 dist check...\n"
+  pnpm --dir frontend audit --prod --audit-level=high
   pnpm --dir frontend typecheck
   pnpm --dir frontend test
   pnpm --dir frontend build

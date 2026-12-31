@@ -607,6 +607,14 @@ mod unit_tests {
 
         // Timing-equalized dummy check should complete cleanly without panicking.
         dummy_verify_password_async("nonexistent-user-pass".into()).await;
+
+        // Frozen Argon2id PHC golden vector (RFC 9106 / OWASP m=19456,t=2,p=1) guarantees
+        // future argon2 crate upgrades remain backward-compatible with persisted user hashes.
+        const GOLDEN_PHC: &str =
+            "$argon2id$v=19$m=19456,t=2,p=1$YXBpY2xvdWRkdW1teXNhbHQ$N9FiUwJZHMbzQ2ZHQS9T+yMXgB0LDNj2OdeJEzG3BGQ";
+        assert_eq!(DUMMY_PASSWORD_HASH.as_str(), GOLDEN_PHC);
+        assert!(verify_password("apicloud-dummy-password-for-timing", GOLDEN_PHC));
+        assert!(!verify_password("apicloud-dummy-password-wrong", GOLDEN_PHC));
     }
 
     #[test]

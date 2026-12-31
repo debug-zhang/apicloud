@@ -382,4 +382,20 @@ mod tests {
             assert!(keys.insert(full), "generated API keys must be unique");
         }
     }
+
+    #[test]
+    fn test_aes_gcm_v1_frozen_golden_vector_backward_compat() {
+        // Frozen AES-256-GCM v1 ciphertext generated independently (nonce = 0x01..=0x0c,
+        // key = SHA-256("apicloud-golden-compat-v1-key")) so future aes-gcm/base64 upgrades
+        // cannot silently break decryption of persisted DB credentials.
+        const GOLDEN_V1: &str =
+            "v1:AQIDBAUGBwgJCgsMPnMfiFPO+5pITp5OJwvL8+wXYkMjtiJsl2JRnHZG3deqje8CHQmbkIabzh5y7dmR0jDCCg==";
+        let key = derive_aes_key("apicloud-golden-compat-v1-key");
+        let wrong_key = derive_aes_key("apicloud-golden-compat-v1-wrong-key");
+        assert_eq!(
+            decrypt_secret(&key, GOLDEN_V1).unwrap(),
+            "apicloud-aes256gcm-v1-golden-payload"
+        );
+        assert!(decrypt_secret(&wrong_key, GOLDEN_V1).is_err());
+    }
 }
