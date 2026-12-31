@@ -2087,7 +2087,7 @@ fn g8_test_hygiene_no_conditional_skips_or_bare_sleeps() {
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 738, "MockAction::Sse abort delay"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 814, "MockAction delay_ms"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 830, "MockAction delay_ms"),
-        ("backend/crates/apicloud-server/tests/redis_db_anomaly_tests.rs", 1215, "untouched legacy waiter settle yield"),
+        ("backend/crates/apicloud-server/tests/redis_db_anomaly_tests.rs", 1222, "untouched legacy waiter settle yield"),
     ];
     let mut matched_allowlist = std::collections::HashSet::new();
 

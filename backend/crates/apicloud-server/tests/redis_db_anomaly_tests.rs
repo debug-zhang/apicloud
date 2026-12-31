@@ -108,44 +108,53 @@ async fn test_env() -> (PgPool, RedisPool) {
     (pg, redis)
 }
 
-async fn wait_for_pubsub_pat(redis: &RedisPool) {
-    let mut conn = redis.manager();
-    for _ in 0..100 {
-        let numpat: i64 = redis::cmd("PUBSUB")
-            .arg("NUMPAT")
-            .query_async(&mut conn)
-            .await
-            .unwrap_or(0);
-        if numpat >= 1 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("Timed out waiting for Redis PSUBSCRIBE registration");
-}
-
-async fn pubsub_invalidate_sub_count(redis: &RedisPool) -> i64 {
-    let mut conn = redis.manager();
-    let res: Vec<redis::Value> = redis::cmd("PUBSUB")
-        .arg("NUMSUB")
-        .arg("apicloud:invalidate")
-        .query_async(&mut conn)
+async fn spawn_ready_pubsub_listener(
+    redis: Arc<RedisPool>,
+    caches: Arc<GatewayCaches>,
+    node_id: String,
+) -> tokio::task::JoinHandle<()> {
+    let ready = Arc::new(AtomicBool::new(false));
+    let probe_hex = format!(
+        "{:032x}{:032x}",
+        Uuid::new_v4().as_u128(),
+        Uuid::new_v4().as_u128()
+    );
+    let ready_c = ready.clone();
+    let probe_c = probe_hex.clone();
+    let listener = spawn_pubsub_listener_with_resync(
+        redis.clone(),
+        caches,
+        node_id,
+        move |ev| {
+            if let InvalidationEvent::AuthKey { key_hash_hex } = ev
+                && key_hash_hex == probe_c
+            {
+                ready_c.store(true, Ordering::Release);
+            }
+        },
+        || {},
+    );
+    let mut last_err: Option<String> = None;
+    for _ in 0..200 {
+        if let Err(err) = publish_invalidation(
+            &redis,
+            &InvalidationEvent::AuthKey {
+                key_hash_hex: probe_hex.clone(),
+            },
+        )
         .await
-        .unwrap_or_default();
-    match res.get(1) {
-        Some(redis::Value::Int(cnt)) => *cnt,
-        _ => 0,
-    }
-}
-
-async fn wait_for_pubsub_invalidate_sub_at_least(redis: &RedisPool, min_subs: i64) {
-    for _ in 0..500 {
-        if pubsub_invalidate_sub_count(redis).await >= min_subs {
-            return;
+        {
+            last_err = Some(err.to_string());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if ready.load(Ordering::Acquire) {
+            return listener;
+        }
     }
-    panic!("Timed out waiting for Redis SUBSCRIBE apicloud:invalidate registration (>={min_subs})");
+    listener.abort();
+    panic!(
+        "Timed out waiting for local Redis Pub/Sub listener readiness probe (last_err={last_err:?})"
+    );
 }
 
 async fn del_keys(redis: &RedisPool, keys: &[String]) {
@@ -1174,14 +1183,12 @@ async fn test_chaos_concurrent_key_inflight_rpm_and_account_concurrency_1_to_500
 
     // 3. Sticky FIFO wait + Pub/Sub slot_released wakeup + leave_sticky_wait_queue escape
     let caches = Arc::new(GatewayCaches::new());
-    let listener = spawn_pubsub_listener_with_resync(
+    let listener = spawn_ready_pubsub_listener(
         redis_arc.clone(),
         caches.clone(),
         format!("anom-node-{}", next_id()),
-        |_| {},
-        || {},
-    );
-    wait_for_pubsub_pat(&redis).await;
+    )
+    .await;
 
     let aid_sticky = next_id();
     let aid_backup = next_id();
@@ -1547,15 +1554,12 @@ async fn test_e2e_auth_cache_pubsub_invalidation_and_f078_utf8_defense() {
     caches.auth_l1.insert(seed.key_hash, snap);
     assert!(caches.auth_l1.get(&seed.key_hash).is_some());
 
-    let before_subs = pubsub_invalidate_sub_count(&redis).await;
-    let listener = spawn_pubsub_listener_with_resync(
+    let listener = spawn_ready_pubsub_listener(
         Arc::new(redis.clone()),
         caches.clone(),
         format!("auth-node-{}", next_id()),
-        |_| {},
-        || {},
-    );
-    wait_for_pubsub_invalidate_sub_at_least(&redis, before_subs + 1).await;
+    )
+    .await;
 
     // F-078 attack payload: 64-byte multibyte UTF-8 key_hash_hex must NEVER panic listener
     let bad_utf8_64 = format!("{}a", "中".repeat(21));
