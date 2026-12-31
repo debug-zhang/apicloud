@@ -206,42 +206,42 @@ export function AppShell({
 
   const navContent = (
     <div className="flex flex-col h-full">
-      <div className="h-15 px-4 flex items-center justify-between border-b border-[var(--border-hairline)]">
+      <div className="h-15 px-3.5 flex items-center justify-between border-b border-[var(--border-hairline)]">
         <button
           type="button"
           onClick={() => {
             onNavigate('status');
             setMobileOpen(false);
           }}
-          className="flex items-center gap-2.5 cursor-pointer group"
+          className="flex items-center gap-2 cursor-pointer group min-w-0"
         >
           <img
             src="/favicon.svg"
             alt="APICloud"
             className="w-8 h-8 rounded-[11px] shrink-0 shadow-xs transition-transform duration-200 ease-out group-hover:scale-[1.03]"
           />
-          <div className="text-left leading-tight">
-            <div className="font-semibold text-[15px] tracking-tight text-[var(--text-primary)]">
+          <div className="text-left leading-tight min-w-0">
+            <div className="font-semibold text-[15px] tracking-tight text-[var(--text-primary)] truncate">
               {t('appTitle')}
             </div>
-            <div className="text-[11px] text-[var(--text-tertiary)]">OpenAI Gateway</div>
+            <div className="text-[11px] text-[var(--text-tertiary)] truncate">OpenAI Gateway</div>
           </div>
         </button>
         <button
           type="button"
           aria-label="关闭导航"
           onClick={() => setMobileOpen(false)}
-          className="lg:hidden p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] transition-colors"
+          className="lg:hidden p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] transition-colors shrink-0"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      <nav aria-label="主导航" className="flex-1 overflow-y-auto px-3 py-4 flex flex-col gap-5">
+      <nav aria-label="主导航" className="flex-1 overflow-y-auto px-2.5 py-3.5 flex flex-col gap-4">
         {sections.map((sec) => (
-          <div key={sec.titleKey} className="flex flex-col gap-1">
-            <div className="px-3 pb-1 flex items-center justify-between text-[12px] font-medium text-[var(--text-tertiary)]">
-              <span>{t(sec.titleKey)}</span>
+          <div key={sec.titleKey} className="flex flex-col gap-0.5">
+            <div className="px-2.5 pb-1 flex items-center justify-between text-[12px] font-medium text-[var(--text-tertiary)]">
+              <span className="truncate">{t(sec.titleKey)}</span>
             </div>
             {sec.items.map((item) => {
               const active = route === item.id;
@@ -250,6 +250,7 @@ export function AppShell({
                   key={item.id}
                   type="button"
                   aria-current={active ? 'page' : undefined}
+                  title={t(item.labelKey)}
                   onMouseEnter={() => schedulePrefetch(item.id)}
                   onMouseLeave={cancelPrefetch}
                   onFocus={() => schedulePrefetch(item.id)}
@@ -259,13 +260,13 @@ export function AppShell({
                     onNavigate(item.id);
                     setMobileOpen(false);
                   }}
-                  className={`w-full px-3 py-2 rounded-full flex items-center gap-2.5 text-[13px] transition-colors duration-150 cursor-pointer ${
+                  className={`w-full px-2.5 py-2 rounded-full flex items-center gap-2 text-[13px] whitespace-nowrap transition-colors duration-150 cursor-pointer ${
                     active
                       ? 'bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)] font-semibold'
                       : 'font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-alt)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <span className={active ? 'text-[var(--brand-primary)]' : 'opacity-80'}>
+                  <span className={`shrink-0 ${active ? 'text-[var(--brand-primary)]' : 'opacity-80'}`}>
                     {item.icon}
                   </span>
                   <span className="truncate">{t(item.labelKey)}</span>
@@ -276,9 +277,9 @@ export function AppShell({
         ))}
       </nav>
 
-      <div className="p-3 border-t border-[var(--border-hairline)]">
+      <div className="p-2.5 border-t border-[var(--border-hairline)]">
         {user ? (
-          <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)]">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)]">
             <div className="min-w-0">
               <div title={user.username} className="text-[13px] font-medium truncate">
                 {user.username}
@@ -339,7 +340,7 @@ export function AppShell({
       />
 
       {/* Desktop Floating Island Sidebar (sticky is already positioned; no z-index so main's fixed modals overlay cleanly) */}
-      <aside className="hidden lg:block print:hidden w-[252px] shrink-0 bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-[20px] shadow-[var(--shadow-card)] sticky top-3 h-[calc(100vh-1.5rem)] ml-3 mr-1.5 my-3 overflow-hidden">
+      <aside className="hidden lg:block print:hidden w-[204px] shrink-0 bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-[20px] shadow-[var(--shadow-card)] sticky top-3 h-[calc(100vh-1.5rem)] ml-3 mr-1 my-3 overflow-hidden">
         {navContent}
       </aside>
 
@@ -363,7 +364,7 @@ export function AppShell({
           <aside
             ref={mobileDrawerRef}
             tabIndex={-1}
-            className="w-64 h-full bg-[var(--bg-surface)] border-r border-[var(--border-hairline)] shadow-[var(--shadow-popover)] outline-none"
+            className="w-[220px] h-full bg-[var(--bg-surface)] border-r border-[var(--border-hairline)] shadow-[var(--shadow-popover)] outline-none"
             onClick={(e) => e.stopPropagation()}
           >
             {navContent}
