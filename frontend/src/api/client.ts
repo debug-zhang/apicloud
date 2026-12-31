@@ -198,7 +198,7 @@ export const ERROR_CODE_ZH: Record<string, string> = {
   INVALID_ADMIN_STATUS: '不能将超级管理员设为待入队状态',
   NO_ACTIVE_TEAM: '普通成员激活前必须先分配活跃团队',
   ADMIN_REQUIRED: '需要超级管理员权限',
-  TEAM_LEAD_REQUIRED: '需要团队 TL 或超级管理员权限',
+  TEAM_LEAD_REQUIRED: '需要 TL 或超级管理员权限',
   TEAM_ACCESS_DENIED: '无权访问目标团队的数据',
   PUBLIC_STATUS_DISABLED: '管理员已关闭公共状态监控页',
   REGISTRATION_DISABLED: '管理员已关闭自助注册',

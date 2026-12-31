@@ -220,7 +220,7 @@ describe('TeamPortalPage (Streamlined Material 3 Team View)', () => {
     );
     await user.click(screen.getByRole('button', { name: '刷新' }));
 
-    expect(await screen.findByText('团队 TL')).toBeInTheDocument();
+    expect(await screen.findByText('TL')).toBeInTheDocument();
     expect(screen.getByText('账号已停用')).toBeInTheDocument();
     expect(screen.getByText('待审批')).toBeInTheDocument();
     expect(screen.getByText('待审批，审批后自动下发默认额度')).toBeInTheDocument();

@@ -923,7 +923,7 @@ export function TeamPortalPage({
                                   : 'bg-[var(--bg-surface-alt)] text-[var(--text-secondary)]'
                               }`}
                             >
-                              {m.team_role === 'tl' ? '团队 TL' : '成员'}
+                              {m.team_role === 'tl' ? 'TL' : '成员'}
                             </span>
                             <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${statusTone}`}>
                               {statusLabel}

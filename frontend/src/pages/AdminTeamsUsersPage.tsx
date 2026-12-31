@@ -376,9 +376,9 @@ function AdminTeamsView() {
   return (
     <div className="flex flex-col gap-6">
         <div>
-          <h1 className="text-[24px] font-semibold tracking-tight">团队与 Team TL 管理</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">团队与 TL 管理</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-            创建团队、配置入队策略与多路由池权限；在用户列表中一键指派团队 TL（只读超管视角）
+            创建团队、配置入队策略与多路由池权限；在用户列表中一键指派 TL（只读超管视角）
           </p>
         </div>
 
@@ -938,7 +938,7 @@ function AdminUsersView() {
         body: JSON.stringify({ team_role: nextRole }),
       });
       invalidateGovernance();
-      toast.success(nextRole === 'tl' ? '已指派为 Team TL（只读超管视角）' : '已撤销 Team TL 角色');
+      toast.success(nextRole === 'tl' ? '已指派为 TL（只读超管视角）' : '已撤销 TL 角色');
     } catch (ex) {
       toast.error(ex, '更新团队角色失败');
     } finally {
@@ -1086,7 +1086,7 @@ function AdminUsersView() {
       <div>
         <h1 className="text-[24px] font-semibold tracking-tight">用户、团队角色与额度管控</h1>
         <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
-          配置自然日 1d（00:00–23:59）/ 自然周 7d（周一 00:00–周日 23:59）限额（留空 = 不限，0 = 封禁）、并发上限、审批入队、停用/启用及一键设/撤 Team TL
+          配置自然日 1d（00:00–23:59）/ 自然周 7d（周一 00:00–周日 23:59）限额（留空 = 不限，0 = 封禁）、并发上限、审批入队、停用/启用及一键设/撤 TL
         </p>
       </div>
 
@@ -1121,7 +1121,7 @@ function AdminUsersView() {
           <option value="active">正常活跃</option>
           <option value="pending">待审批入队</option>
           <option value="disabled">已停用</option>
-          <option value="tl">团队 TL</option>
+          <option value="tl">TL</option>
           <option value="admin">超级管理员</option>
         </select>
         <span className="text-[12px] font-mono-num text-[var(--text-tertiary)] ml-auto">
@@ -1233,6 +1233,7 @@ function AdminUsersView() {
                             key={u.team_role === 'tl' ? 'tl' : 'member'}
                             type="button"
                             disabled={rowBusy}
+                            title={u.team_role === 'tl' ? '点击撤销 TL 角色' : '点击设为 TL'}
                             onClick={() => void toggleTl(tid, uid, u.team_role ?? 'member')}
                             className={`px-2.5 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
                               u.team_role === 'tl'
@@ -1241,7 +1242,7 @@ function AdminUsersView() {
                             }`}
                           >
                             <Shield className="w-3 h-3" />
-                            {u.team_role === 'tl' ? 'Team TL' : '设为 TL'}
+                            {u.team_role === 'tl' ? 'TL' : '设为 TL'}
                           </button>
                         )}
                       </div>

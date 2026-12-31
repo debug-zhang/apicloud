@@ -730,14 +730,14 @@ describe('AdminTeamsUsersPage (users mode)', () => {
     expect(await screen.findByText('角色切换失败')).toBeInTheDocument();
 
     await user.click(within(aliceRow).getByRole('button', { name: /设为 TL/ }));
-    expect(await screen.findByText('已指派为 Team TL（只读超管视角）')).toBeInTheDocument();
+    expect(await screen.findByText('已指派为 TL（只读超管视角）')).toBeInTheDocument();
     expect(router.lastCall('/api/v1/admin/teams/10/members/2/role', 'PUT')?.json()).toEqual({
       team_role: 'tl',
     });
 
     const carolRow = screen.getByText('Carol DisabledTeam').closest('tr')!;
-    await user.click(within(carolRow).getByRole('button', { name: /Team TL/ }));
-    expect(await screen.findByText('已撤销 Team TL 角色')).toBeInTheDocument();
+    await user.click(within(carolRow).getByRole('button', { name: 'TL' }));
+    expect(await screen.findByText('已撤销 TL 角色')).toBeInTheDocument();
     expect(router.lastCall('/api/v1/admin/teams/10/members/4/role', 'PUT')?.json()).toEqual({
       team_role: 'member',
     });

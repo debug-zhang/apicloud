@@ -431,7 +431,7 @@ describe('ProfilePage', () => {
       <ProfilePage user={createTlUser()} />,
       { token: 'tok-p2' },
     );
-    expect(tlView.getByText('团队 TL')).toBeInTheDocument();
+    expect(tlView.getByText('TL')).toBeInTheDocument();
     expect(tlView.getByText('Platform SRE')).toBeInTheDocument();
     tlView.unmount();
 

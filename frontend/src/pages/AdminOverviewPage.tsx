@@ -93,7 +93,7 @@ export function AdminOverviewPage({
     {
       route: 'admin-teams',
       title: '团队与 TL 管理',
-      desc: '创建团队、配置入队策略与默认额度、审批新成员并指派只读 Team TL',
+      desc: '创建团队、配置入队策略与默认额度、审批新成员并指派只读 TL',
       icon: <Users className="w-4 h-4 text-[var(--brand-primary)] shrink-0" />,
       done: counts.teams > 0,
     },
@@ -269,7 +269,7 @@ export function AdminOverviewPage({
             <li>严格只保留 OpenAI 协议（HTTP / SSE / WebSocket，仅放行 Codex 官方客户端与 OpenAI SDK）</li>
             <li>PostgreSQL 19 原生 UUIDv7 分区表 + Redis 8 原子 Lua 配额与 FIFO 粘性锁</li>
             <li>零资金流配额管控：1d（00:00–23:59）/ 7d（周一 00:00–周日 23:59）自然周期限额 + 管理员一键原子重置 ABA 围栏</li>
-            <li>Team TL 严格只读隔离：后端零写接口，其他成员 Key 强制掩码，号池完全脱敏</li>
+            <li>TL 严格只读隔离：后端零写接口，其他成员 Key 强制掩码，号池完全脱敏</li>
           </ul>
         </div>
 

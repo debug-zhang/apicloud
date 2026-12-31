@@ -179,7 +179,7 @@ export function ProfilePage({
         saveMatchingAuthSnapshot(res.user, reqToken);
         qc.setQueryData(['auth-me'], res.user);
       }
-      // Clear stale Team TL caches from previous team (R2-092)
+      // Clear stale TL caches from previous team (R2-092)
       qc.removeQueries({
         predicate: (q) => typeof q.queryKey[0] === 'string' && q.queryKey[0].startsWith('team-'),
       });
@@ -285,7 +285,7 @@ export function ProfilePage({
             {user.role === 'admin'
               ? '超级管理员'
               : user.team?.team_role === 'tl' && user.team.join_status === 'active'
-                ? '团队 TL'
+                ? 'TL'
                 : '普通用户'}
           </div>
         </div>
