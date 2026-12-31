@@ -12064,3 +12064,389 @@ async fn test_anti_ban_http_stripping_oauth_no_direct_models_cache_403_window_al
 
     env.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_sync24_pre_header_499_models_etag_refresh_and_extra_quota_headers() {
+    let _serial = TEST_MUTEX.lock().await;
+
+    let upstream_entered = Arc::new(Notify::new());
+    let release_slow = Arc::new(Notify::new());
+    let models_fetches = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=hold, 1=v1, 2=v2, 3=v3
+
+    let entered_srv = upstream_entered.clone();
+    let release_srv = release_slow.clone();
+    let mode_srv = mode.clone();
+    let resp_router = Router::new().route(
+        "/backend-api/codex/responses",
+        any(move || {
+            let entered = entered_srv.clone();
+            let release = release_srv.clone();
+            let m = mode_srv.clone();
+            async move {
+                let cur = m.load(Ordering::SeqCst);
+                if cur == 0 {
+                    entered.notify_waiters();
+                    release.notified().await;
+                }
+                let etag = match cur {
+                    1 => "\"v1\"",
+                    2 => "\"v2\"",
+                    _ => "\"v3\"",
+                };
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                hdrs.insert(
+                    HeaderName::from_static("x-models-etag"),
+                    HeaderValue::from_str(etag).unwrap(),
+                );
+                if cur == 1 {
+                    hdrs.insert(
+                        HeaderName::from_static("x-codex-rate-limit-reached-type"),
+                        HeaderValue::from_static("primary_window"),
+                    );
+                    hdrs.insert(
+                        HeaderName::from_static("x-codex-active-limit"),
+                        HeaderValue::from_static("bengalfox"),
+                    );
+                    hdrs.insert(
+                        HeaderName::from_static("x-codex-bengalfox-primary-used-percent"),
+                        HeaderValue::from_static("42"),
+                    );
+                }
+                let body = concat!(
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_sync24_ok\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"
+                );
+                (StatusCode::OK, hdrs, body)
+            }
+        }),
+    );
+    let resp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let resp_addr = resp_listener.local_addr().unwrap();
+    let _resp_srv = tokio::spawn(async move {
+        let _ = axum::serve(resp_listener, resp_router).await;
+    });
+
+    let mf_srv = models_fetches.clone();
+    let models_router = Router::new().route(
+        "/backend-api/codex/models",
+        any(move || {
+            let cnt = mf_srv.clone();
+            async move {
+                let n = cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = json!({
+                    "models": [
+                        {
+                            "slug": "gpt-5.4",
+                            "display_name": format!("GPT-5.4 v{n}"),
+                            "visibility": "list",
+                            "supported_in_api": true
+                        }
+                    ]
+                });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body.to_string(),
+                )
+            }
+        }),
+    );
+    let models_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let models_addr = models_listener.local_addr().unwrap();
+    let _models_srv = tokio::spawn(async move {
+        let _ = axum::serve(models_listener, models_router).await;
+    });
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("http://{resp_addr}/backend-api/codex/responses")),
+        codex_models_url: Some(format!("http://{models_addr}/backend-api/codex/models")),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        s.models_cache.min_codex_models = 1;
+        s.models_cache.min_visible_codex_models = 1;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let gid = env.create_group("sync24-pool", GroupOpts::default()).await;
+    let tid = env.create_team("Sync24Team", "sync24-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "sync24@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let raw_key = "sk-sync24-111111111111111111111111";
+    let auth = format!("Bearer {raw_key}");
+    let _kid = env
+        .create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let aid = env
+        .create_account(
+            "sync24-oauth-1",
+            "oauth",
+            json!({
+                "access_token": "tok-sync24-1",
+                "chatgpt_account_id": "acct_sync24_1",
+                "plan_type": "pro"
+            }),
+            json!({}),
+            1,
+            5,
+            None,
+            &[gid],
+        )
+        .await;
+
+    // 1. Pre-response client disconnect (HTTP 499, non-SLA, zero account penalty, Redis slot -> 0).
+    let req_payload = json!({
+        "model": "gpt-5.4",
+        "stream": false,
+        "input": "drop before response headers"
+    })
+    .to_string();
+    let mut tcp = TcpStream::connect(env.server_addr).await.unwrap();
+    let raw_http = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: {CODEX_UA}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        req_payload.len(),
+        req_payload
+    );
+    tcp.write_all(raw_http.as_bytes()).await.unwrap();
+    tcp.flush().await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        upstream_entered.notified(),
+    )
+    .await
+    .expect("upstream should receive request before client drop");
+    drop(tcp);
+
+    let mut found_499 = false;
+    for _ in 0..200 {
+        let row = sqlx::query(
+            "SELECT status_code, error_category, count_in_sla, account_id FROM ops_error_logs WHERE status_code = 499 ORDER BY created_at DESC LIMIT 1",
+        )
+        .fetch_optional(&env.state.db)
+        .await
+        .unwrap();
+        if let Some(r) = row {
+            let status: i32 = r.get("status_code");
+            let cat: String = r.get("error_category");
+            let sla: bool = r.get("count_in_sla");
+            let logged_aid: Option<i64> = r.get("account_id");
+            assert_eq!(status, 499);
+            assert_eq!(cat, "client_cancelled");
+            assert!(!sla, "pre-header 499 must never count in SLA");
+            assert_eq!(logged_aid, Some(aid));
+            found_499 = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        found_499,
+        "pre-header client disconnect must record 499 client_cancelled in ops_error_logs"
+    );
+    release_slow.notify_waiters();
+
+    // Account zero penalty
+    let acc_row = sqlx::query("SELECT status, error_message, temp_unschedulable_until FROM accounts WHERE id = $1")
+        .bind(aid)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    let acc_status: String = acc_row.get("status");
+    let acc_err: Option<String> = acc_row.get("error_message");
+    let acc_temp: Option<chrono::DateTime<Utc>> = acc_row.get("temp_unschedulable_until");
+    assert_eq!(acc_status, "active");
+    assert!(acc_err.is_none());
+    assert!(acc_temp.is_none());
+
+    // Redis concurrency slots return to 0
+    let mut rconn = env.state.redis.manager();
+    let mut slots_zero = false;
+    for _ in 0..100 {
+        let u_cnt: i64 = redis::cmd("ZCARD")
+            .arg(user_concurrency_key(uid))
+            .query_async(&mut rconn)
+            .await
+            .unwrap_or(0);
+        let a_cnt: i64 = redis::cmd("ZCARD")
+            .arg(account_concurrency_key(aid))
+            .query_async(&mut rconn)
+            .await
+            .unwrap_or(0);
+        if u_cnt == 0 && a_cnt == 0 {
+            slots_zero = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(slots_zero, "Redis user/account concurrency slots must return to 0 after pre-header 499");
+
+    // 2. Passive x-models-etag refresh: seed rendered group L1+L2 with v1 first -> v1 baseline
+    //    (no extra fetch) -> v2 (+1 fetch, evicts stale rendered L2 envelope before storing raw v2)
+    //    -> v3 within 60s (debounced), AND
+    //    3. Extended quota headers parsed into accounts.extra while stripped from downstream response.
+    mode.store(1, Ordering::SeqCst);
+    let (mst1, _, mbody1) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?format=codex",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(mst1, StatusCode::OK, "{mbody1}");
+    assert_eq!(
+        mbody1["models"][0]["display_name"].as_str(),
+        Some("GPT-5.4 v1")
+    );
+    assert_eq!(
+        models_fetches.load(Ordering::SeqCst),
+        1,
+        "initial /v1/models?format=codex warm should fetch v1 once"
+    );
+
+    let (st1, hdrs1, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "etag v1"})),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    // Downstream MUST NOT receive upstream quota headers (G20)
+    assert!(hdrs1.get("x-codex-rate-limit-reached-type").is_none());
+    assert!(hdrs1.get("x-codex-active-limit").is_none());
+    assert!(hdrs1.get("x-codex-bengalfox-primary-used-percent").is_none());
+    assert_eq!(
+        models_fetches.load(Ordering::SeqCst),
+        1,
+        "first x-models-etag baseline must not trigger background /models fetch"
+    );
+
+    // Wait for async extra quota persistence
+    let mut extra_persisted = false;
+    for _ in 0..100 {
+        let extra: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        if extra.get("codex_rate_limit_reached_type").and_then(Value::as_str) == Some("primary_window")
+            && extra.get("codex_active_limit").and_then(Value::as_str) == Some("bengalfox")
+            && extra
+                .pointer("/codex_extra_limits/codex-bengalfox/primary_used_percent")
+                .and_then(Value::as_f64)
+                == Some(42.0)
+        {
+            extra_persisted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        extra_persisted,
+        "extended codex quota headers must persist into accounts.extra"
+    );
+
+    // v2 triggers exactly one background /models fetch and invalidates stale rendered L2 cache
+    mode.store(2, Ordering::SeqCst);
+    let (st2, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "etag v2"})),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let mut refreshed_once = false;
+    for _ in 0..150 {
+        if models_fetches.load(Ordering::SeqCst) == 2 && env.state.bg_tasks.is_empty() {
+            refreshed_once = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        refreshed_once,
+        "changing x-models-etag from v1 to v2 must trigger background /models refresh (+1)"
+    );
+
+    // Evict local rendered L1 keys to force fallback to Redis L2/raw: MUST return v2 (never stale
+    // v1 HIT-L2) without issuing a third upstream /models fetch.
+    let l1_rendered_keys: Vec<String> = env
+        .state
+        .models_l1
+        .iter()
+        .map(|(k, _)| k.as_ref().to_string())
+        .filter(|k| !k.starts_with("models:codex:raw:"))
+        .collect();
+    for k in l1_rendered_keys {
+        env.state.models_l1.invalidate(&k);
+    }
+    let (mst2, _, mbody2) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?format=codex",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(mst2, StatusCode::OK, "{mbody2}");
+    assert_eq!(
+        mbody2["models"][0]["display_name"].as_str(),
+        Some("GPT-5.4 v2"),
+        "passive x-models-etag refresh must invalidate stale rendered L2 manifest cache"
+    );
+    assert_eq!(
+        models_fetches.load(Ordering::SeqCst),
+        2,
+        "newly stored raw v2 manifest must survive L2 invalidation without refetching upstream"
+    );
+
+    // v3 within 60s cooldown must be debounced (no extra fetch)
+    mode.store(3, Ordering::SeqCst);
+    let (st3, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "etag v3"})),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK);
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        async {
+            while !env.state.bg_tasks.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        models_fetches.load(Ordering::SeqCst),
+        2,
+        "x-models-etag change inside 60s cooldown must be debounced"
+    );
+
+    env.shutdown().await;
+}

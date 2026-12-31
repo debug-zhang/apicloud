@@ -2081,7 +2081,7 @@ fn g8_test_hygiene_no_conditional_skips_or_bare_sleeps() {
     let legacy_sleep_allowlist: &[(&str, usize, &str)] = &[
         ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 319, "mock WS handler latency"),
         ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 331, "mock WS handler latency"),
-        ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 495, "mock WS handler latency"),
+        ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 497, "mock WS handler latency"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 693, "MockAction::JsonOk delay_ms"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 713, "MockAction::Raw delay_ms"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 738, "MockAction::Sse abort delay"),
@@ -6564,5 +6564,258 @@ fn g31_codeql_test_hygiene_no_cleartext_or_hardcoded_passwords() {
         violations.is_empty(),
         "G31 violations:\n{}",
         violations.join("\n")
+    );
+}
+
+fn check_g32_gateway_source(src: &str) -> (usize, Vec<String>) {
+    let cleaned = strip_rust_comments(&extract_non_test_source(src));
+    let mut checks = 0usize;
+    let mut violations = Vec::new();
+    let snippet = |s: &str, idx: usize| -> String {
+        s[idx..].chars().take(80).collect::<String>().replace('\n', " ")
+    };
+
+    // 1. GatewayErrorLogKind enum + isolated failover-hop WARN message
+    checks += 1;
+    let failover_msg = "Gateway upstream failover hop recorded (non-SLA)";
+    let cancel_msg = "Gateway client cancellation recorded (non-SLA)";
+    let local_429_msg = "Gateway local rate/concurrency rejection recorded (non-SLA)";
+    if !cleaned.contains("enum GatewayErrorLogKind") {
+        violations.push("missing enum GatewayErrorLogKind".to_string());
+    }
+    let failover_hits: Vec<usize> = cleaned
+        .match_indices(failover_msg)
+        .map(|(i, _)| i)
+        .collect();
+    if failover_hits.len() != 1 {
+        violations.push(format!(
+            "expected exactly 1 occurrence of '{failover_msg}', found {}",
+            failover_hits.len()
+        ));
+    }
+    if let Some((fn_idx, _)) = cleaned.match_indices("fn record_gateway_error_inner").next() {
+        if let Some(open_rel) = cleaned[fn_idx..].find('{') {
+            let open_idx = fn_idx + open_rel;
+            if let Some(close_idx) = find_balanced_rust_delimiter(&cleaned, open_idx, b'{', b'}') {
+                let fn_body = &cleaned[open_idx..=close_idx];
+                if let Some((hop_idx, _)) = fn_body
+                    .match_indices("GatewayErrorLogKind::UpstreamFailoverHop =>")
+                    .next()
+                {
+                    if let Some(rel) = fn_body[hop_idx..].find('{')
+                        && let Some(hop_close) =
+                            find_balanced_rust_delimiter(fn_body, hop_idx + rel, b'{', b'}')
+                    {
+                        let hop_body = &fn_body[hop_idx + rel..=hop_close];
+                        if !hop_body.contains(failover_msg) {
+                            violations.push(
+                                "UpstreamFailoverHop arm missing failover hop message".to_string(),
+                            );
+                        }
+                    } else {
+                        violations.push(
+                            "could not parse arm body for GatewayErrorLogKind::UpstreamFailoverHop =>"
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    violations.push("missing UpstreamFailoverHop match arm".to_string());
+                }
+                for (arm, expected_msg) in [
+                    ("GatewayErrorLogKind::ClientCancelled =>", cancel_msg),
+                    ("GatewayErrorLogKind::LocalRateLimit =>", local_429_msg),
+                ] {
+                    if let Some((arm_idx, _)) = fn_body.match_indices(arm).next() {
+                        let arm_open_rel = fn_body[arm_idx..].find('{');
+                        if let Some(rel) = arm_open_rel
+                            && let Some(arm_close) =
+                                find_balanced_rust_delimiter(fn_body, arm_idx + rel, b'{', b'}')
+                        {
+                            let arm_body = &fn_body[arm_idx + rel..=arm_close];
+                            if !arm_body.contains(expected_msg) {
+                                violations.push(format!(
+                                    "{arm} missing distinct message '{expected_msg}'"
+                                ));
+                            }
+                            if arm_body.contains(failover_msg) {
+                                violations.push(format!(
+                                    "{arm} wrongly reuses failover hop message: {}",
+                                    snippet(arm_body, 0)
+                                ));
+                            }
+                        } else {
+                            violations.push(format!("could not parse arm body for {arm}"));
+                        }
+                    } else {
+                        violations.push(format!("missing match arm {arm}"));
+                    }
+                }
+            }
+        }
+    } else {
+        violations.push("missing fn record_gateway_error_inner".to_string());
+    }
+
+    // 2. PreResponseCancelAuditGuard Drop records 499 non-SLA ClientCancelled + handle_responses_inner disarms
+    checks += 1;
+    if let Some((drop_idx, _)) = cleaned
+        .match_indices("impl Drop for PreResponseCancelAuditGuard")
+        .next()
+    {
+        if let Some(open_rel) = cleaned[drop_idx..].find('{') {
+            let open_idx = drop_idx + open_rel;
+            if let Some(close_idx) = find_balanced_rust_delimiter(&cleaned, open_idx, b'{', b'}') {
+                let drop_body = &cleaned[open_idx..=close_idx];
+                for needle in [
+                    "status: 499",
+                    "ErrorCategory::ClientCancelled",
+                    "GatewayErrorLogKind::ClientCancelled",
+                    "false,",
+                ] {
+                    if !drop_body.contains(needle) {
+                        violations.push(format!(
+                            "PreResponseCancelAuditGuard::drop missing '{needle}'"
+                        ));
+                    }
+                }
+            }
+        }
+    } else {
+        violations.push("missing impl Drop for PreResponseCancelAuditGuard".to_string());
+    }
+    let fn_bodies = extract_fn_bodies(&cleaned);
+    let disarm_hits = fn_bodies
+        .iter()
+        .find(|(name, _, _)| name == "handle_responses_inner")
+        .map(|(_, _, body)| body.match_indices("cancel_audit.disarm()").count())
+        .unwrap_or(0);
+    if disarm_hits < 5 {
+        violations.push(format!(
+            "handle_responses_inner expected >= 5 cancel_audit.disarm() exits, found {disarm_hits}"
+        ));
+    }
+
+    // 3. MODELS_ETAG_HINT_STATE keyed by (String, String) with bounded eviction
+    checks += 1;
+    if !cleaned.contains(
+        "static MODELS_ETAG_HINT_STATE: LazyLock<DashMap<(String, String), (String, Instant)>>",
+    ) {
+        violations.push(
+            "MODELS_ETAG_HINT_STATE must use (String, String) key starting with node_id"
+                .to_string(),
+        );
+    }
+    if let Some((eval_idx, _)) = cleaned.match_indices("fn evaluate_models_etag_hint").next() {
+        if let Some(open_rel) = cleaned[eval_idx..].find('{') {
+            let open_idx = eval_idx + open_rel;
+            if let Some(close_idx) = find_balanced_rust_delimiter(&cleaned, open_idx, b'{', b'}') {
+                let eval_body = &cleaned[open_idx..=close_idx];
+                if !eval_body.contains("MAX_MODELS_ETAG_HINTS")
+                    || !eval_body.contains(".remove(")
+                    || !eval_body.contains(".retain(")
+                {
+                    violations.push(
+                        "evaluate_models_etag_hint missing bounded MAX_MODELS_ETAG_HINTS eviction"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    } else {
+        violations.push("missing fn evaluate_models_etag_hint".to_string());
+    }
+
+    (checks, violations)
+}
+
+fn check_g32_upstream_error_source(src: &str) -> (usize, Vec<String>) {
+    let cleaned = strip_rust_comments(&extract_non_test_source(src));
+    let mut hits = 0usize;
+    let mut violations = Vec::new();
+    let Some((sq_idx, _)) = cleaned.match_indices("let structured_quota_code").next() else {
+        violations.push("missing structured_quota_code in upstream_error.rs".to_string());
+        return (hits, violations);
+    };
+    let tail: String = cleaned[sq_idx..].chars().take(1200).collect();
+    for code in [
+        "api_key_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded",
+    ] {
+        hits += 1;
+        if !tail.contains(code) {
+            violations.push(format!("structured_quota_code missing '{code}'"));
+        }
+    }
+    (hits, violations)
+}
+
+#[test]
+fn g32_non_sla_log_separation_pre_header_499_models_etag_and_spend_codes() {
+    // Negative self-checks
+    let bad_gw = r#"
+        fn record_gateway_error_inner() {
+            warn!("Gateway upstream failover hop recorded (non-SLA)");
+            warn!("Gateway upstream failover hop recorded (non-SLA)");
+        }
+        fn handle_responses_inner() {}
+    "#;
+    let (_, bad_gw_hits) = check_g32_gateway_source(bad_gw);
+    assert!(
+        bad_gw_hits.len() >= 4,
+        "G32 negative self-check must flag missing enum/guard/etag/dup message, got {bad_gw_hits:?}"
+    );
+    let bad_hop_moved = r#"
+        enum GatewayErrorLogKind { UpstreamFailoverHop, ClientCancelled, LocalRateLimit }
+        fn record_gateway_error_inner() {
+            match kind {
+                GatewayErrorLogKind::UpstreamFailoverHop => {
+                    warn!("wrong message");
+                }
+                GatewayErrorLogKind::ClientCancelled => {
+                    debug!("Gateway client cancellation recorded (non-SLA)");
+                }
+                GatewayErrorLogKind::LocalRateLimit => {
+                    info!("Gateway local rate/concurrency rejection recorded (non-SLA)");
+                }
+                _ => {
+                    warn!("Gateway upstream failover hop recorded (non-SLA)");
+                }
+            }
+        }
+    "#;
+    let (_, bad_hop_hits) = check_g32_gateway_source(bad_hop_moved);
+    assert!(
+        bad_hop_hits
+            .iter()
+            .any(|v| v.contains("UpstreamFailoverHop arm missing failover hop message")),
+        "G32 negative self-check must catch failover hop message moved to a later arm, got {bad_hop_hits:?}"
+    );
+    let bad_ue = r#"let structured_quota_code = matches!(code, "usage_limit_reached");"#;
+    let (_, bad_ue_hits) = check_g32_upstream_error_source(bad_ue);
+    assert_eq!(
+        bad_ue_hits.len(),
+        3,
+        "G32 negative self-check must catch all 3 missing spend limit codes"
+    );
+
+    let gw_path = repo_root().join("backend/crates/apicloud-server/src/routes/gateway_routes.rs");
+    let gw_src = std::fs::read_to_string(&gw_path).expect("read gateway_routes.rs");
+    let (gw_checks, gw_violations) = check_g32_gateway_source(&gw_src);
+    assert_eq!(gw_checks, 3, "G32 gateway non-vacuous check count");
+    assert!(
+        gw_violations.is_empty(),
+        "G32 gateway_routes.rs violations:\n{}",
+        gw_violations.join("\n")
+    );
+
+    let ue_path = repo_root().join("backend/crates/apicloud-openai/src/upstream_error.rs");
+    let ue_src = std::fs::read_to_string(&ue_path).expect("read upstream_error.rs");
+    let (ue_checks, ue_violations) = check_g32_upstream_error_source(&ue_src);
+    assert_eq!(ue_checks, 3, "G32 upstream_error non-vacuous check count");
+    assert!(
+        ue_violations.is_empty(),
+        "G32 upstream_error.rs violations:\n{}",
+        ue_violations.join("\n")
     );
 }

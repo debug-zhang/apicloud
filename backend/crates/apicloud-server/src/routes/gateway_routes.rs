@@ -55,9 +55,9 @@ use apicloud_redis::lua::{
 };
 use apicloud_redis::state::{
     acquire_ws_ingress_lease, check_ip_rate_limit, clear_sticky_session, get_models_manifest_cache,
-    parse_response_owner, refresh_request_slots, refresh_ws_ingress_lease,
-    release_account_concurrency_slot, release_ws_ingress_lease, rollback_rpm_counters,
-    set_models_manifest_cache, set_response_owner,
+    invalidate_models_manifest_l2, parse_response_owner, refresh_request_slots,
+    refresh_ws_ingress_lease, release_account_concurrency_slot, release_ws_ingress_lease,
+    rollback_rpm_counters, set_models_manifest_cache, set_response_owner,
 };
 use apicloud_scheduler::scheduler::{
     ScheduleRequest, ScheduledAccount, resolve_active_proxy_fail_closed,
@@ -533,26 +533,230 @@ fn should_persist_codex_quota_patch(
         || (new_5h.is_some() && old_5h.is_some_and(|o| o >= eff_thr_5h - 1.0))
         || new_7d.is_some_and(|n| n >= eff_thr_7d - 1.0)
         || (new_7d.is_some() && old_7d.is_some_and(|o| o >= eff_thr_7d - 1.0));
-    let last_updated = parse_json_rfc3339(
-        acc_extra
-            .get("codex_usage_updated_at")
-            .or_else(|| acc_extra.get("codex_quota_updated_at")),
-    );
-    let stale_refresh_due = last_updated
-        .map(|ts| (now - ts).num_seconds() >= 300)
-        .unwrap_or(true);
+    let stale_refresh_due = is_codex_quota_stale_refresh_due(acc_extra, now);
+    let extra_changed = (patch.get("codex_rate_limit_reached_type").is_some()
+        && patch.get("codex_rate_limit_reached_type")
+            != acc_extra.get("codex_rate_limit_reached_type"))
+        || (patch.get("codex_active_limit").is_some()
+            && patch.get("codex_active_limit") != acc_extra.get("codex_active_limit"))
+        || (patch.get("codex_extra_limits").is_some()
+            && patch.get("codex_extra_limits") != acc_extra.get("codex_extra_limits"));
 
     if first_sample || delta_5h || delta_7d || reset_changed || near_threshold {
         QuotaPersistDecision::PersistDebounced
-    } else if stale_refresh_due {
+    } else if stale_refresh_due || extra_changed {
         QuotaPersistDecision::PersistQuiet
     } else {
         QuotaPersistDecision::Skip
     }
 }
 
+fn is_codex_quota_stale_refresh_due(acc_extra: &Value, now: chrono::DateTime<Utc>) -> bool {
+    let last_updated = parse_json_rfc3339(
+        acc_extra
+            .get("codex_usage_updated_at")
+            .or_else(|| acc_extra.get("codex_quota_updated_at")),
+    );
+    last_updated
+        .map(|ts| (now - ts).num_seconds() >= 300)
+        .unwrap_or(true)
+}
+
+const MAX_MODELS_ETAG_HINTS: usize = 256;
+const MODELS_ETAG_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+static MODELS_ETAG_HINT_STATE: LazyLock<DashMap<(String, String), (String, Instant)>> =
+    LazyLock::new(DashMap::new);
+
+fn evaluate_models_etag_hint(
+    node_id: &str,
+    canonical_ver: &str,
+    observed_etag: &str,
+    now: Instant,
+) -> bool {
+    let trimmed = observed_etag.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+    let key = (node_id.to_string(), canonical_ver.to_string());
+    if !MODELS_ETAG_HINT_STATE.contains_key(&key)
+        && MODELS_ETAG_HINT_STATE.len() >= MAX_MODELS_ETAG_HINTS
+    {
+        MODELS_ETAG_HINT_STATE
+            .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < MODELS_ETAG_REFRESH_COOLDOWN);
+        if MODELS_ETAG_HINT_STATE.len() >= MAX_MODELS_ETAG_HINTS
+            && let Some(oldest_key) = MODELS_ETAG_HINT_STATE
+                .iter()
+                .min_by_key(|entry| entry.value().1)
+                .map(|entry| entry.key().clone())
+        {
+            MODELS_ETAG_HINT_STATE.remove(&oldest_key);
+        }
+    }
+    let mut should_refresh = false;
+    MODELS_ETAG_HINT_STATE
+        .entry(key)
+        .and_modify(|(stored_etag, last_refresh)| {
+            if stored_etag != trimmed
+                && now.saturating_duration_since(*last_refresh) >= MODELS_ETAG_REFRESH_COOLDOWN
+            {
+                *stored_etag = trimmed.to_string();
+                *last_refresh = now;
+                should_refresh = true;
+            }
+        })
+        .or_insert_with(|| {
+            should_refresh = false;
+            (
+                trimmed.to_string(),
+                now.checked_sub(MODELS_ETAG_REFRESH_COOLDOWN).unwrap_or(now),
+            )
+        });
+    should_refresh
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatewayErrorLogKind {
+    TerminalSla,
+    UpstreamFailoverHop,
+    LocalRateLimit,
+    ClientCancelled,
+    TerminalNonSlaClient,
+}
+
+struct PreResponseCancelAuditGuard {
+    state: AppState,
+    req_id: String,
+    snap: Arc<ApiKeyAuthSnapshot>,
+    model: Option<String>,
+    endpoint: &'static str,
+    started: Instant,
+    client_ip: String,
+    headers: HeaderMap,
+    account_id: Option<i64>,
+    proxy_id: Option<i64>,
+    armed: bool,
+}
+
+impl PreResponseCancelAuditGuard {
+    fn set_target(&mut self, account_id: Option<i64>, proxy_id: Option<i64>) {
+        self.account_id = account_id;
+        self.proxy_id = proxy_id;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PreResponseCancelAuditGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let err = AppError::Api {
+            status: 499,
+            code: "CLIENT_DISCONNECTED".into(),
+            error_type: "client_error".into(),
+            message: "Client disconnected before response headers were sent".into(),
+            phase: ErrorPhase::Client,
+            category: ErrorCategory::ClientCancelled,
+            retry_after: None,
+        };
+        record_gateway_error_inner(
+            &self.state,
+            &self.req_id,
+            &self.snap,
+            self.account_id,
+            self.proxy_id,
+            self.model.as_deref(),
+            self.endpoint,
+            &err,
+            None,
+            self.started,
+            &self.client_ip,
+            &self.headers,
+            false,
+            GatewayErrorLogKind::ClientCancelled,
+        );
+    }
+}
+
 static CODEX_QUOTA_PERSIST_DEBOUNCE: LazyLock<DashMap<(String, i64), Instant>> =
     LazyLock::new(DashMap::new);
+
+const CODEX_EXTRA_LIMITS_LAST_DIGEST_MAX_ENTRIES: usize = 2048;
+static CODEX_EXTRA_LIMITS_LAST_DIGEST: LazyLock<DashMap<(String, i64), [u8; 32]>> =
+    LazyLock::new(DashMap::new);
+
+fn codex_extra_limits_digest(patch: &Value) -> Option<[u8; 32]> {
+    const EXTRA_KEYS: [&str; 3] = [
+        "codex_rate_limit_reached_type",
+        "codex_active_limit",
+        "codex_extra_limits",
+    ];
+    if !EXTRA_KEYS.iter().any(|k| patch.get(*k).is_some()) {
+        return None;
+    }
+    let encode = |k: &str| match patch.get(k) {
+        Some(v) => json!([true, v]),
+        None => json!([false, Value::Null]),
+    };
+    let canonical = serde_json::to_string(&json!([
+        encode(EXTRA_KEYS[0]),
+        encode(EXTRA_KEYS[1]),
+        encode(EXTRA_KEYS[2]),
+    ]))
+    .ok()?;
+    // Reuse raw unsalted SHA-256 helper returning `[u8; 32]` without adding a direct `sha2` dep.
+    Some(apicloud_core::crypto::hash_api_key(&canonical))
+}
+
+fn store_codex_extra_limits_digest(node_id: &str, account_id: i64, digest: [u8; 32]) {
+    let key = (node_id.to_string(), account_id);
+    if !CODEX_EXTRA_LIMITS_LAST_DIGEST.contains_key(&key)
+        && CODEX_EXTRA_LIMITS_LAST_DIGEST.len() >= CODEX_EXTRA_LIMITS_LAST_DIGEST_MAX_ENTRIES
+    {
+        CODEX_EXTRA_LIMITS_LAST_DIGEST.clear();
+    }
+    CODEX_EXTRA_LIMITS_LAST_DIGEST.insert(key, digest);
+}
+
+fn allow_codex_quota_persist_for_patch(
+    node_id: &str,
+    account_id: i64,
+    acc_extra: &Value,
+    patch: &Value,
+    decision: QuotaPersistDecision,
+    now_utc: chrono::DateTime<Utc>,
+    now_inst: Instant,
+) -> bool {
+    if decision == QuotaPersistDecision::Skip {
+        return false;
+    }
+    let extra_digest = codex_extra_limits_digest(patch);
+    // When `PersistQuiet` is triggered solely by extended metadata headers (snapshot not yet
+    // reloaded and not due for the 300s stale refresh), skip repeat PG writes if this node already
+    // persisted the exact same extended-header digest for `(node_id, account_id)`.
+    if decision == QuotaPersistDecision::PersistQuiet
+        && !is_codex_quota_stale_refresh_due(acc_extra, now_utc)
+        && let Some(digest) = extra_digest
+        && CODEX_EXTRA_LIMITS_LAST_DIGEST
+            .get(&(node_id.to_string(), account_id))
+            .is_some_and(|last| *last == digest)
+    {
+        return false;
+    }
+    if !allow_codex_quota_persist_debounce(node_id, account_id, decision, now_inst) {
+        return false;
+    }
+    if let Some(digest) = extra_digest {
+        store_codex_extra_limits_digest(node_id, account_id, digest);
+    }
+    true
+}
 
 static LOCAL_429_LOG_DEBOUNCE: LazyLock<DashMap<(String, i64, String), Instant>> =
     LazyLock::new(DashMap::new);
@@ -631,6 +835,7 @@ fn record_local_429_if_needed(
             client_ip,
             headers,
             false,
+            GatewayErrorLogKind::LocalRateLimit,
         );
     }
 }
@@ -1885,7 +2090,7 @@ async fn handle_responses_inner(
     peer: Option<SocketAddr>,
     headers: HeaderMap,
     raw_body: Bytes,
-    inbound_endpoint: &str,
+    inbound_endpoint: &'static str,
     is_compact: bool,
     from_chat_completions: bool,
 ) -> ApiResult<Response> {
@@ -1979,6 +2184,20 @@ async fn handle_responses_inner(
         }
     };
 
+    let mut cancel_audit = PreResponseCancelAuditGuard {
+        state: state.clone(),
+        req_id: req_id.clone(),
+        snap: snap.clone(),
+        model: Some(meta.model.clone()),
+        endpoint: inbound_endpoint,
+        started,
+        client_ip: client_ip.clone(),
+        headers: headers.clone(),
+        account_id: None,
+        proxy_id: None,
+        armed: true,
+    };
+
     let mut excluded: HashSet<i64> = HashSet::new();
     let mut refreshed_oauth_accounts: HashSet<i64> = HashSet::new();
     let mut last_codex_gate_err: Option<AppError> = None;
@@ -2046,6 +2265,7 @@ async fn handle_responses_inner(
                     &headers,
                 );
                 guard.settle_now(0).await;
+                cancel_audit.disarm();
                 return Err(budget_err.into());
             }
             if skip_retry_backoff_once {
@@ -2115,12 +2335,14 @@ async fn handle_responses_inner(
                     &headers,
                 );
                 guard.settle_now(0).await;
+                cancel_audit.disarm();
                 return Err(final_err.into());
             }
         };
 
         guard.set_account_from_scheduled(&mut scheduled);
         let acc = &scheduled.account;
+        cancel_audit.set_target(Some(acc.id), acc.proxy_id);
 
         if let Err(err) = check_codex_client_gate(client_kind, acc, &settings.codex_client) {
             excluded.insert(acc.id);
@@ -2208,7 +2430,13 @@ async fn handle_responses_inner(
                 None => raw_outbound_bytes >= AUTO_ZSTD_MIN_BYTES && attempt + 1 < 4,
             };
         let (send_bytes, use_zstd) = if want_zstd {
-            let compressed = compress_zstd_async(outbound_body.clone()).await?;
+            let compressed = match compress_zstd_async(outbound_body.clone()).await {
+                Ok(c) => c,
+                Err(e) => {
+                    cancel_audit.disarm();
+                    return Err(e.into());
+                }
+            };
             if compressed.len() < raw_outbound_bytes {
                 (compressed, true)
             } else {
@@ -2318,6 +2546,7 @@ async fn handle_responses_inner(
                             state.trigger_scheduler_reload_and_broadcast();
                         }
                         guard.settle_now(0).await;
+                        cancel_audit.disarm();
                         return Err(hop_err.into());
                     }
                     record_gateway_retry_error(
@@ -2401,6 +2630,7 @@ async fn handle_responses_inner(
 
         let up_status = upstream_resp.status();
         let up_headers = upstream_resp.headers().clone();
+        cancel_audit.set_target(Some(acc.id), used_proxy_id);
         let header_latency_ms = attempt_started.elapsed().as_millis() as f64;
         let inferred_sse = up_status.is_success()
             && up_headers.get(header::CONTENT_TYPE).is_none()
@@ -2425,15 +2655,23 @@ async fn handle_responses_inner(
         // R2-033 / LIVE P1-1: Throttle Codex 5h/7d rate-limit header persistence & cluster snapshot
         // reloads so unchanged headers do not amplify into per-request PG writes and Pub/Sub storms.
         if let Some(patch) = parse_codex_ratelimit_headers(&up_headers) {
+            let now_utc = Utc::now();
             let decision = should_persist_codex_quota_patch(
                 &acc.extra,
                 &patch,
                 &settings.quota_auto_pause,
-                Utc::now(),
+                now_utc,
             );
             let should_broadcast = decision != QuotaPersistDecision::PersistQuiet;
-            if allow_codex_quota_persist_debounce(&state.node_id, acc.id, decision, Instant::now())
-            {
+            if allow_codex_quota_persist_for_patch(
+                &state.node_id,
+                acc.id,
+                &acc.extra,
+                &patch,
+                decision,
+                now_utc,
+                Instant::now(),
+            ) {
                 let st_patch = state.clone();
                 let aid = acc.id;
                 tokio::spawn(async move {
@@ -2505,6 +2743,7 @@ async fn handle_responses_inner(
                 if !fb.is_empty() && fb != meta.model && snap.group.model_allowlist.allows(&fb) {
                     obj.insert("model".into(), Value::String(fb.clone()));
                     meta.model = fb;
+                    cancel_audit.model = Some(meta.model.clone());
                     compact_fallback_used = true;
                     body_modified = true;
                     skip_retry_backoff_once = true;
@@ -2521,6 +2760,7 @@ async fn handle_responses_inner(
                 account_id = acc.id,
                 status = code_u16,
                 action = ?action,
+                subreason = ?apicloud_openai::upstream_error::extract_upstream_error_subreason(&err_text),
                 "Classified non-2xx upstream HTTP error"
             );
             match action {
@@ -2922,13 +3162,27 @@ async fn handle_responses_inner(
                 &client_ip,
                 &headers,
                 !is_client_policy,
+                if is_client_policy {
+                    GatewayErrorLogKind::TerminalNonSlaClient
+                } else {
+                    GatewayErrorLogKind::TerminalSla
+                },
             );
             guard.settle_now(0).await;
+            cancel_audit.disarm();
             return Err(app_err.into());
         }
 
         // Release inbound body budget immediately once upstream accepted (2xx).
         drop(body_permit.take());
+
+        observe_codex_models_etag_hint(
+            &state,
+            &snap.group,
+            client_kind,
+            &headers,
+            &up_headers,
+        );
 
         let is_sse_upstream = up_headers
             .get(header::CONTENT_TYPE)
@@ -3315,6 +3569,7 @@ async fn handle_responses_inner(
                             state.trigger_scheduler_reload_and_broadcast();
                         }
                         guard.settle_now(0).await;
+                        cancel_audit.disarm();
                         return Err(hop_err.into());
                     }
                     record_gateway_retry_error(
@@ -4193,6 +4448,17 @@ async fn handle_responses_inner(
                         );
                         (AppError::bad_gateway("UPSTREAM_SSE_FAILED", err_msg), true)
                     };
+                    let log_kind = if !is_in_stream_fault
+                        && effective_abort_reason == SseAbortReason::ClientDisconnected
+                    {
+                        GatewayErrorLogKind::ClientCancelled
+                    } else if in_stream_client_4xx.is_some()
+                        && !inspector.telemetry.in_stream_capacity_shed
+                    {
+                        GatewayErrorLogKind::TerminalNonSlaClient
+                    } else {
+                        GatewayErrorLogKind::TerminalSla
+                    };
                     record_gateway_error_inner(
                         &state_bg,
                         &req_id_bg,
@@ -4207,6 +4473,7 @@ async fn handle_responses_inner(
                         &client_ip_bg,
                         &hdrs_bg,
                         count_in_sla,
+                        log_kind,
                     );
                     settle_partial_failed_stream_cost(
                         &state_bg,
@@ -4266,14 +4533,21 @@ async fn handle_responses_inner(
             });
 
             let body_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-            let mut resp = Response::builder()
+            let mut resp = match Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
                 .header(header::CACHE_CONTROL, "private, no-store")
                 .header("X-Accel-Buffering", "no")
                 .body(Body::from_stream(body_stream))
-                .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    cancel_audit.disarm();
+                    return Err(AppError::Internal(anyhow::anyhow!(e)).into());
+                }
+            };
             forward_safe_codex_response_headers(&up_headers, resp.headers_mut());
+            cancel_audit.disarm();
             return Ok(resp);
         }
 
@@ -4485,6 +4759,11 @@ async fn handle_responses_inner(
                             &client_ip_ns,
                             &hdrs_ns,
                             count_in_sla,
+                            if count_in_sla {
+                                GatewayErrorLogKind::TerminalSla
+                            } else {
+                                GatewayErrorLogKind::TerminalNonSlaClient
+                            },
                         );
                         // R2-234 / BE-05: Do NOT write usage_logs on non-streaming failure (prevents 50% SLA double-counting);
                         // settle any partial cost in Redis + PG cumulative totals only.
@@ -4650,8 +4929,14 @@ async fn handle_responses_inner(
         });
 
         match ns_handle.await {
-            Ok(NonStreamResult::Success(resp)) => return Ok(resp),
-            Ok(NonStreamResult::Fatal(err)) => return Err(err.into()),
+            Ok(NonStreamResult::Success(resp)) => {
+                cancel_audit.disarm();
+                return Ok(resp);
+            }
+            Ok(NonStreamResult::Fatal(err)) => {
+                cancel_audit.disarm();
+                return Err(err.into());
+            }
             Ok(NonStreamResult::RetryStripEncrypted(returned_guard, err_msg_opt)) => {
                 // Reuse the already-admitted guard without double-counting RPM or racing async slot release
                 last_attempt_was_timeout = false;
@@ -4694,8 +4979,10 @@ async fn handle_responses_inner(
                     &client_ip,
                     &headers,
                     false,
+                    GatewayErrorLogKind::TerminalNonSlaClient,
                 );
                 guard.settle_now(0).await;
+                cancel_audit.disarm();
                 return Err(app_err.into());
             }
             Ok(NonStreamResult::RetryRateLimit(returned_guard, ra_hint)) => {
@@ -4822,6 +5109,7 @@ async fn handle_responses_inner(
                 continue;
             }
             Err(e) => {
+                cancel_audit.disarm();
                 return Err(AppError::Internal(anyhow::anyhow!(
                     "Non-streaming worker task failed: {e}"
                 ))
@@ -4867,6 +5155,7 @@ async fn handle_responses_inner(
         &headers,
     );
     guard.settle_now(0).await;
+    cancel_audit.disarm();
     Err(final_err.into())
 }
 
@@ -5049,24 +5338,38 @@ fn prepare_upstream_responses_request(
 // 2. GET /v1/responses (WebSocket Relay with Handshake Isolation & Per-Turn Billing)
 // =============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn record_ws_handshake_headers(
     state: &AppState,
     api_key_id: i64,
     turn_sticky_hash: Option<&str>,
     acc: &AccountSnapshot,
+    group: &apicloud_core::domain::GroupSnapshot,
+    client_kind: InboundClientKind,
+    inbound_headers: &HeaderMap,
     quota_cfg: &QuotaAutoPauseDefaults,
     up_headers: &HeaderMap,
 ) {
     if up_headers.is_empty() {
         return;
     }
+    observe_codex_models_etag_hint(state, group, client_kind, inbound_headers, up_headers);
     if up_headers.contains_key("x-codex-turn-state") {
         record_turn_state_provenance(state, api_key_id, turn_sticky_hash, acc.id);
     }
     if let Some(patch) = parse_codex_ratelimit_headers(up_headers) {
-        let decision = should_persist_codex_quota_patch(&acc.extra, &patch, quota_cfg, Utc::now());
+        let now_utc = Utc::now();
+        let decision = should_persist_codex_quota_patch(&acc.extra, &patch, quota_cfg, now_utc);
         let should_broadcast = decision != QuotaPersistDecision::PersistQuiet;
-        if allow_codex_quota_persist_debounce(&state.node_id, acc.id, decision, Instant::now()) {
+        if allow_codex_quota_persist_for_patch(
+            &state.node_id,
+            acc.id,
+            &acc.extra,
+            &patch,
+            decision,
+            now_utc,
+            Instant::now(),
+        ) {
             let st_patch = state.clone();
             let aid = acc.id;
             tokio::spawn(async move {
@@ -5080,6 +5383,70 @@ fn record_ws_handshake_headers(
             });
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reject_ws_message_too_large(
+    state: &AppState,
+    up_conn: apicloud_openai::ws::CheckedOutWs,
+    guard_opt: &mut Option<AdmissionGuard>,
+    client_ws: &mut AxumWebSocket,
+    turn_req_id: &str,
+    snap: &ApiKeyAuthSnapshot,
+    account_id: i64,
+    proxy_id: Option<i64>,
+    model: &str,
+    turn_started: Instant,
+    client_ip: &str,
+    inbound_headers: &HeaderMap,
+    max_bytes: usize,
+) {
+    state.ws_pool.checkin(up_conn).await;
+    if let Some(g) = guard_opt.take() {
+        g.settle_now(0).await;
+    }
+    let err_msg = format!("WebSocket message exceeds upstream limit ({max_bytes} bytes)");
+    let too_large_err = AppError::Api {
+        status: 413,
+        code: "message_too_large".into(),
+        error_type: "invalid_request_error".into(),
+        message: err_msg.clone(),
+        phase: ErrorPhase::Client,
+        category: ErrorCategory::InvalidRequest,
+        retry_after: None,
+    };
+    record_gateway_error_inner(
+        state,
+        turn_req_id,
+        snap,
+        Some(account_id),
+        proxy_id,
+        Some(model),
+        "/v1/responses",
+        &too_large_err,
+        None,
+        turn_started,
+        client_ip,
+        inbound_headers,
+        false,
+        GatewayErrorLogKind::TerminalNonSlaClient,
+    );
+    let _ = send_client_ws_bounded(
+        client_ws,
+        AxumWsMsg::Text(
+            json!({
+                "type": "error",
+                "error": {
+                    "code": "message_too_large",
+                    "type": "invalid_request_error",
+                    "message": err_msg,
+                }
+            })
+            .to_string()
+            .into(),
+        ),
+    )
+    .await;
 }
 
 /// Dispatch upstream WS checkout/dial with optional backup proxy failover on transport/407 errors (BE-16).
@@ -6053,6 +6420,9 @@ async fn run_ws_session(
                                 snap.api_key_id,
                                 turn_sticky_hash.as_deref(),
                                 &acc,
+                                &snap.group,
+                                client_kind,
+                                &inbound_headers,
                                 &settings.quota_auto_pause,
                                 &up_conn.response_headers,
                             );
@@ -6150,6 +6520,29 @@ async fn run_ws_session(
                             let outbound_text = serde_json::to_string(&outbound_val)
                                 .unwrap_or_else(|_| text.to_string());
 
+                            if let Some(max_bytes) = up_conn.max_message_bytes
+                                && outbound_text.len() > max_bytes
+                            {
+                                reject_ws_message_too_large(
+                                    &state,
+                                    up_conn,
+                                    &mut guard_opt,
+                                    &mut client_ws,
+                                    &turn_req_id,
+                                    &snap,
+                                    acc.id,
+                                    used_ws_proxy_id,
+                                    &model,
+                                    turn_started,
+                                    &client_ip,
+                                    &inbound_headers,
+                                    max_bytes,
+                                )
+                                .await;
+                                turn_completed_or_sent = true;
+                                break;
+                            }
+
                             // R2-038 / BE-02 (CR Minor-1): Track per-attempt dispatch timestamp for EWMA `first_frame_ms`.
                             let mut ws_attempt_started = Instant::now();
                             // If writing to a reused pooled connection fails, redial once fresh before excluding account!
@@ -6187,9 +6580,34 @@ async fn run_ws_session(
                                             snap.api_key_id,
                                             turn_sticky_hash.as_deref(),
                                             &acc,
+                                            &snap.group,
+                                            client_kind,
+                                            &inbound_headers,
                                             &settings.quota_auto_pause,
                                             &up_conn.response_headers,
                                         );
+                                        if let Some(max_bytes) = up_conn.max_message_bytes
+                                            && outbound_text.len() > max_bytes
+                                        {
+                                            reject_ws_message_too_large(
+                                                &state,
+                                                up_conn,
+                                                &mut guard_opt,
+                                                &mut client_ws,
+                                                &turn_req_id,
+                                                &snap,
+                                                acc.id,
+                                                used_ws_proxy_id,
+                                                &model,
+                                                turn_started,
+                                                &client_ip,
+                                                &inbound_headers,
+                                                max_bytes,
+                                            )
+                                            .await;
+                                            turn_completed_or_sent = true;
+                                            break;
+                                        }
                                         ws_attempt_started = Instant::now();
                                         first_send_err = match tokio::time::timeout(
                                             WS_WRITE_TIMEOUT,
@@ -7680,6 +8098,15 @@ async fn run_ws_session(
                                         true,
                                     )
                                 };
+                                let ws_log_kind = if ws_need_capacity_shed_failover {
+                                    GatewayErrorLogKind::TerminalSla
+                                } else if ws_client_disconnected_abort {
+                                    GatewayErrorLogKind::ClientCancelled
+                                } else if ws_in_stream_client_4xx.is_some() {
+                                    GatewayErrorLogKind::TerminalNonSlaClient
+                                } else {
+                                    GatewayErrorLogKind::TerminalSla
+                                };
                                 record_gateway_error_inner(
                                     &state,
                                     &turn_req_id,
@@ -7694,6 +8121,7 @@ async fn run_ws_session(
                                     &client_ip,
                                     &inbound_headers,
                                     count_in_sla,
+                                    ws_log_kind,
                                 );
                                 settle_partial_failed_stream_cost(
                                     &state,
@@ -7809,6 +8237,11 @@ async fn run_ws_session(
                                 &client_ip,
                                 &inbound_headers,
                                 final_count_in_sla,
+                                if final_count_in_sla {
+                                    GatewayErrorLogKind::TerminalSla
+                                } else {
+                                    GatewayErrorLogKind::TerminalNonSlaClient
+                                },
                             );
                             let client_err_code = if is_all_capacity_shed {
                                 "server_error"
@@ -8094,6 +8527,51 @@ async fn fetch_codex_models_manifest_from_upstream(
         }
     }
 
+    let raw_text = probe_and_store_raw_codex_models_manifest(
+        state,
+        group,
+        client_kind,
+        headers,
+        &canonical_ver,
+        &raw_cache_key,
+    )
+    .await?;
+    Some(render_codex_manifest_for_group(&raw_text, group, want_standard))
+}
+
+/// Probe up to 3 eligible upstream OAuth accounts (filtering ineligible accounts BEFORE counting
+/// `probed < 3`) and store the verified raw Codex models manifest under `raw_cache_key`.
+/// Caller must hold `state.models_sf[raw_cache_key]` so concurrent probes are singleflight-deduped.
+async fn probe_and_store_raw_codex_models_manifest(
+    state: &AppState,
+    group: &apicloud_core::domain::GroupSnapshot,
+    client_kind: InboundClientKind,
+    headers: &HeaderMap,
+    canonical_ver: &str,
+    raw_cache_key: &str,
+) -> Option<String> {
+    let text = probe_raw_codex_models_manifest(state, group, client_kind, headers, canonical_ver)
+        .await?;
+    let mc = state.settings.load().models_cache.clone();
+    let _ = store_verified_models_manifest(
+        state,
+        raw_cache_key,
+        &text,
+        mc.ttl_seconds,
+        mc.stale_while_revalidate_seconds,
+    )
+    .await;
+    Some(text)
+}
+
+async fn probe_raw_codex_models_manifest(
+    state: &AppState,
+    group: &apicloud_core::domain::GroupSnapshot,
+    client_kind: InboundClientKind,
+    headers: &HeaderMap,
+    canonical_ver: &str,
+) -> Option<String> {
+    let settings = state.settings.load();
     let snap_pool = state.snapshots.load();
 
     let mut candidate_accs: Vec<Arc<AccountSnapshot>> = Vec::new();
@@ -8323,16 +8801,7 @@ async fn fetch_codex_models_manifest_from_upstream(
                 if let Some(pid) = hit_px_id {
                     state.ewma.record_proxy_success(pid);
                 }
-                let mc = &settings.models_cache;
-                let _ = store_verified_models_manifest(
-                    state,
-                    &raw_cache_key,
-                    text,
-                    mc.ttl_seconds,
-                    mc.stale_while_revalidate_seconds,
-                )
-                .await;
-                return Some(render_codex_manifest_for_group(text, group, want_standard));
+                return Some(text.to_string());
             }
             Err(reason) => {
                 warn!(account_id = acc.id, %reason, "Rejected shrunk or malformed Codex manifest");
@@ -8340,6 +8809,95 @@ async fn fetch_codex_models_manifest_from_upstream(
         }
     }
     None
+}
+
+/// Passively refresh `models:codex:raw:{canonical_ver}` when an upstream `/v1/responses` HTTP or
+/// WS handshake header reports a changed `x-models-etag` / `x-model-etag` outside the 60s
+/// cooldown window. Never sends `If-None-Match` upstream.
+fn observe_codex_models_etag_hint(
+    state: &AppState,
+    group: &apicloud_core::domain::GroupSnapshot,
+    client_kind: InboundClientKind,
+    inbound_headers: &HeaderMap,
+    up_headers: &HeaderMap,
+) {
+    let Some(observed_etag) = up_headers
+        .get("x-models-etag")
+        .or_else(|| up_headers.get("x-model-etag"))
+        .and_then(|v| v.to_str().ok())
+    else {
+        return;
+    };
+    let settings = state.settings.load();
+    let canonical_ver = canonical_codex_client_version(&settings.codex_client);
+    if !evaluate_models_etag_hint(&state.node_id, &canonical_ver, observed_etag, Instant::now()) {
+        return;
+    }
+    let raw_cache_key = format!("models:codex:raw:{canonical_ver}");
+    if state.models_sf.len() > 256 {
+        state.models_sf.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    let raw_sf_lock = state
+        .models_sf
+        .entry(raw_cache_key.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let Ok(owned_sf_guard) = raw_sf_lock.try_lock_owned() else {
+        return;
+    };
+    let state_bg = state.clone();
+    let group_bg = group.clone();
+    let hdrs_bg = inbound_headers.clone();
+    let etag_bg = observed_etag.trim().to_string();
+    state.bg_tasks.spawn(async move {
+        let _sf_guard = owned_sf_guard;
+        if state_bg.shutdown_token.is_cancelled() {
+            return;
+        }
+        if let Some(refreshed_raw) = probe_raw_codex_models_manifest(
+            &state_bg,
+            &group_bg,
+            client_kind,
+            &hdrs_bg,
+            &canonical_ver,
+        )
+        .await
+        {
+            // Evict stale rendered group entries in Redis L2 and local L1 BEFORE storing the
+            // newly probed raw manifest so `GET /v1/models` never serves a stale `HIT-L2`
+            // envelope and the freshly written `raw_cache_key` is not wiped.
+            if let Err(e) = invalidate_models_manifest_l2(&state_bg.redis).await {
+                warn!(
+                    error = %e,
+                    raw_cache_key = %raw_cache_key,
+                    "Failed to invalidate Redis L2 Codex models manifest cache before passive refresh"
+                );
+            }
+            let stale_keys: Vec<String> = state_bg
+                .models_l1
+                .iter()
+                .map(|(k, _)| k.as_ref().to_string())
+                .filter(|k| !k.starts_with("models:codex:raw:"))
+                .collect();
+            for k in stale_keys {
+                state_bg.models_l1.invalidate(&k);
+            }
+            let mc = state_bg.settings.load().models_cache.clone();
+            let _ = store_verified_models_manifest(
+                &state_bg,
+                &raw_cache_key,
+                &refreshed_raw,
+                mc.ttl_seconds,
+                mc.stale_while_revalidate_seconds,
+            )
+            .await;
+            debug!(
+                raw_cache_key = %raw_cache_key,
+                etag = %etag_bg,
+                "Completed passive x-models-etag refresh for Codex models manifest"
+            );
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9222,6 +9780,11 @@ pub async fn alpha_search(
                 &client_ip,
                 &headers,
                 !is_client_policy,
+                if is_client_policy {
+                    GatewayErrorLogKind::TerminalNonSlaClient
+                } else {
+                    GatewayErrorLogKind::TerminalSla
+                },
             );
             guard.settle_now(0).await;
             return Err(app_err.into());
@@ -10172,6 +10735,11 @@ async fn proxy_apikey_json_endpoint(
                 &client_ip,
                 &headers,
                 !is_client_policy,
+                if is_client_policy {
+                    GatewayErrorLogKind::TerminalNonSlaClient
+                } else {
+                    GatewayErrorLogKind::TerminalSla
+                },
             );
             guard.settle_now(0).await;
             return Err(app_err.into());
@@ -10795,6 +11363,7 @@ fn record_gateway_error_inner(
     client_ip: &str,
     headers: &HeaderMap,
     count_in_sla: bool,
+    kind: GatewayErrorLogKind,
 ) {
     let (phase, cat) = match err {
         AppError::Api {
@@ -10802,39 +11371,94 @@ fn record_gateway_error_inner(
         } => (*phase, *category),
         _ => (ErrorPhase::Internal, ErrorCategory::Internal),
     };
-    if count_in_sla {
-        debug!(
-            req_id = %req_id,
-            user_id = snap.user_id,
-            api_key_id = snap.api_key_id,
-            account_id = ?account_id,
-            proxy_id = ?proxy_id,
-            model = ?model,
-            endpoint,
-            status_code = err.status_code(),
-            upstream_status = ?upstream_status,
-            phase = phase.as_str(),
-            category = cat.as_str(),
-            duration_ms = started.elapsed().as_millis() as i64,
-            "Recorded terminal gateway error"
-        );
-    } else {
-        warn!(
-            req_id = %req_id,
-            user_id = snap.user_id,
-            api_key_id = snap.api_key_id,
-            account_id = ?account_id,
-            proxy_id = ?proxy_id,
-            model = ?model,
-            endpoint,
-            status_code = err.status_code(),
-            upstream_status = ?upstream_status,
-            phase = phase.as_str(),
-            category = cat.as_str(),
-            duration_ms = started.elapsed().as_millis() as i64,
-            error = %err,
-            "Gateway upstream failover hop recorded (non-SLA)"
-        );
+    match kind {
+        GatewayErrorLogKind::TerminalSla => {
+            debug!(
+                req_id = %req_id,
+                user_id = snap.user_id,
+                api_key_id = snap.api_key_id,
+                account_id = ?account_id,
+                proxy_id = ?proxy_id,
+                model = ?model,
+                endpoint,
+                status_code = err.status_code(),
+                upstream_status = ?upstream_status,
+                phase = phase.as_str(),
+                category = cat.as_str(),
+                duration_ms = started.elapsed().as_millis() as i64,
+                "Recorded terminal gateway error"
+            );
+        }
+        GatewayErrorLogKind::UpstreamFailoverHop => {
+            warn!(
+                req_id = %req_id,
+                user_id = snap.user_id,
+                api_key_id = snap.api_key_id,
+                account_id = ?account_id,
+                proxy_id = ?proxy_id,
+                model = ?model,
+                endpoint,
+                status_code = err.status_code(),
+                upstream_status = ?upstream_status,
+                phase = phase.as_str(),
+                category = cat.as_str(),
+                duration_ms = started.elapsed().as_millis() as i64,
+                error = %err,
+                "Gateway upstream failover hop recorded (non-SLA)"
+            );
+        }
+        GatewayErrorLogKind::LocalRateLimit => {
+            info!(
+                req_id = %req_id,
+                user_id = snap.user_id,
+                api_key_id = snap.api_key_id,
+                account_id = ?account_id,
+                proxy_id = ?proxy_id,
+                model = ?model,
+                endpoint,
+                status_code = err.status_code(),
+                upstream_status = ?upstream_status,
+                phase = phase.as_str(),
+                category = cat.as_str(),
+                duration_ms = started.elapsed().as_millis() as i64,
+                error = %err,
+                "Gateway local rate/concurrency rejection recorded (non-SLA)"
+            );
+        }
+        GatewayErrorLogKind::ClientCancelled => {
+            debug!(
+                req_id = %req_id,
+                user_id = snap.user_id,
+                api_key_id = snap.api_key_id,
+                account_id = ?account_id,
+                proxy_id = ?proxy_id,
+                model = ?model,
+                endpoint,
+                status_code = err.status_code(),
+                upstream_status = ?upstream_status,
+                phase = phase.as_str(),
+                category = cat.as_str(),
+                duration_ms = started.elapsed().as_millis() as i64,
+                "Gateway client cancellation recorded (non-SLA)"
+            );
+        }
+        GatewayErrorLogKind::TerminalNonSlaClient => {
+            debug!(
+                req_id = %req_id,
+                user_id = snap.user_id,
+                api_key_id = snap.api_key_id,
+                account_id = ?account_id,
+                proxy_id = ?proxy_id,
+                model = ?model,
+                endpoint,
+                status_code = err.status_code(),
+                upstream_status = ?upstream_status,
+                phase = phase.as_str(),
+                category = cat.as_str(),
+                duration_ms = started.elapsed().as_millis() as i64,
+                "Gateway non-SLA terminal client error recorded"
+            );
+        }
     }
     let ev = OpsErrorLogEvent {
         id: Uuid::now_v7(),
@@ -10899,6 +11523,7 @@ fn record_gateway_error(
         client_ip,
         headers,
         true,
+        GatewayErrorLogKind::TerminalSla,
     );
 }
 
@@ -10933,6 +11558,7 @@ fn record_gateway_retry_error(
         client_ip,
         headers,
         false,
+        GatewayErrorLogKind::UpstreamFailoverHop,
     );
 }
 
@@ -12117,6 +12743,29 @@ mod unit_tests {
             QuotaPersistDecision::PersistImmediate
         );
 
+        // 6c. Extended Codex metadata headers alone MUST persist quietly (never trigger reload broadcast).
+        let extra_meta_patch = json!({
+            "codex_5h_used_percent": 10.0,
+            "codex_7d_used_percent": 20.0,
+            "codex_5h_reset_at": reset_base,
+            "codex_rate_limit_reached_type": "primary_window",
+            "codex_active_limit": "bengalfox",
+            "codex_extra_limits": { "bengalfox": { "primary_used_percent": 42.0 } },
+        });
+        assert_eq!(
+            should_persist_codex_quota_patch(&stale_recent, &extra_meta_patch, &defaults, now),
+            QuotaPersistDecision::PersistQuiet
+        );
+        let mut stale_with_extra = stale_recent.clone();
+        stale_with_extra["codex_rate_limit_reached_type"] = json!("primary_window");
+        stale_with_extra["codex_active_limit"] = json!("bengalfox");
+        stale_with_extra["codex_extra_limits"] =
+            json!({ "bengalfox": { "primary_used_percent": 42.0 } });
+        assert_eq!(
+            should_persist_codex_quota_patch(&stale_with_extra, &extra_meta_patch, &defaults, now),
+            QuotaPersistDecision::Skip
+        );
+
         // 7. 5s per-account debounce keyed by unique node_id blocks same-second repeats,
         //    isolates distinct AppState instances (no pointer ABA), and allows threshold crossings.
         let node_a = "node-uuid-a";
@@ -12169,6 +12818,85 @@ mod unit_tests {
             777,
             QuotaPersistDecision::PersistQuiet,
             t0 + std::time::Duration::from_secs(14)
+        ));
+
+        // 8. PersistQuiet triggered solely by extended metadata deduplicates repeated identical
+        //    digests on the same node even after the 5s debounce elapses and `acc.extra` has not
+        //    yet been reloaded; a digest change or stale refresh allows persistence again.
+        let node_ext = "node-extra-digest-a";
+        let t_ext = Instant::now();
+        let extra_meta_patch_v2 = json!({
+            "codex_5h_used_percent": 10.0,
+            "codex_7d_used_percent": 20.0,
+            "codex_5h_reset_at": reset_base,
+            "codex_rate_limit_reached_type": "primary_window",
+            "codex_active_limit": "bengalfox",
+            "codex_extra_limits": { "bengalfox": { "primary_used_percent": 55.0 } },
+        });
+        assert!(allow_codex_quota_persist_for_patch(
+            node_ext,
+            888,
+            &stale_recent,
+            &extra_meta_patch,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t_ext
+        ));
+        assert!(!allow_codex_quota_persist_for_patch(
+            node_ext,
+            888,
+            &stale_recent,
+            &extra_meta_patch,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t_ext + std::time::Duration::from_secs(10)
+        ));
+        assert!(allow_codex_quota_persist_for_patch(
+            node_ext,
+            888,
+            &stale_recent,
+            &extra_meta_patch_v2,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t_ext + std::time::Duration::from_secs(11)
+        ));
+        assert!(!allow_codex_quota_persist_for_patch(
+            node_ext,
+            888,
+            &stale_recent,
+            &extra_meta_patch_v2,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t_ext + std::time::Duration::from_secs(20)
+        ));
+        // A patch without extended keys must not disturb the stored digest.
+        assert!(allow_codex_quota_persist_for_patch(
+            node_ext,
+            888,
+            &stale_existing,
+            &patch_same,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t_ext + std::time::Duration::from_secs(21)
+        ));
+        assert!(!allow_codex_quota_persist_for_patch(
+            node_ext,
+            888,
+            &stale_recent,
+            &extra_meta_patch_v2,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t_ext + std::time::Duration::from_secs(30)
+        ));
+        // Stale refresh (>= 300s) is not suppressed by the extended-header digest cache.
+        assert!(allow_codex_quota_persist_for_patch(
+            node_ext,
+            888,
+            &stale_existing,
+            &extra_meta_patch_v2,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t_ext + std::time::Duration::from_secs(30)
         ));
     }
 
@@ -12642,5 +13370,44 @@ mod unit_tests {
         assert!(should_retry_zstd_uncompressed(true, false, 0, 400, "invalid json payload"));
         assert!(!should_retry_zstd_uncompressed(true, false, 0, 400, "invalid character encoding in prompt"));
         assert!(!should_retry_zstd_uncompressed(true, false, 0, 400, "gzip option is unsupported"));
+    }
+
+    #[test]
+    fn test_evaluate_models_etag_hint_baseline_cooldown_and_validation() {
+        let node = format!("etag-ut-{}", Uuid::now_v7().simple());
+        let ver = "0.177.3";
+        let t0 = Instant::now();
+
+        // Reject empty, oversized, and control-char values
+        assert!(!evaluate_models_etag_hint(&node, ver, "", t0));
+        assert!(!evaluate_models_etag_hint(&node, ver, "   ", t0));
+        assert!(!evaluate_models_etag_hint(&node, ver, &"a".repeat(257), t0));
+        assert!(!evaluate_models_etag_hint(&node, ver, "v1\r\nX-Inject: 1", t0));
+
+        // First seen value establishes baseline without triggering refresh
+        assert!(!evaluate_models_etag_hint(&node, ver, "\"v1\"", t0));
+        // Unchanged value stays silent
+        assert!(!evaluate_models_etag_hint(
+            &node,
+            ver,
+            "\"v1\"",
+            t0 + std::time::Duration::from_secs(1)
+        ));
+        // First change after baseline triggers refresh immediately
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        assert!(evaluate_models_etag_hint(&node, ver, "\"v2\"", t1));
+        // Subsequent change inside 60s cooldown is debounced
+        assert!(!evaluate_models_etag_hint(
+            &node,
+            ver,
+            "\"v3\"",
+            t1 + std::time::Duration::from_secs(30)
+        ));
+        // After 60s cooldown expires, changed value triggers again
+        let t2 = t1 + std::time::Duration::from_secs(60);
+        assert!(evaluate_models_etag_hint(&node, ver, "\"v3\"", t2));
+
+        // Cleanup synthetic entry
+        MODELS_ETAG_HINT_STATE.remove(&(node, ver.to_string()));
     }
 }

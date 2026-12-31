@@ -139,7 +139,7 @@ async fn pubsub_invalidate_sub_count(redis: &RedisPool) -> i64 {
 }
 
 async fn wait_for_pubsub_invalidate_sub_at_least(redis: &RedisPool, min_subs: i64) {
-    for _ in 0..150 {
+    for _ in 0..500 {
         if pubsub_invalidate_sub_count(redis).await >= min_subs {
             return;
         }

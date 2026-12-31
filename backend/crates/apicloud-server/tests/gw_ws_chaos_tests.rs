@@ -5484,3 +5484,162 @@ async fn test_anti_ban_ws_convergence_double_layer_and_http_to_ws_infra_cookie_i
     env.assert_ws_leases_zero(uid, &[kid1, kid2], &[a1, a2]).await;
     env.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_sync24_ws_max_message_bytes_pre_send_reject_reuses_conn_and_zero_penalty() {
+    let _serial = WS_TEST_MUTEX.lock().await;
+
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let upstream_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let hs_srv = handshakes.clone();
+    let msgs_srv = upstream_msgs.clone();
+
+    let mock_router = Router::new().route(
+        "/backend-api/codex/responses",
+        any(move |ws: WebSocketUpgrade| {
+            let hs = hs_srv.clone();
+            let msgs = msgs_srv.clone();
+            async move {
+                hs.fetch_add(1, Ordering::SeqCst);
+                let mut resp = ws.on_upgrade(move |mut sock: AxumWebSocket| async move {
+                    while let Some(Ok(frame)) = sock.recv().await {
+                        if let AxumWsMsg::Text(t) = frame {
+                            let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                            msgs.lock().await.push(v);
+                            let completed = json!({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": "resp_ws_small_ok",
+                                    "model": "gpt-5.4",
+                                    "status": "completed",
+                                    "usage": {"input_tokens": 8, "output_tokens": 4}
+                                }
+                            });
+                            if sock
+                                .send(AxumWsMsg::Text(completed.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static("x-codex-websocket-max-message-bytes"),
+                    HeaderValue::from_static("4096"),
+                );
+                resp
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _mock_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let env = WsTestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_ws_url: Some(format!("ws://{addr}/backend-api/codex/responses")),
+        ..Default::default()
+    })
+    .await;
+    let gid = env
+        .create_group("ws-maxmsg-g", ModelAllowlist::default(), false, true)
+        .await;
+    let tid = env.create_team("WsMaxMsgTeam", "ws-maxmsg-team", &[gid]).await;
+    let uid = env.create_user("wsmax@corp.test", tid, 5).await;
+    let raw_key = "sk-wsmax-11111111111111111111111";
+    let kid = env.create_api_key(uid, gid, raw_key).await;
+    let aid = env
+        .create_account(
+            "ws-maxmsg-oauth",
+            "oauth",
+            json!({
+                "access_token": "tok-ws-maxmsg",
+                "chatgpt_account_id": "acct_ws_maxmsg",
+                "plan_type": "pro"
+            }),
+            json!({}),
+            1,
+            5,
+            &[gid],
+        )
+        .await;
+
+    let mut ws = ws_client()
+        .websocket(&env.ws_url)
+        .header("User-Agent", CODEX_UA)
+        .header("Authorization", format!("Bearer {raw_key}"))
+        .send()
+        .await
+        .unwrap()
+        .into_websocket()
+        .await
+        .unwrap();
+
+    // 1. Oversized turn (> 4096 bytes) must be rejected before forwarding to upstream.
+    let big_input = "x".repeat(5000);
+    ws.send(WreqWsMsg::text(
+        json!({"type": "response.create", "model": "gpt-5.4", "input": big_input}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let err_frames = recv_ws_json_until_terminal(&mut ws).await;
+    let err_frame = err_frames.last().expect("expected terminal error frame");
+    assert_eq!(err_frame["type"], "error");
+    assert_eq!(err_frame["error"]["code"], "message_too_large");
+    assert_eq!(err_frame["error"]["type"], "invalid_request_error");
+    assert_eq!(
+        upstream_msgs.lock().await.len(),
+        0,
+        "oversized WS frame must NEVER be forwarded to upstream"
+    );
+
+    // Zero account penalty & non-SLA 413 recorded in ops_error_logs
+    let acc_status: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+        .bind(aid)
+        .fetch_one(&env.state.db)
+        .await
+        .unwrap();
+    assert_eq!(acc_status, "active");
+
+    let mut saw_413 = false;
+    for _ in 0..100 {
+        let row = sqlx::query(
+            "SELECT status_code, count_in_sla FROM ops_error_logs WHERE status_code = 413 LIMIT 1",
+        )
+        .fetch_optional(&env.state.db)
+        .await
+        .unwrap();
+        if let Some(r) = row {
+            assert_eq!(r.get::<i32, _>("status_code"), 413);
+            assert!(!r.get::<bool, _>("count_in_sla"));
+            saw_413 = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(saw_413, "message_too_large must record non-SLA 413 in ops_error_logs");
+
+    // 2. Follow-up small turn on the SAME client WS connection succeeds & reuses upstream WS conn.
+    ws.send(WreqWsMsg::text(
+        json!({"type": "response.create", "model": "gpt-5.4", "input": "small ok"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let ok_frames = recv_ws_json_until_terminal(&mut ws).await;
+    let ok_frame = ok_frames.last().expect("expected response.completed frame");
+    assert_eq!(ok_frame["type"], "response.completed");
+    assert_eq!(ok_frame["response"]["id"], "resp_ws_small_ok");
+    assert_eq!(
+        handshakes.load(Ordering::SeqCst),
+        1,
+        "healthy upstream WS connection must be checked back into pool and reused"
+    );
+    assert_eq!(upstream_msgs.lock().await.len(), 1);
+
+    let _ = ws.close(CloseCode::NORMAL, "").await;
+    env.assert_ws_leases_zero(uid, &[kid], &[aid]).await;
+    env.shutdown().await;
+}
