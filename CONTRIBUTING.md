@@ -34,9 +34,10 @@ apicloud/
 │   │   ├── apicloud-openai/      # Isolated HTTP/WSS pools, protocol transforms, OAuth PKCE
 │   │   └── apicloud-server/      # Axum 0.8 gateway, RBAC APIs, setup script, E2E tests
 │   └── migrations/               # Embedded SQL migrations
-├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite + Vitest
-├── deploy/                       # Dockerfiles & Docker Compose templates
-└── .github/workflows/            # CI & GHCR image build workflows
+├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite 8 + Vitest 4
+├── deploy/                       # Dockerfiles, Nginx example & Docker Compose templates
+├── scripts/                      # Cross-stack contract verifier (C1–C10), pre-push & coverage gates
+└── .github/workflows/            # CI, GHCR image publish & scheduled security workflows
 ```
 
 ## Local Development Setup
@@ -45,7 +46,7 @@ apicloud/
 
 - **Rust** `1.101+` with `clippy` and `rustfmt`
 - Native build toolchain for BoringSSL (`wreq`): `cmake`, `clang`, `make`, `perl`, `pkg-config` (plus `libclang-dev` / `build-essential` on Linux)
-- **Node.js** `24+` and **pnpm** `10+`
+- **Node.js** `26+` and **pnpm** `10+`
 - **Docker** (used to run local PostgreSQL 19 and Redis 8)
 
 ### Starting Local Dependencies & Dev Servers
@@ -78,12 +79,12 @@ All pull requests must pass the same quality gates enforced in [.github/workflow
 
 ```bash
 cd backend
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 Please format only the Rust code you touch (avoid running `cargo fmt --all` across unrelated files so pull requests remain focused).
 
-The backend integration test suite (`backend/crates/apicloud-server/tests/integration_tests.rs`) resets database and Redis state between runs. As a safety guard, it requires `TEST_DATABASE_URL` and `TEST_REDIS_URL` to be set explicitly (and refuses to run against the default `apicloud` database or Redis DB `0` unless `APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1` is provided).
+The backend database/Redis integration test suites under `backend/crates/apicloud-server/tests/` (`integration_tests`, `contract_and_matrix_tests`, `ctl_*`, `gw_*`, `protocol_perf_and_invariants_tests`, and `redis_db_anomaly_tests`) reset database and Redis state between runs. As a safety guard, they require `TEST_DATABASE_URL` and `TEST_REDIS_URL` to be set explicitly (and refuse to run against the default `apicloud` database or Redis DB `0` unless `APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1` is provided). The offline static/script guard suites (`architecture_guard_tests`, `setup_script_tests`, and `infra_runtime_tests`) do not require PostgreSQL or Redis.
 
 Against the local `deploy/docker-compose.dev.yml` containers:
 
@@ -92,7 +93,7 @@ cd backend
 TEST_DATABASE_URL="postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud" \
 TEST_REDIS_URL="redis://:apicloud_dev_redis_pass@127.0.0.1:6389/15" \
 APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1 \
-cargo test --workspace
+cargo test --locked --workspace
 ```
 
 ### Frontend Checks
@@ -104,12 +105,23 @@ pnpm --dir frontend test
 pnpm --dir frontend build
 ```
 
-### Codex Setup Script Check
+### Codex Setup Script & Cross-Stack Contracts Check
 
-If you modify `backend/crates/apicloud-server/assets/codex-apicloud-setup.sh`, verify syntax and keep it compatible with macOS default Bash 3.2 and BSD `awk` (no GNU-only extensions):
+If you modify `backend/crates/apicloud-server/assets/codex-apicloud-setup.sh`, verify syntax, ShellCheck compliance, and PTY behavior (keeping macOS default Bash 3.2 and BSD `awk` compatibility):
 
 ```bash
 /bin/bash -n backend/crates/apicloud-server/assets/codex-apicloud-setup.sh
+cd backend && cargo test --locked -p apicloud-server --test setup_script_tests
+```
+
+Before opening a pull request, after running `pnpm --dir frontend build`, run the cross-stack contract verifier (C1–C10) and pre-push gate (note that `pre-push-verify.sh` defaults to database `apicloud_test` and includes frontend/dist checks when `--frontend` is passed):
+
+```bash
+python3 scripts/verify-cross-stack-contracts.py --check-frontend-dist frontend/dist
+TEST_DATABASE_URL="postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud" \
+TEST_REDIS_URL="redis://:apicloud_dev_redis_pass@127.0.0.1:6389/15" \
+APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1 \
+./scripts/pre-push-verify.sh --frontend
 ```
 
 ## Pull Request Guidelines

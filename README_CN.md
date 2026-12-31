@@ -60,12 +60,12 @@
 
 | 能力领域 | 核心功能 |
 | :--- | :--- |
-| **OpenAI & Codex 全协议** | 完整支持 Responses API（HTTP SSE 流式、非流式、`/compact`、`/input_tokens`、双向 WebSocket）、Chat Completions 自动桥接、Models 清单缓存、Embeddings、Images 与 Alpha Search |
-| **高性能调度与容错** | 无锁 `ArcSwap` 路由快照、FIFO 粘性会话队列、Efraimidis–Spirakis 加权 Top-K 调度、上游过载自动逃逸与故障切换、高报错账号自适应软降并发、后台流量分配比例试算 |
-| **无资金流配额治理** | 基于自然周期的虚拟 USD 公平限额（**1d**：`00:00–23:59`，**7d**：`周一 00:00–周日 23:59`；`NULL` = 不限，`0` = 禁调），经 Redis 8 定点整数微元（`10^-8` USD）Lua 脚本 2–3 RTT 原子执行 |
-| **三级团队权限（RBAC）** | 单一控制台覆盖三级角色：**普通成员**（自助密钥管理、Codex CLI 配置生成、个人用量与错误诊断）、**团队 TL**（严格只读 `GET` 团队看板）、**超级管理员**（全站配置、团队/分组/号池管理与审计日志） |
-| **连接池稳定性与观测** | 按账号与出口代理隔离的 HTTP/2 与 WebSocket 连接池（主动保活）、首字暂存与超时切换、全局及单账号 5h/7d 配额水位自动暂停、实时 RPM / 报错率 / TTFT 遥测与脱敏错误追踪 |
-| **统一 Material 3 控制台** | 内嵌 React 19 + Tailwind CSS v4 界面（浅色 / 纯暗黑双主题），支持 `⌘K` 全局命令面板、3 步可分享 OAuth PKCE 授权、代理快捷批量导入与运行时日志级别热切换 |
+| **OpenAI & Codex 全协议** | 完整支持 Responses API（HTTP SSE 流式、非流式、`/compact`、`/input_tokens`、双向 WebSocket）、Chat Completions 自动桥接、被动 `models-etag` 清单缓存、Embeddings、Images 与 Alpha Search |
+| **高性能调度与容错** | 无锁 `ArcSwap` 路由快照、FIFO 粘性会话队列、Efraimidis–Spirakis 加权 Top-K 调度、`CapacityShed` 隔离与过载逃逸、代理 WAF 冷却与同代理并发分散、高报错账号自适应软降并发、后台流量分配比例试算 |
+| **无资金流配额治理** | 基于自然周期的虚拟 USD 公平限额（**1d**：`00:00–23:59`，**7d**：`周一 00:00–周日 23:59`；`NULL` = 不限，`0` = 禁调），经 Redis 8 定点整数微元（`10^-8` USD）Lua 脚本 2–3 RTT 原子执行，并内置后台 **分组 1d/7d 配额规划与批量应用** |
+| **三级团队权限（RBAC）** | 单一控制台覆盖三级角色：**普通成员**（自助密钥管理、Codex CLI 配置生成、个人用量与错误诊断）、**TL**（严格只读 `GET` 团队看板）、**超级管理员**（全站配置、团队/分组/号池管理与审计日志） |
+| **连接池稳定性与观测** | 按账号与出口代理隔离的 HTTP/2 与 WebSocket 连接池（主动保活、H2 突发折叠与自动降级）、OAuth 防风控对齐（指纹剥离、OS Profile 与隔离基础设施 Cookie）、首字暂存与超时切换、全局及单账号 5h/7d 与扩展配额水位自动暂停、非 SLA / pre-header `499` 审计分层与全视图错误诊断详情 |
+| **统一 Material 3 控制台** | 内嵌 React 19 + Tailwind CSS v4 **Luminescent Spatial M3** 界面（浅色 / 纯暗黑双主题），支持 `⌘K` 全局命令面板、账号池内联状态/可调度开关、代理到期日管理与快捷批量导入、3 步可分享 OAuth PKCE 授权及运行时日志级别热切换 |
 
 ### 支持协议与接口端点
 
@@ -128,11 +128,14 @@ docker compose up -d
 
 > **提示**：仓库已通过 GitHub Actions 自动构建并推送预编译 `linux/amd64` 镜像至 `ghcr.io/debug-zhang/apicloud:latest`。
 
-健康检查：
+健康与就绪检查：
 
 ```bash
 curl -fsS http://127.0.0.1:8080/health
-# {"service":"apicloud","status":"ok","version":"0.1.0"}
+# {"service":"apicloud","status":"ok","version":"0.1.2"}
+
+curl -fsS http://127.0.0.1:8080/readyz
+# {"postgres":"ok","redis":"ok","status":"ready","version":"0.1.2"}
 ```
 
 ### 团队首次初始化步骤
@@ -197,13 +200,15 @@ print(resp.output_text)
 | `BIND_HOST` / `SERVER_PORT` | 否 | `127.0.0.1` / `8080` | 服务监听地址与端口 |
 | `TZ` | 否 | `Asia/Shanghai` | `1d` / `7d` 自然周期限额计算时区 |
 | `RUST_LOG` | 否 | `info` | 初始日志级别（支持后台免重启热切换） |
-| `BODY_MEMORY_BUDGET_MB` | 否 | `512` | 全局在途请求体内存预算上限 |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | 是 | — | PostgreSQL 19 数据库连接凭据 |
+| `BODY_MEMORY_BUDGET_MB` / `MAX_BODY_SIZE_BYTES` | 否 | `512` / `268435456` | 全局在途请求体内存预算上限与单请求体上限（`256 MiB`） |
+| `API_KEY_PREFIX` / `JWT_EXPIRE_HOUR` / `PARTITION_RETENTION_MONTHS` | 否 | `sk-` / `24` / `12` | 生成 API Key 前缀、JWT 有效期（小时）与按月日志分区留存月数 |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | 是 | — | PostgreSQL 19 数据库连接凭据（`DATABASE_MAX_CONNECTIONS` 在 Compose 中默认 `50`，裸二进制默认 `25`） |
 | `REDIS_PASSWORD` | 是 | — | Redis 8 鉴权密码 |
 | `JWT_SECRET` | 是 | — | 64 位十六进制密钥（`openssl rand -hex 32` 生成） |
 | `ENCRYPTION_KEY` | 是 | — | 64 位十六进制 AES-256-GCM 密钥（加密存储的令牌与代理密码） |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | 是 | — | 首次启动自动初始化的超级管理员账号 |
-| `TRUST_PROXY_HEADERS` | 否 | `false` | 是否信任反向代理 `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-Host` / `X-Forwarded-Proto` 请求头（仅在受信任的 Nginx/Cloudflare 后设为 `true`） |
+| `TRUST_PROXY_HEADERS` | 否 | `false` | 是否信任反向代理转发请求头（仅在受信任的 Nginx/Cloudflare 后设为 `true`） |
+| `TRUSTED_PROXY_CIDRS` / `PROXY_IP_HEADER` | 否 | *(空)* | 可选受信任代理 CIDR 列表与唯一权威客户端 IP 头（如 `cf-connecting-ip` 或 `x-real-ip`） |
 | `CORS_ALLOWED_ORIGINS` | 否 | *(空)* | 可选跨域 Origin 白名单（逗号分隔；同源访问无需配置） |
 | `PUBLIC_BASE_URL` | 否 | *(空)* | 可选规范公网根地址（用于生成一键配置脚本链接） |
 | `AUTH_EMAIL_VERIFICATION_MODE` | 否 | `smtp` | 邮箱验证模式：`smtp` 真实发信，`dev_log` 本地开发日志输出 |
@@ -226,9 +231,10 @@ apicloud/
 │   │   ├── apicloud-openai/      # 隔离 HTTP/WSS 连接池、协议转换、错误分类器、OAuth PKCE
 │   │   └── apicloud-server/      # Axum 0.8 网关、三级 RBAC API 与全栈 E2E 测试
 │   └── migrations/               # 内嵌 SQL 数据库迁移脚本
-├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite + Vitest
-├── deploy/                       # 本地自建 Dockerfile、CI 打包用 Dockerfile.prebuilt 与 Docker Compose 模板
-└── .github/workflows/            # GitHub Actions 自动构建推送 GHCR 镜像
+├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite 8 + Vitest 4
+├── deploy/                       # 本地自建 Dockerfile、CI 打包用 Dockerfile.prebuilt、Nginx 与 Compose 模板
+├── scripts/                      # 跨栈契约校验（C1–C10）、预推检查与覆盖率门禁脚本
+└── .github/workflows/            # CI 验证、GHCR 镜像构建推送、Trivy 扫描与定期安全审计
 ```
 
 ---
@@ -253,8 +259,18 @@ make dev-backend
 # 启动 Vite 前端开发服务
 make dev-frontend
 
-# 运行全量检查与测试（clippy、Rust 单元与全栈 E2E、tsc、Vitest、Vite 构建）
+# 运行静态检查（clippy、tsc）、Rust/前端测试与前端生产构建
+make lint
 make test
+make build-frontend
+
+# 运行跨栈契约检查（C1–C10，含 frontend/dist）与预推门禁
+python3 scripts/verify-cross-stack-contracts.py --check-frontend-dist frontend/dist
+# pre-push-verify.sh 默认连接 apicloud_test 库；传 --frontend 以同时执行前端校验与 dist 检查
+TEST_DATABASE_URL="postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud" \
+TEST_REDIS_URL="redis://:apicloud_dev_redis_pass@127.0.0.1:6389/15" \
+APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1 \
+./scripts/pre-push-verify.sh --frontend
 ```
 
 ---

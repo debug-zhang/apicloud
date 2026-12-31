@@ -60,12 +60,12 @@ Unlike commercial or public-facing multi-provider relay platforms, APICloud is d
 
 | Area | What you can do |
 | :--- | :--- |
-| **OpenAI & Codex Protocols** | Full support for Responses API (HTTP SSE, non-streaming, `/compact`, `/input_tokens`, bidirectional WebSocket), Chat Completions bridge, Models manifest caching, Embeddings, Images, and Alpha Search |
-| **High-Performance Routing** | Lock-free `ArcSwap` snapshots, FIFO sticky session queue, Efraimidis–Spirakis weighted Top-K scheduling, automatic `503` overload escape, adaptive concurrency throttling, and traffic-ratio preview |
-| **Zero-Money Quota Governance** | Calendar-window fair-use limits (**1d**: `00:00–23:59`, **7d**: `Mon 00:00–Sun 23:59`; `NULL` = unlimited, `0` = blocked) enforced in 2–3 RTT via Redis 8 integer micro-unit (`10^-8` USD) Lua scripts |
-| **Team Access Control (RBAC)** | Three-tier model in one console: **Member** (self-service API keys, Codex CLI config generator, usage/errors), **Team Lead** (strictly read-only `GET`-only team dashboard), and **Admin** (full governance & audit trail) |
-| **Pool Reliability & Diagnostics** | Isolated per-account/proxy HTTP/2 & WebSocket pools with active keepalive, first-output staging & timeouts, configurable 5h/7d quota watermark auto-pause, real-time RPM/error/TTFT metrics, and sanitized error logs |
-| **Unified Web Console** | Embedded React 19 + Tailwind CSS v4 Material 3 interface (Light & True Dark) with `⌘K` command palette, shareable 3-step OAuth PKCE onboarding, batch proxy import, and live log-level reload |
+| **OpenAI & Codex Protocols** | Full support for Responses API (HTTP SSE, non-streaming, `/compact`, `/input_tokens`, bidirectional WebSocket), Chat Completions bridge, passive `models-etag` catalog caching, Embeddings, Images, and Alpha Search |
+| **High-Performance Routing** | Lock-free `ArcSwap` snapshots, FIFO sticky session queue, Efraimidis–Spirakis weighted Top-K scheduling, `CapacityShed` isolation & overload escape, proxy WAF cooldown & shared-proxy dispersion, adaptive concurrency throttling, and traffic-ratio preview |
+| **Zero-Money Quota Governance** | Calendar-window fair-use limits (**1d**: `00:00–23:59`, **7d**: `Mon 00:00–Sun 23:59`; `NULL` = unlimited, `0` = blocked) enforced in 2–3 RTT via Redis 8 integer micro-unit (`10^-8` USD) Lua scripts, plus Admin **1d/7d Quota Planner** recommendations & batch apply |
+| **Team Access Control (RBAC)** | Three-tier model in one console: **Member** (self-service API keys, Codex CLI config generator, usage/errors), **TL** (strictly read-only `GET`-only team dashboard), and **Admin** (full governance & audit trail) |
+| **Pool Reliability & Diagnostics** | Isolated per-account/proxy HTTP/2 & WebSocket pools with active keepalive, H2 burst-collapse & downgrade, OAuth anti-ban alignment (fingerprint stripping, OS profile & isolated infra cookies), first-output staging & timeouts, configurable 5h/7d & extended quota watermark auto-pause, non-SLA / pre-header `499` audit separation, and rich error-diagnostic context |
+| **Unified Web Console** | Embedded React 19 + Tailwind CSS v4 **Luminescent Spatial M3** interface (Light & True Dark) with `⌘K` command palette, inline account status/schedulable switches, proxy expiry tracking & batch import, shareable 3-step OAuth PKCE onboarding, and live log-level reload |
 
 ### Protocols & Endpoints
 
@@ -128,11 +128,14 @@ docker compose up -d
 
 > **Tip**: Pre-built `linux/amd64` images are published to GHCR at `ghcr.io/debug-zhang/apicloud:latest`.
 
-Verify service health:
+Verify service health and readiness:
 
 ```bash
 curl -fsS http://127.0.0.1:8080/health
-# {"service":"apicloud","status":"ok","version":"0.1.0"}
+# {"service":"apicloud","status":"ok","version":"0.1.2"}
+
+curl -fsS http://127.0.0.1:8080/readyz
+# {"postgres":"ok","redis":"ok","status":"ready","version":"0.1.2"}
 ```
 
 ### Initial Team Setup Checklist
@@ -197,13 +200,15 @@ All runtime environment variables are listed in [deploy/.env.example](deploy/.en
 | `BIND_HOST` / `SERVER_PORT` | No | `127.0.0.1` / `8080` | HTTP listen address and port |
 | `TZ` | No | `Asia/Shanghai` | Business timezone for `1d` / `7d` calendar quota windows |
 | `RUST_LOG` | No | `info` | Initial log level (hot-reloadable in Admin Settings) |
-| `BODY_MEMORY_BUDGET_MB` | No | `512` | Global in-flight request body memory cap |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Yes | — | PostgreSQL 19 credentials |
+| `BODY_MEMORY_BUDGET_MB` / `MAX_BODY_SIZE_BYTES` | No | `512` / `268435456` | Global in-flight request body memory cap and single-request size cap (`256 MiB`) |
+| `API_KEY_PREFIX` / `JWT_EXPIRE_HOUR` / `PARTITION_RETENTION_MONTHS` | No | `sk-` / `24` / `12` | Generated API key prefix, JWT TTL in hours, and monthly log partition retention |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Yes | — | PostgreSQL 19 credentials (`DATABASE_MAX_CONNECTIONS` defaults to `50` in Compose, `25` in binary) |
 | `REDIS_PASSWORD` | Yes | — | Redis 8 authentication password |
 | `JWT_SECRET` | Yes | — | 64-char hex secret (`openssl rand -hex 32`) |
 | `ENCRYPTION_KEY` | Yes | — | 64-char hex AES-256-GCM key for stored tokens & proxy passwords |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | Yes | — | Initial super-admin bootstrap account |
-| `TRUST_PROXY_HEADERS` | No | `false` | Trust `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-Host` / `X-Forwarded-Proto` (set `true` only behind trusted Nginx/Cloudflare) |
+| `TRUST_PROXY_HEADERS` | No | `false` | Trust reverse-proxy forwarding headers (set `true` only behind trusted Nginx/Cloudflare) |
+| `TRUSTED_PROXY_CIDRS` / `PROXY_IP_HEADER` | No | *(empty)* | Optional explicit trusted proxy CIDRs and authoritative client IP header (e.g. `cf-connecting-ip` or `x-real-ip`) |
 | `CORS_ALLOWED_ORIGINS` | No | *(empty)* | Optional comma-separated CORS origin allowlist (same-origin works without setting this) |
 | `PUBLIC_BASE_URL` | No | *(empty)* | Optional canonical public base URL for setup script links |
 | `AUTH_EMAIL_VERIFICATION_MODE` | No | `smtp` | `smtp` for real email delivery, `dev_log` for local development |
@@ -226,9 +231,10 @@ apicloud/
 │   │   ├── apicloud-openai/      # Isolated HTTP/WSS pools, protocol transforms, error classifier, OAuth PKCE
 │   │   └── apicloud-server/      # Axum 0.8 gateway, RBAC APIs, E2E integration tests
 │   └── migrations/               # Embedded SQL migrations
-├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite + Vitest
-├── deploy/                       # Self-build Dockerfile, CI Dockerfile.prebuilt & Docker Compose stacks
-└── .github/workflows/            # Automated GHCR linux/amd64 container builds
+├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite 8 + Vitest 4
+├── deploy/                       # Self-build Dockerfile, CI Dockerfile.prebuilt, Nginx & Compose stacks
+├── scripts/                      # Cross-stack contract verifier (C1–C10), pre-push & coverage gates
+└── .github/workflows/            # CI verification, GHCR linux/amd64 publish, Trivy & scheduled security audits
 ```
 
 ---
@@ -253,8 +259,18 @@ make dev-backend
 # Start Vite frontend dev server
 make dev-frontend
 
-# Run full checks & tests (clippy -D warnings, Rust unit + E2E tests, tsc, Vitest, Vite build)
+# Run static checks (clippy -D warnings, tsc), unit/E2E tests, and frontend production build
+make lint
 make test
+make build-frontend
+
+# Run cross-stack contract checks (C1–C10, including built frontend/dist) & pre-push gate
+python3 scripts/verify-cross-stack-contracts.py --check-frontend-dist frontend/dist
+# pre-push-verify.sh defaults to DB `apicloud_test`; pass `--frontend` to include frontend & dist checks
+TEST_DATABASE_URL="postgres://apicloud:apicloud_dev_password@127.0.0.1:5439/apicloud" \
+TEST_REDIS_URL="redis://:apicloud_dev_redis_pass@127.0.0.1:6389/15" \
+APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1 \
+./scripts/pre-push-verify.sh --frontend
 ```
 
 ---

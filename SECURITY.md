@@ -57,6 +57,6 @@ APICloud is maintained on a best-effort, public-interest basis:
 Before deploying APICloud for your team, review the [Configuration](README.md#-configuration) section of the README and verify that:
 
 - `JWT_SECRET` and `ENCRYPTION_KEY` are generated with cryptographically strong 64-character hex values (`openssl rand -hex 32`) and never reused across environments.
-- `TRUST_PROXY_HEADERS` remains `false` unless APICloud runs strictly behind a trusted reverse proxy (such as Nginx or Cloudflare) that overwrites client IP and forwarding headers.
+- `TRUST_PROXY_HEADERS` remains `false` unless APICloud runs strictly behind a trusted reverse proxy (such as Nginx or Cloudflare) that overwrites client IP and forwarding headers; when enabled, prefer pinning `PROXY_IP_HEADER` (e.g. `cf-connecting-ip` or `x-real-ip`) and `TRUSTED_PROXY_CIDRS`.
 - PostgreSQL and Redis are bound to private networks with strong passwords (and TLS enabled where traffic crosses hosts).
 - Allowed organization email domains are configured in **Admin Console → Settings & Scheduling** (`/admin/settings`) (stored in PostgreSQL, fail-closed when empty).
