@@ -105,7 +105,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <div
               key={item.id}
               role={item.kind === 'error' ? 'alert' : 'status'}
-              className={`pointer-events-auto flex items-start gap-2.5 px-4 py-3 rounded-2xl border text-[13px] ${styles}`}
+              className={`g-modal-enter pointer-events-auto flex items-start gap-2.5 px-4 py-3 rounded-2xl border text-[13px] ${styles}`}
               style={{ boxShadow: 'var(--shadow-popover)' }}
             >
               <Icon className={`w-4 h-4 mt-0.5 shrink-0 ${iconColor}`} />

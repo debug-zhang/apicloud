@@ -441,7 +441,7 @@ function AdminSettingsView() {
   return (
     <div className="flex flex-col gap-6 max-w-4xl">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">系统设置与调度</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">系统设置与调度</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
             全站唯一配置中心（PostgreSQL <code className="font-mono-num px-1 py-0.5 rounded bg-[var(--bg-surface-alt)]">settings</code> 表持久化 + Redis Pub/Sub 集群实时热同步）
           </p>
@@ -1269,7 +1269,7 @@ function AdminLogsView() {
   return (
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-[22px] font-semibold tracking-tight">全局日志与审计</h1>
+        <h1 className="text-[24px] font-semibold tracking-tight">全局日志与审计</h1>
         <div
           role="tablist"
           aria-label="全局日志视图切换"
@@ -1614,7 +1614,7 @@ function AdminLogsView() {
           <>
             <table aria-label="全局调用明细日志" className="w-full text-left border-collapse text-[13px]">
               <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                   <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">用户</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">API 密钥</th>
@@ -1732,7 +1732,7 @@ function AdminLogsView() {
           <>
             <table aria-label="全局异常诊断日志" className="w-full text-left border-collapse text-[13px]">
               <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                   <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">调用方 / 密钥</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">账号 / 代理</th>
@@ -1946,7 +1946,7 @@ function AdminLogsView() {
           <>
             <table aria-label="管理员审计日志" className="w-full text-left border-collapse text-[13px]">
               <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                   <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">操作人</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">动作 / 目标</th>

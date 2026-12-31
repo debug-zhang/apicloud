@@ -128,7 +128,7 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
       role="dialog"
       aria-modal="true"
       aria-label="快速跳转命令面板"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-16 sm:pt-24 px-3 sm:px-4"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/45 backdrop-blur-[3px] pt-16 sm:pt-24 px-3 sm:px-4"
       onMouseDown={(e) => {
         backdropMouseDownRef.current = e.target === e.currentTarget;
       }}
@@ -142,7 +142,7 @@ export function CommandPalette({ items, onSelect }: CommandPaletteProps) {
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="g-card w-full max-w-lg overflow-hidden outline-none"
+        className="g-card g-modal-enter w-full max-w-lg rounded-[20px] overflow-hidden outline-none"
         style={{ boxShadow: 'var(--shadow-popover)' }}
         onClick={(e) => e.stopPropagation()}
       >

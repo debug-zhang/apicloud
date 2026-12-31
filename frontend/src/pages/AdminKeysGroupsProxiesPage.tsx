@@ -210,7 +210,7 @@ function AdminKeysView() {
   return (
     <div className="flex flex-col gap-5">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">全局 API Key 治理</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">全局 API Key 治理</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
             按 1d / 7d 消耗降序展示全站 Key，支持原子清零周期用量、紧急停用/恢复与永久吊销
           </p>
@@ -254,7 +254,7 @@ function AdminKeysView() {
         <div className="g-card overflow-x-auto">
           <table aria-label="全局 API Key 治理列表" className="w-full text-left border-collapse text-[13px]">
             <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+              <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                 <th scope="col" className="py-2.5 px-4 font-medium">归属用户 / 团队</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">Key 名称与掩码</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">路由池 / 状态</th>
@@ -615,7 +615,7 @@ function AdminGroupsView() {
   return (
     <div className="flex flex-col gap-5">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">路由分组策略</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">路由分组策略</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
             管理 OpenAI 路由池、模型白名单、协议能力与计费倍率（软删除后支持同名重建）
           </p>
@@ -662,7 +662,7 @@ function AdminGroupsView() {
         <div className="g-card overflow-x-auto">
           <table aria-label="路由分组策略列表" className="w-full text-left border-collapse text-[13px]">
             <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+              <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                 <th scope="col" className="py-2.5 px-4 font-medium">分组名称</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">状态 / 倍率</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">绑定账号</th>
@@ -1538,7 +1538,7 @@ function AdminProxiesView() {
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3">
         <div className="flex-1 min-w-0">
-          <h1 className="text-[22px] font-semibold tracking-tight">静态代理与出口 IP 管理</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">静态代理与出口 IP 管理</h1>
           <p
             title="单代理建议绑定 ≤5 个账号；支持一键探测出口 IP、住宅/机房画像与 OpenAI 连通性"
             className="text-[13px] text-[var(--text-secondary)] mt-0.5 truncate"
@@ -1636,7 +1636,7 @@ function AdminProxiesView() {
       <div className="g-card overflow-x-auto">
         <table aria-label="静态代理与出口 IP 列表" className="w-full text-left border-collapse text-[13px]">
           <thead>
-            <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+            <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
               <th scope="col" className="py-2.5 px-4 font-medium">代理名称</th>
               <th scope="col" className="py-2.5 px-4 font-medium">地址</th>
               <th scope="col" className="py-2.5 px-4 font-medium">出口 IP 与质量画像</th>
@@ -1655,7 +1655,7 @@ function AdminProxiesView() {
                 <button
                   type="button"
                   onClick={toggleExpirySort}
-                  className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-[var(--text-primary)] cursor-pointer"
+                  className="inline-flex items-center gap-1 hover:text-[var(--text-primary)] cursor-pointer"
                   title="点击按有效期排序（未设置排在末尾）"
                 >
                   <span>有效期</span>

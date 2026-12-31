@@ -178,11 +178,25 @@ export function RegisterPage({ onSuccess, onGoLogin }: RegisterPageProps) {
   };
 
   return (
-    <div className="max-w-md mx-auto pt-6">
-      <div className="g-card p-6 sm:p-7 flex flex-col gap-5">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">邮箱注册</h1>
-          <p className="text-[13px] text-[var(--text-secondary)] mt-1">
+    <div className="g-auth-stage rounded-[22px] sm:rounded-[28px] border border-[var(--border-hairline)] min-h-[calc(100vh-9.5rem)] flex items-center justify-center p-3 sm:p-8">
+      <div
+        className="g-card g-modal-enter w-full max-w-md rounded-[22px] sm:rounded-[24px] p-5 sm:p-8 flex flex-col gap-5 bg-[var(--bg-surface)]/95 backdrop-blur-md"
+        style={{ boxShadow: 'var(--shadow-elev)' }}
+      >
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-2.5 mb-1">
+            <img
+              src="/favicon.svg"
+              alt=""
+              aria-hidden="true"
+              className="w-9 h-9 rounded-[12px] shadow-xs"
+            />
+            <span className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+              APICloud
+            </span>
+          </div>
+          <h1 className="text-[24px] font-semibold tracking-tight leading-tight">邮箱注册</h1>
+          <p className="text-[13px] text-[var(--text-secondary)]">
             每个邮箱永久仅允许注册一个账号；注册后请选择所属团队。
           </p>
         </div>

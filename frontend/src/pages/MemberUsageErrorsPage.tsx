@@ -352,7 +352,7 @@ export function MemberUsageErrorsPage() {
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <h1 className="text-[22px] font-semibold tracking-tight">调用明细与错误诊断</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">调用明细与错误诊断</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5 text-pretty">
             查看您名下 API Key 的实时调用记录、Token 缓存命中与安全错误诊断
           </p>
@@ -665,7 +665,7 @@ export function MemberUsageErrorsPage() {
           </div>
           <table aria-label="个人调用明细" className="w-full text-left border-collapse text-[13px]">
             <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+              <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                 <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">API 密钥</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">模型</th>
@@ -781,7 +781,7 @@ export function MemberUsageErrorsPage() {
           </div>
           <table aria-label="个人错误诊断记录" className="w-full text-left border-collapse text-[13px]">
             <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+              <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                 <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">API 密钥 / 分组</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">模型 / 端点</th>

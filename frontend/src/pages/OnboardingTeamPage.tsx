@@ -118,7 +118,7 @@ export function OnboardingTeamPage({
   return (
     <div className="max-w-3xl mx-auto flex flex-col gap-5 pt-4">
       <div>
-        <h1 className="text-[22px] font-semibold tracking-tight">选择加入您的团队</h1>
+        <h1 className="text-[24px] font-semibold tracking-tight">选择加入您的团队</h1>
         <p className="text-[13px] text-[var(--text-secondary)] mt-1">
           在加入团队并通过审核前，您可以查看公共通道状态，但暂不可创建 API Key。
         </p>
@@ -186,7 +186,7 @@ export function OnboardingTeamPage({
             return (
               <div
                 key={team.id}
-                className={`g-card p-5 flex flex-col justify-between gap-3 transition-all ${
+                className={`g-card-interactive p-5 flex flex-col justify-between gap-3 ${
                   active ? 'border-[var(--brand-primary)] ring-2 ring-[var(--brand-pill-bg)]' : ''
                 }`}
               >

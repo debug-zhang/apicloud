@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Activity, AlertTriangle, Clock, DollarSign, KeyRound, Terminal, Zap } from 'lucide-react';
 import { apiFetch, getStoredToken, saveMatchingAuthSnapshot } from '../api/client';
@@ -120,6 +120,7 @@ function formatNextResetHint(kind: '1d' | '7d'): string {
  */
 function DailyCostChart({ data }: { data: DailyPoint[] }) {
   const [activeIdx, setActiveIdx] = useState<number | null>(null);
+  const gradId = useId();
   const width = 640;
   const height = 180;
   const padL = 56;
@@ -188,6 +189,12 @@ function DailyCostChart({ data }: { data: DailyPoint[] }) {
         aria-label="近 30 日额度消耗趋势图"
         onMouseLeave={() => setActiveIdx(null)}
       >
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--brand-primary)" stopOpacity="0.28" />
+            <stop offset="100%" stopColor="var(--brand-primary)" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
         {yTicks.map((t) => {
           const y = padT + plotH - t * plotH;
           return (
@@ -215,14 +222,14 @@ function DailyCostChart({ data }: { data: DailyPoint[] }) {
         })}
 
         {areaPath && (
-          <path d={areaPath} fill="var(--brand-pill-bg)" opacity={0.75} />
+          <path d={areaPath} fill={`url(#${gradId})`} />
         )}
         {coords.length >= 2 && (
           <path
             d={linePath}
             fill="none"
             stroke="var(--brand-primary)"
-            strokeWidth={2}
+            strokeWidth={2.25}
             strokeLinejoin="round"
             strokeLinecap="round"
           />
@@ -350,8 +357,8 @@ export function MemberDashboardPage({
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">你好，{profile.username}</h1>
-          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
+          <h1 className="text-[24px] font-semibold tracking-tight">你好，{profile.username}</h1>
+          <p className="text-[13px] text-[var(--text-secondary)] mt-1">
             {profile.team
               ? `当前团队：${profile.team.team_name}${
                   profile.team.join_status === 'pending'
@@ -497,7 +504,7 @@ export function MemberDashboardPage({
         <div className="overflow-x-auto">
           <table aria-label="近 30 日模型调用分布" className="w-full text-left border-collapse text-[13px]">
             <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+              <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                 <th scope="col" className="py-2.5 px-5 font-medium">模型</th>
                 <th scope="col" className="py-2.5 px-4 font-medium text-right">请求数</th>
                 <th scope="col" className="py-2.5 px-4 font-medium text-right">总 Tokens</th>

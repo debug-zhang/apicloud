@@ -376,7 +376,7 @@ function AdminTeamsView() {
   return (
     <div className="flex flex-col gap-6">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">团队与 Team TL 管理</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">团队与 Team TL 管理</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
             创建团队、配置入队策略与多路由池权限；在用户列表中一键指派团队 TL（只读超管视角）
           </p>
@@ -473,7 +473,7 @@ function AdminTeamsView() {
         <div className="g-card overflow-x-auto">
           <table aria-label="团队管理列表" className="w-full text-left border-collapse text-[13px]">
             <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+              <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                 <th scope="col" className="py-2.5 px-4 font-medium">团队</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">入队策略 / 状态</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">默认路由池</th>
@@ -1084,7 +1084,7 @@ function AdminUsersView() {
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h1 className="text-[22px] font-semibold tracking-tight">用户、团队角色与额度管控</h1>
+        <h1 className="text-[24px] font-semibold tracking-tight">用户、团队角色与额度管控</h1>
         <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
           配置自然日 1d（00:00–23:59）/ 自然周 7d（周一 00:00–周日 23:59）限额（留空 = 不限，0 = 封禁）、并发上限、审批入队、停用/启用及一键设/撤 Team TL
         </p>
@@ -1132,7 +1132,7 @@ function AdminUsersView() {
       <div className="g-card overflow-x-auto">
         <table aria-label="用户与额度管理列表" className="w-full text-left border-collapse text-[13px]">
           <thead>
-            <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+            <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
               <th scope="col" className="py-2.5 px-4 font-medium">用户</th>
               <th scope="col" className="py-2.5 px-4 font-medium">团队与角色</th>
               <th scope="col" className="py-2.5 px-4 font-medium min-w-[230px]">1d / 7d 消耗与限额</th>

@@ -842,7 +842,7 @@ export function GroupQuotaPlannerModal({
                           </div>
                           <div className="h-1.5 rounded-full bg-[var(--bg-surface-alt)] overflow-hidden">
                             <div
-                              className={`h-full rounded-full transition-all ${b.cls}`}
+                              className={`h-full rounded-full transition-[width] duration-300 ease-out ${b.cls}`}
                               style={{ width: `${widthPct}%` }}
                             />
                           </div>

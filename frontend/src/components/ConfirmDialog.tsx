@@ -118,7 +118,7 @@ export function ConfirmDialog({
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-3 sm:p-4"
       onMouseDown={(e) => {
         backdropMouseDownRef.current = e.target === e.currentTarget;
       }}
@@ -132,7 +132,7 @@ export function ConfirmDialog({
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="g-card w-full max-w-md p-5 sm:p-6 flex flex-col gap-4 max-h-[90dvh] overflow-y-auto outline-none"
+        className="g-card g-modal-enter w-full max-w-md rounded-[22px] p-5 sm:p-6 flex flex-col gap-4 max-h-[90dvh] overflow-y-auto outline-none"
         style={{ boxShadow: 'var(--shadow-popover)' }}
         onClick={(e) => e.stopPropagation()}
       >

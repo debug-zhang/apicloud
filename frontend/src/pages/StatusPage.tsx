@@ -189,10 +189,10 @@ export function StatusPage() {
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight text-[var(--text-primary)]">
+          <h1 className="text-[24px] font-semibold tracking-tight text-[var(--text-primary)]">
             通道状态监控
           </h1>
-          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
+          <p className="text-[13px] text-[var(--text-secondary)] mt-1">
             每 30 秒自动刷新（后台标签页暂停），实时展示各模型通道健康状态矩阵与额度核算参考
           </p>
         </div>
@@ -200,7 +200,7 @@ export function StatusPage() {
           <div
             role="group"
             aria-label="选择监控时间范围"
-            className="inline-flex rounded-full bg-[var(--bg-surface-alt)] p-0.5 border border-[var(--border-hairline)]"
+            className="inline-flex rounded-full bg-[var(--bg-surface-alt)] p-1 border border-[var(--border-hairline)]"
           >
             {RANGES.map((r) => (
               <button
@@ -288,11 +288,11 @@ export function StatusPage() {
         <div className="overflow-x-auto">
           <table aria-label="OpenAI 模型额度核算参考" className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
-                <th scope="col" className="py-2.5 px-5 font-medium">模型 ID</th>
-                <th scope="col" className="py-2.5 px-4 font-medium text-right">输入 / 1M</th>
-                <th scope="col" className="py-2.5 px-4 font-medium text-right">缓存命中 / 1M</th>
-                <th scope="col" className="py-2.5 px-5 font-medium text-right">输出 / 1M</th>
+              <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
+                <th scope="col" className="py-3 px-5 font-medium">模型 ID</th>
+                <th scope="col" className="py-3 px-4 font-medium text-right">输入 / 1M</th>
+                <th scope="col" className="py-3 px-4 font-medium text-right">缓存命中 / 1M</th>
+                <th scope="col" className="py-3 px-5 font-medium text-right">输出 / 1M</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-hairline)] text-[13px]">

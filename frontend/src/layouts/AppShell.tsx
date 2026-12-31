@@ -190,34 +190,48 @@ export function AppShell({
     })),
   );
 
+  const activeBreadcrumb = (() => {
+    for (const sec of sections) {
+      const hit = sec.items.find((it) => it.id === route);
+      if (hit) {
+        return `${t(sec.titleKey)} / ${t(hit.labelKey)}`;
+      }
+    }
+    return null;
+  })();
+
   const openCommandPalette = () => {
     window.dispatchEvent(new CustomEvent('apicloud:open-command-palette'));
   };
 
   const navContent = (
     <div className="flex flex-col h-full">
-      <div className="h-14 px-4 flex items-center justify-between border-b border-[var(--border-hairline)]">
+      <div className="h-15 px-4 flex items-center justify-between border-b border-[var(--border-hairline)]">
         <button
           type="button"
           onClick={() => {
             onNavigate('status');
             setMobileOpen(false);
           }}
-          className="flex items-center gap-2.5 cursor-pointer"
+          className="flex items-center gap-2.5 cursor-pointer group"
         >
-          <img src="/favicon.svg" alt="APICloud" className="w-8 h-8 rounded-xl shrink-0" />
+          <img
+            src="/favicon.svg"
+            alt="APICloud"
+            className="w-8 h-8 rounded-[11px] shrink-0 shadow-xs transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+          />
           <div className="text-left leading-tight">
             <div className="font-semibold text-[15px] tracking-tight text-[var(--text-primary)]">
               {t('appTitle')}
             </div>
-            <div className="text-[10px] text-[var(--text-tertiary)]">OpenAI Gateway</div>
+            <div className="text-[11px] text-[var(--text-tertiary)]">OpenAI Gateway</div>
           </div>
         </button>
         <button
           type="button"
           aria-label="关闭导航"
           onClick={() => setMobileOpen(false)}
-          className="lg:hidden p-1.5 rounded-lg hover:bg-[var(--bg-surface-alt)]"
+          className="lg:hidden p-1.5 rounded-full hover:bg-[var(--bg-surface-alt)] transition-colors"
         >
           <X className="w-4 h-4" />
         </button>
@@ -226,7 +240,7 @@ export function AppShell({
       <nav aria-label="主导航" className="flex-1 overflow-y-auto px-3 py-4 flex flex-col gap-5">
         {sections.map((sec) => (
           <div key={sec.titleKey} className="flex flex-col gap-1">
-            <div className="px-3 pb-1 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+            <div className="px-3 pb-1 flex items-center justify-between text-[12px] font-medium text-[var(--text-tertiary)]">
               <span>{t(sec.titleKey)}</span>
             </div>
             {sec.items.map((item) => {
@@ -245,13 +259,15 @@ export function AppShell({
                     onNavigate(item.id);
                     setMobileOpen(false);
                   }}
-                  className={`w-full px-3 py-2 rounded-full flex items-center gap-2.5 text-[13px] font-medium transition-colors cursor-pointer ${
+                  className={`w-full px-3 py-2 rounded-full flex items-center gap-2.5 text-[13px] transition-colors duration-150 cursor-pointer ${
                     active
-                      ? 'bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-alt)] hover:text-[var(--text-primary)]'
+                      ? 'bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)] font-semibold'
+                      : 'font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-alt)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  {item.icon}
+                  <span className={active ? 'text-[var(--brand-primary)]' : 'opacity-80'}>
+                    {item.icon}
+                  </span>
                   <span className="truncate">{t(item.labelKey)}</span>
                 </button>
               );
@@ -262,12 +278,12 @@ export function AppShell({
 
       <div className="p-3 border-t border-[var(--border-hairline)]">
         {user ? (
-          <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl bg-[var(--bg-surface-alt)]">
+          <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)]">
             <div className="min-w-0">
-              <div title={user.username} className="text-[12px] font-medium truncate">
+              <div title={user.username} className="text-[13px] font-medium truncate">
                 {user.username}
               </div>
-              <div title={user.email} className="text-[10px] font-mono-num text-[var(--text-tertiary)] truncate">
+              <div title={user.email} className="text-[11px] font-mono-num text-[var(--text-tertiary)] truncate">
                 {user.email}
               </div>
             </div>
@@ -277,7 +293,7 @@ export function AppShell({
                 setMobileOpen(false);
                 onLogout();
               }}
-              className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:text-[var(--sem-red)] cursor-pointer shrink-0"
+              className="p-1.5 rounded-full text-[var(--text-secondary)] hover:text-[var(--sem-red)] hover:bg-[var(--bg-surface)] transition-colors cursor-pointer shrink-0"
               title={t('signOut')}
               aria-label={t('signOut')}
             >
@@ -315,9 +331,15 @@ export function AppShell({
   );
 
   return (
-    <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:block print:hidden w-64 shrink-0 bg-[var(--bg-surface)] border-r border-[var(--border-hairline)] sticky top-0 h-screen">
+    <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--text-primary)] relative isolate">
+      {/* Subtle Luminescent Ambient Top Glow */}
+      <div
+        aria-hidden="true"
+        className="g-ambient-glow pointer-events-none fixed inset-x-0 top-0 h-56 z-0 print:hidden"
+      />
+
+      {/* Desktop Floating Island Sidebar (sticky is already positioned; no z-index so main's fixed modals overlay cleanly) */}
+      <aside className="hidden lg:block print:hidden w-[252px] shrink-0 bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-[20px] shadow-[var(--shadow-card)] sticky top-3 h-[calc(100vh-1.5rem)] ml-3 mr-1.5 my-3 overflow-hidden">
         {navContent}
       </aside>
 
@@ -327,7 +349,7 @@ export function AppShell({
           role="dialog"
           aria-modal="true"
           aria-label="导航菜单"
-          className="fixed inset-0 z-40 lg:hidden print:hidden bg-black/45"
+          className="fixed inset-0 z-40 lg:hidden print:hidden bg-slate-950/45 backdrop-blur-[3px]"
           onMouseDown={(e) => {
             backdropMouseDownRef.current = e.target === e.currentTarget;
           }}
@@ -341,7 +363,7 @@ export function AppShell({
           <aside
             ref={mobileDrawerRef}
             tabIndex={-1}
-            className="w-64 h-full bg-[var(--bg-surface)] border-r border-[var(--border-hairline)] outline-none"
+            className="w-64 h-full bg-[var(--bg-surface)] border-r border-[var(--border-hairline)] shadow-[var(--shadow-popover)] outline-none"
             onClick={(e) => e.stopPropagation()}
           >
             {navContent}
@@ -349,42 +371,52 @@ export function AppShell({
         </div>
       )}
 
-      {/* Main Content */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 sticky top-0 z-30 print:hidden bg-[var(--bg-surface)]/90 backdrop-blur border-b border-[var(--border-hairline)] px-4 lg:px-6 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 sm:gap-3">
+      {/* Main Content (relative without z-index so fixed z-50 modals participate in root stacking order) */}
+      <div className="flex-1 min-w-0 flex flex-col relative">
+        <header
+          className="h-15 sticky top-0 z-30 print:hidden backdrop-blur-md border-b border-[var(--border-hairline)] px-4 lg:px-7 flex items-center justify-between gap-3"
+          style={{ backgroundColor: 'var(--topbar-bg)' }}
+        >
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              className="lg:hidden p-1.5 rounded-lg hover:bg-[var(--bg-surface-alt)] cursor-pointer"
+              className="lg:hidden p-2 rounded-full bg-[var(--bg-surface)] border border-[var(--border-hairline)] hover:bg-[var(--bg-surface-alt)] transition-colors cursor-pointer shrink-0"
               aria-label="打开导航"
             >
-              <Menu className="w-5 h-5" />
+              <Menu className="w-4 h-4" />
             </button>
+            {activeBreadcrumb && (
+              <nav aria-label="当前位置" className="hidden md:block min-w-0">
+                <span className="block text-[13px] font-medium text-[var(--text-secondary)] truncate">
+                  {activeBreadcrumb}
+                </span>
+              </nav>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={openCommandPalette}
-              className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--bg-surface-alt)] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer border border-[var(--border-hairline)]"
+              className="hidden sm:inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[var(--bg-surface)] text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors cursor-pointer border border-[var(--border-hairline)] shadow-[var(--shadow-card)]"
             >
-              <Search className="w-3.5 h-3.5" />
+              <Search className="w-3.5 h-3.5 text-[var(--brand-primary)]" />
               <span>{t('searchPlaceholder')}</span>
             </button>
             <button
               type="button"
               onClick={openCommandPalette}
               aria-label="打开快速跳转面板"
-              className="sm:hidden p-2 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] cursor-pointer"
+              className="sm:hidden p-2 rounded-full bg-[var(--bg-surface)] border border-[var(--border-hairline)] hover:bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] transition-colors cursor-pointer"
             >
               <Search className="w-4 h-4" />
             </button>
-          </div>
-
-          <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onToggleDark}
-              className="p-2 rounded-full hover:bg-[var(--bg-surface-alt)] text-[var(--text-secondary)] cursor-pointer"
-              title={dark ? '切换浅色模式' : '切换 Google 深色模式'}
+              className="p-2 rounded-full bg-[var(--bg-surface)] border border-[var(--border-hairline)] hover:bg-[var(--bg-surface-alt)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer shadow-[var(--shadow-card)]"
+              title={dark ? '切换浅色模式' : '切换深色模式'}
               aria-label="切换主题"
             >
               {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}

@@ -198,7 +198,7 @@ export function ModalDialog({
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 backdrop-blur-[3px] p-3 sm:p-4"
       onMouseDown={(e) => {
         backdropMouseDownRef.current = e.target === e.currentTarget;
       }}
@@ -212,7 +212,7 @@ export function ModalDialog({
       {onSubmit ? (
         <form
           onSubmit={onSubmit}
-          className={`g-card w-full ${maxWidth} flex flex-col max-h-[90dvh] sm:max-h-[85vh] overflow-hidden outline-none`}
+          className={`g-card g-modal-enter w-full ${maxWidth} rounded-[22px] flex flex-col max-h-[90dvh] sm:max-h-[85vh] overflow-hidden outline-none`}
           style={{ boxShadow: 'var(--shadow-popover)' }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -224,7 +224,7 @@ export function ModalDialog({
         <div
           ref={dialogRef}
           tabIndex={-1}
-          className={`g-card w-full ${maxWidth} flex flex-col max-h-[90dvh] sm:max-h-[85vh] overflow-hidden outline-none`}
+          className={`g-card g-modal-enter w-full ${maxWidth} rounded-[22px] flex flex-col max-h-[90dvh] sm:max-h-[85vh] overflow-hidden outline-none`}
           style={{ boxShadow: 'var(--shadow-popover)' }}
           onClick={(e) => e.stopPropagation()}
         >

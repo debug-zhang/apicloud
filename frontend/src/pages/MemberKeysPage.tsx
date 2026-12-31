@@ -339,7 +339,7 @@ export function MemberKeysPage({
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 flex-1">
-          <h1 className="text-[22px] font-semibold tracking-tight">我的 API Key</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">我的 API Key</h1>
           <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
             可按业务场景自由创建多个 Key，全部受个人总额度与可选单 Key 子限额保护；1d 按自然日（00:00–23:59）、7d 按自然周（周一 00:00–周日 23:59）统计。
           </p>
@@ -516,7 +516,7 @@ export function MemberKeysPage({
         <div className="overflow-x-auto">
           <table aria-label="我的 API Key 列表" className="w-full text-left border-collapse text-[13px]">
             <thead>
-              <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+              <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                 <th scope="col" className="py-2.5 px-5 font-medium">名称与密钥</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">路由池</th>
                 <th scope="col" className="py-2.5 px-4 font-medium">状态</th>

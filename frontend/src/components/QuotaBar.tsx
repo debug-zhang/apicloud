@@ -51,11 +51,11 @@ export function QuotaBar({ label, used, limit, compact = false }: QuotaBarProps)
         aria-valuemax={100}
         aria-valuenow={isUnlimited ? undefined : isBlocked ? 100 : clampedPct}
         aria-valuetext={valueText}
-        className="relative h-2 min-w-[60px] rounded-full bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] overflow-hidden"
+        className="relative h-2.5 min-w-[60px] rounded-full bg-[var(--bg-surface-alt)] border border-[var(--border-hairline)] overflow-hidden"
       >
         {!isUnlimited && (
           <div
-            className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+            className={`h-full rounded-full transition-[width] duration-300 ease-out ${barColor}`}
             style={{ width: `${isBlocked ? 100 : clampedPct}%` }}
           />
         )}
@@ -63,7 +63,7 @@ export function QuotaBar({ label, used, limit, compact = false }: QuotaBarProps)
         {!isUnlimited && !isBlocked && (
           <span
             aria-hidden
-            className="absolute top-0 bottom-0 w-px bg-[var(--border-strong)] opacity-80"
+            className="absolute top-0 bottom-0 w-px bg-[var(--border-strong)] opacity-70"
             style={{ left: '80%' }}
           />
         )}

@@ -1028,7 +1028,7 @@ export function AdminAccountsPage({
     <div className="flex flex-col gap-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
-          <h1 className="text-[22px] font-semibold tracking-tight">OpenAI 账号池管理</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">OpenAI 账号池管理</h1>
           <p
             title="统一 OAuth PKCE 接入、实时 5h/7d 用量窗口、重置卡治理与号池错误诊断"
             className="text-[13px] text-[var(--text-secondary)] mt-0.5 text-pretty"
@@ -1167,43 +1167,45 @@ export function AdminAccountsPage({
             type="button"
             aria-pressed={statusFilter === 'active'}
             onClick={() => setStatusFilter((cur) => (cur === 'active' ? 'all' : 'active'))}
-            className={`g-card px-4 py-3.5 text-left transition-colors cursor-pointer ${
-              statusFilter === 'active' ? 'ring-2 ring-[var(--brand-primary)]' : 'hover:bg-[var(--bg-surface-hover)]'
+            className={`g-card-interactive relative overflow-hidden px-4 py-3.5 text-left cursor-pointer ${
+              statusFilter === 'active' ? 'ring-2 ring-[var(--brand-primary)]' : ''
             }`}
           >
+            <div aria-hidden="true" className="absolute inset-x-0 top-0 h-[3px] bg-[var(--sem-green)] opacity-80" />
             <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
               <span>活跃可调度账号</span>
-              <span className="w-6 h-6 rounded-full bg-[var(--sem-green-bg)] text-[var(--sem-green)] inline-flex items-center justify-center">
+              <span className="w-7 h-7 rounded-full bg-[var(--sem-green-bg)] text-[var(--sem-green)] inline-flex items-center justify-center">
                 <Activity className="w-3.5 h-3.5" />
               </span>
             </div>
             <div className="mt-1.5 flex items-baseline gap-1.5 font-mono-num">
-              <span className="text-[22px] font-semibold text-[var(--text-primary)]">
+              <span className="text-[24px] font-semibold tracking-tight text-[var(--text-primary)]">
                 {poolSummary.activeCount}
               </span>
               <span className="text-[12px] text-[var(--text-tertiary)]">/ {accounts.length} 个</span>
             </div>
-            <div className="mt-1 text-[11px] text-[var(--text-tertiary)]">
+            <div className="mt-1 text-[12px] text-[var(--text-tertiary)]">
               实时 {poolSummary.rpm1m} RPM
             </div>
           </button>
 
-          <div className="g-card px-4 py-3.5">
+          <div className="g-card relative overflow-hidden px-4 py-3.5">
+            <div aria-hidden="true" className="absolute inset-x-0 top-0 h-[3px] bg-[var(--brand-primary)] opacity-80" />
             <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
               <span>并发负载水位</span>
-              <span className="w-6 h-6 rounded-full bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)] inline-flex items-center justify-center">
+              <span className="w-7 h-7 rounded-full bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)] inline-flex items-center justify-center">
                 <Gauge className="w-3.5 h-3.5" />
               </span>
             </div>
             <div className="mt-1.5 flex items-baseline gap-1.5 font-mono-num">
-              <span className="text-[22px] font-semibold text-[var(--text-primary)]">
+              <span className="text-[24px] font-semibold tracking-tight text-[var(--text-primary)]">
                 {poolSummary.activeConc}
               </span>
               <span className="text-[12px] text-[var(--text-tertiary)]">/ {poolSummary.effConc} 槽</span>
             </div>
-            <div className="mt-2 h-1.5 w-full rounded-full bg-[var(--bg-surface-alt)] overflow-hidden">
+            <div className="mt-2 h-2 w-full rounded-full bg-[var(--bg-surface-alt)] overflow-hidden">
               <div
-                className="h-full rounded-full transition-all duration-300"
+                className="h-full rounded-full transition-[width] duration-300 ease-out"
                 style={{
                   width: `${poolSummary.effConc > 0 ? Math.min(100, (poolSummary.activeConc / poolSummary.effConc) * 100) : 0}%`,
                   backgroundColor: 'var(--brand-primary)',
@@ -1212,22 +1214,23 @@ export function AdminAccountsPage({
             </div>
           </div>
 
-          <div className="g-card px-4 py-3.5">
+          <div className="g-card relative overflow-hidden px-4 py-3.5">
+            <div aria-hidden="true" className="absolute inset-x-0 top-0 h-[3px] bg-[var(--sem-indigo)] opacity-80" />
             <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
               <span>当前 7d 窗口累计</span>
-              <span className="w-6 h-6 rounded-full bg-[var(--sem-indigo-bg)] text-[var(--sem-indigo)] inline-flex items-center justify-center">
+              <span className="w-7 h-7 rounded-full bg-[var(--sem-indigo-bg)] text-[var(--sem-indigo)] inline-flex items-center justify-center">
                 <Coins className="w-3.5 h-3.5" />
               </span>
             </div>
             <div className="mt-1.5 flex items-baseline gap-2 font-mono-num">
-              <span className="text-[22px] font-semibold text-[var(--text-primary)]">
+              <span className="text-[24px] font-semibold tracking-tight text-[var(--text-primary)]">
                 {formatUsd(poolSummary.winAccCost)}
               </span>
-              <span className="text-[11px] text-[var(--text-tertiary)]">
+              <span className="text-[12px] text-[var(--text-tertiary)]">
                 U {formatUsd(poolSummary.winActCost)}
               </span>
             </div>
-            <div className="mt-1 text-[11px] font-mono-num text-[var(--text-tertiary)]">
+            <div className="mt-1 text-[12px] font-mono-num text-[var(--text-tertiary)]">
               {formatCompactNumber(poolSummary.winReqs)} req · {formatCompactNumber(poolSummary.winTokens)} tokens
             </div>
           </div>
@@ -1250,29 +1253,30 @@ export function AdminAccountsPage({
                 return 'quota_paused';
               })
             }
-            className={`g-card px-4 py-3.5 text-left transition-colors cursor-pointer ${
+            className={`g-card-interactive relative overflow-hidden px-4 py-3.5 text-left cursor-pointer ${
               statusFilter === 'quota_paused' ||
               statusFilter === 'error' ||
               statusFilter === 'cooling'
                 ? 'ring-2 ring-[var(--sem-amber)]'
-                : 'hover:bg-[var(--bg-surface-hover)]'
+                : ''
             }`}
           >
+            <div aria-hidden="true" className="absolute inset-x-0 top-0 h-[3px] bg-[var(--sem-amber)] opacity-80" />
             <div className="flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
               <span>配额暂停 / 异常冷却</span>
-              <span className="w-6 h-6 rounded-full bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] inline-flex items-center justify-center">
+              <span className="w-7 h-7 rounded-full bg-[var(--sem-amber-bg)] text-[var(--sem-amber)] inline-flex items-center justify-center">
                 <Sparkles className="w-3.5 h-3.5" />
               </span>
             </div>
             <div className="mt-1.5 flex items-baseline gap-2 font-mono-num">
-              <span className="text-[22px] font-semibold text-[var(--text-primary)]">
+              <span className="text-[24px] font-semibold tracking-tight text-[var(--text-primary)]">
                 {poolSummary.quotaPausedCount}
               </span>
               <span className="text-[12px] text-[var(--text-tertiary)]">
                 暂停 · {poolSummary.issueCount} 异常/冷却
               </span>
             </div>
-            <div className="mt-1 text-[11px] text-[var(--text-tertiary)]">
+            <div className="mt-1 text-[12px] text-[var(--text-tertiary)]">
               点击快速定位受限账号
             </div>
           </button>
@@ -1373,7 +1377,7 @@ export function AdminAccountsPage({
       <div className="g-card overflow-x-auto">
         <table aria-label="OpenAI 账号池列表" className="w-full text-left border-collapse text-[13px]">
           <thead>
-            <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+            <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
               <th scope="col" className="py-2.5 px-4 font-medium">账号 / 订阅 / 分组</th>
               <th scope="col" className="py-2.5 px-4 font-medium">实时状态 / 负载</th>
               <th scope="col" className="py-2.5 px-4 font-medium min-w-[340px]">用量窗口与重置治理</th>
@@ -1628,7 +1632,7 @@ export function AdminAccountsPage({
                           </span>
                           <div className="w-24 h-2 rounded-full bg-[var(--bg-surface-alt)] overflow-hidden shrink-0">
                             <div
-                              className="h-full rounded-full transition-all duration-300"
+                              className="h-full rounded-full transition-[width] duration-300 ease-out"
                               style={{
                                 width: `${a.usage_5h_percent != null ? Math.min(100, Math.max(0, a.usage_5h_percent)) : 0}%`,
                                 backgroundColor: quotaFillColor(
@@ -1696,7 +1700,7 @@ export function AdminAccountsPage({
                           </span>
                           <div className="w-24 h-2 rounded-full bg-[var(--bg-surface-alt)] overflow-hidden shrink-0">
                             <div
-                              className="h-full rounded-full transition-all duration-300"
+                              className="h-full rounded-full transition-[width] duration-300 ease-out"
                               style={{
                                 width: `${a.usage_7d_percent != null ? Math.min(100, Math.max(0, a.usage_7d_percent)) : 0}%`,
                                 backgroundColor: quotaFillColor(
@@ -2153,7 +2157,7 @@ export function AdminAccountsPage({
             </div>
             <table aria-label="账号池错误诊断" className="w-full text-left border-collapse text-[13px]">
               <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                   <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">账号 / 代理</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">调用方 / 密钥</th>

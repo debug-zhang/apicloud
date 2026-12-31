@@ -449,7 +449,7 @@ export function TeamPortalPage({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="text-[22px] font-semibold tracking-tight">{TAB_META[tab].title}</h1>
+            <h1 className="text-[24px] font-semibold tracking-tight">{TAB_META[tab].title}</h1>
             {displayTeamName && (
               <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[12px] font-medium bg-[var(--brand-pill-bg)] text-[var(--brand-pill-text)]">
                 {displayTeamName}
@@ -827,7 +827,7 @@ export function TeamPortalPage({
           <div className="g-card overflow-x-auto">
             <table aria-label="团队成员列表" className="w-full text-left border-collapse text-[13px]">
               <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                   <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">角色 / 状态</th>
                   <th scope="col" className="py-2.5 px-4 font-medium">并发上限</th>
@@ -1214,7 +1214,7 @@ export function TeamPortalPage({
               </div>
               <table aria-label="团队调用明细" className="w-full text-left border-collapse text-[13px]">
                 <thead>
-                  <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                     <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
                     <th scope="col" className="py-2.5 px-4 font-medium">成员</th>
                     <th scope="col" className="py-2.5 px-4 font-medium">模型 / 类型</th>
@@ -1329,7 +1329,7 @@ export function TeamPortalPage({
               </div>
               <table aria-label="团队错误诊断" className="w-full text-left border-collapse text-[13px]">
                 <thead>
-                  <tr className="border-b border-[var(--border-hairline)] text-[11px] uppercase tracking-wider text-[var(--text-tertiary)]">
+                  <tr className="bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] text-[var(--text-secondary)]">
                     <th scope="col" className="py-2.5 px-4 font-medium">时间</th>
                     <th scope="col" className="py-2.5 px-4 font-medium">成员 / 密钥</th>
                     <th scope="col" className="py-2.5 px-4 font-medium">模型 / 端点</th>

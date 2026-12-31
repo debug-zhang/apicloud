@@ -136,7 +136,7 @@ export function PulseMatrix({ data, error, isFetching, onRetry }: PulseMatrixPro
 
       <div className="g-card overflow-x-auto">
         <div className="min-w-[820px]">
-          <div className="pulse-grid px-4 py-2.5 border-b border-[var(--border-hairline)] text-[11px] font-medium uppercase tracking-wider text-[var(--text-tertiary)]">
+          <div className="pulse-grid px-4 py-3 bg-[var(--bg-surface-alt)]/65 border-b border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-secondary)]">
             <div>模型通道</div>
             <div className="text-right">可用率</div>
             <div className="text-right">{isAvgTtft ? '平均 TTFT' : 'P50 / P90 TTFT'}</div>
@@ -231,7 +231,7 @@ export function PulseMatrix({ data, error, isFetching, onRetry }: PulseMatrixPro
                               );
                             }}
                             onFocus={() => setSelectedSlot({ model: m.model, slot })}
-                            className={`flex-1 min-w-[3px] h-5 rounded-[2px] transition-transform hover:scale-y-125 focus-visible:scale-y-125 cursor-pointer border-0 p-0 ${
+                            className={`flex-1 min-w-[3px] h-5 rounded-[3px] transition-transform duration-150 ease-out hover:scale-y-125 focus-visible:scale-y-125 cursor-pointer border-0 p-0 ${
                               isSlotSelected ? 'ring-1 ring-[var(--brand-primary)] scale-y-125' : ''
                             }`}
                             style={{ backgroundColor: pulseColorVar(slot.score, slot.state) }}

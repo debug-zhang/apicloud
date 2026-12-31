@@ -117,8 +117,8 @@ export function AdminOverviewPage({
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">平台全局概览</h1>
-          <p className="text-[13px] text-[var(--text-secondary)] mt-0.5">
+          <h1 className="text-[24px] font-semibold tracking-tight">平台全局概览</h1>
+          <p className="text-[13px] text-[var(--text-secondary)] mt-1">
             实时掌握 OpenAI 号池健康水位、团队规模与 24 小时全站吞吐
           </p>
         </div>
@@ -284,7 +284,7 @@ export function AdminOverviewPage({
                 key={item.route}
                 type="button"
                 onClick={() => onNavigate(item.route)}
-                className="text-left rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/50 hover:border-[var(--brand-primary)] hover:bg-[var(--bg-surface-hover)] p-3 transition-colors cursor-pointer flex flex-col gap-1"
+                className="text-left rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/55 hover:border-[var(--brand-primary)] hover:bg-[var(--bg-surface-hover)] hover:-translate-y-0.5 p-3.5 transition-[transform,border-color,background-color] duration-200 ease-out cursor-pointer flex flex-col gap-1.5"
               >
                 <div className="flex items-center justify-between gap-2 text-[13px] font-medium text-[var(--text-primary)]">
                   <span className="inline-flex items-center gap-1.5">
@@ -293,7 +293,7 @@ export function AdminOverviewPage({
                   </span>
                   <ArrowRight className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
                 </div>
-                <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
                   {item.desc}
                 </p>
               </button>
