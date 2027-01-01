@@ -127,7 +127,7 @@ Edit `.env` to configure your secrets (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `J
 docker compose up -d
 ```
 
-> **Tip**: Pre-built `linux/amd64` images are published to GHCR at `ghcr.io/debug-zhang/apicloud:latest` (tracking `main`, including post-`0.2.1` additions such as bounded inbound `zstd`/`gzip` request decoding and setup script option `9` diagnostics; the `v0.2.1` tag predates those `main`-branch commits).
+> **Tip**: Pre-built `linux/amd64` images are published to GHCR at `ghcr.io/debug-zhang/apicloud:latest` (tracking `main`, including post-`0.2.1` additions such as bounded inbound `zstd`/`gzip` request decoding and setup script option `7` diagnostics; the `v0.2.1` tag predates those `main`-branch commits).
 
 Verify service health and readiness:
 
@@ -169,7 +169,7 @@ websocket_connect_timeout_ms = 5000
 wire_api = "responses"
 ```
 
-Or run the built-in one-click setup script (macOS / Linux) to merge into `~/.codex/config.toml` non-destructively (preserves MCP servers & profiles, prompts for API key silently without saving to shell history, supports 1–7 model switch, 8 restore, and 9 read-only network & config diagnostics):
+Or run the built-in one-click setup script (macOS / Linux) to merge into `~/.codex/config.toml` non-destructively (preserves MCP servers & profiles, prompts for API key silently without saving to shell history, supports 1–5 model switch, 6 restore, and 7 read-only network & config diagnostics):
 
 ```bash
 bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')

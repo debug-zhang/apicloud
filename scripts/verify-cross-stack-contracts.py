@@ -4030,7 +4030,7 @@ def check_c9_coverage_and_codex_models_alignment(root: Optional[Path] = None) ->
         if "backend-api/codex/models" not in txt:
             errors.append(f"C9 {rel}: missing 'backend-api/codex/models' route/path alignment")
 
-    # Verify 3-way exact order & membership of the 7 Codex model presets
+    # Verify 3-way exact order & membership of the 5 Codex model presets (GPT 6.3 / 6.2 / 6.1 only)
     modal_path = base / "frontend/src/components/CodexConfigModal.tsx"
     setup_sh_path = base / "backend/crates/apicloud-server/assets/codex-apicloud-setup.sh"
     defaults_path = base / "backend/assets/codex_defaults.json"
@@ -4066,15 +4066,15 @@ def check_c9_coverage_and_codex_models_alignment(root: Optional[Path] = None) ->
             else []
         )
         sh_menu = re.findall(
-            r'printf\s+"  %b([1-7])\)%b\s+([A-Za-z0-9._-]+)',
+            r'printf\s+"  %b([0-9]+)\)%b\s+([A-Za-z0-9._-]+)',
             setup_txt,
         )
         sh_case = re.findall(
-            r'^\s*([1-7])\)\s*SELECTED_MODEL="([^"]+)";\s*break\s*;;',
+            r'^\s*([0-9]+)\)\s*SELECTED_MODEL="([^"]+)";\s*break\s*;;',
             setup_txt,
             re.MULTILINE,
         )
-        expected_nums = ["1", "2", "3", "4", "5", "6", "7"]
+        expected_nums = ["1", "2", "3", "4", "5"]
         sh_menu_nums = [idx for idx, _ in sh_menu]
         sh_case_nums = [idx for idx, _ in sh_case]
         if sh_menu_nums != expected_nums:
@@ -4092,9 +4092,9 @@ def check_c9_coverage_and_codex_models_alignment(root: Optional[Path] = None) ->
             for m in defaults_data.get("models", [])
             if isinstance(m, dict) and isinstance(m.get("id"), str)
         }
-        if len(fe_presets) != 7:
+        if len(fe_presets) != 5:
             errors.append(
-                f"C9 CodexConfigModal.tsx: expected 7 CODEX_MODEL_PRESETS, found {len(fe_presets)}: {fe_presets}"
+                f"C9 CodexConfigModal.tsx: expected 5 CODEX_MODEL_PRESETS, found {len(fe_presets)}: {fe_presets}"
             )
         if fe_presets != sh_menu_ids:
             errors.append(

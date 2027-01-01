@@ -4,8 +4,8 @@
 # Run:  bash <(curl -fsSL '__APICLOUD_ORIGIN__/codex-apicloud-setup.sh')
 #
 # After launch, pick a menu item:
-#   1..7 = switch to an APICloud model   8 = remove APICloud config (preserves all other sections)
-#   9    = read-only network latency & config diagnostics
+#   1..5 = switch to an APICloud model   6 = remove APICloud config (preserves all other sections)
+#   7    = read-only network latency & config diagnostics
 #
 # Preserves existing mcp_servers, profiles, projects, multiline strings, and other sections in config.toml.
 # Compatible with macOS bash 3.2+, BSD awk, and Linux.
@@ -3741,7 +3741,7 @@ PY
 
     # 1. Read-only audit of ~/.codex/config.toml (never prints secrets)
     if [ ! -f "$CONFIG_FILE" ] || [ -d "$CONFIG_FILE" ]; then
-      warn "未找到 ${CONFIG_FILE}（尚未配置 APICloud；可运行菜单 1-7 完成一键配置）。"
+      warn "未找到 ${CONFIG_FILE}（尚未配置 APICloud；可运行菜单 1-5 完成一键配置）。"
     elif has_nul_bytes "$CONFIG_FILE"; then
       warn "${CONFIG_FILE} 包含非法 NUL 字节，跳过配置审计。"
     else
@@ -4026,20 +4026,20 @@ PY
       local a_ws_to="${a_r2#*|}"
 
       if [ "$a_is_oai" != "1" ]; then
-        warn "本地配置审计: 当前 model_provider 未指向 APICloud (OpenAI)；建议运行菜单 1-7 完成一键配置。"
+        warn "本地配置审计: 当前 model_provider 未指向 APICloud (OpenAI)；建议运行菜单 1-5 完成一键配置。"
       elif [ "$a_base_ok" != "1" ]; then
-        warn "本地配置审计: [model_providers.OpenAI].base_url 未指向当前网关 (${clean_base_url})；建议重跑菜单 1-7 同步配置。"
+        warn "本地配置审计: [model_providers.OpenAI].base_url 未指向当前网关 (${clean_base_url})；建议重跑菜单 1-5 同步配置。"
       else
         ok "本地配置审计: base_url 已指向当前网关 (${clean_base_url})。"
         if [ "$a_ws_ok" = "1" ]; then
           ok "本地配置审计: supports_websockets = true 已启用。"
         else
-          warn "本地配置审计: 未启用 supports_websockets = true（当前多轮将走 HTTP 全量重传；建议重跑菜单 1-7 升级配置）。"
+          warn "本地配置审计: 未启用 supports_websockets = true（当前多轮将走 HTTP 全量重传；建议重跑菜单 1-5 升级配置）。"
         fi
         if [ -n "$a_ws_to" ]; then
           ok "本地配置审计: websocket_connect_timeout_ms = ${a_ws_to}。"
         else
-          info "本地配置审计: 未设置有效的 websocket_connect_timeout_ms（Codex 默认 15000ms；重跑菜单 1-7 将自动优化为 5000ms）。"
+          info "本地配置审计: 未设置有效的 websocket_connect_timeout_ms（Codex 默认 15000ms；重跑菜单 1-5 将自动优化为 5000ms）。"
         fi
       fi
     fi
@@ -4105,11 +4105,9 @@ PY
     printf "  %b2)%b gpt-6.2-astra       %b(高精度代码与架构)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %b3)%b gpt-6.2-sol         %b(均衡主力)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %b4)%b gpt-6.1-sol         %b(快速开发)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b5)%b gpt-6-luna          %b(轻量高速)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b6)%b gpt-5.4             %b(经典稳定)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b7)%b gpt-5.3-codex-spark %b(极速补全)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b8)%b 恢复默认配置        %b(仅移除 APICloud 配置，保留其余配置)%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b9)%b 网络延迟与配置诊断  %b(只读检测代理/直连延迟、WS 路径与当前配置)%b\n" "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf "  %b5)%b gpt-6.1-terra       %b(轻量稳健)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf "  %b6)%b 恢复默认配置        %b(仅移除 APICloud 配置，保留其余配置)%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf "  %b7)%b 网络延迟与配置诊断  %b(只读检测代理/直连延迟、WS 路径与当前配置)%b\n" "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %bq)%b 退出\n" "$C_DIM" "$C_RESET"
     printf "\n"
   }
@@ -4121,7 +4119,7 @@ PY
   # Loop menu prompt on invalid input with whitespace/CR trimming (R2-116)
   while true; do
     CHOICE=""
-    if ! read_tty "请选择菜单项 [1-9, 默认 1]: " CHOICE; then
+    if ! read_tty "请选择菜单项 [1-7, 默认 1]: " CHOICE; then
       exit 1
     fi
     CHOICE="$(trim_input "$CHOICE")"
@@ -4132,14 +4130,12 @@ PY
       2) SELECTED_MODEL="gpt-6.2-astra"; break ;;
       3) SELECTED_MODEL="gpt-6.2-sol"; break ;;
       4) SELECTED_MODEL="gpt-6.1-sol"; break ;;
-      5) SELECTED_MODEL="gpt-6-luna"; break ;;
-      6) SELECTED_MODEL="gpt-5.4"; break ;;
-      7) SELECTED_MODEL="gpt-5.3-codex-spark"; break ;;
-      8)
+      5) SELECTED_MODEL="gpt-6.1-terra"; break ;;
+      6)
         restore_default_config
         exit $?
         ;;
-      9)
+      7)
         diagnose_network_and_config
         exit $?
         ;;
@@ -4148,7 +4144,7 @@ PY
         exit 0
         ;;
       *)
-        warn "无效选项: ${CHOICE}（请输入 1-9 或 q）。"
+        warn "无效选项: ${CHOICE}（请输入 1-7 或 q）。"
         ;;
     esac
   done

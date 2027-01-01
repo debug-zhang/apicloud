@@ -1588,9 +1588,7 @@ class TestC9CoverageAndModels(_TempRepoMixin):
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6.1-sol",
-            "gpt-6-luna",
-            "gpt-5.4",
-            "gpt-5.3-codex-spark",
+            "gpt-6.1-terra",
         ]
         self.write(
             "frontend/src/components/CodexConfigModal.tsx",
@@ -1641,6 +1639,21 @@ class TestC9CoverageAndModels(_TempRepoMixin):
         )
         errs = MOD.check_c9_coverage_and_codex_models_alignment(self.tmp_root)
         self.assertTrue(any("MIN_BE_LINES" in e for e in errs), errs)
+
+    def test_c9_detects_extra_sixth_model_in_setup_script(self) -> None:
+        self._seed_c9()
+        setup_path = self.tmp_root / "backend/crates/apicloud-server/assets/codex-apicloud-setup.sh"
+        setup_path.write_text(
+            setup_path.read_text(encoding="utf-8")
+            + '  printf "  %b6)%b gpt-5.4\\n"\n'
+            + '      6) SELECTED_MODEL="gpt-5.4"; break ;;\n',
+            encoding="utf-8",
+        )
+        errs = MOD.check_c9_coverage_and_codex_models_alignment(self.tmp_root)
+        self.assertTrue(any("setup.sh menu numbering order drift" in e for e in errs), errs)
+        self.assertTrue(any("setup.sh case numbering order drift" in e for e in errs), errs)
+        self.assertTrue(any("modal vs setup.sh menu" in e for e in errs), errs)
+        self.assertTrue(any("modal vs setup.sh case" in e for e in errs), errs)
 
 
 class TestC10ShellPortabilityAndLint(_TempRepoMixin):

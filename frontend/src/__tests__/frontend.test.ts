@@ -336,8 +336,13 @@ describe('APICloud Frontend Core Logic (R2 Hardened)', () => {
 
   it('escapes TOML control characters including tabs and aligns Codex model presets (R2-113)', () => {
     expect(escapeTomlBasicString('sk-a"b\\c\t\x07\n\r')).toBe('sk-a\\"b\\\\c\\t\\u0007');
-    expect(CODEX_MODEL_PRESETS[0]).toBe('gpt-6.3-astra');
-    expect(CODEX_MODEL_PRESETS).toContain('gpt-5.3-codex-spark');
+    expect(CODEX_MODEL_PRESETS).toEqual([
+      'gpt-6.3-astra',
+      'gpt-6.2-astra',
+      'gpt-6.2-sol',
+      'gpt-6.1-sol',
+      'gpt-6.1-terra',
+    ]);
   });
 
   it('tracks modalStack and hasOpenModals cleanly', () => {

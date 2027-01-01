@@ -775,7 +775,7 @@ fn test_menu_whitespace_cr_retry_quit_and_all_models() {
     assert_eq!(res_quit.exit_code, 0, "quit failed:\n{}", res_quit.output);
     assert!(!home.join(".codex/config.toml").exists());
 
-    // Invalid option loops & retries, then accepts padded choice with CR (R2-116)
+    // Invalid option loops & retries (8 is rejected now that menu is 1-7), then accepts padded choice with CR (R2-116)
     let res_retry = run_script_pty(
         &script,
         &[
@@ -784,22 +784,26 @@ fn test_menu_whitespace_cr_retry_quit_and_all_models() {
         ],
         &["CODEX_HOME"],
         vec![
-            json!({"wait": "请选择菜单项", "send": "99\n"}),
-            json!({"wait": "无效选项: 99", "send": "  7 \r\n"}),
+            json!({"wait": "请选择菜单项", "send": "8\n"}),
+            json!({"wait": "无效选项: 8", "send": "  5 \r\n"}),
         ],
     );
     assert_eq!(res_retry.exit_code, 0, "menu retry failed:\n{}", res_retry.output);
+    assert!(
+        !res_retry.output.contains("gpt-5") && !res_retry.output.contains("gpt-6-luna"),
+        "menu must exclude GPT-5 and base gpt-6 models:\n{}",
+        res_retry.output
+    );
     let cfg = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
-    assert!(cfg.contains("model = \"gpt-5.3-codex-spark\""));
+    assert!(cfg.contains("model = \"gpt-6.1-terra\""));
 
-    // Verify default enter picks option 1 and options 2..6 map to expected models
+    // Verify default enter picks option 1 and options 2..5 map to expected 6.3/6.2/6.1 models
     let cases = [
         ("", "gpt-6.3-astra"),
         ("2", "gpt-6.2-astra"),
         ("3", "gpt-6.2-sol"),
         ("4", "gpt-6.1-sol"),
-        ("5", "gpt-6-luna"),
-        ("6", "gpt-5.4"),
+        ("5", "gpt-6.1-terra"),
     ];
     for (choice, expected_model) in cases {
         let (code, _stdout, stderr) = run_script_headless_pipe(
@@ -1044,7 +1048,7 @@ note = "keep array of tables"
 }
 
 #[test]
-fn test_utf8_bom_install_and_option_8_uninstall_regression() {
+fn test_utf8_bom_install_and_option_6_uninstall_regression() {
     let tmp = TestTempDir::new("bom");
     let codex_dir = tmp.path().join("codex");
     fs::create_dir_all(&codex_dir).unwrap();
@@ -1076,7 +1080,7 @@ fn test_utf8_bom_install_and_option_8_uninstall_regression() {
     assert!(after_install.contains("sk-bom-new"));
     assert!(after_install.contains("[mcp_servers.keep]"));
 
-    // Rewrite BOM file directly and test option 8 directly against BOM header (R2-081)
+    // Rewrite BOM file directly and test option 6 directly against BOM header (R2-081)
     fs::write(codex_dir.join("config.toml"), &bom_cfg).unwrap();
     let (code, _out, err) = run_script_headless_pipe(
         &script,
@@ -1085,7 +1089,7 @@ fn test_utf8_bom_install_and_option_8_uninstall_regression() {
             ("CODEX_HOME", codex_dir.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
     assert_eq!(code, 0, "BOM uninstall failed: stderr={err}");
     let after_uninstall = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
@@ -1128,14 +1132,14 @@ fn test_idempotent_repeated_runs_and_no_blank_line_growth() {
     assert_eq!(run2, run3, "third option 1 must not accumulate blank lines (F-035)");
     assert!(!run1.contains("\n\n\n"), "must not have consecutive blank lines");
 
-    let after_8_first = run_opt("8");
-    assert_eq!(after_8_first, user_seed, "option 8 must restore user config losslessly");
+    let after_6_first = run_opt("6");
+    assert_eq!(after_6_first, user_seed, "option 6 must restore user config losslessly");
 
     let run1_again = run_opt("1");
-    assert_eq!(run1_again, run1, "1 -> 8 -> 1 must be identical");
+    assert_eq!(run1_again, run1, "1 -> 6 -> 1 must be identical");
 
-    let after_8_second = run_opt("8");
-    assert_eq!(after_8_second, user_seed, "1 -> 8 -> 1 -> 8 must restore exact user config");
+    let after_6_second = run_opt("6");
+    assert_eq!(after_6_second, user_seed, "1 -> 6 -> 1 -> 6 must restore exact user config");
 }
 
 #[test]
@@ -1150,7 +1154,7 @@ fn test_unclosed_multiline_or_bracket_toml_fails_closed() {
     let broken_dq = "broken = \"\"\"\nstill open\n[model_providers.OpenAI]\nexperimental_bearer_token = \"sk-old\"\n";
     fs::write(codex_dir.join("config.toml"), broken_dq).unwrap();
 
-    for opt in ["1", "8"] {
+    for opt in ["1", "6"] {
         let (code, _out, err) = run_script_headless_pipe(
             &script,
             &[
@@ -1454,7 +1458,7 @@ fn test_symlink_dotfiles_preserved_and_filesystem_hazards_rejected() {
     let script = materialize_script(tmp.path(), &server.origin(), &server.base_url());
 
     // 1. Valid dotfiles symlink: option 1 writes through target preserving symlink;
-    //    option 8 truncates target to empty (0600) while preserving symlink (R2-084)
+    //    option 6 truncates target to empty (0600) while preserving symlink (R2-084)
     let target = dotfiles_dir.join("codex.toml");
     fs::write(&target, "").unwrap();
     let cfg_link = codex_dir.join("config.toml");
@@ -1481,12 +1485,12 @@ fn test_symlink_dotfiles_preserved_and_filesystem_hazards_rejected() {
             ("CODEX_HOME", codex_dir.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
-    assert_eq!(code, 0, "symlink option 8 failed: stderr={err}");
+    assert_eq!(code, 0, "symlink option 6 failed: stderr={err}");
     assert!(
         fs::symlink_metadata(&cfg_link).unwrap().file_type().is_symlink(),
-        "option 8 must preserve dotfiles symlink (R2-084)"
+        "option 6 must preserve dotfiles symlink (R2-084)"
     );
     assert_eq!(
         fs::read_to_string(&target).unwrap(),
@@ -1601,8 +1605,8 @@ fn test_symlink_dotfiles_preserved_and_filesystem_hazards_rejected() {
 }
 
 #[test]
-fn test_option_8_uninstall_empty_nonexistent_and_preserves_custom_provider_after_multiline() {
-    let tmp = TestTempDir::new("opt8");
+fn test_option_6_uninstall_empty_nonexistent_and_preserves_custom_provider_after_multiline() {
+    let tmp = TestTempDir::new("opt6");
     let codex_dir = tmp.path().join("codex");
     fs::create_dir_all(&codex_dir).unwrap();
     let server = start_ok_mock_server();
@@ -1616,7 +1620,7 @@ fn test_option_8_uninstall_empty_nonexistent_and_preserves_custom_provider_after
             ("CODEX_HOME", codex_dir.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
     assert_eq!(code, 0);
     assert!(stdout.contains("已是默认配置"));
@@ -1652,9 +1656,9 @@ trust_level = "trusted"
             ("CODEX_HOME", codex_dir.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
-    assert_eq!(code, 0, "option 8 custom provider failed: stderr={err}");
+    assert_eq!(code, 0, "option 6 custom provider failed: stderr={err}");
     let after = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
     assert_valid_toml_structure(&after);
     assert!(!after.contains("[model_providers.OpenAI]"));
@@ -1671,7 +1675,7 @@ trust_level = "trusted"
     assert!(after.contains("[model_providers.custom_corp]"));
     assert!(after.contains("[projects.\"/work/repo/[id]\"]"));
 
-    // 3. Only APICloud content in regular file -> option 8 removes empty config.toml cleanly
+    // 3. Only APICloud content in regular file -> option 6 removes empty config.toml cleanly
     let only_apicloud = "# Managed by APICloud (https://x.test)\nmodel_provider = \"OpenAI\"\nmodel = \"gpt-6.3-astra\"\n\n[model_providers.OpenAI]\nexperimental_bearer_token = \"sk-only\"\n";
     fs::write(codex_dir.join("config.toml"), only_apicloud).unwrap();
     let (code, stdout, err) = run_script_headless_pipe(
@@ -1681,7 +1685,7 @@ trust_level = "trusted"
             ("CODEX_HOME", codex_dir.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
     assert_eq!(code, 0, "empty restore failed: stderr={err}");
     assert!(stdout.contains("恢复 Codex 默认设置"));
@@ -1957,7 +1961,7 @@ command = "npx"
         "backup must preserve original model_catalog_json"
     );
 
-    // 2. Option 8 (restore/uninstall): preserves user's `model_catalog_json` untouched
+    // 2. Option 6 (restore/uninstall): preserves user's `model_catalog_json` untouched
     let codex_uninstall = tmp.path().join("codex_uninstall");
     fs::create_dir_all(&codex_uninstall).unwrap();
     let uninstall_initial = format!(
@@ -1988,7 +1992,7 @@ wire_api = "responses"
             ("CODEX_HOME", codex_uninstall.to_str().unwrap()),
         ],
         &["APICLOUD_API_KEY"],
-        "8\n",
+        "6\n",
     );
     assert_eq!(ucode, 0, "uninstall failed:\nstdout:\n{uout}\nstderr:\n{uerr}");
 
@@ -1996,7 +2000,7 @@ wire_api = "responses"
     assert_valid_toml_structure(&after_uninstall);
     assert!(
         after_uninstall.contains("model_catalog_json = \"/Users/demo/.codex/custom-models.json\""),
-        "option 8 uninstall must preserve user's model_catalog_json:\n{after_uninstall}"
+        "option 6 uninstall must preserve user's model_catalog_json:\n{after_uninstall}"
     );
     assert!(!after_uninstall.contains("[model_providers.OpenAI]"));
 }
@@ -2158,9 +2162,9 @@ command = "echo"
             ("CODEX_HOME", c_inline.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
-    assert_eq!(code, 0, "inline mixed restore 8 failed: stderr={err}");
+    assert_eq!(code, 0, "inline mixed restore 6 failed: stderr={err}");
     let i_restored = fs::read_to_string(c_inline.join("config.toml")).unwrap();
     assert_valid_toml_structure(&i_restored);
     assert!(!i_restored.contains("OpenAI"));
@@ -2171,7 +2175,7 @@ command = "echo"
     fs::create_dir_all(&c_nul).unwrap();
     let nul_bytes = b"keep = \"before\0after\"\n[model_providers.OpenAI]\n";
     fs::write(c_nul.join("config.toml"), nul_bytes).unwrap();
-    for opt in ["1", "8"] {
+    for opt in ["1", "6"] {
         let (code, _out, _err) = run_script_headless_pipe(
             &script,
             &[
@@ -2395,20 +2399,20 @@ wire_api = "chat"
     let cfg2 = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
     assert_eq!(cfg1, cfg2, "repeat run must not double-comment reserved openai");
 
-    // Option 8 keeps the commented-out reserved section intact
-    let run8 = run_script_headless_pipe(
+    // Option 6 keeps the commented-out reserved section intact
+    let run6 = run_script_headless_pipe(
         &script,
         &[
             ("HOME", tmp.path().to_str().unwrap()),
             ("CODEX_HOME", codex_dir.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
-    assert_eq!(run8.0, 0, "compat option 8 failed: stderr={}", run8.2);
-    let cfg8 = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
-    assert!(cfg8.contains("# [APICloud disabled reserved openai] [model_providers.openai]"));
-    assert!(!cfg8.contains("[model_providers.OpenAI]"));
+    assert_eq!(run6.0, 0, "compat option 6 failed: stderr={}", run6.2);
+    let cfg6 = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(cfg6.contains("# [APICloud disabled reserved openai] [model_providers.openai]"));
+    assert!(!cfg6.contains("[model_providers.OpenAI]"));
 
     // Empty [model_providers.openai] stays untouched
     let c_empty_res = tmp.path().join("c_empty_res");
@@ -2581,9 +2585,9 @@ env["CODEX_HOME"] = "-dashdir"
 env["APICLOUD_API_KEY"] = "sk-dash-ok"
 env["APICLOUD_NO_PROXY"] = "1"
 r1 = subprocess.run(["/bin/bash", {script:?}], input=b"1\n", cwd={cwd:?}, env=env, capture_output=True, start_new_session=True, timeout=15)
-r8 = subprocess.run(["/bin/bash", {script:?}], input=b"8\n", cwd={cwd:?}, env=env, capture_output=True, start_new_session=True, timeout=15)
-if r1.returncode != 0 or r8.returncode != 0:
-    sys.stderr.write(f"r1={{r1.returncode}} out={{r1.stdout!r}} err={{r1.stderr!r}}\nr8={{r8.returncode}} out={{r8.stdout!r}} err={{r8.stderr!r}}\n")
+r6 = subprocess.run(["/bin/bash", {script:?}], input=b"6\n", cwd={cwd:?}, env=env, capture_output=True, start_new_session=True, timeout=15)
+if r1.returncode != 0 or r6.returncode != 0:
+    sys.stderr.write(f"r1={{r1.returncode}} out={{r1.stdout!r}} err={{r1.stderr!r}}\nr6={{r6.returncode}} out={{r6.stdout!r}} err={{r6.stderr!r}}\n")
     sys.exit(1)
 sys.exit(0)
 "#,
@@ -2647,7 +2651,7 @@ sys.exit(0)
         );
     }
 
-    // 7. Dangling symlink on option 8 fails cleanly without creating target file or raw mktemp error
+    // 7. Dangling symlink on option 6 fails cleanly without creating target file or raw mktemp error
     let dang_dir = tmp.path().join("dang_codex");
     fs::create_dir_all(&dang_dir).unwrap();
     let dang_target = tmp.path().join("should_not_be_created.toml");
@@ -2659,13 +2663,13 @@ sys.exit(0)
             ("CODEX_HOME", dang_dir.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
-    assert_ne!(code_dang, 0, "dangling symlink on option 8 must fail cleanly");
+    assert_ne!(code_dang, 0, "dangling symlink on option 6 must fail cleanly");
     assert!(!dang_target.exists(), "must not create dangling symlink target file");
     assert!(!err_dang.contains("mkstemp"), "must not emit raw mktemp error: {err_dang}");
 
-    // 8. Option 8 on pure non-APICloud config is a true no-op (no backup created)
+    // 8. Option 6 on pure non-APICloud config is a true no-op (no backup created)
     let noop_dir = tmp.path().join("noop_codex");
     fs::create_dir_all(&noop_dir).unwrap();
     let pure_user = "model = \"o3\"\n[mcp_servers.fs]\ncommand = \"npx\"\n";
@@ -2677,13 +2681,13 @@ sys.exit(0)
             ("CODEX_HOME", noop_dir.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
-    assert_eq!(code_noop, 0, "noop option 8 failed: stderr={err_noop}");
+    assert_eq!(code_noop, 0, "noop option 6 failed: stderr={err_noop}");
     assert_eq!(fs::read_to_string(noop_dir.join("config.toml")).unwrap(), pure_user);
     assert!(
         !noop_dir.join("config.toml.apicloud.bak").exists(),
-        "noop option 8 must not create backup"
+        "noop option 6 must not create backup"
     );
 
     // 9. Backup rotation strict glob preserves manual config.toml.apicloud.2020-manual-keep
@@ -2707,20 +2711,20 @@ sys.exit(0)
     }
     assert!(manual_bak.is_file(), "backup rotation must preserve unrelated manual backup");
 
-    // 10. Option 8 prints backup guidance when modifying an APICloud-managed config
-    let (code_o8, out_o8, err_o8) = run_script_headless_pipe(
+    // 10. Option 6 prints backup guidance when modifying an APICloud-managed config
+    let (code_o6, out_o6, err_o6) = run_script_headless_pipe(
         &script,
         &[
             ("HOME", tmp.path().to_str().unwrap()),
             ("CODEX_HOME", rot_dir.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
-    assert_eq!(code_o8, 0, "opt8 guidance run failed: stderr={err_o8}");
+    assert_eq!(code_o6, 0, "opt6 guidance run failed: stderr={err_o6}");
     assert!(
-        out_o8.contains("config.toml.apicloud.bak"),
-        "option 8 must mention backup file location:\n{out_o8}"
+        out_o6.contains("config.toml.apicloud.bak"),
+        "option 6 must mention backup file location:\n{out_o6}"
     );
 
     // 11. SIGQUIT and SIGTERM traps restore PTY ECHO immediately
@@ -2788,7 +2792,7 @@ fn test_round2_cr_backfill_inline_comments_validator_and_warnings() {
             ("CODEX_HOME", c_ml_inline.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
     assert_eq!(code, 0, "multiline inline restore failed: stdout={stdout}\nstderr={stderr}");
     let out_ml = fs::read_to_string(c_ml_inline.join("config.toml")).unwrap();
@@ -2815,7 +2819,7 @@ fn test_round2_cr_backfill_inline_comments_validator_and_warnings() {
             ("CODEX_HOME", c_fail_bak.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
     assert_ne!(code, 0, "invalid traced restore must fail closed");
     assert!(
@@ -2926,7 +2930,7 @@ fn test_round2_cr_backfill_inline_comments_validator_and_warnings() {
     let out2 = fs::read_to_string(c_res_idem.join("config.toml")).unwrap();
     assert_eq!(out1, out2, "reserved openai 1->1 must be byte-identical:\n---RUN1---\n{out1}\n---RUN2---\n{out2}");
 
-    // 5. Option 8 trace detection for unicode-escaped model_provider = "Open\u0041I"
+    // 5. Option 6 trace detection for unicode-escaped model_provider = "Open\u0041I"
     let c_uni_trace = tmp.path().join("c_uni_trace");
     fs::create_dir_all(&c_uni_trace).unwrap();
     fs::write(
@@ -2941,7 +2945,7 @@ fn test_round2_cr_backfill_inline_comments_validator_and_warnings() {
             ("CODEX_HOME", c_uni_trace.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
     assert_eq!(code, 0, "unicode trace restore failed: stdout={stdout}\nstderr={stderr}");
     assert!(
@@ -3331,7 +3335,7 @@ fn test_round6_toml_nul_esc_arrays_scalars_unquoted_hash_and_auth_cmd() {
             ("CODEX_HOME", c_hash_url.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
     assert_eq!(code, 0, "quoted #frag restore failed: stderr={err}");
     let restored = fs::read_to_string(c_hash_url.join("config.toml")).unwrap();
@@ -3542,7 +3546,7 @@ auth = { args = ["command = ''"], command = "/bin/true" }
             ("PATH", no_py_bin.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
     assert_eq!(rc, 0, "r12 restore multiline string entry failed: stderr={err}");
     let r12_out = fs::read_to_string(c_r12_restore.join("config.toml")).unwrap();
@@ -4208,7 +4212,7 @@ command = """/bin/true"""
 }
 
 #[test]
-fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
+fn test_phase1_websocket_timeout_and_option7_network_diagnostics() {
     let tmp = TestTempDir::new("phase1_diag");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind diag mock");
     let addr = listener.local_addr().unwrap();
@@ -4264,10 +4268,10 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             ("APICLOUD_NO_PROXY", "1"),
         ],
         &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"],
-        "9\n",
+        "7\n",
     );
     let out = format!("{stdout}\n{stderr}");
-    assert_eq!(code, 0, "option 9 diag failed:\n{out}");
+    assert_eq!(code, 0, "option 7 diag failed:\n{out}");
     assert!(out.contains("base_url 已指向当前网关"), "{out}");
     assert!(out.contains("supports_websockets = true 已启用"), "{out}");
     assert!(out.contains("websocket_connect_timeout_ms = 15000"), "must not eat first digit:\n{out}");
@@ -4275,18 +4279,18 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
     assert!(out.contains("CF PoP: WAW"), "{out}");
     assert!(out.contains("绕道欧洲节点 (WAW)"), "{out}");
     assert!(out.contains("WebSocket 握手路径可达"), "{out}");
-    assert!(!out.contains("sk-secret-must-not-leak-diag"), "option 9 must never print API key:\n{out}");
+    assert!(!out.contains("sk-secret-must-not-leak-diag"), "option 7 must never print API key:\n{out}");
     assert_eq!(
         fs::read_to_string(c_nospace.join("config.toml")).unwrap(),
         nospace_seed,
-        "option 9 must be strictly read-only"
+        "option 7 must be strictly read-only"
     );
     let backup_files: Vec<_> = fs::read_dir(&c_nospace)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().contains(".bak"))
         .collect();
-    assert!(backup_files.is_empty(), "option 9 must not create backups: {backup_files:?}");
+    assert!(backup_files.is_empty(), "option 7 must not create backups: {backup_files:?}");
 
     // 1b. TOML 1.0 dotted keys, multiline inline table with 4-quote multiline string & comments,
     //     `+5_000` positive int, plus NO_PROXY host:port exact match skipping broken HTTPS_PROXY.
@@ -4310,7 +4314,7 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             ("NO_PROXY", &format!("localhost,127.0.0.1:{}", addr.port())),
         ],
         &["ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"],
-        "9\n",
+        "7\n",
     );
     let out_in = format!("{stdout_in}\n{stderr_in}");
     assert_eq!(code_in, 0, "inline table + NO_PROXY diag failed:\n{out_in}");
@@ -4340,7 +4344,7 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             &script,
             &env_pairs,
             &["HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"],
-            "9\n",
+            "7\n",
         );
         let out_np = format!("{out_np_s}\n{err_np_s}");
         assert_eq!(rc_np, 0, "{desc} failed:\n{out_np}");
@@ -4366,7 +4370,7 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             ("APICLOUD_NO_PROXY", "1"),
         ],
         &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
-        "9\n",
+        "7\n",
     );
     let out_m = format!("{stdout_m}\n{stderr_m}");
     assert_eq!(code_mismatch, 0, "mismatch diag failed:\n{out_m}");
@@ -4391,7 +4395,7 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             ("APICLOUD_NO_PROXY", "1"),
         ],
         &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
-        "9\n",
+        "7\n",
     );
     let out_lz = format!("{stdout_lz}\n{stderr_lz}");
     assert_eq!(code_lz, 0, "leadzero diag failed:\n{out_lz}");
@@ -4417,14 +4421,14 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             ("APICLOUD_NO_PROXY", "1"),
         ],
         &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
-        "9\n",
+        "7\n",
     );
     let out2 = format!("{stdout2}\n{stderr2}");
-    assert_eq!(code2, 0, "legacy option 9 diag failed:\n{out2}");
+    assert_eq!(code2, 0, "legacy option 7 diag failed:\n{out2}");
     assert!(out2.contains("当前 model_provider 未指向 APICloud"), "{out2}");
     assert!(!out2.contains("9999"), "hostile websocket_connect_timeout_ms must not echo:\n{out2}");
 
-    // 3. Option 1 -> Option 8 restore removes websocket_connect_timeout_ms cleanly while preserving user sections
+    // 3. Option 1 -> Option 6 restore removes websocket_connect_timeout_ms cleanly while preserving user sections
     let c_roundtrip = tmp.path().join("c_roundtrip");
     fs::create_dir_all(&c_roundtrip).unwrap();
     let user_seed = "[mcp_servers.demo]\ncommand = \"demo\"\n";
@@ -4450,19 +4454,19 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             ("CODEX_HOME", c_roundtrip.to_str().unwrap()),
         ],
         &[],
-        "8\n",
+        "6\n",
     );
     assert_eq!(rc_rest, 0, "restore failed: {err_rest}");
     let restored = fs::read_to_string(c_roundtrip.join("config.toml")).unwrap();
-    assert!(!restored.contains("websocket_connect_timeout_ms"), "option 8 must remove websocket_connect_timeout_ms:\n{restored}");
-    assert!(!restored.contains("supports_websockets"), "option 8 must remove supports_websockets:\n{restored}");
+    assert!(!restored.contains("websocket_connect_timeout_ms"), "option 6 must remove websocket_connect_timeout_ms:\n{restored}");
+    assert!(!restored.contains("supports_websockets"), "option 6 must remove supports_websockets:\n{restored}");
     assert_eq!(restored, user_seed);
 
     stop.store(true, Ordering::Relaxed);
     let _ = TcpStream::connect(addr);
     let _ = handle.join();
 
-    // 4. Option 9 against external plain-text HTTP 403 WS block (e.g. corporate WAF/proxy)
+    // 4. Option 7 against external plain-text HTTP 403 WS block (e.g. corporate WAF/proxy)
     //    must warn as non-gateway 403, NOT report ok, and reject malformed CF-Ray
     let listener403 = TcpListener::bind("127.0.0.1:0").expect("bind 403 mock");
     let addr403 = listener403.local_addr().unwrap();
@@ -4501,10 +4505,10 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             ("APICLOUD_NO_PROXY", "1"),
         ],
         &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
-        "9\n",
+        "7\n",
     );
     let out403 = format!("{stdout403}\n{stderr403}");
-    assert_eq!(code403, 0, "option 9 403 diag failed:\n{out403}");
+    assert_eq!(code403, 0, "option 7 403 diag failed:\n{out403}");
     assert!(out403.contains("返回 HTTP 403（非网关响应）"), "403 WS response must trigger external block warning:\n{out403}");
     assert!(!out403.contains("网关 WS 路由畅通"), "403 WS response must NOT report ok:\n{out403}");
     assert!(!out403.contains("CF PoP:"), "malformed CF-Ray with ANSI escape must be rejected:\n{out403}");
@@ -4513,7 +4517,7 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
     let _ = TcpStream::connect(addr403);
     let _ = handle403.join();
 
-    // 5. Option 9 against gateway JSON 403 (`CLIENT_NOT_ALLOWED`) distinguishes gateway policy denial
+    // 5. Option 7 against gateway JSON 403 (`CLIENT_NOT_ALLOWED`) distinguishes gateway policy denial
     //    AND HTTP 101 Switching Protocols holding TCP socket open exits immediately (< 3s, no 8s hang!).
     let listener101 = TcpListener::bind("127.0.0.1:0").expect("bind 101 mock");
     let addr101 = listener101.local_addr().unwrap();
@@ -4569,11 +4573,11 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             ("APICLOUD_NO_PROXY", "1"),
         ],
         &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
-        "9\n",
+        "7\n",
     );
     let elapsed_101 = t0.elapsed();
     let out101 = format!("{stdout101}\n{stderr101}");
-    assert_eq!(code101, 0, "option 9 HTTP 101 diag failed:\n{out101}");
+    assert_eq!(code101, 0, "option 7 HTTP 101 diag failed:\n{out101}");
     assert!(out101.contains("HTTP 101"), "{out101}");
     assert!(out101.contains("网关 WS 路由畅通"), "{out101}");
     assert!(out101.contains("CF PoP: SIN"), "{out101}");
@@ -4592,10 +4596,10 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
             ("APICLOUD_NO_PROXY", "1"),
         ],
         &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
-        "9\n",
+        "7\n",
     );
     let out_gw403 = format!("{stdout_gw403}\n{stderr_gw403}");
-    assert_eq!(code_gw403, 0, "option 9 gateway JSON 403 diag failed:\n{out_gw403}");
+    assert_eq!(code_gw403, 0, "option 7 gateway JSON 403 diag failed:\n{out_gw403}");
     assert!(
         out_gw403.contains("收到网关策略拒绝 (HTTP 403, code=CLIENT_NOT_ALLOWED)"),
         "gateway JSON 403 must report error.code:\n{out_gw403}"

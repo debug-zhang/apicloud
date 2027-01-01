@@ -548,8 +548,8 @@ describe('CodexConfigModal: TOML escaping, model selector, shell safety & clipbo
 
     // Switch model preset
     const select = screen.getByLabelText('选择默认模型');
-    fireEvent.change(select, { target: { value: CODEX_MODEL_PRESETS[5] } });
-    expect(screen.getByText(`model = "${CODEX_MODEL_PRESETS[5]}"`, { exact: false })).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: CODEX_MODEL_PRESETS[4] } });
+    expect(screen.getByText(`model = "${CODEX_MODEL_PRESETS[4]}"`, { exact: false })).toBeInTheDocument();
 
     // Copy TOML success -> shows 已复制 -> resets after 1800ms
     const writeText = vi.fn().mockResolvedValue(undefined);

@@ -9,9 +9,7 @@ export const CODEX_MODEL_PRESETS = [
   'gpt-6.2-astra',
   'gpt-6.2-sol',
   'gpt-6.1-sol',
-  'gpt-6-luna',
-  'gpt-5.4',
-  'gpt-5.3-codex-spark',
+  'gpt-6.1-terra',
 ] as const;
 
 export function escapeTomlBasicString(val: string): string {
@@ -198,7 +196,7 @@ wire_api = "responses"`;
           {oneClickScriptCmd}
         </pre>
         <p className="text-[12px] text-[var(--text-tertiary)]">
-          支持无损合并现有 ~/.codex/config.toml（保留 MCP、profiles 等其他配置，并自动清理冲突的旧 model_catalog_json），交互隐藏输入密钥不留命令历史：1–7 切换模型，8 无损移除 APICloud 配置并保留其余用户配置，9 只读检测网络延迟与当前配置。
+          支持无损合并现有 ~/.codex/config.toml（保留 MCP、profiles 等其他配置，并自动清理冲突的旧 model_catalog_json），交互隐藏输入密钥不留命令历史：1–5 切换模型，6 无损移除 APICloud 配置并保留其余用户配置，7 只读检测网络延迟与当前配置。
         </p>
       </div>
     </ModalDialog>

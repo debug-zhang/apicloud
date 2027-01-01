@@ -127,7 +127,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-> **提示**：仓库已通过 GitHub Actions 自动构建并推送预编译 `linux/amd64` 镜像至 `ghcr.io/debug-zhang/apicloud:latest`（追踪 `main` 分支，包含 `v0.2.1` 标签之后新增的入站 `zstd`/`gzip` 有界解压与脚本菜单 `9` 诊断；`v0.2.1` 标签镜像不含上述 `main` 分支后续提交）。
+> **提示**：仓库已通过 GitHub Actions 自动构建并推送预编译 `linux/amd64` 镜像至 `ghcr.io/debug-zhang/apicloud:latest`（追踪 `main` 分支，包含 `v0.2.1` 标签之后新增的入站 `zstd`/`gzip` 有界解压与脚本菜单 `7` 诊断；`v0.2.1` 标签镜像不含上述 `main` 分支后续提交）。
 
 健康与就绪检查：
 
@@ -169,7 +169,7 @@ websocket_connect_timeout_ms = 5000
 wire_api = "responses"
 ```
 
-或直接运行内置的一键配置脚本（macOS / Linux），无损合并写入 `~/.codex/config.toml`（保留已有 MCP、profiles 等其他配置，隐藏输入密钥不留命令历史，支持 1–7 切换模型、8 一键还原与 9 只读网络与配置诊断）：
+或直接运行内置的一键配置脚本（macOS / Linux），无损合并写入 `~/.codex/config.toml`（保留已有 MCP、profiles 等其他配置，隐藏输入密钥不留命令历史，支持 1–5 切换模型、6 一键还原与 7 只读网络与配置诊断）：
 
 ```bash
 bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
