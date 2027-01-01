@@ -26,7 +26,7 @@ use crate::http_proxy::{
 };
 use crate::models_cache::inspect_403_body_for_revocation;
 use crate::router::{EDGE_LOOP_HEADER, RouteHandle};
-use crate::ws_tunnel::{WS_TUNNEL_CONNECT_TIMEOUT, WsTransportKey, dial_ws_transport};
+use crate::ws_tunnel::{WsTransportKey, dial_ws_transport};
 
 /// Exact alignment with `backend/crates/apicloud-server/src/routes/gateway_routes.rs:6188-6190`
 /// and `backend/crates/apicloud-openai/src/ws.rs:30-32`.
@@ -130,6 +130,17 @@ pub async fn handle_responses_get(
 
 type UpstreamWsSocket = tokio_tungstenite::WebSocketStream<crate::ws_tunnel::WsStream>;
 
+// Tiered wall-clock budgets aligned with Codex CLI's `websocket_connect_timeout_ms = 5000`:
+// - With a healthy secondary route: primary <= 2200ms + secondary <= 2300ms = 4500ms < 5000ms
+//   so failover completes BEFORE Codex gives up and falls back to HTTP SSE!
+// - Without a secondary route: single route gets up to 4500ms.
+// - Prewarmed TLS tunnel 101 handshake gets at most 1200ms so a silent NAT/proxy blackhole on an
+//   idle tunnel fails fast and redials fresh within the remaining primary hop budget.
+const WS_PRIMARY_HOP_WITH_FALLBACK_BUDGET: Duration = Duration::from_millis(2_200);
+const WS_SECONDARY_HOP_BUDGET: Duration = Duration::from_millis(2_300);
+const WS_SINGLE_ROUTE_HOP_BUDGET: Duration = Duration::from_millis(4_500);
+const WS_WARM_SLOT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1_200);
+
 async fn dial_and_handshake_upstream_ws(
     state: &EdgeAppState,
     initial_route: RouteHandle,
@@ -141,6 +152,19 @@ async fn dial_and_handshake_upstream_ws(
     let ws_cfg = upstream_ws_config();
 
     for route_attempt in 0..2 {
+        let has_secondary =
+            route_attempt == 0 && state.router.secondary_route(&active.id).is_some();
+        let hop_budget = if route_attempt == 0 {
+            if has_secondary {
+                WS_PRIMARY_HOP_WITH_FALLBACK_BUDGET
+            } else {
+                WS_SINGLE_ROUTE_HOP_BUDGET
+            }
+        } else {
+            WS_SECONDARY_HOP_BUDGET
+        };
+        let hop_deadline = tokio::time::Instant::now() + hop_budget;
+
         let key = WsTransportKey {
             upstream: active.upstream.clone(),
             route_id: active.id.clone(),
@@ -154,14 +178,15 @@ async fn dial_and_handshake_upstream_ws(
                 client_headers,
                 state.router.instance_id(),
             )?;
+            let warm_timeout = WS_WARM_SLOT_HANDSHAKE_TIMEOUT
+                .min(hop_deadline.saturating_duration_since(tokio::time::Instant::now()));
             let hs = tokio::time::timeout(
-                WS_TUNNEL_CONNECT_TIMEOUT,
+                warm_timeout,
                 tokio_tungstenite::client_async_with_config(req, warm_stream, Some(ws_cfg)),
             )
             .await
             .unwrap_or_else(|_| Err(WsError::Io(std::io::Error::from(ErrorKind::TimedOut))));
-            match hs
-            {
+            match hs {
                 Ok(ok) => {
                     state
                         .router
@@ -171,8 +196,8 @@ async fn dial_and_handshake_upstream_ws(
                     Ok(ok)
                 }
                 Err(ref err) if is_prewarm_stale_ws_error(err) => {
-                    // Peer silently FIN'd idle pre-warmed tunnel (during write or before reading 101 headers;
-                    // 0 application frames sent) -> transparently fall back to a fresh dial once!
+                    // Peer silently FIN'd or NAT-blackholed idle pre-warmed tunnel (0 application frames
+                    // sent) -> transparently fall back to a fresh dial once within remaining hop budget!
                     debug!(route = %active.id, error = %err, "Pre-warmed WS tunnel went stale before 101; redialing fresh");
                     fresh_ws_handshake(
                         &active,
@@ -181,6 +206,7 @@ async fn dial_and_handshake_upstream_ws(
                         state.router.instance_id(),
                         &active.tls_ctx,
                         ws_cfg,
+                        hop_deadline,
                     )
                     .await
                 }
@@ -194,6 +220,7 @@ async fn dial_and_handshake_upstream_ws(
                 state.router.instance_id(),
                 &active.tls_ctx,
                 ws_cfg,
+                hop_deadline,
             )
             .await
         };
@@ -251,6 +278,7 @@ async fn fresh_ws_handshake(
     instance_id: &str,
     tls_ctx: &crate::tls::SharedTlsContext,
     ws_cfg: WebSocketConfig,
+    hop_deadline: tokio::time::Instant,
 ) -> Result<
     (
         UpstreamWsSocket,
@@ -258,11 +286,15 @@ async fn fresh_ws_handshake(
     ),
     WsError,
 > {
+    let dial_rem = hop_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if dial_rem.is_zero() {
+        return Err(WsError::Io(std::io::Error::from(ErrorKind::TimedOut)));
+    }
     let stream = dial_ws_transport(
         &route.upstream,
         route.proxy_url.as_deref(),
         tls_ctx,
-        WS_TUNNEL_CONNECT_TIMEOUT,
+        dial_rem,
     )
     .await
     .map_err(|e| WsError::Io(std::io::Error::other(e.to_string())))?;
@@ -270,8 +302,12 @@ async fn fresh_ws_handshake(
     let req = build_upstream_ws_request(&route.upstream, path_and_query, client_headers, instance_id)
         .map_err(|_| WsError::Io(std::io::Error::other("invalid upstream WS URL")))?;
 
+    let hs_rem = hop_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if hs_rem.is_zero() {
+        return Err(WsError::Io(std::io::Error::from(ErrorKind::TimedOut)));
+    }
     tokio::time::timeout(
-        WS_TUNNEL_CONNECT_TIMEOUT,
+        hs_rem,
         tokio_tungstenite::client_async_with_config(req, stream, Some(ws_cfg)),
     )
     .await
@@ -286,6 +322,7 @@ fn is_prewarm_stale_ws_error(err: &WsError) -> bool {
                 | ErrorKind::BrokenPipe
                 | ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted
+                | ErrorKind::TimedOut
         ),
         WsError::ConnectionClosed | WsError::AlreadyClosed => true,
         WsError::Protocol(

@@ -13,8 +13,13 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Pre-Release Verify (Clippy, Audit & Tests)
+    uses: ./.github/workflows/edge-ci.yml
+
   build-darwin-arm64:
     name: Build & Package apicloud-edge (aarch64-apple-darwin)
+    needs: [verify]
     runs-on: macos-15
     timeout-minutes: 25
     steps:

@@ -23,7 +23,7 @@ use tracing::debug;
 use crate::models_cache::{
     CacheFreshness, CachedModelsEntry, ColdFlightSlot, MAX_403_INSPECT_BYTES, ModelsCache,
     ModelsCacheKey, ModelsTranscodeTarget, canonical_accept_encoding, if_none_match_matches,
-    inspect_403_body_for_revocation, is_cacheable_models_path,
+    inspect_403_body_for_revocation, is_cacheable_models_path, plan_models_client_encoding,
 };
 use crate::router::{EDGE_LOOP_HEADER, RouteHandle, RouteManager, ZstdSupport};
 
@@ -319,6 +319,13 @@ pub async fn handle_http_request(
     let (parts, body) = req.into_parts();
     let method = parts.method;
     let headers = parts.headers;
+
+    // 2.5 Reject malformed or conflicting Content-Length headers locally (400) so reqwest never
+    //     emits a builder error that could falsely penalize a healthy upstream route.
+    if let Err(err_resp) = validate_content_length_headers(&headers) {
+        return err_resp;
+    }
+
     let evict_hmacs = state.models_cache.extract_all_eviction_auth_hmacs(&headers);
 
     // 3. Local gate-safe SWR cache for the 3 `/models` list endpoints
@@ -340,52 +347,47 @@ pub async fn handle_http_request(
     .await
 }
 
-/// Decide client-facing target encoding purely from client `Accept-Encoding` (ignoring `If-None-Match`).
-fn plan_models_client_encoding(headers: &HeaderMap) -> ModelsTranscodeTarget {
-    let mut accepts_zstd = false;
-    let mut accepts_br = false;
-    let mut accepts_gzip = false;
-    for val in headers.get_all(header::ACCEPT_ENCODING) {
+#[allow(clippy::result_large_err)]
+fn validate_content_length_headers(headers: &HeaderMap) -> Result<Option<u64>, Response> {
+    let mut parsed: Option<u64> = None;
+    for val in headers.get_all(header::CONTENT_LENGTH) {
         let Ok(raw) = val.to_str() else {
-            return ModelsTranscodeTarget::Passthrough;
+            return Err(json_error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_CONTENT_LENGTH",
+                "Invalid Content-Length header",
+            ));
         };
-        for item in raw.split(',') {
-            let mut parts = item.split(';');
-            let coding = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            let q_zero = parts.any(|p| {
-                let p = p.trim();
-                p.strip_prefix("q=")
-                    .or_else(|| p.strip_prefix("Q="))
-                    .and_then(|v| v.trim().parse::<f32>().ok())
-                    .is_some_and(|q| q <= 0.0)
-            });
-            if q_zero {
-                continue;
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            // RFC 9110 §8.6 requires `1*DIGIT` (reject leading `+`, `-`, empty, or non-ASCII digits)
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_CONTENT_LENGTH",
+                    "Invalid Content-Length header",
+                ));
             }
-            match coding.as_str() {
-                "zstd" => accepts_zstd = true,
-                "br" => accepts_br = true,
-                "gzip" | "x-gzip" => accepts_gzip = true,
-                _ => {}
+            let Ok(n) = trimmed.parse::<u64>() else {
+                return Err(json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_CONTENT_LENGTH",
+                    "Invalid Content-Length header",
+                ));
+            };
+            if let Some(prev) = parsed
+                && prev != n
+            {
+                return Err(json_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "CONFLICTING_CONTENT_LENGTH",
+                    "Conflicting Content-Length headers",
+                ));
             }
+            parsed = Some(n);
         }
     }
-    if accepts_zstd || accepts_br {
-        ModelsTranscodeTarget::Passthrough
-    } else if accepts_gzip {
-        ModelsTranscodeTarget::Gzip
-    } else {
-        ModelsTranscodeTarget::Identity
-    }
-}
-
-/// For cold misses carrying `If-None-Match`, preserve client headers verbatim so upstream 304 validation
-/// matches client's existing ETag; otherwise negotiate compact upstream `zstd, gzip` + local transcoding.
-fn plan_models_cold_transcode(headers: &HeaderMap) -> ModelsTranscodeTarget {
-    if headers.contains_key(header::IF_NONE_MATCH) {
-        return ModelsTranscodeTarget::Passthrough;
-    }
-    plan_models_client_encoding(headers)
+    Ok(parsed)
 }
 
 fn needs_local_models_transcode(target: ModelsTranscodeTarget, resp_enc: &str) -> bool {
@@ -412,8 +414,18 @@ fn encoding_incompatible_with_client(target: ModelsTranscodeTarget, resp_enc: &s
 fn build_models_upstream_headers(
     client_headers: &HeaderMap,
     plan: ModelsTranscodeTarget,
+    strip_conditional: bool,
 ) -> (HeaderMap, Option<HeaderValue>) {
     let mut out = client_headers.clone();
+    if strip_conditional {
+        // Always warm cold cache with a full 200 OK upstream response so:
+        // 1) Clients persisting `"edge-gz-*"`/`"edge-id-*"` ETags across daemon restarts never degrade
+        //    to 186 KB Passthrough or cause ETag thrashing;
+        // 2) Concurrent Singleflight waiters always hit a populated entry instead of stampeding on 304;
+        // 3) Local `build_cached_models_response` still replies 304 (0 B) when client ETag matches!
+        out.remove(header::IF_NONE_MATCH);
+        out.remove(header::IF_MODIFIED_SINCE);
+    }
     match plan {
         ModelsTranscodeTarget::Passthrough => {
             // Join multi-line Accept-Encoding headers identically to cache key canonicalization so
@@ -498,9 +510,14 @@ async fn handle_models_get(
     headers: &HeaderMap,
     evict_hmacs: Vec<[u8; 32]>,
 ) -> Response {
-    let cache_key = state
-        .models_cache
-        .build_key(&route.upstream, path_and_query, headers);
+    let epoch_before = state.router.topology_epoch();
+    let cache_key = state.models_cache.build_key(
+        &route.upstream,
+        &route.id,
+        epoch_before,
+        path_and_query,
+        headers,
+    );
 
     if let Some(ref key) = cache_key
         && let Some((entry, freshness)) = state.models_cache.get(key)
@@ -535,12 +552,13 @@ async fn handle_models_get(
         .models_cache_misses
         .fetch_add(1, Ordering::Relaxed);
 
-    let transcode_plan = if cache_key.is_some() {
-        plan_models_cold_transcode(headers)
+    let (transcode_plan, strip_conditional) = if cache_key.is_some() {
+        (plan_models_client_encoding(headers), true)
     } else {
-        ModelsTranscodeTarget::Passthrough
+        (ModelsTranscodeTarget::Passthrough, false)
     };
-    let (up_headers, negotiated_ae) = build_models_upstream_headers(headers, transcode_plan);
+    let (up_headers, negotiated_ae) =
+        build_models_upstream_headers(headers, transcode_plan, strip_conditional);
 
     let (resp, used_route) = match send_simple_get_with_failover(
         state,
@@ -685,8 +703,21 @@ async fn handle_models_get(
     };
 
     let resp_out = build_cached_models_response(&entry, headers);
-    if let Some(key) = cache_key {
-        state.models_cache.insert(key, entry);
+    if cache_key.is_some() {
+        // Re-key by actual `used_route` and current `topology_epoch` so failover to another route
+        // or upstream NEVER writes into the initial route's cache slot (protects ip_whitelist).
+        let current_epoch = state.router.topology_epoch();
+        if current_epoch == epoch_before
+            && let Some(insert_key) = state.models_cache.build_key(
+                &used_route.upstream,
+                &used_route.id,
+                current_epoch,
+                path_and_query,
+                headers,
+            )
+        {
+            state.models_cache.insert(insert_key, entry);
+        }
     }
     resp_out
 }
@@ -839,7 +870,9 @@ fn spawn_models_swr_refresh(
         };
         let status = resp.status();
         if status == StatusCode::NOT_MODIFIED {
-            state.models_cache.touch_cached_at(&key);
+            if state.router.topology_epoch() == key.topology_epoch {
+                state.models_cache.touch_cached_at(&key);
+            }
             return;
         }
         if status == StatusCode::UNAUTHORIZED {
@@ -890,6 +923,9 @@ fn spawn_models_swr_refresh(
                             resp_headers.get(header::ETAG).cloned(),
                         )
                     };
+                if state.router.topology_epoch() != key.topology_epoch {
+                    return;
+                }
                 state.models_cache.insert(
                     key,
                     CachedModelsEntry {
@@ -937,6 +973,13 @@ async fn send_simple_get_with_failover(
                 return Ok((resp, active));
             }
             Err(e) => {
+                if e.is_builder() {
+                    return Err(json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_UPSTREAM_REQUEST",
+                        "Local request could not be forwarded to upstream gateway",
+                    ));
+                }
                 // Normal idle connection FIN on current route -> retry ONCE on same route with zero penalty
                 // so a healthy proxy is never needlessly failed over to a slower standby route!
                 if !e.is_connect() && is_stale_http1_retryable(&e) && !same_route_stale_retried {
@@ -1220,6 +1263,13 @@ async fn send_buffered_body_with_0byte_failover(
                 return Ok((resp, active));
             }
             Err(e) => {
+                if e.is_builder() {
+                    return Err(json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_UPSTREAM_REQUEST",
+                        "Local request could not be forwarded to upstream gateway",
+                    ));
+                }
                 // Idempotent stale idle reset on current route -> 1 zero-penalty reconnect on same route
                 if is_idempotent
                     && !e.is_connect()
@@ -1279,12 +1329,20 @@ async fn send_streaming_body_request(
             finalize_upstream_http_response(state, resp, evict_hmacs).await
         }
         Err(e) => {
-            // Client body read error / cancellation must NEVER penalize the upstream route!
-            if client_errored.load(Ordering::Acquire) || e.is_body() {
+            // Client body read error / cancellation or local builder error must NEVER penalize the upstream route!
+            if client_errored.load(Ordering::Acquire) || e.is_body() || e.is_builder() {
                 return json_error_response(
                     StatusCode::BAD_REQUEST,
-                    "CLIENT_BODY_READ_ERROR",
-                    "Local client disconnected while streaming request body",
+                    if e.is_builder() {
+                        "INVALID_UPSTREAM_REQUEST"
+                    } else {
+                        "CLIENT_BODY_READ_ERROR"
+                    },
+                    if e.is_builder() {
+                        "Local request could not be forwarded to upstream gateway"
+                    } else {
+                        "Local client disconnected while streaming request body"
+                    },
                 );
             }
             state.router.record_transport_error(&route.id).await;

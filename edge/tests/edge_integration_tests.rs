@@ -1883,3 +1883,276 @@ async fn test_e2e_reload_hot_updates_ttls_and_ws_replenish_on_take_clears_deboun
 
     let _ = ws_stream.close(None).await;
 }
+
+#[tokio::test]
+async fn test_e2e_b1_cold_if_none_match_transcode_m1_epoch_invalidation_and_m2_ws_blackhole_failover() {
+    use std::io::Read as _;
+
+    // 1. Upstream serving zstd when offered `zstd` (fails loudly if cold cache leaked If-None-Match!)
+    let models_hits = Arc::new(AtomicUsize::new(0));
+    let mh = Arc::clone(&models_hits);
+    let saw_inm = Arc::new(AtomicUsize::new(0));
+    let si = Arc::clone(&saw_inm);
+
+    let up_app = Router::new()
+        .route(
+            "/backend-api/codex/models",
+            get(move |headers: HeaderMap| {
+                let mh = Arc::clone(&mh);
+                let si = Arc::clone(&si);
+                async move {
+                    mh.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(header::IF_NONE_MATCH) {
+                        si.fetch_add(1, Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let ae = headers
+                        .get(header::ACCEPT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert!(
+                        ae.contains("zstd"),
+                        "cold /models miss must negotiate zstd even when client sent If-None-Match, got AE={ae}"
+                    );
+                    let json_body = r#"{"models":[{"slug":"gpt-6.3-astra","ok":true}]}"#;
+                    let comp = zstd::bulk::compress(json_body.as_bytes(), 1).unwrap();
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                            (header::CONTENT_ENCODING, HeaderValue::from_static("zstd")),
+                            (header::ETAG, HeaderValue::from_static("\"up-zstd-b1\"")),
+                        ],
+                        Bytes::from(comp),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            get(|ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
+                let Ok(ws) = ws else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                ws.on_upgrade(|mut sock| async move {
+                    while let Some(Ok(msg)) = sock.recv().await {
+                        if let AxumWsMsg::Text(t) = msg {
+                            let _ = sock.send(AxumWsMsg::Text(format!("ok:{t}").into())).await;
+                        } else if matches!(msg, AxumWsMsg::Close(_)) {
+                            break;
+                        }
+                    }
+                })
+            }),
+        );
+
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, up_app).await;
+    });
+
+    // Blackhole HTTP proxy: accepts TCP connections and NEVER replies (simulates hung/dropped proxy node)
+    let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = blackhole_listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    // Part A (B1 + M1 + m2): normal direct upstream
+    let cfg = EdgeConfig {
+        upstreams: vec![format!("http://{up_addr}")],
+        ..Default::default()
+    };
+    let edge = start_edge_instance(cfg, Duration::from_secs(30)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // First populate to discover exact derived `"edge-gz-..."` ETag, then purge cache (simulating restart!)
+    let seed_resp = client
+        .get(format!("http://{}/backend-api/codex/models", edge.addr))
+        .header(header::AUTHORIZATION, "Bearer sk-b1")
+        .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed_resp.status(), StatusCode::OK);
+    let derived_etag = seed_resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(derived_etag.starts_with("\"edge-gz-"), "{derived_etag}");
+    edge.state.models_cache.invalidate_all();
+    models_hits.store(0, Ordering::SeqCst);
+
+    // Fire 3 concurrent cold requests after "restart":
+    // - Request 0 carries persisted `If-None-Match: "edge-gz-..."` -> MUST get local 304 (0 B)!
+    // - Requests 1 & 2 carry no `If-None-Match` -> MUST coalesce via Singleflight & get valid gzip 200!
+    // - Upstream MUST be hit EXACTLY ONCE without `If-None-Match`!
+    let mut futs = Vec::new();
+    for idx in 0..3 {
+        let c = client.clone();
+        let url = format!("http://{}/backend-api/codex/models", edge.addr);
+        let et = derived_etag.clone();
+        futs.push(tokio::spawn(async move {
+            let mut req = c
+                .get(url)
+                .header(header::AUTHORIZATION, "Bearer sk-b1")
+                .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+                .header(header::ACCEPT_ENCODING, "gzip");
+            if idx == 0 {
+                req = req.header(header::IF_NONE_MATCH, et);
+            }
+            let resp = req.send().await.unwrap();
+            let st = resp.status();
+            let ce = resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let bytes = resp.bytes().await.unwrap();
+            (idx, st, ce, bytes)
+        }));
+    }
+    for f in futs {
+        let (idx, st, ce, bytes) = f.await.unwrap();
+        if idx == 0 {
+            assert_eq!(st, StatusCode::NOT_MODIFIED, "matching persisted edge-gz ETag must return 304 locally");
+            assert!(bytes.is_empty());
+        } else {
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(ce.as_deref(), Some("gzip"));
+            let mut dec = flate2::read::MultiGzDecoder::new(bytes.as_ref());
+            let mut s = String::new();
+            dec.read_to_string(&mut s).unwrap();
+            assert!(s.contains("gpt-6.3-astra"));
+        }
+    }
+    assert_eq!(
+        models_hits.load(Ordering::SeqCst),
+        1,
+        "3 concurrent cold misses (including If-None-Match) must coalesce into 1 upstream hit"
+    );
+    assert_eq!(
+        saw_inm.load(Ordering::SeqCst),
+        0,
+        "cold cache fetch must strip client If-None-Match before hitting upstream"
+    );
+
+    // Part B (M1): `invalidate_pools_and_reprobe` (sleep/wake / Wi-Fi change) bumps topology_epoch
+    // so cached `/models` entry cannot bypass server-side `ip_whitelist` across network switches!
+    edge.state.router.invalidate_pools_and_reprobe().await;
+    let after_net_switch = client
+        .get(format!("http://{}/backend-api/codex/models", edge.addr))
+        .header(header::AUTHORIZATION, "Bearer sk-b1")
+        .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_net_switch.status(), StatusCode::OK);
+    assert_eq!(
+        models_hits.load(Ordering::SeqCst),
+        2,
+        "network switch / invalidate_pools_and_reprobe must force fresh /models validation"
+    );
+
+    // Part C (m2): malformed Content-Length (including RFC-illegal leading `+`) returns 400 locally
+    // with ZERO penalty to healthy route
+    for bad_cl_val in ["not-a-number", "+10"] {
+        let bad_cl = client
+            .post(format!("http://{}/v1/responses", edge.addr))
+            .header(header::CONTENT_LENGTH, bad_cl_val)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cl.status(), StatusCode::BAD_REQUEST, "value={bad_cl_val}");
+    }
+    let (_, _, routes_after_bad_cl, _) = edge.state.router.status_snapshot();
+    assert_eq!(
+        routes_after_bad_cl[0].consecutive_errors, 0,
+        "malformed client Content-Length must never penalize healthy upstream route"
+    );
+
+    // Part D (M2): Primary proxy is a silent TCP blackhole, secondary direct route is healthy ->
+    // WS upgrade MUST fail over and succeed in < 3.5s (well inside Codex's 5000ms WS connect timeout!)
+    let cfg_ws = EdgeConfig {
+        upstreams: vec![format!("http://{up_addr}")],
+        route_mode: RouteMode::Auto,
+        explicit_proxy: format!("http://{blackhole_addr}"),
+        ..Default::default()
+    };
+    let edge_ws = start_edge_instance(cfg_ws, Duration::from_secs(30)).await;
+    let t_ws = Instant::now();
+    let ws_req = http::Request::builder()
+        .uri(format!("ws://{}/v1/responses", edge_ws.addr))
+        .header("Host", edge_ws.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Authorization", "Bearer sk-ws-blackhole")
+        .body(())
+        .unwrap();
+    let (mut ws_stream, ws_resp) = tokio::time::timeout(
+        Duration::from_millis(4500),
+        tokio_tungstenite::connect_async(ws_req),
+    )
+    .await
+    .expect("WS failover across blackhole primary must finish within Codex 5000ms timeout")
+    .unwrap();
+    assert_eq!(ws_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert!(
+        t_ws.elapsed() < Duration::from_millis(3800),
+        "WS failover took {:?}, too close to Codex 5000ms timeout",
+        t_ws.elapsed()
+    );
+    ws_stream.send(TungMsg::Text("ping".into())).await.unwrap();
+    let reply = ws_stream.next().await.unwrap().unwrap();
+    assert_eq!(reply, TungMsg::Text("ok:ping".into()));
+    let _ = ws_stream.close(None).await;
+
+    // Part E (M3): `apicloud-edge enable` rejects non-OpenAI `model_provider` and `doctor --json` flags it
+    let bin = env!("CARGO_BIN_EXE_apicloud-edge");
+    let iso_home = tempfile::tempdir().unwrap();
+    let iso_codex = iso_home.path().join(".codex");
+    std::fs::create_dir_all(&iso_codex).unwrap();
+    std::fs::write(
+        iso_codex.join("config.toml"),
+        "model_provider = \"other\"\n\n[model_providers.OpenAI]\nbase_url = \"https://api.example/v1\"\n",
+    )
+    .unwrap();
+
+    let enable_out = std::process::Command::new(bin)
+        .args(["enable", "--upstream", "https://api.example"])
+        .env("HOME", iso_home.path())
+        .env("CODEX_HOME", &iso_codex)
+        .output()
+        .expect("run apicloud-edge enable");
+    assert!(
+        !enable_out.status.success(),
+        "enable must fail closed when model_provider != OpenAI"
+    );
+    let enable_err = String::from_utf8_lossy(&enable_out.stderr);
+    assert!(
+        enable_err.contains("model_provider"),
+        "unexpected enable stderr: {enable_err}"
+    );
+
+    let doctor_out = std::process::Command::new(bin)
+        .args(["doctor", "--json"])
+        .env("HOME", iso_home.path())
+        .env("CODEX_HOME", &iso_codex)
+        .output()
+        .expect("run apicloud-edge doctor --json");
+    assert!(doctor_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    assert_eq!(doc_json["codex_model_provider_is_openai"], false);
+    assert_eq!(doc_json["codex_model_provider"], "other");
+}

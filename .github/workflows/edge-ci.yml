@@ -43,7 +43,7 @@ jobs:
         run: cargo test --locked
 
   edge-linux-check:
-    name: Edge Linux Check (CodeQL compatibility)
+    name: Edge Linux Clippy (CodeQL compatibility)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -51,9 +51,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: edge -> target
-      - name: Cargo check on Linux
+      - name: Cargo clippy on Linux (-D warnings)
         working-directory: edge
-        run: cargo check --locked --all-targets
+        run: cargo clippy --locked --all-targets -- -D warnings

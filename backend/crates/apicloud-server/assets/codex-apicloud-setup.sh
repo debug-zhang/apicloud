@@ -2747,7 +2747,8 @@ EOF
 
   # Inspect `$CONFIG_FILE` across ALL 5 TOML 1.0 provider styles (standard table, dotted key,
   # `[model_providers]` sub-key, inline `OpenAI = { ... }`, top-level `model_providers = { ... }`).
-  # Outputs `has_openai_table|base_url` (empty when file is missing or unreadable).
+  # Outputs `active_openai|base_url|model_catalog_url|model_provider` (empty when file is missing/unreadable).
+  # `active_openai` is 1 ONLY when BOTH `[model_providers.OpenAI]` exists AND top-level `model_provider == "OpenAI"`.
   inspect_existing_openai_provider() {
     if [ ! -f "$CONFIG_FILE" ] || [ -d "$CONFIG_FILE" ]; then
       return 0
@@ -2817,6 +2818,10 @@ EOF
                 vraw = substr(cur_seg, ep["eq_pos"])
                 delete bres
                 if (parse_toml_string_value(vraw, 1, bres)) cur_base = bres["val"]
+              } else if (ecnt == 1 && ep[1] == "model_catalog_url") {
+                vraw = substr(cur_seg, ep["eq_pos"])
+                delete bres
+                if (parse_toml_string_value(vraw, 1, bres)) cur_cat = bres["val"]
               }
             }
             cur_seg = ""
@@ -2891,6 +2896,10 @@ EOF
                   vraw = substr(cur_seg, ep["eq_pos"])
                   delete bres
                   if (parse_toml_string_value(vraw, 1, bres)) cur_base = bres["val"]
+                } else if (ep[2] == "model_catalog_url") {
+                  vraw = substr(cur_seg, ep["eq_pos"])
+                  delete bres
+                  if (parse_toml_string_value(vraw, 1, bres)) cur_cat = bres["val"]
                 }
               }
             }
@@ -2905,7 +2914,7 @@ EOF
         init_toml()
         in_sec = 0; in_mp = 0; in_oai = 0; has_oai = 0
         in_inline_kind = ""; inline_buf = ""
-        cur_provider = ""; cur_base = ""
+        cur_provider = ""; cur_base = ""; cur_cat = ""
         st["in_dq"] = 0; st["in_sq"] = 0; st["bracket"] = 0; st["brace"] = 0
       }
       {
@@ -2944,6 +2953,10 @@ EOF
               has_oai = 1
               delete bres
               if (parse_toml_string_value(line, kparts["eq_pos"], bres)) cur_base = bres["val"]
+            } else if ((in_oai && kcnt == 1 && kparts[1] == "model_catalog_url") || (in_mp && kcnt == 2 && kparts[1] == "OpenAI" && kparts[2] == "model_catalog_url") || (!in_sec && kcnt == 3 && kparts[1] == "model_providers" && kparts[2] == "OpenAI" && kparts[3] == "model_catalog_url")) {
+              has_oai = 1
+              delete bres
+              if (parse_toml_string_value(line, kparts["eq_pos"], bres)) cur_cat = bres["val"]
             } else if ((in_mp && kcnt == 2 && kparts[1] == "OpenAI") || (!in_sec && kcnt == 3 && kparts[1] == "model_providers" && kparts[2] == "OpenAI")) {
               has_oai = 1
             } else if (!in_sec && kcnt == 1 && kparts[1] == "model_providers") {
@@ -2977,8 +2990,10 @@ EOF
       }
       END {
         sub(/\/+$/, "", cur_base)
-        if (cur_provider != "OpenAI") cur_base = ""
-        printf "%d|%s\n", has_oai, cur_base
+        sub(/\/+$/, "", cur_cat)
+        active_oai = (has_oai && cur_provider == "OpenAI") ? 1 : 0
+        if (!active_oai) { cur_base = ""; cur_cat = "" }
+        printf "%d|%s|%s|%s\n", active_oai, cur_base, cur_cat, cur_provider
       }
     ' "$CONFIG_FILE" 2>/dev/null || true
   }
@@ -2987,13 +3002,26 @@ EOF
     local info_line=""
     info_line="$(inspect_existing_openai_provider || true)"
     [ -n "$info_line" ] || return 0
-    local base_val="${info_line#*|}"
+    local rest="${info_line#*|}"
+    local base_val="${rest%%|*}"
     if [ -n "$base_val" ]; then
       printf '%s\n' "$base_val"
     fi
   }
 
-  has_openai_provider_section() {
+  detect_existing_openai_catalog_url() {
+    local info_line=""
+    info_line="$(inspect_existing_openai_provider || true)"
+    [ -n "$info_line" ] || return 0
+    local rest="${info_line#*|}"
+    rest="${rest#*|}"
+    local cat_val="${rest%%|*}"
+    if [ -n "$cat_val" ]; then
+      printf '%s\n' "$cat_val"
+    fi
+  }
+
+  has_active_openai_provider() {
     local info_line=""
     info_line="$(inspect_existing_openai_provider || true)"
     [ "${info_line%%|*}" = "1" ]
@@ -3422,18 +3450,62 @@ PY
     fi
     ok "已安装 apicloud-edge v${m_ver} 至 ${target_bin}。"
 
-    # First-time onboarding: if `~/.codex/config.toml` has no `[model_providers.OpenAI]` yet,
-    # seamlessly guide model + API key setup BEFORE calling `apicloud-edge enable`.
-    if ! has_openai_provider_section; then
-      info "检测到尚未初始化 Codex APICloud 基础配置，先为您写入基础配置再开启本地加速..."
+    # First-time or non-OpenAI onboarding: if `~/.codex/config.toml` has no active `model_provider = "OpenAI"`
+    # section or lacks a configured key, guide model selection + API key + connection validation BEFORE `enable`.
+    local existing_edge_key=""
+    existing_edge_key="$(detect_existing_key 2>/dev/null || true)"
+    if ! has_active_openai_provider || [ -z "$existing_edge_key" ]; then
+      info "检测到尚未激活 Codex APICloud 基础配置（model_provider = \"OpenAI\"），先为您完成基础配置再开启本地加速..."
       if ! confirm_transport_security; then
         return 1
+      fi
+      local bootstrap_model="gpt-6.3-astra"
+      if has_usable_tty; then
+        printf "  1) gpt-6.3-astra (默认推荐)  2) gpt-6.2-astra  3) gpt-6.2-sol  4) gpt-6.1-sol  5) gpt-6.1-terra\n"
+        local m_pick=""
+        if read_tty "请选择默认模型 [1-5, 默认 1]: " m_pick; then
+          m_pick="$(trim_input "$m_pick")"
+          case "${m_pick:-1}" in
+            1) bootstrap_model="gpt-6.3-astra" ;;
+            2) bootstrap_model="gpt-6.2-astra" ;;
+            3) bootstrap_model="gpt-6.2-sol" ;;
+            4) bootstrap_model="gpt-6.1-sol" ;;
+            5) bootstrap_model="gpt-6.1-terra" ;;
+            *) warn "未识别选项 '${m_pick}'，使用默认模型 gpt-6.3-astra。" ;;
+          esac
+        fi
       fi
       if ! prompt_api_key; then
         return 1
       fi
-      if ! write_apicloud_config "gpt-6.3-astra" "$SELECTED_KEY"; then
+      if ! write_apicloud_config "$bootstrap_model" "$SELECTED_KEY"; then
         return 1
+      fi
+      validate_connection "$SELECTED_KEY"
+      if has_usable_tty && [ -z "${APICLOUD_API_KEY:-}" ]; then
+        local retry_edge_401=0
+        while [ "${LAST_PROBE_STATUS:-000}" = "401" ] && [ "$retry_edge_401" -lt 2 ]; do
+          local ans_edge_401=""
+          if ! read_tty "API Key 认证失败 (401)，是否立即重新输入？[y/N]: " ans_edge_401; then
+            break
+          fi
+          ans_edge_401="$(trim_input "$ans_edge_401")"
+          case "$ans_edge_401" in
+            y|Y|yes|YES)
+              retry_edge_401=$((retry_edge_401 + 1))
+              if ! prompt_api_key "1"; then
+                return 1
+              fi
+              if ! write_apicloud_config "$bootstrap_model" "$SELECTED_KEY"; then
+                return 1
+              fi
+              validate_connection "$SELECTED_KEY"
+              ;;
+            *)
+              break
+              ;;
+          esac
+        done
       fi
     fi
 
@@ -3451,9 +3523,11 @@ PY
       fi
       local need_reenable=0
       if launchctl kickstart -k "gui/${uid}/io.apicloud.edge" >/dev/null 2>&1; then
-        # Poll briefly (up to 4s) until restarted daemon reports a new PID before comparing active upstream
+        # Poll briefly (up to 4s) until restarted daemon reports a new PID before comparing active upstream & URLs
         local cur_base=""
         cur_base="$(detect_existing_openai_base_url || true)"
+        local cur_cat=""
+        cur_cat="$(detect_existing_openai_catalog_url || true)"
         local post_st=""
         post_st="$(wait_for_edge_status_fields "$target_bin" "$prev_pid" || true)"
         local post_listen=""
@@ -3472,7 +3546,11 @@ PY
         if [ -n "$post_listen" ]; then
           post_port="$(extract_url_port "http://${post_listen}")"
         fi
-        if [ -z "$cur_base" ] || ! is_loopback_http_url "$cur_base" || [ "$post_up" != "$clean_origin" ] || { [ -n "$post_port" ] && [ "$cur_port" != "$post_port" ]; }; then
+        local expected_cat=""
+        if [ -n "$post_listen" ]; then
+          expected_cat="http://${post_listen}/backend-api/codex/models"
+        fi
+        if [ -z "$cur_base" ] || ! is_loopback_http_url "$cur_base" || [ "$post_up" != "$clean_origin" ] || { [ -n "$post_port" ] && [ "$cur_port" != "$post_port" ]; } || { [ -n "$expected_cat" ] && [ "$cur_cat" != "$expected_cat" ]; }; then
           need_reenable=1
         else
           ok "apicloud-edge 已无缝升级并重启完成。"

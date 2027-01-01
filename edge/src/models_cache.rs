@@ -442,9 +442,81 @@ fn strip_weak_etag_prefix(s: &str) -> &str {
     s.strip_prefix("W/").unwrap_or(s).trim()
 }
 
+/// Decide client-facing target encoding purely from client `Accept-Encoding` (RFC 9110 §12.5.3).
+/// - Explicit `zstd` or `br` (q > 0) -> `Passthrough`
+/// - Wildcard `*` (q > 0) without forbidding both `zstd` and `br` -> `Passthrough`
+/// - Otherwise `gzip`/`x-gzip` (or `*` when zstd/br are q=0 and gzip is allowed) -> `Gzip`
+/// - Otherwise -> `Identity`
+pub fn plan_models_client_encoding(headers: &HeaderMap) -> ModelsTranscodeTarget {
+    let mut accepts_zstd = false;
+    let mut accepts_br = false;
+    let mut accepts_gzip = false;
+    let mut accepts_star = false;
+    let mut forbids_zstd = false;
+    let mut forbids_br = false;
+    let mut forbids_gzip = false;
+
+    for val in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(raw) = val.to_str() else {
+            return ModelsTranscodeTarget::Passthrough;
+        };
+        for item in raw.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            if coding.is_empty() {
+                continue;
+            }
+            let q_zero = parts.any(|p| {
+                let p = p.trim();
+                p.strip_prefix("q=")
+                    .or_else(|| p.strip_prefix("Q="))
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            });
+            match coding.as_str() {
+                "zstd" => {
+                    if q_zero {
+                        forbids_zstd = true;
+                    } else {
+                        accepts_zstd = true;
+                    }
+                }
+                "br" => {
+                    if q_zero {
+                        forbids_br = true;
+                    } else {
+                        accepts_br = true;
+                    }
+                }
+                "gzip" | "x-gzip" => {
+                    if q_zero {
+                        forbids_gzip = true;
+                    } else {
+                        accepts_gzip = true;
+                    }
+                }
+                "*" if !q_zero => {
+                    accepts_star = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if accepts_zstd || accepts_br || (accepts_star && !(forbids_zstd && forbids_br)) {
+        ModelsTranscodeTarget::Passthrough
+    } else if accepts_gzip || (accepts_star && !forbids_gzip) {
+        ModelsTranscodeTarget::Gzip
+    } else {
+        ModelsTranscodeTarget::Identity
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModelsCacheKey {
     pub upstream: String,
+    pub route_id: String,
+    pub topology_epoch: u64,
     pub auth_hmac: [u8; 32],
     pub client_identity_hmac: [u8; 32],
     pub path_and_query: String,
@@ -641,6 +713,8 @@ impl ModelsCache {
     pub fn build_key(
         &self,
         upstream: &str,
+        route_id: &str,
+        topology_epoch: u64,
         path_and_query: &str,
         headers: &HeaderMap,
     ) -> Option<ModelsCacheKey> {
@@ -649,9 +723,17 @@ impl ModelsCache {
         }
         let auth_hmac = self.auth_hmac_from_headers(headers)?;
         let client_identity_hmac = self.client_identity_hmac(headers);
-        let accept_encoding_canonical = canonical_accept_encoding(headers);
+        let accept_encoding_canonical = match plan_models_client_encoding(headers) {
+            ModelsTranscodeTarget::Gzip => "@gzip".to_string(),
+            ModelsTranscodeTarget::Identity => "@identity".to_string(),
+            ModelsTranscodeTarget::Passthrough => {
+                canonical_accept_encoding(headers).to_ascii_lowercase()
+            }
+        };
         Some(ModelsCacheKey {
             upstream: upstream.to_string(),
+            route_id: route_id.to_string(),
+            topology_epoch,
             auth_hmac,
             client_identity_hmac,
             path_and_query: path_and_query.to_string(),
@@ -794,7 +876,7 @@ mod tests {
         hostile.append(header::USER_AGENT, HeaderValue::from_static("codex_cli_rs/0.180.0"));
         hostile.append(header::USER_AGENT, HeaderValue::from_static("claude-code/1.0"));
         assert!(is_anthropic_or_claude_bypass(&hostile));
-        assert!(cache.build_key("https://api.example", "/v1/models", &hostile).is_none());
+        assert!(cache.build_key("https://api.example", "r1", 1, "/v1/models", &hostile).is_none());
 
         // Different clients with same API key get distinct client_identity_hmac
         let mut h_codex = HeaderMap::new();
@@ -804,10 +886,35 @@ mod tests {
         h_sdk.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer sk-1"));
         h_sdk.insert(header::USER_AGENT, HeaderValue::from_static("OpenAI/Python 1.90.0"));
 
-        let k1 = cache.build_key("https://api.example", "/v1/models", &h_codex).unwrap();
-        let k2 = cache.build_key("https://api.example", "/v1/models", &h_sdk).unwrap();
+        let k1 = cache.build_key("https://api.example", "r1", 1, "/v1/models", &h_codex).unwrap();
+        let k2 = cache.build_key("https://api.example", "r1", 1, "/v1/models", &h_sdk).unwrap();
         assert_eq!(k1.auth_hmac, k2.auth_hmac);
         assert_ne!(k1.client_identity_hmac, k2.client_identity_hmac);
+
+        // Route & topology epoch isolation prevents cross-exit-IP ip_whitelist cache leaks
+        let k_other_route = cache.build_key("https://api.example", "r2", 1, "/v1/models", &h_codex).unwrap();
+        let k_next_epoch = cache.build_key("https://api.example", "r1", 2, "/v1/models", &h_codex).unwrap();
+        assert_ne!(k1, k_other_route);
+        assert_ne!(k1, k_next_epoch);
+
+        // `Accept-Encoding: *` -> Passthrough; gzip variants normalize into shared `@gzip` slot
+        let mut h_star = h_codex.clone();
+        h_star.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*"));
+        assert_eq!(plan_models_client_encoding(&h_star), ModelsTranscodeTarget::Passthrough);
+
+        let mut h_star_no_zb = h_codex.clone();
+        h_star_no_zb.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("zstd;q=0, br;q=0, *"));
+        assert_eq!(plan_models_client_encoding(&h_star_no_zb), ModelsTranscodeTarget::Gzip);
+
+        let mut h_gz1 = h_codex.clone();
+        h_gz1.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let mut h_gz2 = h_codex.clone();
+        h_gz2.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("GZIP, deflate"));
+        assert_eq!(
+            cache.build_key("https://api.example", "r1", 1, "/v1/models", &h_gz1).unwrap(),
+            cache.build_key("https://api.example", "r1", 1, "/v1/models", &h_gz2).unwrap(),
+            "gzip encoding variants should coalesce onto the same @gzip cache slot"
+        );
     }
 
     #[test]
@@ -909,7 +1016,9 @@ mod tests {
         let mut req_h = HeaderMap::new();
         req_h.insert("x-api-key", HeaderValue::from_static("sk-evict-me"));
         req_h.insert(header::USER_AGENT, HeaderValue::from_static("codex_cli_rs/0.180.0"));
-        let key = cache.build_key("https://api.example", "/v1/models", &req_h).unwrap();
+        let key = cache
+            .build_key("https://api.example", "r1", 1, "/v1/models", &req_h)
+            .unwrap();
         let auth_hmac = key.auth_hmac;
         cache.insert(
             key.clone(),

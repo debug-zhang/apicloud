@@ -237,10 +237,17 @@ async fn execute_ctl_request(
                     message: format!("failed to persist config: {e}"),
                 };
             }
-            if let Err(e) = state.router.reload_config(cfg).await {
-                return CtlResponse::Error {
-                    message: format!("failed to reload router: {e}"),
-                };
+            match state.router.reload_config(cfg).await {
+                Ok(rebuilt) => {
+                    if rebuilt {
+                        state.models_cache.invalidate_all();
+                    }
+                }
+                Err(e) => {
+                    return CtlResponse::Error {
+                        message: format!("failed to reload router: {e}"),
+                    };
+                }
             }
             CtlResponse::Ok {
                 message: format!("route_mode updated to '{}'", mode.as_str()),
@@ -263,10 +270,17 @@ async fn execute_ctl_request(
                     message: format!("failed to persist config: {e}"),
                 };
             }
-            if let Err(e) = state.router.reload_config(cfg).await {
-                return CtlResponse::Error {
-                    message: format!("failed to reload router: {e}"),
-                };
+            match state.router.reload_config(cfg).await {
+                Ok(rebuilt) => {
+                    if rebuilt {
+                        state.models_cache.invalidate_all();
+                    }
+                }
+                Err(e) => {
+                    return CtlResponse::Error {
+                        message: format!("failed to reload router: {e}"),
+                    };
+                }
             }
             let shown = if trimmed.is_empty() {
                 "(cleared)".to_string()
@@ -294,9 +308,10 @@ async fn execute_ctl_request(
         }
         CtlRequest::PurgeModelsCache => {
             state.models_cache.invalidate_all();
+            state.router.clear_zstd_support();
             state.router.ws_transport_pool.clear_all().await;
             CtlResponse::Ok {
-                message: "models cache and prewarmed WS slots cleared".into(),
+                message: "models cache, zstd state, and prewarmed WS slots cleared".into(),
             }
         }
         CtlRequest::ReloadConfig => match reload_config_from_disk(state, config_path).await {

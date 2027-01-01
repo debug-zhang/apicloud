@@ -2,8 +2,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -424,8 +425,10 @@ fn write_atomic_file_only(
 
 /// Rotate log file safely under `launchd` `StandardOutPath`/`StandardErrorPath`:
 /// `launchd` opens `daemon.log` BEFORE `exec`, so renaming it would keep fd 1/2 writing into
-/// `daemon.log.1` forever. Instead, copy to `daemon.log.1` (0600) and truncate `daemon.log` in-place
-/// preserving the original inode.
+/// `daemon.log.1` forever. Instead:
+/// 1) Stream-copy into a fresh `0600` temp file in the same directory (eliminates 0644 TOCTOU)
+/// 2) Atomically `rename` onto `daemon.log.1` (never corrupts previous backup on partial write)
+/// 3) Truncate `daemon.log` in-place preserving the original inode.
 pub fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> Result<(), ConfigError> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
@@ -436,9 +439,40 @@ pub fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> Result<(), ConfigErr
         return Ok(());
     }
     let rotated = path.with_extension("log.1");
-    fs::copy(path, &rotated).map_err(|e| ConfigError::Io(rotated.clone(), e))?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+    let parent = rotated.parent().unwrap_or_else(|| Path::new("."));
+    let mut rand_bytes = [0u8; 6];
+    rand::rng().fill(&mut rand_bytes);
+    let tmp_name = format!(
+        ".{}.rot.{}.tmp",
+        rotated
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("daemon.log.1"),
+        hex::encode(rand_bytes)
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let copy_res: std::io::Result<()> = (|| {
+        let mut src = fs::File::open(path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut dst = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io(tmp_path, e));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &rotated) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io(rotated, e));
+    }
     let f = OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -446,6 +480,110 @@ pub fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> Result<(), ConfigErr
         .map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
     let _ = f.sync_all();
     Ok(())
+}
+
+const LOG_ROTATE_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Long-running `O_APPEND` rotating log writer for `apicloud-edge daemon`:
+/// - Continuously rotates mid-process via `0600` temp copy + atomic rename + in-place truncate
+/// - Detects external deletion/replacement (unlinked inode) and cleanly reopens `self.path`
+/// - Applies a 60s failure cooldown so disk-full errors never spin `stat/copy` on every log line.
+pub struct RotatingLogWriter {
+    path: PathBuf,
+    max_bytes: u64,
+    file: fs::File,
+    approx_len: u64,
+    last_rotate_failure: Option<Instant>,
+}
+
+impl RotatingLogWriter {
+    fn open_append_0600(path: &Path) -> Result<(fs::File, u64), ConfigError> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts
+            .open(path)
+            .map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let approx_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok((file, approx_len))
+    }
+
+    pub fn open(path: PathBuf, max_bytes: u64) -> Result<Self, ConfigError> {
+        if let Some(parent) = path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let _ = rotate_log_if_needed(&path, max_bytes);
+        let (file, approx_len) = Self::open_append_0600(&path)?;
+        Ok(Self {
+            path,
+            max_bytes: max_bytes.max(1024),
+            file,
+            approx_len,
+            last_rotate_failure: None,
+        })
+    }
+
+    fn path_detached_from_fd(&self) -> bool {
+        let Ok(path_meta) = fs::metadata(&self.path) else {
+            return true;
+        };
+        #[cfg(unix)]
+        {
+            if let Ok(fd_meta) = self.file.metadata() {
+                return path_meta.ino() != fd_meta.ino() || path_meta.dev() != fd_meta.dev();
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = path_meta;
+        false
+    }
+
+    fn maybe_rotate(&mut self) {
+        if self.approx_len < self.max_bytes {
+            return;
+        }
+        if let Some(failed_at) = self.last_rotate_failure
+            && failed_at.elapsed() < LOG_ROTATE_FAILURE_COOLDOWN
+        {
+            return;
+        }
+        let _ = self.file.flush();
+        if self.path_detached_from_fd() {
+            if let Ok((new_file, new_len)) = Self::open_append_0600(&self.path) {
+                self.file = new_file;
+                self.approx_len = new_len;
+                self.last_rotate_failure = None;
+            } else {
+                self.last_rotate_failure = Some(Instant::now());
+            }
+            return;
+        }
+        match rotate_log_if_needed(&self.path, self.max_bytes) {
+            Ok(()) => {
+                self.approx_len = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+                self.last_rotate_failure = None;
+            }
+            Err(_) => {
+                self.last_rotate_failure = Some(Instant::now());
+            }
+        }
+    }
+}
+
+impl Write for RotatingLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.maybe_rotate();
+        let n = self.file.write(buf)?;
+        self.approx_len = self.approx_len.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
 }
 
 #[cfg(test)]
@@ -547,5 +685,43 @@ mod tests {
             assert_eq!(fs::metadata(&log_path).unwrap().ino(), orig_ino);
         }
         assert_eq!(fs::metadata(dir.path().join("daemon.log.1")).unwrap().len(), 200);
+
+        // RotatingLogWriter continuously rotates mid-process via O_APPEND + in-place truncate
+        // without changing inode or introducing NUL sparse holes.
+        let live_log = dir.path().join("live_daemon.log");
+        let mut rot = RotatingLogWriter::open(live_log.clone(), 1024).unwrap();
+        #[cfg(unix)]
+        let live_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&live_log).unwrap().ino()
+        };
+        rot.write_all(&vec![b'A'; 1200]).unwrap();
+        rot.write_all(b"after-rotation-line\n").unwrap();
+        rot.flush().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&live_log).unwrap().ino(), live_ino);
+        }
+        let rotated_bytes = fs::read(dir.path().join("live_daemon.log.1")).unwrap();
+        assert_eq!(rotated_bytes.len(), 1200);
+        let cur_bytes = fs::read(&live_log).unwrap();
+        assert_eq!(cur_bytes, b"after-rotation-line\n", "O_APPEND must avoid NUL holes after in-place truncate");
+        #[cfg(unix)]
+        {
+            let rot_mode = fs::metadata(dir.path().join("live_daemon.log.1"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(rot_mode, 0o600);
+        }
+
+        // Unlinking the log externally while over threshold must trigger clean reopen instead of looping
+        rot.write_all(&vec![b'B'; 1100]).unwrap();
+        fs::remove_file(&live_log).unwrap();
+        rot.write_all(b"reopened-fresh\n").unwrap();
+        rot.flush().unwrap();
+        assert_eq!(fs::read(&live_log).unwrap(), b"reopened-fresh\n");
     }
 }

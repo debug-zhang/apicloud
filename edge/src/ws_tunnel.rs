@@ -177,7 +177,7 @@ pub async fn dial_ws_transport(
 ) -> anyhow::Result<WsStream> {
     tokio::time::timeout(
         timeout,
-        dial_ws_transport_inner(upstream_origin, proxy_url, tls_ctx),
+        dial_ws_transport_inner(upstream_origin, proxy_url, tls_ctx, timeout),
     )
     .await
     .map_err(|_| anyhow::anyhow!("upstream WS transport dial timed out after {timeout:?}"))?
@@ -187,7 +187,9 @@ async fn dial_ws_transport_inner(
     upstream_origin: &str,
     proxy_url: Option<&str>,
     tls_ctx: &SharedTlsContext,
+    timeout: Duration,
 ) -> anyhow::Result<WsStream> {
+    let per_addr_timeout = PER_ADDR_TCP_TIMEOUT.min(timeout.max(Duration::from_millis(250)));
     let parsed = Url::parse(upstream_origin).context("invalid upstream origin URL")?;
     let use_tls = matches!(parsed.scheme(), "https" | "wss");
     let target_host = parsed
@@ -202,7 +204,7 @@ async fn dial_ws_transport_inner(
 
     let tunnel = match proxy_url {
         None => {
-            let tcp = connect_tcp_happy_eyeballs(&target_host, target_port)
+            let tcp = connect_tcp_happy_eyeballs(&target_host, target_port, per_addr_timeout)
                 .await
                 .with_context(|| format!("direct TCP connect to {target_host}:{target_port}"))?;
             TunnelStream::Tcp(tcp)
@@ -210,12 +212,23 @@ async fn dial_ws_transport_inner(
         Some(raw_proxy) => {
             let p_url = Url::parse(raw_proxy).context("invalid proxy URL")?;
             match p_url.scheme() {
-                "http" => connect_http_proxy(&p_url, &target_host, target_port, None).await?,
+                "http" => {
+                    connect_http_proxy(&p_url, &target_host, target_port, None, per_addr_timeout)
+                        .await?
+                }
                 "https" => {
-                    connect_http_proxy(&p_url, &target_host, target_port, Some(tls_ctx)).await?
+                    connect_http_proxy(
+                        &p_url,
+                        &target_host,
+                        target_port,
+                        Some(tls_ctx),
+                        per_addr_timeout,
+                    )
+                    .await?
                 }
                 "socks5" | "socks5h" => {
-                    connect_socks5_proxy(&p_url, &target_host, target_port).await?
+                    connect_socks5_proxy(&p_url, &target_host, target_port, per_addr_timeout)
+                        .await?
                 }
                 other => bail!("unsupported WS tunnel proxy scheme '{other}'"),
             }
@@ -239,7 +252,11 @@ async fn dial_ws_transport_inner(
 /// Lightweight RFC 8305 Happy Eyeballs TCP dialer:
 /// Interleaves IPv6 and IPv4 candidates from DNS resolution and staggers attempts by 250ms
 /// so a blackholed AAAA record never stalls direct WebSocket connections until total timeout.
-async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> anyhow::Result<TcpStream> {
+async fn connect_tcp_happy_eyeballs(
+    host: &str,
+    port: u16,
+    per_addr_timeout: Duration,
+) -> anyhow::Result<TcpStream> {
     let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .with_context(|| format!("DNS lookup failed for {host}:{port}"))?
@@ -270,7 +287,7 @@ async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> anyhow::Result<Tcp
     ordered.truncate(8);
 
     if ordered.len() == 1 {
-        let tcp = tokio::time::timeout(PER_ADDR_TCP_TIMEOUT, TcpStream::connect(ordered[0]))
+        let tcp = tokio::time::timeout(per_addr_timeout, TcpStream::connect(ordered[0]))
             .await
             .map_err(|_| anyhow::anyhow!("TCP connect to {} timed out", ordered[0]))??;
         let _ = tcp.set_nodelay(true);
@@ -282,7 +299,7 @@ async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> anyhow::Result<Tcp
 
     for addr in ordered {
         join_set.spawn(async move {
-            match tokio::time::timeout(PER_ADDR_TCP_TIMEOUT, TcpStream::connect(addr)).await {
+            match tokio::time::timeout(per_addr_timeout, TcpStream::connect(addr)).await {
                 Ok(Ok(tcp)) => {
                     let _ = tcp.set_nodelay(true);
                     Ok(tcp)
@@ -332,6 +349,7 @@ async fn connect_http_proxy(
     target_host: &str,
     target_port: u16,
     outer_tls: Option<&SharedTlsContext>,
+    per_addr_timeout: Duration,
 ) -> anyhow::Result<TunnelStream> {
     let proxy_host = proxy_url
         .host_str()
@@ -339,10 +357,9 @@ async fn connect_http_proxy(
         .trim_start_matches('[')
         .trim_end_matches(']');
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
-    let tcp = TcpStream::connect((proxy_host, proxy_port))
+    let tcp = connect_tcp_happy_eyeballs(proxy_host, proxy_port, per_addr_timeout)
         .await
         .context("connect to HTTP proxy failed")?;
-    let _ = tcp.set_nodelay(true);
 
     let authority = if target_host.contains(':') {
         format!("[{target_host}]:{target_port}")
@@ -437,6 +454,7 @@ async fn connect_socks5_proxy(
     proxy_url: &Url,
     target_host: &str,
     target_port: u16,
+    per_addr_timeout: Duration,
 ) -> anyhow::Result<TunnelStream> {
     let proxy_host = proxy_url
         .host_str()
@@ -445,10 +463,9 @@ async fn connect_socks5_proxy(
         .trim_end_matches(']');
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(1080);
 
-    let mut tcp = TcpStream::connect((proxy_host, proxy_port))
+    let mut tcp = connect_tcp_happy_eyeballs(proxy_host, proxy_port, per_addr_timeout)
         .await
         .context("connect to SOCKS5 proxy failed")?;
-    let _ = tcp.set_nodelay(true);
 
     let has_auth = !proxy_url.username().is_empty() || proxy_url.password().is_some();
     if has_auth {
@@ -775,7 +792,7 @@ mod tests {
         });
 
         let proxy_url = Url::parse(&format!("http://{proxy_addr}")).unwrap();
-        let mut tunnel = connect_http_proxy(&proxy_url, "target.example", 443, None)
+        let mut tunnel = connect_http_proxy(&proxy_url, "target.example", 443, None, PER_ADDR_TCP_TIMEOUT)
             .await
             .unwrap();
         let mut first = [0u8; 15];
@@ -831,7 +848,7 @@ mod tests {
         });
 
         let proxy_url = Url::parse(&format!("socks5h://bob:pw%21@{proxy_addr}")).unwrap();
-        let mut tunnel = connect_socks5_proxy(&proxy_url, "api.example.com", 443)
+        let mut tunnel = connect_socks5_proxy(&proxy_url, "api.example.com", 443, PER_ADDR_TCP_TIMEOUT)
             .await
             .unwrap();
         let mut out = [0u8; 9];

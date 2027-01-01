@@ -68,7 +68,7 @@ jobs:
             if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|deploy/|\.dockerignore$|\.github/workflows/|scripts/verify-cross-stack-contracts\.py$|scripts/tests/|scripts/coverage-report\.sh$)'; then
               frontend="true"
             fi
-            if printf '%s\n' "${changed}" | grep -Eq '^(edge/|LICENSE$|\.github/workflows/(ci|edge-ci|edge-release)\.yml$)'; then
+            if printf '%s\n' "${changed}" | grep -Eq '^(edge/|LICENSE$|\.github/workflows/(ci|edge-ci|edge-release)\.yml$|scripts/pre-push-verify\.sh$)'; then
               edge="true"
             fi
             if printf '%s\n' "${changed}" | grep -Eq '^(deploy/Dockerfile$|\.dockerignore$)'; then

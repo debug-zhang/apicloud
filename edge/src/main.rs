@@ -2,7 +2,7 @@ use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -17,15 +17,16 @@ use apicloud_edge::codex_cfg::{
     verify_loopback_four_tuple_direct,
 };
 use apicloud_edge::config::{
-    DEFAULT_LOG_MAX_BYTES, EdgeConfig, EdgePaths, RouteMode, normalize_origin_url,
-    redact_proxy_url, rotate_log_if_needed, validate_proxy_url,
+    DEFAULT_LOG_MAX_BYTES, EdgeConfig, EdgePaths, RotatingLogWriter, RouteMode,
+    normalize_origin_url, redact_proxy_url, rotate_log_if_needed, validate_proxy_url,
+    write_atomic_0600,
 };
 use apicloud_edge::ctl::{
     CtlRequest, CtlResponse, DaemonStatusPayload, bind_ctl_uds_listener, send_ctl_request,
     serve_ctl_uds_with_listener,
 };
 use apicloud_edge::http_proxy::EdgeAppState;
-use apicloud_edge::launchd::{LaunchdController, MacosLaunchdController};
+use apicloud_edge::launchd::{LaunchdController, MacosLaunchdController, render_launchd_plist};
 use apicloud_edge::models_cache::ModelsCache;
 use apicloud_edge::proxy_macos::{
     EnvProxySnapshot, ScutilProxyProvider, SystemProxyProvider, scutil_excludes_loopback_for,
@@ -92,7 +93,7 @@ Usage:\n  \
   apicloud-edge route  <auto|proxy|direct>\n  \
   apicloud-edge route  set-proxy <url|none>\n  \
   apicloud-edge reload\n  \
-  apicloud-edge enable [--upstream <origin>] [--capture-env-proxy] [--allow-gui-only] [--force]\n  \
+  apicloud-edge enable [--upstream <origin>] [--capture-env-proxy] [--allow-gui-only] [--yes] [--force]\n  \
   apicloud-edge disable [--no-codex-edit]\n  \
   apicloud-edge doctor [--json]\n  \
   apicloud-edge version",
@@ -100,9 +101,24 @@ Usage:\n  \
     );
 }
 
-fn init_tracing() {
+fn init_tracing(log_path: &Path) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // When running in foreground on an interactive terminal, log directly to stderr.
+    // When running under `launchd` (non-TTY), write through `RotatingLogWriter` (`O_APPEND` + continuous
+    // 5 MiB in-place rotation preserving the inode) so long-lived daemons never grow daemon.log unboundedly.
+    if !io::stderr().is_terminal()
+        && let Ok(rot) = RotatingLogWriter::open(log_path.to_path_buf(), DEFAULT_LOG_MAX_BYTES)
+    {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(Mutex::new(rot))
+            .try_init();
+        return;
+    }
+    let _ = rotate_log_if_needed(log_path, DEFAULT_LOG_MAX_BYTES);
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -127,8 +143,7 @@ async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
         i += 1;
     }
 
-    let _ = rotate_log_if_needed(&paths.log_path, DEFAULT_LOG_MAX_BYTES);
-    init_tracing();
+    init_tracing(&paths.log_path);
 
     let mut cfg = EdgeConfig::load_or_default(&config_path)?;
     let listen_addr = cfg.validate_and_normalize()?;
@@ -458,6 +473,7 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
     let mut upstream_arg: Option<String> = None;
     let mut capture_env_proxy = false;
     let mut allow_gui_only = false;
+    let mut auto_yes = false;
     let mut force = false;
 
     let mut i = 0;
@@ -472,6 +488,7 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
             }
             "--capture-env-proxy" => capture_env_proxy = true,
             "--allow-gui-only" => allow_gui_only = true,
+            "--yes" | "-y" => auto_yes = true,
             "--force" => force = true,
             other => bail!("unknown enable flag: {other}"),
         }
@@ -479,7 +496,11 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
     }
 
     let paths = EdgePaths::from_env()?;
-    let mut cfg = EdgeConfig::load_or_default(&paths.config_path)?;
+    let prev_cfg_bytes = std::fs::read(&paths.config_path).ok();
+    let prev_plist_bytes = std::fs::read(&paths.plist_path).ok();
+    let prev_cfg = EdgeConfig::load_or_default(&paths.config_path)?;
+    let prev_listen_addr = prev_cfg.parsed_listen_addr().ok();
+    let mut cfg = prev_cfg;
     let listen_addr = cfg.validate_and_normalize()?;
 
     // 1. Pre-flight validate ~/.codex/config.toml BEFORE installing any LaunchAgent (no orphan daemon on error)
@@ -494,6 +515,14 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
         bail!(
             "[model_providers.OpenAI] section missing in {}; run APICloud setup script (options 1-5) first",
             paths.codex_config_path.display()
+        );
+    }
+    if codex_snap.model_provider.as_deref() != Some("OpenAI") {
+        let cur = codex_snap.model_provider.as_deref().unwrap_or("(unset)");
+        bail!(
+            "top-level `model_provider` in {} is '{}', expected \"OpenAI\"; Codex traffic would bypass apicloud-edge. Run APICloud setup script (options 1-5) first to activate the OpenAI provider.",
+            paths.codex_config_path.display(),
+            cur
         );
     }
 
@@ -569,10 +598,19 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
         eprintln!(
             "      Without this exemption, `codex` CLI will send http://{listen_addr} requests to your proxy (causing 502 / WS failures)."
         );
-        if has_tty && prompt_yes_no_default_yes(&format!(
-            "Append loopback NO_PROXY & no_proxy exemption to {} and continue? [Y/n]: ",
-            rc_path.display()
-        ))? {
+        let accept_no_proxy = if auto_yes {
+            true
+        } else if force {
+            false
+        } else if has_tty {
+            prompt_yes_no_default_yes(&format!(
+                "Append loopback NO_PROXY & no_proxy exemption to {} and continue? [Y/n]: ",
+                rc_path.display()
+            ))?
+        } else {
+            false
+        };
+        if accept_no_proxy {
             let added = append_loopback_no_proxy_to_rc(&rc_path)?;
             if added {
                 println!(
@@ -619,10 +657,10 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
         && let Some(env_proxy) = env_snap.resolve_for_url(&upstream_url)
     {
         let redacted = redact_proxy_url(&env_proxy);
-        if capture_env_proxy {
+        if capture_env_proxy || auto_yes {
             cfg.explicit_proxy = env_proxy;
             println!("Captured shell proxy {redacted} into explicit_proxy for launchd daemon.");
-        } else if has_tty {
+        } else if has_tty && !force {
             eprintln!(
                 "INFO: Detected terminal proxy {redacted}, while macOS system proxy (scutil) is OFF."
             );
@@ -640,7 +678,8 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
 
     cfg.save_atomic(&paths.config_path)?;
 
-    // 4. Install & start LaunchAgent (track prior state so failed post-checks roll back cleanly)
+    // 4. Zero-downtime reload if daemon is already running on the same listen_addr + binary path;
+    //    otherwise install/restart LaunchAgent. Always keep full config rollback on post-check failure!
     let current_exe = std::env::current_exe().unwrap_or_else(|_| paths.binary_path.clone());
     let launchd_bin = if paths.binary_path.exists() {
         paths.binary_path.clone()
@@ -649,23 +688,58 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
     };
     let ctl = MacosLaunchdController;
     let was_loaded_before = ctl.is_loaded();
-    ctl.install_and_start(
-        &paths.plist_path,
-        &launchd_bin,
-        &paths.config_path,
-        &paths.log_path,
-    )?;
+    let expected_plist = render_launchd_plist(&launchd_bin, &paths.config_path, &paths.log_path);
+    let plist_matches = std::fs::read_to_string(&paths.plist_path)
+        .is_ok_and(|existing| existing == expected_plist);
+    let can_hot_reload = was_loaded_before
+        && plist_matches
+        && prev_listen_addr == Some(listen_addr)
+        && paths.ctl_sock_path.exists();
 
-    let rollback_if_fresh = || {
+    let mut did_hot_reload = false;
+    if can_hot_reload
+        && let Ok(CtlResponse::Ok { .. }) =
+            send_ctl_request(&paths.ctl_sock_path, &CtlRequest::ReloadConfig).await
+    {
+        did_hot_reload = true;
+    }
+
+    if !did_hot_reload
+        && let Err(e) = ctl.install_and_start(
+            &paths.plist_path,
+            &launchd_bin,
+            &paths.config_path,
+            &paths.log_path,
+        )
+    {
+        restore_config_snapshot(&paths.config_path, prev_cfg_bytes.as_deref());
+        if was_loaded_before
+            && let Some(ref prev_plist) = prev_plist_bytes
+        {
+            let _ = ctl.restore_plist_and_restart(&paths.plist_path, prev_plist);
+        }
+        return Err(e);
+    }
+
+    let rollback_on_failure = || async {
+        restore_config_snapshot(&paths.config_path, prev_cfg_bytes.as_deref());
         if !was_loaded_before {
             let _ = ctl.stop_and_remove(&paths.plist_path);
             let _ = std::fs::remove_file(&paths.ctl_sock_path);
+        } else if did_hot_reload {
+            let _ = send_ctl_request(&paths.ctl_sock_path, &CtlRequest::ReloadConfig).await;
+        } else if let Some(ref prev_plist) = prev_plist_bytes {
+            // Daemon was restarted with changed plist/listen_addr; restore original plist & restart it
+            // so the active listener matches the rolled-back config.toml!
+            let _ = ctl.restore_plist_and_restart(&paths.plist_path, prev_plist);
+        } else {
+            let _ = send_ctl_request(&paths.ctl_sock_path, &CtlRequest::ReloadConfig).await;
         }
     };
 
     // Wait up to 5s for UDS readiness
     if let Err(e) = wait_for_uds_ready(&paths.ctl_sock_path, Duration::from_secs(5)).await {
-        rollback_if_fresh();
+        rollback_on_failure().await;
         return Err(e);
     }
 
@@ -676,7 +750,7 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
             LoopbackQuadCheck::DirectVerified { .. } => {}
             LoopbackQuadCheck::HijackedByProxy { reason } => {
                 if !force {
-                    rollback_if_fresh();
+                    rollback_on_failure().await;
                     bail!(
                         "loopback anti-hijack 4-tuple verification FAILED: {reason}. Refusing to modify ~/.codex/config.toml (pass --force to override)."
                     );
@@ -684,7 +758,7 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
                 eprintln!("WARN (--force): loopback 4-tuple check failed: {reason}");
             }
             LoopbackQuadCheck::Unreachable { reason } => {
-                rollback_if_fresh();
+                rollback_on_failure().await;
                 bail!("daemon health probe failed before editing Codex config: {reason}");
             }
         }
@@ -693,7 +767,7 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
     // 6. Atomically update BOTH `base_url` AND `model_catalog_url` in ~/.codex/config.toml
     //    (restore targets `saved_base_url` & `saved_model_catalog_url` are already populated & persisted above).
     if let Err(e) = enable_edge_in_codex_config(&paths.codex_config_path, listen_addr) {
-        rollback_if_fresh();
+        rollback_on_failure().await;
         return Err(e);
     }
 
@@ -785,6 +859,7 @@ async fn cmd_doctor(args: &[String]) -> anyhow::Result<()> {
 
     let env_hijacks_loopback = env_snap.would_hijack_loopback(listen_addr);
     let scutil_ok = scutil_excludes_loopback_for(&scutil, listen_addr);
+    let model_provider_is_openai = codex_snap.model_provider.as_deref() == Some("OpenAI");
     let base_points_edge = codex_snap
         .base_url
         .as_deref()
@@ -815,6 +890,8 @@ async fn cmd_doctor(args: &[String]) -> anyhow::Result<()> {
                 "env_hijacks_loopback": env_hijacks_loopback,
                 "scutil_excludes_loopback": scutil_ok,
                 "daemon_missing_shell_proxy": daemon_missing_shell_proxy,
+                "codex_model_provider": codex_snap.model_provider,
+                "codex_model_provider_is_openai": model_provider_is_openai,
                 "codex_base_url_uses_edge": base_points_edge,
                 "codex_model_catalog_url_uses_edge": cat_points_edge,
                 "loopback_quad_check": format!("{quad_check:?}"),
@@ -826,6 +903,7 @@ async fn cmd_doctor(args: &[String]) -> anyhow::Result<()> {
     println!("=== apicloud-edge doctor ===");
     println!("  LaunchAgent loaded:           {launchd_loaded}");
     println!("  Daemon UDS reachable:         {}", daemon_status.is_some());
+    println!("  Codex model_provider=OpenAI:  {model_provider_is_openai}");
     println!("  Codex base_url -> edge:       {base_points_edge}");
     println!("  Codex model_catalog -> edge:  {cat_points_edge}");
     println!(
@@ -835,6 +913,12 @@ async fn cmd_doctor(args: &[String]) -> anyhow::Result<()> {
     println!("  macOS scutil loopback safe:   {scutil_ok}");
     if let Some(ref qc) = quad_check {
         println!("  TCP 4-tuple loopback check:   {qc:?}");
+    }
+    if !model_provider_is_openai {
+        println!(
+            "  WARN: ~/.codex/config.toml top-level model_provider is '{}', NOT \"OpenAI\"; Codex traffic bypasses apicloud-edge.",
+            codex_snap.model_provider.as_deref().unwrap_or("(unset)")
+        );
     }
     if base_points_edge && !cat_points_edge {
         println!(
@@ -852,6 +936,17 @@ async fn cmd_doctor(args: &[String]) -> anyhow::Result<()> {
         print_human_status(&st);
     }
     Ok(())
+}
+
+fn restore_config_snapshot(config_path: &Path, prev_bytes: Option<&[u8]>) {
+    match prev_bytes {
+        Some(bytes) => {
+            let _ = write_atomic_0600(config_path, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(config_path);
+        }
+    }
 }
 
 async fn wait_for_uds_ready(sock_path: &Path, timeout: Duration) -> anyhow::Result<()> {

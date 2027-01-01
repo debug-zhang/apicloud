@@ -5060,8 +5060,9 @@ printf '{{"running":true,"version":"0.2.1","git_sha":"deadbee","pid":5151,"liste
         );
         assert_eq!(rc_ok, 0, "menu a fresh-user install failed: stdout={out_ok}\nstderr={err_ok}");
         assert!(out_ok.contains("SHA-256 校验通过"), "{out_ok}");
-        assert!(out_ok.contains("先为您写入基础配置再开启本地加速"), "{out_ok}");
+        assert!(out_ok.contains("先为您完成基础配置再开启本地加速"), "{out_ok}");
         let fresh_cfg = fs::read_to_string(fresh_codex_dir.join("config.toml")).unwrap();
+        assert!(fresh_cfg.contains("model_provider = \"OpenAI\""), "{fresh_cfg}");
         assert!(fresh_cfg.contains("[model_providers.OpenAI]"), "{fresh_cfg}");
         assert!(fresh_cfg.contains("sk-first-time-edge"), "{fresh_cfg}");
         assert!(install_home.join(".local/bin/apicloud-edge").is_file());
@@ -5076,6 +5077,37 @@ printf '{{"running":true,"version":"0.2.1","git_sha":"deadbee","pid":5151,"liste
             enabled_args.contains(&format!("enable --upstream {}", origin_srv.origin())),
             "unexpected enable args: {enabled_args}"
         );
+
+        // 5b-2 (M3): Stale `[model_providers.OpenAI]` with top-level `model_provider = "other"` MUST
+        //     NOT bypass onboarding; menu a) -> 1) must activate `model_provider = "OpenAI"` first!
+        let inactive_oai_codex = tmp.path().join("inactive_oai_codex_menu_a");
+        fs::create_dir_all(&inactive_oai_codex).unwrap();
+        fs::write(
+            inactive_oai_codex.join("config.toml"),
+            "model_provider = \"other\"\n\n[model_providers.OpenAI]\nbase_url = \"https://stale.example/v1\"\n",
+        )
+        .unwrap();
+        let (rc_inact, out_inact, err_inact) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", install_home.to_str().unwrap()),
+                ("CODEX_HOME", inactive_oai_codex.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-reactivated-oai"),
+                ("APICLOUD_EDGE_FALLBACK_BASE", &fallback_srv.origin()),
+            ],
+            &[],
+            "a\n1\n",
+        );
+        assert_eq!(
+            rc_inact, 0,
+            "menu a non-OpenAI provider onboarding failed: stdout={out_inact}\nstderr={err_inact}"
+        );
+        let reactivated_cfg = fs::read_to_string(inactive_oai_codex.join("config.toml")).unwrap();
+        assert!(
+            reactivated_cfg.contains("model_provider = \"OpenAI\""),
+            "expected model_provider switched to OpenAI, got:\n{reactivated_cfg}"
+        );
+        assert!(reactivated_cfg.contains("sk-reactivated-oai"), "{reactivated_cfg}");
 
         // 5c. Primary origin returning SPA `200 text/html` for `/downloads/manifest.json` MUST ALSO
         //     automatically fall back to GitHub Release (`APICLOUD_EDGE_FALLBACK_BASE`) and succeed!

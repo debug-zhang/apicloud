@@ -65,6 +65,11 @@ pub trait LaunchdController: Send + Sync {
         config_path: &Path,
         log_path: &Path,
     ) -> anyhow::Result<()>;
+    fn restore_plist_and_restart(
+        &self,
+        plist_path: &Path,
+        plist_bytes: &[u8],
+    ) -> anyhow::Result<()>;
     fn stop_and_remove(&self, plist_path: &Path) -> anyhow::Result<()>;
     fn is_loaded(&self) -> bool;
 }
@@ -84,23 +89,8 @@ impl MacosLaunchdController {
         }
         Ok(format!("gui/{uid}"))
     }
-}
 
-impl LaunchdController for MacosLaunchdController {
-    fn install_and_start(
-        &self,
-        plist_path: &Path,
-        binary_path: &Path,
-        config_path: &Path,
-        log_path: &Path,
-    ) -> anyhow::Result<()> {
-        if let Some(log_dir) = log_path.parent() {
-            ensure_private_dir(log_dir)?;
-        }
-        let plist_xml = render_launchd_plist(binary_path, config_path, log_path);
-        // Preserve existing ~/Library/LaunchAgents directory mode (normally 0755); never chmod it to 0700.
-        write_atomic_preserving_parent_mode(plist_path, plist_xml.as_bytes(), 0o644)?;
-
+    fn reload_plist_file(&self, plist_path: &Path) -> anyhow::Result<()> {
         #[cfg(target_os = "macos")]
         {
             let domain = Self::gui_domain()?;
@@ -136,9 +126,36 @@ impl LaunchdController for MacosLaunchdController {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = Self::gui_domain;
+            let _ = (plist_path, Self::gui_domain);
             bail!("launchd service installation is only supported on macOS");
         }
+    }
+}
+
+impl LaunchdController for MacosLaunchdController {
+    fn install_and_start(
+        &self,
+        plist_path: &Path,
+        binary_path: &Path,
+        config_path: &Path,
+        log_path: &Path,
+    ) -> anyhow::Result<()> {
+        if let Some(log_dir) = log_path.parent() {
+            ensure_private_dir(log_dir)?;
+        }
+        let plist_xml = render_launchd_plist(binary_path, config_path, log_path);
+        // Preserve existing ~/Library/LaunchAgents directory mode (normally 0755); never chmod it to 0700.
+        write_atomic_preserving_parent_mode(plist_path, plist_xml.as_bytes(), 0o644)?;
+        self.reload_plist_file(plist_path)
+    }
+
+    fn restore_plist_and_restart(
+        &self,
+        plist_path: &Path,
+        plist_bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        write_atomic_preserving_parent_mode(plist_path, plist_bytes, 0o644)?;
+        self.reload_plist_file(plist_path)
     }
 
     fn stop_and_remove(&self, plist_path: &Path) -> anyhow::Result<()> {

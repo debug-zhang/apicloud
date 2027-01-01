@@ -137,6 +137,7 @@ pub struct RouteManager {
     instance_id: String,
     started_at: Instant,
     last_traffic_elapsed_secs: AtomicU64,
+    topology_epoch: AtomicU64,
     tls_ctx: SharedTlsContext,
     env_snap: EnvProxySnapshot,
     proxy_provider: Arc<dyn SystemProxyProvider>,
@@ -197,6 +198,7 @@ impl RouteManager {
             instance_id,
             started_at: Instant::now(),
             last_traffic_elapsed_secs: AtomicU64::new(0),
+            topology_epoch: AtomicU64::new(1),
             tls_ctx,
             env_snap,
             proxy_provider,
@@ -217,6 +219,21 @@ impl RouteManager {
 
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    /// Monotonically incremented whenever outbound network topology or egress IP may have changed
+    /// (sleep/wake, scutil change, config topology rebuild) so `/models` caches invalidate immediately.
+    pub fn topology_epoch(&self) -> u64 {
+        self.topology_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_topology_epoch(&self) -> u64 {
+        self.topology_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn clear_zstd_support(&self) {
+        let mut guard = self.zstd_support.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
     }
 
     pub fn tls_context(&self) -> SharedTlsContext {
@@ -376,6 +393,7 @@ impl RouteManager {
         };
         if switched {
             self.ws_transport_pool.clear_all().await;
+            self.prewarm_active_ws_tunnel();
         }
     }
 
@@ -434,6 +452,8 @@ impl RouteManager {
                 .collect();
             guard.active_route_id = guard.routes.first().map(|r| r.id.clone());
         }
+        self.clear_zstd_support();
+        self.bump_topology_epoch();
         self.ws_transport_pool.clear_all().await;
         self.probe_all_once().await;
         Ok(true)
@@ -478,6 +498,8 @@ impl RouteManager {
                 guard.active_route_id = guard.routes.first().map(|r| r.id.clone());
             }
         }
+        // Egress public IP may have changed across Wi-Fi switch / sleep-wake -> invalidate `/models` cache!
+        self.bump_topology_epoch();
         self.ws_transport_pool.clear_all().await;
         self.probe_all_once().await;
     }
@@ -569,6 +591,7 @@ impl RouteManager {
 
         if switched {
             self.ws_transport_pool.clear_all().await;
+            self.prewarm_active_ws_tunnel();
         }
     }
 
