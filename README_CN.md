@@ -127,16 +127,16 @@ cp .env.example .env
 docker compose up -d
 ```
 
-> **提示**：仓库已通过 GitHub Actions 自动构建并推送预编译 `linux/amd64` 镜像至 `ghcr.io/debug-zhang/apicloud:latest`（追踪 `main` 分支，包含 `v0.2.1` 标签之后新增的入站 `zstd`/`gzip` 有界解压与脚本菜单 `7` 诊断；`v0.2.1` 标签镜像不含上述 `main` 分支后续提交）。
+> **提示**：仓库已通过 GitHub Actions 自动构建并推送预编译 `linux/amd64` 镜像至 `ghcr.io/debug-zhang/apicloud:0.2.2` 与 `ghcr.io/debug-zhang/apicloud:latest`，并将 macOS Apple Silicon（`arm64`）`apicloud-edge` 预编译产物（`manifest.json`、`SHA256SUMS.txt` 与含 ad-hoc 签名二进制的 `.tar.gz` 压缩包）随 GitHub Release 同步发布。
 
 健康与就绪检查：
 
 ```bash
 curl -fsS http://127.0.0.1:8080/health
-# {"service":"apicloud","status":"ok","version":"0.2.1"}
+# {"service":"apicloud","status":"ok","version":"0.2.2"}
 
 curl -fsS http://127.0.0.1:8080/readyz
-# {"postgres":"ok","redis":"ok","status":"ready","version":"0.2.1"}
+# {"postgres":"ok","redis":"ok","status":"ready","version":"0.2.2"}
 ```
 
 ### 团队首次初始化步骤
@@ -441,6 +441,6 @@ APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1 \
 
 ## 🙏 致谢与开源许可
 
-- 本 README 描述当前 `main` 源码树的功能状态（包含 `v0.2.1` 标签之后新增的特性；具体标签边界请参考 `git log` 或 GitHub Releases）。
+- 本 README 描述 `v0.2.2` 版本（当前 `main` 源码树；完整版本演进请参考 `git log` 或 GitHub Releases）。
 - OpenAI 协议兼容实践参考了开源社区的相关经验（含 [sub2api](https://github.com/Wei-Shaw/sub2api) 与 [new-api](https://github.com/QuantumNous/new-api)）。
 - 本项目采用 **MIT + NO CLAUDE License（MITNC-1.0）**，详见 [LICENSE](LICENSE)、[CLAUDE.md](CLAUDE.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
