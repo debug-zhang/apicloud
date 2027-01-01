@@ -169,7 +169,7 @@ websocket_connect_timeout_ms = 5000
 wire_api = "responses"
 ```
 
-或直接运行内置的一键配置脚本（macOS / Linux），无损合并写入 `~/.codex/config.toml`（保留已有 MCP、profiles 等其他配置，隐藏输入密钥不留命令历史，支持 1–5 切换模型、6 一键还原与 7 只读网络与配置诊断）：
+或直接运行内置的一键配置脚本（macOS / Linux），无损合并写入 `~/.codex/config.toml`（保留已有 MCP、profiles 等其他配置，隐藏输入密钥不留命令历史，支持 1–5 切换模型、6 一键还原、7 只读网络与配置诊断及 `a` 选项管理 macOS Apple Silicon `apicloud-edge` 本地加速）：
 
 ```bash
 bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
@@ -177,6 +177,26 @@ bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
 
 > [!TIP]
 > **为什么强烈建议开启 `supports_websockets = true`**：Codex CLI 对自定义 `[model_providers.*]` 默认关闭 WebSocket（`false`），会导致每轮对话通过 HTTP SSE 重复上传数 MB 完整上下文。显式开启 `supports_websockets = true` 后，多轮会话自动切换至持久 `wss://` 长连接并按 `previous_response_id` 增量发送（单轮上行体积减少 99%+）；若遇企业防火墙拦截 WS，客户端仍会自动降级回 HTTP SSE。
+
+### macOS Apple Silicon 本地网络加速（`apicloud-edge`，可选）
+
+针对跨境网络冷建连偏慢或本机代理抖动的 macOS Apple Silicon（`arm64`）开发机，仓库提供独立单二进制本地回环加速器（`edge/`，零 Codex Plugin / 零 MCP，默认监听 `127.0.0.1:18789`）：
+
+- **热连接池与单槽热 TLS 隧道预建**：持久 HTTP/2 热池（`900s` 空闲 + `25s` H2 `PING`，对源站零 `/health` 噪音）、共享 TLS 1.3 会话缓存（纯 `rustls` + `ring`），以及由 `/models` 触发的单槽 `TCP + Proxy (HTTP CONNECT / SOCKS5h) + TLS 1.3 (ALPN=http/1.1)` 热隧道预建，让 Codex 首轮 `wss://` 跳过冷握手延迟且不占任何服务端并发槽。
+- **透明单帧 Zstd 上行与门禁安全 `/models` SWR 缓存**：对 17 条 JSON POST 路由的 `8 KiB–16 MiB` 请求自动启用单帧 `zstd` 压缩（遇 `415` 无感明文重试），`< 1 ms` 响应 `/v1/models` 与 `/backend-api/codex/models`（支持客户端 `If-None-Match` 304 并在遇到 `401` 或权限 `403` 时跨端点即时驱逐）。
+- **macOS 自动选路与防劫持安全护栏**：原生解析 `scutil --proxy` 与环境变量代理、双层防环（含 `508`）、启用前通过原生 TCP 四元组探针检测是否被本机透明代理劫持，随后使用 `toml_edit` 无损切换 `~/.codex/config.toml` 双 URL（`base_url` + `model_catalog_url`）并由 `launchd`（`io.apicloud.edge`）常驻托管。
+
+可直接运行 `codex-apicloud-setup.sh` 选择菜单 `a)` 一键安装并启用，或安装后使用命令行管理：
+
+```bash
+apicloud-edge enable --upstream https://your-team-apicloud.example
+apicloud-edge status
+apicloud-edge bench
+apicloud-edge doctor
+apicloud-edge disable
+```
+
+> **团队自托管分发镜像**：可在网关 Nginx 下按需挂载只读 `/downloads/manifest.json`（`no-cache`）与不可变版本包 `apicloud-edge-*-darwin-arm64.tar.gz`（`immutable`，见 [deploy/nginx.conf.example](deploy/nginx.conf.example) 中的可选注释块）；未配置时脚本遇到 `404` 会自动回退至 GitHub Releases。
 
 ### OpenAI SDK（Python）
 
@@ -374,6 +394,7 @@ apicloud/
 │   │   └── apicloud-server/      # Axum 0.8 网关、三级 RBAC API 与全栈 E2E 测试
 │   └── migrations/               # 内嵌 SQL 数据库迁移脚本
 ├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite 8 + Vitest 4
+├── edge/                         # 独立 Rust macOS Apple Silicon 本地网络加速器（`apicloud-edge`）
 ├── deploy/                       # 本地自建 Dockerfile、CI 打包用 Dockerfile.prebuilt、Nginx 与 Compose 模板
 ├── scripts/                      # 跨栈契约校验（C1–C10）、预推检查与覆盖率门禁脚本
 └── .github/workflows/            # CI 验证、GHCR 镜像构建推送、Trivy 扫描与定期安全审计

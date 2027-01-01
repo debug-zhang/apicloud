@@ -3,6 +3,8 @@
 .github
 target
 backend/target
+edge
+edge/
 frontend/node_modules
 frontend/dist
 frontend/coverage

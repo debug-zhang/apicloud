@@ -1,0 +1,808 @@
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use hmac::{Hmac, KeyInit, Mac};
+use http::{HeaderMap, HeaderValue, header};
+use moka::sync::Cache;
+use rand::Rng;
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const MODELS_CACHE_MAX_ENTRIES: u64 = 32;
+pub const MODELS_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_403_INSPECT_BYTES: usize = 8 * 1024;
+
+/// Exact 8 real permission/status revocation `403` error codes emitted by
+/// `backend/crates/apicloud-server/src/auth.rs:484-542`.
+/// Explicitly excludes client-gate codes (`CLIENT_NOT_ALLOWED`, `CODEX_CLI_ONLY`) and
+/// feature-toggle codes (`ALPHA_SEARCH_DISABLED`, `IMAGE_GENERATION_DISABLED`).
+pub const REVOCATION_403_CODES: &[&str] = &[
+    "USER_INACTIVE",
+    "IP_BLOCKED",
+    "IP_NOT_ALLOWED",
+    "API_KEY_INACTIVE",
+    "API_KEY_EXPIRED",
+    "GROUP_DISABLED",
+    "TEAM_INACTIVE",
+    "GROUP_NOT_PERMITTED",
+];
+
+pub fn is_cacheable_models_path(path: &str) -> bool {
+    matches!(path, "/v1/models" | "/models" | "/backend-api/codex/models")
+}
+
+pub fn is_revocation_403_code(code: &str) -> bool {
+    REVOCATION_403_CODES.contains(&code)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialExtraction {
+    Valid(String),
+    Missing,
+    Conflicting,
+}
+
+/// Extract API key credential matching `backend/crates/apicloud-server/src/auth.rs:431-452`:
+/// `Authorization: Bearer <token>` takes precedence over `x-api-key: <token>`.
+/// Multiple conflicting non-empty values return `Conflicting` (forcing cache bypass).
+pub fn extract_credential(headers: &HeaderMap) -> CredentialExtraction {
+    let mut bearer_vals: Vec<String> = Vec::new();
+    for val in headers.get_all(header::AUTHORIZATION) {
+        let Ok(s) = val.to_str() else {
+            return CredentialExtraction::Conflicting;
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer "))
+        {
+            let tok = trimmed.get(7..).unwrap_or("").trim();
+            if tok.is_empty() {
+                return CredentialExtraction::Conflicting;
+            }
+            if !bearer_vals.iter().any(|x| x == tok) {
+                bearer_vals.push(tok.to_string());
+            }
+        } else {
+            return CredentialExtraction::Conflicting;
+        }
+    }
+    if bearer_vals.len() > 1 {
+        return CredentialExtraction::Conflicting;
+    }
+
+    let mut xkey_vals: Vec<String> = Vec::new();
+    for val in headers.get_all("x-api-key") {
+        let Ok(s) = val.to_str() else {
+            return CredentialExtraction::Conflicting;
+        };
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !xkey_vals.iter().any(|x| x == trimmed) {
+            xkey_vals.push(trimmed.to_string());
+        }
+    }
+    if xkey_vals.len() > 1 {
+        return CredentialExtraction::Conflicting;
+    }
+
+    match (bearer_vals.pop(), xkey_vals.pop()) {
+        (Some(b), Some(x)) if b != x => CredentialExtraction::Conflicting,
+        (Some(b), _) => CredentialExtraction::Valid(b),
+        (None, Some(x)) => CredentialExtraction::Valid(x),
+        (None, None) => CredentialExtraction::Missing,
+    }
+}
+
+/// Mirror `gateway_routes.rs:1594-1645` MITNC / Anthropic bypass check across ALL header instances
+/// using lossy UTF-8 decoding so duplicate or obs-text headers can never bypass client gate via cache.
+pub fn is_anthropic_or_claude_bypass(headers: &HeaderMap) -> bool {
+    if headers.contains_key("anthropic-version") || headers.contains_key("anthropic-beta") {
+        return true;
+    }
+    for val in headers
+        .get_all(header::USER_AGENT)
+        .iter()
+        .chain(headers.get_all("originator").iter())
+    {
+        let lossy = String::from_utf8_lossy(val.as_bytes()).to_ascii_lowercase();
+        if contains_anthropic_or_claude(&lossy) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_anthropic_or_claude(lower: &str) -> bool {
+    if lower.contains("anthropic") {
+        return true;
+    }
+    // Word-boundary match for `claude` matching `apicloud-core::client_gate`
+    let bytes = lower.as_bytes();
+    let needle = b"claude";
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find("claude") {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right = idx + needle.len();
+        let right_ok = right >= bytes.len() || !bytes[right].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+pub fn canonical_accept_encoding(headers: &HeaderMap) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for val in headers.get_all(header::ACCEPT_ENCODING) {
+        let s = String::from_utf8_lossy(val.as_bytes()).trim().to_string();
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    parts.join(", ")
+}
+
+/// Inspect up to `8 KiB` of an upstream `403` response body (decompressing a separate memory copy
+/// when `Content-Encoding` is `gzip` or `zstd`) to determine whether `error.code` is one of the 8
+/// real permission/status revocation codes in `auth.rs:484-542`.
+pub fn inspect_403_body_for_revocation(
+    content_encoding: Option<&str>,
+    raw_prefix: &[u8],
+) -> bool {
+    if raw_prefix.is_empty() {
+        return false;
+    }
+    let enc = content_encoding
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let decoded_buf: Vec<u8>;
+    let json_slice: &[u8] = match enc.as_str() {
+        "" | "identity" => raw_prefix,
+        "gzip" | "x-gzip" => {
+            let mut dec = flate2::read::MultiGzDecoder::new(raw_prefix);
+            decoded_buf = read_bounded_prefix_tolerating_truncation(&mut dec, MAX_403_INSPECT_BYTES);
+            if decoded_buf.is_empty() {
+                return false;
+            }
+            &decoded_buf
+        }
+        "zstd" => {
+            let Ok(mut dec) = zstd::stream::read::Decoder::new(raw_prefix) else {
+                return false;
+            };
+            let _ = dec.window_log_max(20);
+            decoded_buf = read_bounded_prefix_tolerating_truncation(&mut dec, MAX_403_INSPECT_BYTES);
+            if decoded_buf.is_empty() {
+                return false;
+            }
+            &decoded_buf
+        }
+        _ => return false,
+    };
+
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(json_slice) {
+        return val
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str())
+            .is_some_and(is_revocation_403_code);
+    }
+
+    // Fallback when a valid > 8 KiB JSON error body was truncated at MAX_403_INSPECT_BYTES:
+    // strictly inspect top-level `"error": { ... "code": "<CODE>" ... }` tracking strings & brace depth.
+    extract_truncated_json_error_code(json_slice).is_some_and(is_revocation_403_code)
+}
+
+/// Read up to `limit` decompressed bytes from a potentially truncated compressed prefix.
+/// When the upstream compressed body exceeded 8 KiB, the tail encounters `UnexpectedEof` or
+/// codec truncation error — keep whatever valid decompressed prefix was produced so far.
+fn read_bounded_prefix_tolerating_truncation<R: Read>(reader: &mut R, limit: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(limit.min(4096));
+    let mut chunk = [0u8; 1024];
+    while out.len() < limit {
+        let want = (limit - out.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Strict stateful JSON prefix scanner for truncated `> 8 KiB` 403 bodies:
+/// - Tracks JSON string literals, backslash escapes, and `{}` / `[]` nesting depth
+/// - Matches ONLY top-level key `"error"` whose value is a JSON object `{ ... }`
+/// - Matches ONLY direct child key `"code"` (object depth == 1 inside `"error"`) whose value is
+///   an UPPER_SNAKE_CASE string `<= 64` bytes (never confused by strings or sibling objects).
+fn extract_truncated_json_error_code(slice: &[u8]) -> Option<&str> {
+    let mut i = 0;
+    skip_json_ws(slice, &mut i);
+    if *slice.get(i)? != b'{' {
+        return None;
+    }
+    i += 1;
+
+    // Scan top-level object members
+    loop {
+        skip_json_ws(slice, &mut i);
+        if i >= slice.len() || slice[i] == b'}' {
+            return None;
+        }
+        let key = parse_json_simple_string(slice, &mut i)?;
+        skip_json_ws(slice, &mut i);
+        if *slice.get(i)? != b':' {
+            return None;
+        }
+        i += 1;
+        skip_json_ws(slice, &mut i);
+        if key == "error" {
+            if *slice.get(i)? != b'{' {
+                return None;
+            }
+            return scan_error_object_for_code(slice, i + 1);
+        }
+        skip_json_value(slice, &mut i)?;
+        skip_json_ws(slice, &mut i);
+        match slice.get(i) {
+            Some(b',') => i += 1,
+            _ => return None,
+        }
+    }
+}
+
+fn scan_error_object_for_code(slice: &[u8], mut i: usize) -> Option<&str> {
+    loop {
+        skip_json_ws(slice, &mut i);
+        if i >= slice.len() || slice[i] == b'}' {
+            return None;
+        }
+        let key = parse_json_simple_string(slice, &mut i)?;
+        skip_json_ws(slice, &mut i);
+        if *slice.get(i)? != b':' {
+            return None;
+        }
+        i += 1;
+        skip_json_ws(slice, &mut i);
+        if key == "code" {
+            let code = parse_json_simple_string(slice, &mut i)?;
+            if !code.is_empty()
+                && code.len() <= 64
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Some(code);
+            }
+            return None;
+        }
+        skip_json_value(slice, &mut i)?;
+        skip_json_ws(slice, &mut i);
+        match slice.get(i) {
+            Some(b',') => i += 1,
+            _ => return None,
+        }
+    }
+}
+
+fn skip_json_ws(slice: &[u8], i: &mut usize) {
+    while *i < slice.len() && matches!(slice[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn parse_json_simple_string<'a>(slice: &'a [u8], i: &mut usize) -> Option<&'a str> {
+    if *slice.get(*i)? != b'"' {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    while *i < slice.len() {
+        let b = slice[*i];
+        if b == b'\\' {
+            // Skip escaped string content cleanly; caller wanting raw key/code returns empty/None if needed
+            *i = (*i + 2).min(slice.len());
+            continue;
+        }
+        if b == b'"' {
+            let raw = std::str::from_utf8(&slice[start..*i]).ok()?;
+            *i += 1;
+            return Some(raw);
+        }
+        *i += 1;
+    }
+    None
+}
+
+fn skip_json_string(slice: &[u8], i: &mut usize) -> Option<()> {
+    if *slice.get(*i)? != b'"' {
+        return None;
+    }
+    *i += 1;
+    while *i < slice.len() {
+        let b = slice[*i];
+        if b == b'\\' {
+            *i += 2;
+            continue;
+        }
+        if b == b'"' {
+            *i += 1;
+            return Some(());
+        }
+        *i += 1;
+    }
+    None
+}
+
+fn skip_json_value(slice: &[u8], i: &mut usize) -> Option<()> {
+    skip_json_ws(slice, i);
+    let b = *slice.get(*i)?;
+    match b {
+        b'"' => skip_json_string(slice, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while *i < slice.len() {
+                match slice[*i] {
+                    b'"' => skip_json_string(slice, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        *i += 1;
+                        if depth == 0 {
+                            return Some(());
+                        }
+                    }
+                    _ => *i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            while *i < slice.len()
+                && !matches!(
+                    slice[*i],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                *i += 1;
+            }
+            Some(())
+        }
+    }
+}
+
+/// RFC 9110 §13.1.2 `If-None-Match` comparison across all header instances (weak comparison).
+pub fn if_none_match_matches(headers: &HeaderMap, cached_etag: &str) -> bool {
+    let target = strip_weak_etag_prefix(cached_etag.trim());
+    if target.is_empty() {
+        return false;
+    }
+    for val in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let cand = item.trim();
+            if cand == "*" {
+                return true;
+            }
+            if strip_weak_etag_prefix(cand) == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_weak_etag_prefix(s: &str) -> &str {
+    s.strip_prefix("W/").unwrap_or(s).trim()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ModelsCacheKey {
+    pub upstream: String,
+    pub auth_hmac: [u8; 32],
+    pub client_identity_hmac: [u8; 32],
+    pub path_and_query: String,
+    pub accept_encoding_canonical: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedModelsEntry {
+    pub body: Bytes,
+    pub content_type: Option<HeaderValue>,
+    pub content_encoding: Option<HeaderValue>,
+    pub etag: Option<HeaderValue>,
+    pub x_models_etag: Option<HeaderValue>,
+    pub vary: Option<HeaderValue>,
+    pub cache_control: Option<HeaderValue>,
+    pub cached_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheFreshness {
+    Fresh,
+    StaleNeedsRefresh,
+}
+
+pub struct ModelsCache {
+    boot_key: [u8; 32],
+    cache: Cache<ModelsCacheKey, Arc<CachedModelsEntry>>,
+    auth_index: Arc<Mutex<HashMap<[u8; 32], HashSet<ModelsCacheKey>>>>,
+    inflight_swr: Mutex<HashSet<ModelsCacheKey>>,
+    soft_ttl: Duration,
+    hard_ttl: Duration,
+}
+
+impl ModelsCache {
+    pub fn new(soft_ttl: Duration, hard_ttl: Duration) -> Self {
+        let mut boot_key = [0u8; 32];
+        rand::rng().fill_bytes(&mut boot_key);
+        let auth_index: Arc<Mutex<HashMap<[u8; 32], HashSet<ModelsCacheKey>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let idx_for_evict = Arc::clone(&auth_index);
+        let cache = Cache::builder()
+            .max_capacity(MODELS_CACHE_MAX_BYTES)
+            .weigher(|_k: &ModelsCacheKey, v: &Arc<CachedModelsEntry>| -> u32 {
+                // Enforce both byte budget (< 8 MiB) and entry count (<= 32 via minimum weight)
+                let min_per_entry = (MODELS_CACHE_MAX_BYTES / MODELS_CACHE_MAX_ENTRIES) as usize;
+                v.body.len().max(min_per_entry).min(u32::MAX as usize) as u32
+            })
+            .eviction_listener(move |k: Arc<ModelsCacheKey>, _v, _cause| {
+                let mut idx = idx_for_evict.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(set) = idx.get_mut(&k.auth_hmac) {
+                    set.remove(k.as_ref());
+                    if set.is_empty() {
+                        idx.remove(&k.auth_hmac);
+                    }
+                }
+            })
+            .build();
+        Self {
+            boot_key,
+            cache,
+            auth_index,
+            inflight_swr: Mutex::new(HashSet::new()),
+            soft_ttl,
+            hard_ttl: hard_ttl.max(soft_ttl),
+        }
+    }
+
+    pub fn auth_hmac(&self, credential: &str) -> [u8; 32] {
+        let mut mac = HmacSha256::new_from_slice(&self.boot_key).expect("HMAC accepts 32-byte key");
+        mac.update(b"auth:");
+        mac.update(credential.as_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
+    pub fn auth_hmac_from_headers(&self, headers: &HeaderMap) -> Option<[u8; 32]> {
+        match extract_credential(headers) {
+            CredentialExtraction::Valid(cred) => Some(self.auth_hmac(&cred)),
+            CredentialExtraction::Missing | CredentialExtraction::Conflicting => None,
+        }
+    }
+
+    pub fn client_identity_hmac(&self, headers: &HeaderMap) -> [u8; 32] {
+        let mut mac = HmacSha256::new_from_slice(&self.boot_key).expect("HMAC accepts 32-byte key");
+        for (tag, name) in [
+            (b"ua:" as &[u8], header::USER_AGENT.as_str()),
+            (b"orig:", "originator"),
+            (b"slang:", "x-stainless-lang"),
+        ] {
+            mac.update(tag);
+            for val in headers.get_all(name) {
+                let bytes = val.as_bytes();
+                mac.update(&(bytes.len() as u32).to_be_bytes());
+                mac.update(bytes);
+            }
+            mac.update(&[0xFF]);
+        }
+        mac.finalize().into_bytes().into()
+    }
+
+    pub fn build_key(
+        &self,
+        upstream: &str,
+        path_and_query: &str,
+        headers: &HeaderMap,
+    ) -> Option<ModelsCacheKey> {
+        if is_anthropic_or_claude_bypass(headers) {
+            return None;
+        }
+        let auth_hmac = self.auth_hmac_from_headers(headers)?;
+        let client_identity_hmac = self.client_identity_hmac(headers);
+        let accept_encoding_canonical = canonical_accept_encoding(headers);
+        Some(ModelsCacheKey {
+            upstream: upstream.to_string(),
+            auth_hmac,
+            client_identity_hmac,
+            path_and_query: path_and_query.to_string(),
+            accept_encoding_canonical,
+        })
+    }
+
+    pub fn get(&self, key: &ModelsCacheKey) -> Option<(Arc<CachedModelsEntry>, CacheFreshness)> {
+        let entry = self.cache.get(key)?;
+        let age = entry.cached_at.elapsed();
+        if age > self.hard_ttl {
+            self.cache.invalidate(key);
+            return None;
+        }
+        let freshness = if age <= self.soft_ttl {
+            CacheFreshness::Fresh
+        } else {
+            CacheFreshness::StaleNeedsRefresh
+        };
+        Some((entry, freshness))
+    }
+
+    pub fn insert(&self, key: ModelsCacheKey, entry: CachedModelsEntry) {
+        if entry.body.len() as u64 > MODELS_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        {
+            let mut idx = self.auth_index.lock().unwrap_or_else(|e| e.into_inner());
+            idx.entry(key.auth_hmac).or_default().insert(key.clone());
+        }
+        self.cache.insert(key, Arc::new(entry));
+    }
+
+    pub fn touch_cached_at(&self, key: &ModelsCacheKey) {
+        if let Some(existing) = self.cache.get(key) {
+            let mut updated = (*existing).clone();
+            updated.cached_at = Instant::now();
+            self.cache.insert(key.clone(), Arc::new(updated));
+        }
+    }
+
+    pub fn try_begin_swr_refresh(&self, key: &ModelsCacheKey) -> bool {
+        let mut inflight = self.inflight_swr.lock().unwrap_or_else(|e| e.into_inner());
+        inflight.insert(key.clone())
+    }
+
+    pub fn finish_swr_refresh(&self, key: &ModelsCacheKey) {
+        let mut inflight = self.inflight_swr.lock().unwrap_or_else(|e| e.into_inner());
+        inflight.remove(key);
+    }
+
+    pub fn evict_by_auth_hmac(&self, auth_hmac: &[u8; 32]) -> usize {
+        let keys = {
+            let mut idx = self.auth_index.lock().unwrap_or_else(|e| e.into_inner());
+            idx.remove(auth_hmac)
+        };
+        let Some(keys) = keys else {
+            return 0;
+        };
+        let count = keys.len();
+        for k in keys {
+            self.cache.invalidate(&k);
+        }
+        count
+    }
+
+    pub fn invalidate_all(&self) {
+        self.cache.invalidate_all();
+        self.cache.run_pending_tasks();
+        let mut idx = self.auth_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.clear();
+    }
+
+    pub fn entry_count(&self) -> u64 {
+        self.cache.run_pending_tasks();
+        self.cache.entry_count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_models_path_whitelist_and_credential_precedence() {
+        assert!(is_cacheable_models_path("/v1/models"));
+        assert!(is_cacheable_models_path("/models"));
+        assert!(is_cacheable_models_path("/backend-api/codex/models"));
+        assert!(!is_cacheable_models_path("/v1/models/gpt-5.4"));
+        assert!(!is_cacheable_models_path("/models/gpt-5.4"));
+
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", HeaderValue::from_static("sk-xkey"));
+        assert_eq!(
+            extract_credential(&h),
+            CredentialExtraction::Valid("sk-xkey".into())
+        );
+
+        // Matching Bearer + x-api-key -> Valid; conflicting -> Conflicting (cache bypass)
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer sk-xkey"));
+        assert_eq!(
+            extract_credential(&h),
+            CredentialExtraction::Valid("sk-xkey".into())
+        );
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer sk-other"));
+        assert_eq!(extract_credential(&h), CredentialExtraction::Conflicting);
+
+        // Empty Bearer token MUST NOT silently fall back to x-api-key or cache
+        let mut empty_b = HeaderMap::new();
+        empty_b.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer   "));
+        empty_b.insert("x-api-key", HeaderValue::from_static("sk-xkey"));
+        assert_eq!(extract_credential(&empty_b), CredentialExtraction::Conflicting);
+    }
+
+    #[test]
+    fn test_mitnc_duplicate_ua_and_client_identity_isolation() {
+        let cache = ModelsCache::new(Duration::from_secs(300), Duration::from_secs(1800));
+
+        // Duplicate User-Agent where 2nd header is claude-code -> MUST bypass!
+        let mut hostile = HeaderMap::new();
+        hostile.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer sk-1"));
+        hostile.append(header::USER_AGENT, HeaderValue::from_static("codex_cli_rs/0.180.0"));
+        hostile.append(header::USER_AGENT, HeaderValue::from_static("claude-code/1.0"));
+        assert!(is_anthropic_or_claude_bypass(&hostile));
+        assert!(cache.build_key("https://api.example", "/v1/models", &hostile).is_none());
+
+        // Different clients with same API key get distinct client_identity_hmac
+        let mut h_codex = HeaderMap::new();
+        h_codex.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer sk-1"));
+        h_codex.insert(header::USER_AGENT, HeaderValue::from_static("codex_cli_rs/0.180.0"));
+        let mut h_sdk = HeaderMap::new();
+        h_sdk.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer sk-1"));
+        h_sdk.insert(header::USER_AGENT, HeaderValue::from_static("OpenAI/Python 1.90.0"));
+
+        let k1 = cache.build_key("https://api.example", "/v1/models", &h_codex).unwrap();
+        let k2 = cache.build_key("https://api.example", "/v1/models", &h_sdk).unwrap();
+        assert_eq!(k1.auth_hmac, k2.auth_hmac);
+        assert_ne!(k1.client_identity_hmac, k2.client_identity_hmac);
+    }
+
+    #[test]
+    fn test_inspect_403_revocation_plain_gzip_zstd_and_exclusions() {
+        for code in REVOCATION_403_CODES {
+            let body = format!(r#"{{"error":{{"code":"{code}","message":"denied"}}}}"#);
+            assert!(inspect_403_body_for_revocation(None, body.as_bytes()), "{code}");
+
+            // gzip-compressed 403
+            let mut gz = Vec::new();
+            {
+                let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+                enc.write_all(body.as_bytes()).unwrap();
+                enc.finish().unwrap();
+            }
+            assert!(inspect_403_body_for_revocation(Some("gzip"), &gz), "gzip {code}");
+
+            // zstd-compressed 403
+            let zs = zstd::bulk::compress(body.as_bytes(), 1).unwrap();
+            assert!(inspect_403_body_for_revocation(Some("zstd"), &zs), "zstd {code}");
+        }
+
+        // Non-revocation 403s must NOT evict cache
+        for non_evict in [
+            "CLIENT_NOT_ALLOWED",
+            "CODEX_CLI_ONLY",
+            "ALPHA_SEARCH_DISABLED",
+            "IMAGE_GENERATION_DISABLED",
+        ] {
+            let body = format!(r#"{{"error":{{"code":"{non_evict}"}}}}"#);
+            assert!(!inspect_403_body_for_revocation(None, body.as_bytes()));
+        }
+        assert!(!inspect_403_body_for_revocation(None, b"<html>403 Forbidden</html>"));
+
+        // High-entropy > 8 KiB compressed gzip & zstd streams truncated at MAX_403_INSPECT_BYTES
+        // MUST still decompress their prefix and detect the revocation code!
+        let mut rng_pad = String::with_capacity(24_000);
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        for _ in 0..24_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let ch = (b'A' + ((seed >> 32) % 26) as u8) as char;
+            rng_pad.push(ch);
+        }
+        let huge_revocation = format!(
+            r#"{{"error":{{"code":"API_KEY_EXPIRED","message":"{rng_pad}"}}}}"#
+        );
+        let mut huge_gz = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut huge_gz, flate2::Compression::fast());
+            enc.write_all(huge_revocation.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(huge_gz.len() > MAX_403_INSPECT_BYTES, "compressed payload must exceed 8 KiB");
+        assert!(inspect_403_body_for_revocation(
+            Some("gzip"),
+            &huge_gz[..MAX_403_INSPECT_BYTES]
+        ));
+
+        // Multi-block streaming zstd > 8 KiB truncated at MAX_403_INSPECT_BYTES (triggers UnexpectedEof
+        // after yielding the first block, verifying we keep already-decompressed bytes instead of discarding).
+        let mut huge_zstd = Vec::new();
+        {
+            let mut enc = zstd::stream::write::Encoder::new(&mut huge_zstd, 1).unwrap();
+            enc.write_all(br#"{"error":{"code":"API_KEY_EXPIRED","message":""#).unwrap();
+            enc.flush().unwrap();
+            enc.write_all(rng_pad.as_bytes()).unwrap();
+            enc.write_all(br#""}}"#).unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(huge_zstd.len() > MAX_403_INSPECT_BYTES, "zstd payload must exceed 8 KiB");
+        assert!(inspect_403_body_for_revocation(
+            Some("zstd"),
+            &huge_zstd[..MAX_403_INSPECT_BYTES]
+        ));
+
+        // Stateful truncated JSON scanner MUST NOT be fooled by string literals or sibling objects
+        assert!(!inspect_403_body_for_revocation(
+            None,
+            br#"{"note":"\"error\":{\"code\":\"API_KEY_INACTIVE\"}","other":"#
+        ));
+        assert!(!inspect_403_body_for_revocation(
+            None,
+            br#"{"error":{"message":"ok"},"sibling":{"code":"API_KEY_INACTIVE","tail":"#
+        ));
+        assert!(!inspect_403_body_for_revocation(
+            None,
+            br#"{"error":{"nested":{"code":"API_KEY_INACTIVE"},"tail":"#
+        ));
+    }
+
+    #[test]
+    fn test_if_none_match_and_auth_eviction() {
+        let mut h = HeaderMap::new();
+        h.append(header::IF_NONE_MATCH, HeaderValue::from_static(r#""aaa", W/"bbb""#));
+        assert!(if_none_match_matches(&h, r#""bbb""#));
+        assert!(!if_none_match_matches(&h, r#""ccc""#));
+
+        let cache = ModelsCache::new(Duration::from_secs(300), Duration::from_secs(1800));
+        let mut req_h = HeaderMap::new();
+        req_h.insert("x-api-key", HeaderValue::from_static("sk-evict-me"));
+        req_h.insert(header::USER_AGENT, HeaderValue::from_static("codex_cli_rs/0.180.0"));
+        let key = cache.build_key("https://api.example", "/v1/models", &req_h).unwrap();
+        let auth_hmac = key.auth_hmac;
+        cache.insert(
+            key.clone(),
+            CachedModelsEntry {
+                body: Bytes::from_static(b"{}"),
+                content_type: None,
+                content_encoding: None,
+                etag: Some(HeaderValue::from_static(r#""etag-1""#)),
+                x_models_etag: None,
+                vary: None,
+                cache_control: None,
+                cached_at: Instant::now(),
+            },
+        );
+        assert!(cache.get(&key).is_some());
+        assert_eq!(cache.evict_by_auth_hmac(&auth_hmac), 1);
+        assert!(cache.get(&key).is_none());
+
+        // `invalidate_all()` clears both moka cache and auth_index
+        cache.insert(
+            key.clone(),
+            CachedModelsEntry {
+                body: Bytes::from_static(b"{}"),
+                content_type: None,
+                content_encoding: None,
+                etag: None,
+                x_models_etag: None,
+                vary: None,
+                cache_control: None,
+                cached_at: Instant::now(),
+            },
+        );
+        assert_eq!(cache.entry_count(), 1);
+        cache.invalidate_all();
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.evict_by_auth_hmac(&auth_hmac), 0);
+    }
+}

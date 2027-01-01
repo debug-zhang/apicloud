@@ -1,0 +1,150 @@
+name: Build & Publish Edge Binary (macOS arm64)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: edge-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-darwin-arm64:
+    name: Build & Package apicloud-edge (aarch64-apple-darwin)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Assert release tag matches edge/Cargo.toml
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          expected = os.environ["RELEASE_TAG"].removeprefix("v")
+          with open("edge/Cargo.toml", "r", encoding="utf-8") as f:
+              txt = f.read()
+          m = re.search(r"\[package\][^\[]*?\bversion\s*=\s*\"([^\"]+)\"", txt, re.S)
+          if not m:
+              print("ERROR: missing [package].version in edge/Cargo.toml", file=sys.stderr)
+              sys.exit(1)
+          edge_ver = m.group(1)
+          if edge_ver != expected:
+              print(f"ERROR: edge/Cargo.toml version {edge_ver} != tag {expected}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified edge/Cargo.toml version == {edge_ver}")
+          PY
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: edge -> target
+      - name: Guard zero aws-lc-rs dependency
+        working-directory: edge
+        run: |
+          set -euo pipefail
+          if cargo tree --locked | grep -qi 'aws-lc'; then
+            echo "ERROR: aws-lc-rs detected in edge/ dependency tree" >&2
+            exit 1
+          fi
+      - name: Build release binary (aarch64-apple-darwin)
+        working-directory: edge
+        run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Package tarball, manifest.json & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          ver="$(python3 -c 'import re; txt=open("edge/Cargo.toml", encoding="utf-8").read(); m=re.search(r"\[package\][^\[]*?\bversion\s*=\s*\"([^\"]+)\"", txt, re.S); assert m; print(m.group(1))')"
+          rev="$(git rev-parse --short=7 HEAD)"
+          bin="edge/target/aarch64-apple-darwin/release/apicloud-edge"
+          file "${bin}" | grep -q "arm64"
+          "${bin}" --version
+
+          stage_dir="$(mktemp -d)"
+          dist_dir="edge-dist"
+          rm -rf "${dist_dir}"
+          mkdir -p "${dist_dir}"
+          trap 'rm -rf "${stage_dir}"' EXIT
+
+          cp "${bin}" "${stage_dir}/apicloud-edge"
+          chmod 0755 "${stage_dir}/apicloud-edge"
+          codesign -s - --force "${stage_dir}/apicloud-edge"
+          codesign --verify --strict "${stage_dir}/apicloud-edge"
+
+          asset="apicloud-edge-${ver}-${rev}-darwin-arm64.tar.gz"
+          COPYFILE_DISABLE=1 tar --no-xattrs -czf "${dist_dir}/${asset}" -C "${stage_dir}" apicloud-edge
+
+          # Strict single-member verification (no ._ AppleDouble, no leading paths)
+          members="$(tar -tzf "${dist_dir}/${asset}")"
+          if [ "${members}" != "apicloud-edge" ]; then
+            echo "ERROR: Unexpected tarball members: ${members}" >&2
+            exit 1
+          fi
+
+          sha="$(shasum -a 256 "${dist_dir}/${asset}" | awk '{print $1}')"
+          printf '%s  %s\n' "${sha}" "${asset}" > "${dist_dir}/SHA256SUMS.txt"
+
+          python3 - "${dist_dir}/manifest.json" "${ver}" "${rev}" "${asset}" "${sha}" <<'PY'
+          import json
+          import sys
+
+          out_path, ver, rev, asset, sha = sys.argv[1:6]
+          payload = {
+              "version": ver,
+              "revision": rev,
+              "target": "aarch64-apple-darwin",
+              "asset": asset,
+              "sha256": sha,
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2)
+              f.write("\n")
+          PY
+
+          ls -lh "${dist_dir}"
+          cat "${dist_dir}/manifest.json"
+          cat "${dist_dir}/SHA256SUMS.txt"
+      - name: Upload macOS arm64 distribution artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: apicloud-edge-darwin-arm64
+          path: edge-dist
+          retention-days: 14
+
+  publish-release:
+    name: Attach Edge Artifacts to GitHub Release
+    needs: build-darwin-arm64
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download built edge artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: apicloud-edge-darwin-arm64
+          path: edge-dist
+      - name: Upload artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "${RELEASE_TAG}" \
+            -R "${GITHUB_REPOSITORY}" \
+            edge-dist/manifest.json \
+            edge-dist/SHA256SUMS.txt \
+            edge-dist/apicloud-edge-*-darwin-arm64.tar.gz \
+            --clobber

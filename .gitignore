@@ -1,6 +1,7 @@
 # Rust
 target/
 backend/target/
+edge/target/
 **/*.rs.bk
 *.pdb
 prebuilt/

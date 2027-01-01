@@ -86,6 +86,27 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    # Optional: self-hosted read-only mirror for `apicloud-edge` macOS Apple Silicon releases.
+    # Remember: Nginx `add_header` inside a location drops parent server-level `add_header` directives,
+    # so repeat `Strict-Transport-Security` and `X-Content-Type-Options` explicitly in both blocks.
+    #
+    # location = /downloads/manifest.json {
+    #     alias /opt/apicloud/downloads/manifest.json;
+    #     limit_except GET HEAD { deny all; }
+    #     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    #     add_header X-Content-Type-Options "nosniff" always;
+    #     add_header Cache-Control "no-cache, max-age=0, must-revalidate" always;
+    # }
+    #
+    # location ^~ /downloads/ {
+    #     alias /opt/apicloud/downloads/;
+    #     autoindex off;
+    #     limit_except GET HEAD { deny all; }
+    #     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    #     add_header X-Content-Type-Options "nosniff" always;
+    #     add_header Cache-Control "public, max-age=31536000, immutable" always;
+    # }
+
     # Default gateway/API/SPA location: disable buffering for SSE and support WebSocket upgrades.
     location / {
         proxy_pass http://apicloud_backend;

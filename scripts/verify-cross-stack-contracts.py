@@ -2177,7 +2177,7 @@ def check_c3_env_alignment() -> List[str]:
 def check_c4_versions_and_policies() -> List[str]:
     errors: List[str] = []
 
-    # Workspace Cargo.toml version == frontend/package.json version
+    # Workspace Cargo.toml version == frontend/package.json version == edge/Cargo.toml version
     cargo_rel = "backend/Cargo.toml"
     cargo_txt = (ROOT / cargo_rel).read_text(encoding="utf-8")
     ws_m = re.search(r"\[workspace\.package\][^\[]*?\bversion\s*=\s*\"([^\"]+)\"", cargo_txt, re.S)
@@ -2194,6 +2194,20 @@ def check_c4_versions_and_policies() -> List[str]:
         errors.append(
             f"C4 {cargo_rel}:{cargo_ln} version '{cargo_ver}' != {pkg_rel}:{pkg_ln} version '{pkg_ver}'"
         )
+
+    edge_rel = "edge/Cargo.toml"
+    edge_path = ROOT / edge_rel
+    if not edge_path.is_file():
+        errors.append(f"C4 {edge_rel}:1 missing standalone edge Cargo.toml")
+    else:
+        edge_txt = edge_path.read_text(encoding="utf-8")
+        edge_m = re.search(r"\[package\][^\[]*?\bversion\s*=\s*\"([^\"]+)\"", edge_txt, re.S)
+        edge_ver = edge_m.group(1) if edge_m else None
+        edge_ln = line_number_at(edge_txt, edge_m.start()) if edge_m else 1
+        if not cargo_ver or edge_ver != cargo_ver:
+            errors.append(
+                f"C4 {edge_rel}:{edge_ln} version '{edge_ver}' != {cargo_rel}:{cargo_ln} version '{cargo_ver}'"
+            )
 
     # robots.txt and tdmrep.json exact match with lib.rs constants
     lib_rel = "backend/crates/apicloud-server/src/lib.rs"

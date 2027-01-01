@@ -169,7 +169,7 @@ websocket_connect_timeout_ms = 5000
 wire_api = "responses"
 ```
 
-Or run the built-in one-click setup script (macOS / Linux) to merge into `~/.codex/config.toml` non-destructively (preserves MCP servers & profiles, prompts for API key silently without saving to shell history, supports 1–5 model switch, 6 restore, and 7 read-only network & config diagnostics):
+Or run the built-in one-click setup script (macOS / Linux) to merge into `~/.codex/config.toml` non-destructively (preserves MCP servers & profiles, prompts for API key silently without saving to shell history, supports 1–5 model switch, 6 restore, 7 read-only network & config diagnostics, and `a` macOS Apple Silicon `apicloud-edge` accelerator):
 
 ```bash
 bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
@@ -177,6 +177,26 @@ bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
 
 > [!TIP]
 > **Why `supports_websockets = true` matters**: Codex CLI defaults custom `[model_providers.*]` entries to `supports_websockets = false`, which forces multi-megabyte full conversation history re-uploads over HTTP SSE on every turn. Enabling `supports_websockets = true` switches multi-turn sessions to persistent `wss://` with incremental `previous_response_id` (cutting per-turn upload size by >99%) while automatically falling back to HTTP SSE if a restricted network blocks WebSockets.
+
+### macOS Apple Silicon Local Accelerator (`apicloud-edge`, Optional)
+
+For macOS Apple Silicon (`arm64`) workstations experiencing high cold-dial latency or proxy jitter, APICloud includes a standalone local loopback accelerator (`edge/`, single Rust binary, zero Codex Plugin / zero MCP) listening on `127.0.0.1:18789`:
+
+- **Hot Connection & Tunnel Prewarming**: Persistent HTTP/2 pool (`900s` idle + `25s` H2 `PING`, zero origin `/health` noise), shared TLS 1.3 session cache (`rustls` + `ring`), and `/models`-triggered single-slot prewarmed `TCP + Proxy (HTTP CONNECT / SOCKS5h) + TLS 1.3 (ALPN=http/1.1)` WebSocket tunnel so Codex's first `wss://` turn skips cold handshake latency without holding any server concurrency slot.
+- **Transparent Single-Frame Zstd Upload & Gate-Safe `/models` SWR Cache**: Compresses eligible `8 KiB–16 MiB` JSON POST payloads with single-frame `zstd` (auto `415` plaintext fallback), serves cached `/v1/models` & `/backend-api/codex/models` in `< 1 ms` with client `If-None-Match` 304 support and instant `401` / permission-`403` eviction.
+- **macOS Route & Anti-Hijack Safety**: Reads `scutil --proxy` & env proxies with automatic loop prevention (`508`), validates local loopback traffic via a TCP 4-tuple anti-hijack probe before switching `~/.codex/config.toml` (`base_url` + `model_catalog_url`), and manages a `launchd` user agent (`io.apicloud.edge`).
+
+Install and enable directly from menu `a)` of `codex-apicloud-setup.sh`, or manage manually once installed:
+
+```bash
+apicloud-edge enable --upstream https://your-team-apicloud.example
+apicloud-edge status
+apicloud-edge bench
+apicloud-edge doctor
+apicloud-edge disable
+```
+
+> **Self-hosted binary mirror**: Teams can optionally host `manifest.json` (`no-cache`) and versioned `apicloud-edge-*-darwin-arm64.tar.gz` (`immutable`) under `/downloads/` on their gateway Nginx (see commented `/downloads/` blocks in [deploy/nginx.conf.example](deploy/nginx.conf.example)); `codex-apicloud-setup.sh` automatically falls back to GitHub Releases on `404`.
 
 ### OpenAI SDK (Python)
 
@@ -374,6 +394,7 @@ apicloud/
 │   │   └── apicloud-server/      # Axum 0.8 gateway, RBAC APIs, E2E integration tests
 │   └── migrations/               # Embedded SQL migrations
 ├── frontend/                     # React 19 + TypeScript 7.1 + Tailwind CSS v4 + Vite 8 + Vitest 4
+├── edge/                         # Standalone Rust macOS Apple Silicon local accelerator (`apicloud-edge`)
 ├── deploy/                       # Self-build Dockerfile, CI Dockerfile.prebuilt, Nginx & Compose stacks
 ├── scripts/                      # Cross-stack contract verifier (C1–C10), pre-push & coverage gates
 └── .github/workflows/            # CI verification, GHCR linux/amd64 publish, Trivy & scheduled security audits

@@ -87,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           forbidden="$(git ls-files \
-            | grep -E '(^|/)(AGENTS\.md|\.agents/|ops/|\.cloudflare/|\.env($|\.)|frontend/(coverage|dist)/|prebuilt/|(id_rsa|id_ed25519)(\.|$))|\.(pem|key|p12|pfx|dump|sql\.bak|sql\.gz)$' \
+            | grep -E '(^|/)(AGENTS\.md|\.agents/|ops/|\.cloudflare/|\.env($|\.)|frontend/(coverage|dist)/|edge/target/|prebuilt/|(id_rsa|id_ed25519)(\.|$))|\.(pem|key|p12|pfx|dump|sql\.bak|sql\.gz)$' \
             | grep -Ev '(^|/)\.env\.example$' || true)"
           if [ -n "${forbidden}" ]; then
             echo "ERROR: Forbidden sensitive/local-only files tracked in git:" >&2

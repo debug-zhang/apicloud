@@ -4609,3 +4609,446 @@ fn test_phase1_websocket_timeout_and_option7_network_diagnostics() {
     let _ = TcpStream::connect(addr101);
     let _ = handle101.join();
 }
+
+#[test]
+fn test_phase2_apicloud_edge_coordination_menus_1_6_7_and_a() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = TestTempDir::new("phase2_edge");
+    let fake_home = tmp.path().join("home");
+    let local_bin_dir = fake_home.join(".local/bin");
+    let launch_agents_dir = fake_home.join("Library/LaunchAgents");
+    fs::create_dir_all(&local_bin_dir).unwrap();
+    fs::create_dir_all(&launch_agents_dir).unwrap();
+
+    // Start two mock HTTP servers:
+    // - origin_srv: simulates remote APICloud gateway
+    // - edge_srv: simulates local apicloud-edge daemon loopback HTTP server
+    let origin_srv = MockRouterServer::start(|path, _auth| {
+        if path.starts_with("/health") {
+            ("200 OK", "application/json", br#"{"status":"ok"}"#.to_vec())
+        } else if path.starts_with("/v1/responses") {
+            ("401 Unauthorized", "application/json", br#"{"error":{"code":"API_KEY_REQUIRED"}}"#.to_vec())
+        } else if path.starts_with("/v1/models") {
+            ("200 OK", "application/json", br#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#.to_vec())
+        } else if path.starts_with("/backend-api/codex/models") {
+            ("200 OK", "application/json", br#"{"models":[{"slug":"gpt-6.3-astra"}]}"#.to_vec())
+        } else {
+            ("404 Not Found", "application/json", br#"{"error":"not_found"}"#.to_vec())
+        }
+    });
+
+    let edge_hits = Arc::new(AtomicUsize::new(0));
+    let eh = Arc::clone(&edge_hits);
+    let edge_srv = MockRouterServer::start(move |path, _auth| {
+        eh.fetch_add(1, Ordering::SeqCst);
+        if path.starts_with("/v1/models") {
+            ("200 OK", "application/json", br#"{"object":"list","data":[{"id":"gpt-6.2-astra"}]}"#.to_vec())
+        } else if path.starts_with("/backend-api/codex/models") {
+            ("200 OK", "application/json", br#"{"models":[{"slug":"gpt-6.2-astra"}]}"#.to_vec())
+        } else {
+            ("404 Not Found", "application/json", b"{}".to_vec())
+        }
+    });
+
+    let script = materialize_script(tmp.path(), &origin_srv.origin(), &origin_srv.base_url());
+    let edge_bin_path = local_bin_dir.join("apicloud-edge");
+    let edge_log = tmp.path().join("edge_invocations.log");
+    let state_flag = tmp.path().join("edge_running.flag");
+    fs::write(&state_flag, "1").unwrap();
+
+    // Mock apicloud-edge CLI in ~/.local/bin/apicloud-edge returning the EXACT real `DaemonStatusPayload` JSON schema
+    let mock_cli = format!(
+        r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> "{log}"
+case "${{1:-}}" in
+  status)
+    running="$(cat "{flag}" 2>/dev/null || echo 0)"
+    if [ "$running" = "1" ]; then
+      printf '{{"running":true,"version":"0.2.1","git_sha":"deadbee","pid":4242,"listen_addr":"{listen}","upstreams":["{upstream}"],"active_upstream":"{upstream}","active_cf_pop":"SIN","route_mode":"auto","explicit_proxy_redacted":"","active_route_id":"{upstream}|proxy:http://127.0.0.1:7897","routes":[{{"id":"{upstream}|proxy:http://127.0.0.1:7897","upstream":"{upstream}","kind":"proxy","proxy_redacted":"http://127.0.0.1:7897","proxy_source":"scutil","active":true,"healthy":true,"ewma_rtt_ms":42.0,"last_rtt_ms":40.0,"last_http_status":200,"cf_pop":"SIN","consecutive_errors":0}}],"metrics":{{"requests_total":10,"ws_connections_total":2,"ws_prewarm_hits":2,"models_cache_hits":7,"models_cache_misses":1,"zstd_compressed_requests":3,"zstd_raw_bytes":20000,"zstd_compressed_bytes":7655}},"zstd_saved_bytes":12345,"models_cache_entries":1,"ws_prewarm_slots":1}}\n'
+    else
+      exit 1
+    fi
+    ;;
+  disable)
+    rm -f "{plist}"
+    ;;
+  doctor)
+    printf 'ALL CHECKS PASSED\n'
+    ;;
+  enable)
+    printf 'ENABLED %s\n' "$*"
+    ;;
+esac
+"#,
+        log = edge_log.display(),
+        flag = state_flag.display(),
+        listen = edge_srv.addr,
+        upstream = origin_srv.origin(),
+        plist = launch_agents_dir.join("io.apicloud.edge.plist").display(),
+    );
+    fs::write(&edge_bin_path, mock_cli).unwrap();
+    fs::set_permissions(&edge_bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Menu 2 while accelerated config + daemon online -> preserves dual loopback URLs & probes loopback!
+    let codex_dir = tmp.path().join("codex_edge");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(
+        codex_dir.join("config.toml"),
+        format!(
+            "# Managed by APICloud ({orig})\nmodel_provider = \"OpenAI\"\nmodel = \"gpt-6.3-astra\"\n\n[model_providers.OpenAI]\nbase_url = \"{lb}/v1\"\nexperimental_bearer_token = \"sk-edge-coord-1\"\nmodel_catalog_url = \"{lb}/backend-api/codex/models\"\nname = \"OpenAI\"\nrequires_openai_auth = false\nsupports_websockets = true\nwebsocket_connect_timeout_ms = 5000\nwire_api = \"responses\"\n\n[mcp_servers.demo]\ncommand = \"demo\"\n",
+            orig = origin_srv.origin(),
+            lb = edge_srv.origin(),
+        ),
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", fake_home.to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-edge-coord-1"),
+        ],
+        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"],
+        "2\n",
+    );
+    assert_eq!(code, 0, "menu 2 edge preserve failed: stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("已保留 apicloud-edge 本地加速双地址"), "{stdout}");
+    assert!(stdout.contains("连通性校验通过 (HTTP 200 JSON)"), "{stdout}");
+    assert!(edge_hits.load(Ordering::SeqCst) >= 2, "must probe loopback edge server");
+    let cfg_after_2 = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(cfg_after_2.contains(&format!("base_url = \"{}/v1\"", edge_srv.origin())), "{cfg_after_2}");
+    assert!(
+        cfg_after_2.contains(&format!("model_catalog_url = \"{}/backend-api/codex/models\"", edge_srv.origin())),
+        "{cfg_after_2}"
+    );
+    assert!(cfg_after_2.contains("model = \"gpt-6.2-astra\""), "{cfg_after_2}");
+    assert!(cfg_after_2.contains("[mcp_servers.demo]"), "{cfg_after_2}");
+
+    // 2. Menu 7 diagnostics recognizes accelerated mode without false warning, audits model_catalog_url & NO_PROXY
+    let (code7, stdout7, stderr7) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", fake_home.to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "1"),
+            ("HTTP_PROXY", "http://127.0.0.1:7897"),
+        ],
+        &["HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"],
+        "7\n",
+    );
+    let out7 = format!("{stdout7}\n{stderr7}");
+    assert_eq!(code7, 0, "menu 7 edge diag failed:\n{out7}");
+    assert!(out7.contains("已启用 apicloud-edge 本地加速模式"), "{out7}");
+    assert!(!out7.contains("base_url 未指向当前网关"), "must not false-warn:\n{out7}");
+    assert!(out7.contains("model_catalog_url 已同步指向本地加速地址"), "{out7}");
+    assert!(out7.contains("NO_PROXY 未豁免回环地址"), "{out7}");
+    assert!(out7.contains("/models 命中=7"), "{out7}");
+    assert!(out7.contains("route=proxy:http://127.0.0.1:7897 "), "route suffix must not glue upstream URL:\n{out7}");
+    assert!(out7.contains("Zstd=3 次 (节省 12345 B)"), "{out7}");
+    assert!(out7.contains("WS 预热命中=2"), "{out7}");
+
+    // Also verify pure-AWK (no python3) status JSON parsing parity + IPv6 listen_addr bracket preservation
+    let no_py_bin = tmp.path().join("bin_no_py_edge");
+    fs::create_dir_all(&no_py_bin).unwrap();
+    for tool in [
+        "bash", "awk", "mkdir", "chmod", "cp", "rm", "mv", "mktemp", "cat", "date", "dirname",
+        "readlink", "stty", "tr", "grep", "cmp", "sed", "wc", "sort", "head", "tail", "cut",
+        "curl", "gzip", "uname", "id",
+    ] {
+        for base in ["/bin", "/usr/bin"] {
+            let candidate = Path::new(base).join(tool);
+            if candidate.exists() && !no_py_bin.join(tool).exists() {
+                let _ = symlink(&candidate, no_py_bin.join(tool));
+            }
+        }
+    }
+    let (code7_nopy, stdout7_nopy, stderr7_nopy) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", fake_home.to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "1"),
+            ("PATH", no_py_bin.to_str().unwrap()),
+        ],
+        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
+        "7\n",
+    );
+    let out7_nopy = format!("{stdout7_nopy}\n{stderr7_nopy}");
+    assert_eq!(code7_nopy, 0, "menu 7 no_py edge diag failed:\n{out7_nopy}");
+    assert!(out7_nopy.contains("已启用 apicloud-edge 本地加速模式"), "{out7_nopy}");
+    assert!(out7_nopy.contains("/models 命中=7"), "{out7_nopy}");
+    assert!(out7_nopy.contains("route=proxy:http://127.0.0.1:7897 "), "no_py route suffix must match:\n{out7_nopy}");
+    assert!(out7_nopy.contains("Zstd=3 次 (节省 12345 B)"), "{out7_nopy}");
+    assert!(out7_nopy.contains("WS 预热命中=2"), "{out7_nopy}");
+
+    // With NO_PROXY exempting loopback -> passes NO_PROXY check cleanly
+    let (code7b, stdout7b, stderr7b) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", fake_home.to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "1"),
+            ("HTTP_PROXY", "http://127.0.0.1:7897"),
+            ("NO_PROXY", "127.0.0.1,localhost"),
+        ],
+        &["HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"],
+        "7\n",
+    );
+    let out7b = format!("{stdout7b}\n{stderr7b}");
+    assert_eq!(code7b, 0, "menu 7b edge diag failed:\n{out7b}");
+    assert!(out7b.contains("已对回环地址 (127.0.0.1/localhost/::1) 放行 NO_PROXY"), "{out7b}");
+
+    // 2c. IPv6 `[::1]:port` listen_addr preserves brackets in BOTH python3 and pure-AWK paths,
+    //     and checks `::1` in NO_PROXY when base_url is IPv6 loopback!
+    let ipv6_home = tmp.path().join("home_ipv6");
+    fs::create_dir_all(ipv6_home.join(".local/bin")).unwrap();
+    let ipv6_cli = format!(
+        r#"#!/usr/bin/env bash
+printf '{{"running":true,"version":"0.2.1","git_sha":"deadbee","pid":5151,"listen_addr":"[::1]:18789","upstreams":["{upstream}"],"active_upstream":"{upstream}","active_cf_pop":"NRT","route_mode":"auto","explicit_proxy_redacted":"","active_route_id":"{upstream}|direct","routes":[{{"id":"{upstream}|direct","upstream":"{upstream}","kind":"direct","proxy_redacted":null,"proxy_source":null,"active":true,"healthy":true,"ewma_rtt_ms":20.0,"last_rtt_ms":20.0,"last_http_status":200,"cf_pop":"NRT","consecutive_errors":0}}],"metrics":{{"requests_total":1,"ws_connections_total":0,"ws_prewarm_hits":0,"models_cache_hits":1,"models_cache_misses":0,"zstd_compressed_requests":0,"zstd_raw_bytes":0,"zstd_compressed_bytes":0}},"zstd_saved_bytes":0,"models_cache_entries":1,"ws_prewarm_slots":0}}\n'
+"#,
+        upstream = origin_srv.origin(),
+    );
+    fs::write(ipv6_home.join(".local/bin/apicloud-edge"), ipv6_cli).unwrap();
+    fs::set_permissions(
+        ipv6_home.join(".local/bin/apicloud-edge"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let codex_v6 = tmp.path().join("codex_v6");
+    fs::create_dir_all(&codex_v6).unwrap();
+    fs::write(
+        codex_v6.join("config.toml"),
+        format!(
+            "# Managed by APICloud ({orig})\nmodel_provider = \"OpenAI\"\nmodel = \"gpt-6.3-astra\"\n\n[model_providers.OpenAI]\nbase_url = \"http://[::1]:18789/v1\"\nexperimental_bearer_token = \"sk-v6-test\"\nmodel_catalog_url = \"http://[::1]:18789/backend-api/codex/models\"\nname = \"OpenAI\"\nrequires_openai_auth = false\nsupports_websockets = true\nwebsocket_connect_timeout_ms = 5000\nwire_api = \"responses\"\n",
+            orig = origin_srv.origin(),
+        ),
+    )
+    .unwrap();
+    for (mode, path_env) in [
+        ("with_py", "/usr/bin:/bin:/usr/sbin:/sbin"),
+        ("no_py", no_py_bin.to_str().unwrap()),
+    ] {
+        let (rc_v6, out_v6, err_v6) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", ipv6_home.to_str().unwrap()),
+                ("CODEX_HOME", codex_v6.to_str().unwrap()),
+                ("APICLOUD_NO_PROXY", "1"),
+                ("HTTP_PROXY", "http://127.0.0.1:7897"),
+                ("NO_PROXY", "127.0.0.1,localhost"), // intentionally omits ::1
+                ("PATH", path_env),
+            ],
+            &["HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"],
+            "7\n",
+        );
+        let comb = format!("{out_v6}\n{err_v6}");
+        assert_eq!(rc_v6, 0, "ipv6 diag {mode} failed:\n{comb}");
+        assert!(comb.contains("listen=[::1]:18789"), "must preserve IPv6 brackets ({mode}):\n{comb}");
+        assert!(comb.contains("route=direct "), "must display clean route suffix ({mode}):\n{comb}");
+        assert!(comb.contains("NO_PROXY 未豁免回环地址"), "missing ::1 must warn ({mode}):\n{comb}");
+    }
+
+    // 3. Daemon offline -> Menu 7 warns AND Menu 1 safely falls back to direct public URLs
+    fs::write(&state_flag, "0").unwrap();
+    let (code7_off, stdout7_off, stderr7_off) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", fake_home.to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "1"),
+        ],
+        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"],
+        "7\n",
+    );
+    assert_eq!(code7_off, 0);
+    assert!(
+        format!("{stdout7_off}\n{stderr7_off}").contains("守护进程未运行或未安装"),
+        "{stdout7_off}\n{stderr7_off}"
+    );
+
+    let (code1_fb, stdout1_fb, stderr1_fb) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", fake_home.to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-edge-coord-1"),
+            ("APICLOUD_NO_PROXY", "1"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(code1_fb, 0, "offline fallback failed: {stdout1_fb}\n{stderr1_fb}");
+    assert!(stdout1_fb.contains("已自动回退为直连公网地址"), "{stdout1_fb}");
+    let cfg_fb = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(cfg_fb.contains(&format!("base_url = \"{}\"", origin_srv.base_url())), "{cfg_fb}");
+    assert!(
+        cfg_fb.contains(&format!("model_catalog_url = \"{}/backend-api/codex/models\"", origin_srv.origin())),
+        "{cfg_fb}"
+    );
+
+    // 4. Menu 6 removes io.apicloud.edge.plist via `disable --no-codex-edit` AND restores config.toml losslessly
+    let plist_file = launch_agents_dir.join("io.apicloud.edge.plist");
+    fs::write(&plist_file, "<plist/>").unwrap();
+    let (code6, stdout6, stderr6) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", fake_home.to_str().unwrap()),
+            ("CODEX_HOME", codex_dir.to_str().unwrap()),
+        ],
+        &[],
+        "6\n",
+    );
+    assert_eq!(code6, 0, "menu 6 failed: {stdout6}\n{stderr6}");
+    assert!(!plist_file.exists(), "menu 6 must remove io.apicloud.edge.plist");
+    assert!(stdout6.contains("已同步停用并卸载 apicloud-edge"), "{stdout6}");
+    let log_txt = fs::read_to_string(&edge_log).unwrap();
+    assert!(log_txt.contains("disable --no-codex-edit"), "{log_txt}");
+    let cfg_restored = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert_eq!(cfg_restored, "[mcp_servers.demo]\ncommand = \"demo\"\n");
+
+    // 5. Menu a) on macOS Apple Silicon: fallback on 404, SHA256 verification, single-member tar check,
+    //    new-inode install into ~/.local/bin/apicloud-edge & invocation of `enable --upstream <origin>`.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let dl_stage = tmp.path().join("dl_stage");
+        fs::create_dir_all(&dl_stage).unwrap();
+        let enable_marker = tmp.path().join("enabled_upstream.txt");
+        let fake_payload = format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" > \"{}\"\nexit 0\n",
+            enable_marker.display()
+        );
+        fs::write(dl_stage.join("apicloud-edge"), &fake_payload).unwrap();
+        fs::set_permissions(dl_stage.join("apicloud-edge"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tar_path = tmp.path().join("apicloud-edge-0.2.1-deadbee-darwin-arm64.tar.gz");
+        let tar_ok = Command::new("tar")
+            .env("COPYFILE_DISABLE", "1")
+            .args([
+                "--no-xattrs",
+                "-czf",
+                tar_path.to_str().unwrap(),
+                "-C",
+                dl_stage.to_str().unwrap(),
+                "apicloud-edge",
+            ])
+            .status()
+            .expect("pack valid edge tar");
+        assert!(tar_ok.success());
+        let tar_bytes = fs::read(&tar_path).unwrap();
+
+        let sha_out = Command::new("shasum")
+            .args(["-a", "256", tar_path.to_str().unwrap()])
+            .output()
+            .expect("shasum tar");
+        let valid_sha = String::from_utf8_lossy(&sha_out.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+
+        let bad_sha = Arc::new(AtomicBool::new(true));
+        let bs_bg = Arc::clone(&bad_sha);
+        let tar_bytes_bg = tar_bytes.clone();
+        let valid_sha_bg = valid_sha.clone();
+        let fallback_srv = MockRouterServer::start(move |path, _auth| {
+            if path.ends_with("/manifest.json") {
+                let sha = if bs_bg.load(Ordering::SeqCst) {
+                    "0".repeat(64)
+                } else {
+                    valid_sha_bg.clone()
+                };
+                let body = format!(
+                    r#"{{"version":"0.2.1","revision":"deadbee","target":"aarch64-apple-darwin","asset":"apicloud-edge-0.2.1-deadbee-darwin-arm64.tar.gz","sha256":"{}"}}"#,
+                    sha
+                );
+                ("200 OK", "application/json", body.into_bytes())
+            } else if path.ends_with("apicloud-edge-0.2.1-deadbee-darwin-arm64.tar.gz") {
+                ("200 OK", "application/gzip", tar_bytes_bg.clone())
+            } else {
+                ("404 Not Found", "text/plain", b"not found".to_vec())
+            }
+        });
+
+        // 5a. Primary origin returns 404 on /downloads/manifest.json -> falls back to fallback_srv ->
+        //     tampered SHA256 MUST fail closed without overwriting ~/.local/bin/apicloud-edge
+        let install_home = tmp.path().join("install_home");
+        fs::create_dir_all(&install_home).unwrap();
+        let (rc_bad_sha, out_bs, err_bs) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", install_home.to_str().unwrap()),
+                ("CODEX_HOME", codex_dir.to_str().unwrap()),
+                ("APICLOUD_EDGE_FALLBACK_BASE", &fallback_srv.origin()),
+            ],
+            &[],
+            "a\n1\n",
+        );
+        assert_ne!(rc_bad_sha, 0, "tampered SHA256 must fail");
+        let combined_bs = format!("{out_bs}\n{err_bs}");
+        assert!(combined_bs.contains("SHA-256 校验失败"), "{combined_bs}");
+        assert!(!install_home.join(".local/bin/apicloud-edge").exists());
+
+        // 5b. Valid SHA256 installs cleanly with 0755 & invokes `enable --upstream <origin>`
+        bad_sha.store(false, Ordering::SeqCst);
+        let (rc_ok, out_ok, err_ok) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", install_home.to_str().unwrap()),
+                ("CODEX_HOME", codex_dir.to_str().unwrap()),
+                ("APICLOUD_EDGE_FALLBACK_BASE", &fallback_srv.origin()),
+            ],
+            &[],
+            "a\n1\n",
+        );
+        assert_eq!(rc_ok, 0, "menu a install failed: stdout={out_ok}\nstderr={err_ok}");
+        assert!(out_ok.contains("SHA-256 校验通过"), "{out_ok}");
+        assert!(install_home.join(".local/bin/apicloud-edge").is_file());
+        let mode = fs::metadata(install_home.join(".local/bin/apicloud-edge"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+        let enabled_args = fs::read_to_string(&enable_marker).unwrap();
+        assert!(
+            enabled_args.contains(&format!("enable --upstream {}", origin_srv.origin())),
+            "unexpected enable args: {enabled_args}"
+        );
+
+        // 5c. Primary origin returning SPA `200 text/html` for `/downloads/manifest.json` MUST ALSO
+        //     automatically fall back to GitHub Release (`APICLOUD_EDGE_FALLBACK_BASE`) and succeed!
+        let spa_origin_srv = MockRouterServer::start(|_path, _auth| {
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><body>APICloud SPA</body></html>".to_vec(),
+            )
+        });
+        let spa_script = materialize_script(
+            tmp.path(),
+            &spa_origin_srv.origin(),
+            &spa_origin_srv.base_url(),
+        );
+        let spa_home = tmp.path().join("install_home_spa");
+        fs::create_dir_all(&spa_home).unwrap();
+        let (rc_spa, out_spa, err_spa) = run_script_headless_pipe(
+            &spa_script,
+            &[
+                ("HOME", spa_home.to_str().unwrap()),
+                ("CODEX_HOME", codex_dir.to_str().unwrap()),
+                ("APICLOUD_EDGE_FALLBACK_BASE", &fallback_srv.origin()),
+            ],
+            &[],
+            "a\n1\n",
+        );
+        assert_eq!(
+            rc_spa, 0,
+            "SPA 200 text/html fallback failed: stdout={out_spa}\nstderr={err_spa}"
+        );
+        assert!(out_spa.contains("SPA HTML fallback"), "{out_spa}");
+        assert!(spa_home.join(".local/bin/apicloud-edge").is_file());
+    }
+}

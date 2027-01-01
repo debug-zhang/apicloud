@@ -23,8 +23,11 @@ jobs:
       - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-audit
-      - name: RustSec cargo-audit
+      - name: RustSec cargo-audit (backend)
         working-directory: backend
+        run: cargo audit
+      - name: RustSec cargo-audit (edge)
+        working-directory: edge
         run: cargo audit
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:

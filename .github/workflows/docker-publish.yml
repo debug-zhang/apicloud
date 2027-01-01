@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Assert release tag matches Cargo.toml and package.json
+      - name: Assert release tag matches Cargo.toml, edge/Cargo.toml, and package.json
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -48,13 +48,15 @@ jobs:
 
           with open("backend/Cargo.toml", "rb") as f:
               cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
+          with open("edge/Cargo.toml", "rb") as f:
+              edge_ver = tomllib.load(f)["package"]["version"]
           with open("frontend/package.json", "r", encoding="utf-8") as f:
               fe_ver = json.load(f)["version"]
 
-          print(f"Release tag={tag} (expected={expected}), Cargo.toml={cargo_ver}, package.json={fe_ver}")
-          if cargo_ver != expected or fe_ver != expected:
+          print(f"Release tag={tag} (expected={expected}), backend={cargo_ver}, edge={edge_ver}, frontend={fe_ver}")
+          if cargo_ver != expected or edge_ver != expected or fe_ver != expected:
               print(
-                  f"ERROR: Release version mismatch! tag={expected}, Cargo.toml={cargo_ver}, package.json={fe_ver}",
+                  f"ERROR: Release version mismatch! tag={expected}, backend={cargo_ver}, edge={edge_ver}, frontend={fe_ver}",
                   file=sys.stderr,
               )
               sys.exit(1)

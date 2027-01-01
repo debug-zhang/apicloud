@@ -1534,9 +1534,15 @@ class TestC3EnvAlignment(_TempRepoMixin):
 
 
 class TestC4VersionsAndPolicies(_TempRepoMixin):
-    def test_c4_detects_version_drift(self) -> None:
-        self.write("backend/Cargo.toml", '[workspace.package]\nversion = "0.1.2"\n')
-        self.write("frontend/package.json", '{"version":"0.1.1"}\n')
+    def _seed_c4(
+        self,
+        backend_ver: str = "0.2.1",
+        frontend_ver: str = "0.2.1",
+        edge_ver: str = "0.2.1",
+    ) -> None:
+        self.write("backend/Cargo.toml", f'[workspace.package]\nversion = "{backend_ver}"\n')
+        self.write("frontend/package.json", f'{{"version":"{frontend_ver}"}}\n')
+        self.write("edge/Cargo.toml", f'[package]\nname = "apicloud-edge"\nversion = "{edge_ver}"\n')
         self.write(
             "backend/crates/apicloud-server/src/lib.rs",
             'const ROBOTS_TXT_CONTENT: &str = "User-agent: *\\nDisallow: /\\n";\n'
@@ -1549,8 +1555,23 @@ class TestC4VersionsAndPolicies(_TempRepoMixin):
         self.write("deploy/Dockerfile", "FROM node:26-alpine\n")
         self.write("README.md", "**Node.js** `26+`\n")
         self.write("README_CN.md", "**Node.js** `26+`\n")
+
+    def test_c4_passes_valid_fixture(self) -> None:
+        self._seed_c4()
+        self.assertEqual(MOD.check_c4_versions_and_policies(), [])
+
+    def test_c4_detects_version_drift(self) -> None:
+        self._seed_c4(backend_ver="0.1.2", frontend_ver="0.1.1", edge_ver="0.1.2")
         errs = MOD.check_c4_versions_and_policies()
         self.assertTrue(any("0.1.2" in e and "0.1.1" in e for e in errs), errs)
+
+    def test_c4_detects_edge_version_drift(self) -> None:
+        self._seed_c4(backend_ver="0.2.1", frontend_ver="0.2.1", edge_ver="0.2.0")
+        errs = MOD.check_c4_versions_and_policies()
+        self.assertTrue(
+            any("edge/Cargo.toml" in e and "0.2.0" in e and "0.2.1" in e for e in errs),
+            errs,
+        )
 
 
 class TestC9CoverageAndModels(_TempRepoMixin):

@@ -6,6 +6,7 @@
 # After launch, pick a menu item:
 #   1..5 = switch to an APICloud model   6 = remove APICloud config (preserves all other sections)
 #   7    = read-only network latency & config diagnostics
+#   a    = local macOS Apple Silicon network accelerator (apicloud-edge)
 #
 # Preserves existing mcp_servers, profiles, projects, multiline strings, and other sections in config.toml.
 # Compatible with macOS bash 3.2+, BSD awk, and Linux.
@@ -107,6 +108,7 @@ set -uo pipefail
   # Track temporary files, directories & TTY echo state for guaranteed cleanup on EXIT/HUP/INT/QUIT/TERM (R2-083, R2-087)
   CLEANUP_FILES=()
   CLEANUP_DIRS=()
+  CLEANUP_RM_DIRS=()
   ACTIVE_BG_PID=""
   TTY_ECHO_MUTED=0
 
@@ -116,6 +118,10 @@ set -uo pipefail
 
   register_temp_dir() {
     CLEANUP_DIRS+=("$1")
+  }
+
+  register_temp_rm_dir() {
+    CLEANUP_RM_DIRS+=("$1")
   }
 
   cleanup_on_exit() {
@@ -137,6 +143,14 @@ set -uo pipefail
     if [ "${#CLEANUP_DIRS[@]}" -gt 0 ]; then
       for d in "${CLEANUP_DIRS[@]}"; do
         [ -n "$d" ] && rmdir -- "$d" 2>/dev/null || true
+      done
+    fi
+    local rd
+    if [ "${#CLEANUP_RM_DIRS[@]}" -gt 0 ]; then
+      for rd in "${CLEANUP_RM_DIRS[@]}"; do
+        if [ -n "$rd" ] && [ "$rd" != "/" ] && [ -d "$rd" ]; then
+          rm -rf -- "$rd" 2>/dev/null || true
+        fi
       done
     fi
   }
@@ -2638,6 +2652,636 @@ EOF
     fi
   }
 
+  # ---------------------------------------------------------------------------
+  # apicloud-edge (macOS Apple Silicon local network accelerator) coordination
+  # ---------------------------------------------------------------------------
+
+  is_darwin_arm64() {
+    local os_name=""
+    local arch_name=""
+    os_name="$(uname -s 2>/dev/null || true)"
+    arch_name="$(uname -m 2>/dev/null || true)"
+    [ "$os_name" = "Darwin" ] && [ "$arch_name" = "arm64" ]
+  }
+
+  find_apicloud_edge_bin() {
+    local norm_home=""
+    if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+      norm_home="$(trim_trailing_slashes "$HOME")"
+      local local_bin=""
+      if [ "$norm_home" = "/" ]; then
+        local_bin="/.local/bin/apicloud-edge"
+      else
+        local_bin="${norm_home}/.local/bin/apicloud-edge"
+      fi
+      if [ -x "$local_bin" ] && [ ! -d "$local_bin" ]; then
+        printf '%s' "$local_bin"
+        return 0
+      fi
+    fi
+    local path_bin=""
+    path_bin="$(command -v apicloud-edge 2>/dev/null || true)"
+    if [ -n "$path_bin" ] && [ -x "$path_bin" ] && [ ! -d "$path_bin" ]; then
+      printf '%s' "$path_bin"
+      return 0
+    fi
+    return 1
+  }
+
+  edge_launchd_plist_path() {
+    if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
+      return 1
+    fi
+    local norm_home=""
+    norm_home="$(trim_trailing_slashes "$HOME")"
+    if [ "$norm_home" = "/" ]; then
+      printf '/Library/LaunchAgents/io.apicloud.edge.plist'
+    else
+      printf '%s/Library/LaunchAgents/io.apicloud.edge.plist' "$norm_home"
+    fi
+    return 0
+  }
+
+  is_loopback_http_url() {
+    local raw="$1"
+    local lc=""
+    lc="$(printf '%s' "$raw" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    case "$lc" in
+      http://*)
+        local rest="${lc#http://}"
+        local authority="${rest%%/*}"
+        authority="${authority%%\?*}"
+        authority="${authority%%#*}"
+        case "$authority" in
+          *@*) return 1 ;;
+        esac
+        case "$authority" in
+          127.0.0.1:[0-9]*|localhost:[0-9]*|\[::1\]:[0-9]*)
+            local port="${authority##*:}"
+            case "$port" in
+              ''|*[!0-9]*) return 1 ;;
+              *) return 0 ;;
+            esac
+            ;;
+        esac
+        return 1
+        ;;
+      *) return 1 ;;
+    esac
+  }
+
+  extract_loopback_origin() {
+    local raw="$1"
+    if ! is_loopback_http_url "$raw"; then
+      return 1
+    fi
+    local lc=""
+    lc="$(printf '%s' "$raw" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    local rest="${lc#http://}"
+    local authority="${rest%%/*}"
+    authority="${authority%%\?*}"
+    authority="${authority%%#*}"
+    printf 'http://%s' "$authority"
+    return 0
+  }
+
+  detect_existing_openai_base_url() {
+    if [ ! -f "$CONFIG_FILE" ] || [ -d "$CONFIG_FILE" ]; then
+      return 0
+    fi
+    if has_nul_bytes "$CONFIG_FILE"; then
+      return 0
+    fi
+    LC_ALL=C awk "${TOML_AWK_LIB}"'
+      BEGIN {
+        init_toml()
+        in_sec = 0; in_oai = 0; cur_provider = ""; cur_base = ""
+        st["in_dq"] = 0; st["in_sq"] = 0; st["bracket"] = 0; st["brace"] = 0
+      }
+      {
+        line = $0
+        if (NR == 1) sub(/^\357\273\277/, "", line)
+        sub(/\r$/, "", line)
+        in_ml = (st["in_dq"] || st["in_sq"])
+        if (!in_ml && st["bracket"] == 0 && st["brace"] == 0) {
+          delete hparts
+          hcnt = parse_table_header(line, hparts)
+          if (hcnt > 0) {
+            in_sec = 1
+            in_oai = (!hparts["is_arr"] && hcnt == 2 && hparts[1] == "model_providers" && hparts[2] == "OpenAI") ? 1 : 0
+            next
+          }
+          delete kparts
+          kcnt = parse_key_path(line, kparts)
+          if (!in_sec && kcnt == 1 && kparts[1] == "model_provider") {
+            delete pres
+            if (parse_toml_string_value(line, kparts["eq_pos"], pres)) cur_provider = pres["val"]
+          } else if ((in_oai && kcnt == 1 && kparts[1] == "base_url") || (!in_sec && kcnt == 3 && kparts[1] == "model_providers" && kparts[2] == "OpenAI" && kparts[3] == "base_url")) {
+            delete bres
+            if (parse_toml_string_value(line, kparts["eq_pos"], bres)) cur_base = bres["val"]
+          }
+        }
+        scan_toml_state(line, st)
+      }
+      END {
+        if (cur_provider == "OpenAI" && cur_base != "") {
+          sub(/\/+$/, "", cur_base)
+          print cur_base
+        }
+      }
+    ' "$CONFIG_FILE" 2>/dev/null || true
+  }
+
+  # Query `apicloud-edge status --json` (real `DaemonStatusPayload` schema) and output safe single-line pipe-delimited fields:
+  # running|listen_addr|active_upstream|active_route_id|active_cf_pop|models_cache_hits|zstd_compressed_requests|zstd_saved_bytes|ws_prewarm_hits
+  query_edge_status_fields() {
+    local edge_bin="$1"
+    local raw_json=""
+    raw_json="$("$edge_bin" status --json 2>/dev/null || true)"
+    [ -n "$raw_json" ] || return 1
+    if command -v python3 >/dev/null 2>&1; then
+      printf '%s' "$raw_json" | python3 -c '
+import json, re, sys
+def clean(v):
+    s = "" if v is None else str(v)
+    return re.sub(r"[^A-Za-z0-9._:/\[\]+-]", "", s)[:128]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.exit(1)
+listen = clean(d.get("listen_addr", ""))
+if "running" in d:
+    running = "1" if d.get("running") is True else "0"
+else:
+    running = "1" if (listen and d.get("pid")) else "0"
+routes = d.get("routes") if isinstance(d.get("routes"), list) else []
+active_item = next((r for r in routes if isinstance(r, dict) and r.get("active") is True), None)
+up_raw = d.get("active_upstream")
+if not up_raw and active_item:
+    up_raw = active_item.get("upstream")
+if not up_raw and isinstance(d.get("upstreams"), list) and d["upstreams"]:
+    up_raw = d["upstreams"][0]
+upstream = clean(up_raw or "").rstrip("/")
+route_raw = str(d.get("active_route_id") or (active_item.get("id") if active_item else "") or "")
+if "|" in route_raw:
+    route_raw = route_raw.split("|", 1)[1]
+route = clean(route_raw)
+pop_raw = d.get("active_cf_pop") or (active_item.get("cf_pop") if active_item else "")
+pop = clean(pop_raw or "")
+m = d.get("metrics") if isinstance(d.get("metrics"), dict) else {}
+ch = str(int(m.get("models_cache_hits", 0)))
+zr = str(int(m.get("zstd_compressed_requests", 0)))
+raw_b = int(m.get("zstd_raw_bytes", 0))
+comp_b = int(m.get("zstd_compressed_bytes", 0))
+zs = str(int(d.get("zstd_saved_bytes", max(0, raw_b - comp_b))))
+wh = str(int(m.get("ws_prewarm_hits", 0)))
+print(f"{running}|{listen}|{upstream}|{route}|{pop}|{ch}|{zr}|{zs}|{wh}")
+' 2>/dev/null
+      return $?
+    fi
+    printf '%s' "$raw_json" | LC_ALL=C awk '
+      function grab_str(txt, key,    pat, s) {
+        pat = "\"" key "\"[ \t]*:[ \t]*\"[^\"]*\""
+        if (match(txt, pat)) {
+          s = substr(txt, RSTART, RLENGTH)
+          sub("^\\\"" key "\\\"[ \t]*:[ \t]*\\\"", "", s)
+          sub(/"$/, "", s)
+          gsub(/[^]A-Za-z0-9._:\/[+-]/, "", s)
+          return substr(s, 1, 128)
+        }
+        return ""
+      }
+      function grab_route_suffix(txt, key,    pat, s, p) {
+        pat = "\"" key "\"[ \t]*:[ \t]*\"[^\"]*\""
+        if (match(txt, pat)) {
+          s = substr(txt, RSTART, RLENGTH)
+          sub("^\\\"" key "\\\"[ \t]*:[ \t]*\\\"", "", s)
+          sub(/"$/, "", s)
+          p = index(s, "|")
+          if (p > 0) s = substr(s, p + 1)
+          gsub(/[^]A-Za-z0-9._:\/[+-]/, "", s)
+          return substr(s, 1, 128)
+        }
+        return ""
+      }
+      function grab_num(txt, key,    pat, s) {
+        pat = "\"" key "\"[ \t]*:[ \t]*[0-9]+"
+        if (match(txt, pat)) {
+          s = substr(txt, RSTART, RLENGTH)
+          sub("^\\\"" key "\\\"[ \t]*:[ \t]*", "", s)
+          return s
+        }
+        return "0"
+      }
+      { buf = buf " " $0 }
+      END {
+        listen = grab_str(buf, "listen_addr")
+        if (buf ~ /"running"[ \t]*:[ \t]*true/) run = "1"
+        else if (buf ~ /"running"[ \t]*:[ \t]*false/) run = "0"
+        else if (listen != "" && buf ~ /"pid"[ \t]*:[ \t]*[1-9][0-9]*/) run = "1"
+        else run = "0"
+        up = grab_str(buf, "active_upstream")
+        if (up == "") up = grab_str(buf, "upstream")
+        sub(/\/+$/, "", up)
+        route = grab_route_suffix(buf, "active_route_id")
+        pop = grab_str(buf, "active_cf_pop")
+        if (pop == "") pop = grab_str(buf, "cf_pop")
+        ch = grab_num(buf, "models_cache_hits")
+        zr = grab_num(buf, "zstd_compressed_requests")
+        zs = grab_num(buf, "zstd_saved_bytes")
+        if (zs == "0") {
+          rb = grab_num(buf, "zstd_raw_bytes") + 0
+          cb = grab_num(buf, "zstd_compressed_bytes") + 0
+          if (rb > cb) zs = sprintf("%.0f", rb - cb)
+        }
+        wh = grab_num(buf, "ws_prewarm_hits")
+        printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n", run, listen, up, route, pop, ch, zr, zs, wh
+      }
+    ' 2>/dev/null
+  }
+
+  disable_edge_launchd_if_present() {
+    local plist=""
+    plist="$(edge_launchd_plist_path 2>/dev/null || true)"
+    if [ -z "$plist" ] || [ ! -e "$plist" ]; then
+      return 1
+    fi
+    local edge_bin=""
+    edge_bin="$(find_apicloud_edge_bin 2>/dev/null || true)"
+    if [ -n "$edge_bin" ]; then
+      "$edge_bin" disable --no-codex-edit >/dev/null 2>&1 || true
+    fi
+    if [ -e "$plist" ]; then
+      if command -v launchctl >/dev/null 2>&1; then
+        local uid=""
+        uid="$(id -u 2>/dev/null || true)"
+        if [ -n "$uid" ]; then
+          launchctl bootout "gui/${uid}/io.apicloud.edge" >/dev/null 2>&1 || true
+        fi
+      fi
+      rm -f -- "$plist" 2>/dev/null || true
+    fi
+    ok "已同步停用并卸载 apicloud-edge 后台守护进程 (io.apicloud.edge)。"
+    return 0
+  }
+
+  # Download an edge release artifact safely:
+  # - Production HTTPS: strictly enforces `--proto '=https' --proto-redir '=https' --max-redirs 3`
+  # - Loopback HTTP (local tests only): permits http with `--noproxy '*'` and blocks non-loopback plain HTTP
+  edge_curl_download() {
+    local url="$1"
+    local out_file="$2"
+    local max_bytes="${3:-31457280}"
+    EDGE_DL_HTTP_CODE="000"
+    EDGE_DL_CONTENT_TYPE=""
+    EDGE_DL_RC=0
+
+    local curl_args=()
+    case "$url" in
+      https://*)
+        curl_args=(-q -sSL --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 60 --max-filesize "$max_bytes" -o "$out_file" -w '%{http_code}|%{content_type}')
+        if [ "${APICLOUD_NO_PROXY:-0}" = "1" ]; then
+          curl_args=(-q --noproxy '*' -sSL --proto '=https' --proto-redir '=https' --max-redirs 3 --connect-timeout 10 --max-time 60 --max-filesize "$max_bytes" -o "$out_file" -w '%{http_code}|%{content_type}')
+        fi
+        ;;
+      *)
+        if is_loopback_http_url "$url"; then
+          curl_args=(-q --noproxy '*' -sSL --proto '=http,https' --proto-redir '=http,https' --max-redirs 3 --connect-timeout 10 --max-time 60 --max-filesize "$max_bytes" -o "$out_file" -w '%{http_code}|%{content_type}')
+        else
+          err "安全策略拒绝通过非 HTTPS 地址下载二进制产物: ${url}"
+          return 1
+        fi
+        ;;
+    esac
+
+    local meta=""
+    meta="$(LC_ALL=C curl "${curl_args[@]}" -- "$url" 2>/dev/null)" || EDGE_DL_RC=$?
+    EDGE_DL_HTTP_CODE="${meta%%|*}"
+    EDGE_DL_CONTENT_TYPE="${meta#*|}"
+    [ -z "$EDGE_DL_HTTP_CODE" ] && EDGE_DL_HTTP_CODE="000"
+    if [ "$EDGE_DL_RC" -eq 0 ] && [ "$EDGE_DL_HTTP_CODE" = "200" ]; then
+      return 0
+    fi
+    return 1
+  }
+
+  is_spa_html_fallback() {
+    local ct="$1"
+    local body_file="$2"
+    if printf '%s' "$ct" | LC_ALL=C grep -qi 'text/html'; then
+      return 0
+    fi
+    if [ -s "$body_file" ]; then
+      local first_non_ws=""
+      first_non_ws="$(LC_ALL=C tr -d ' \t\r\n' < "$body_file" 2>/dev/null | head -c 1 || true)"
+      if [ "$first_non_ws" = "<" ]; then
+        return 0
+      fi
+    fi
+    return 1
+  }
+
+  # Parse manifest.json -> `version|asset|sha256|target` with strict regex validation (blocks path traversal).
+  parse_edge_manifest_json() {
+    local manifest_file="$1"
+    [ -s "$manifest_file" ] || return 1
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$manifest_file" <<'PY' 2>/dev/null
+import json, re, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        d = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.exit(1)
+ver = str(d.get("version", "")).strip()
+asset = str(d.get("asset", "")).strip()
+sha = str(d.get("sha256", "")).strip().lower()
+target = str(d.get("target", "")).strip()
+if not re.fullmatch(r"[0-9A-Za-z._+-]{1,32}", ver):
+    sys.exit(1)
+if not re.fullmatch(r"[A-Za-z0-9._-]+\.tar\.gz", asset) or ".." in asset:
+    sys.exit(1)
+if not re.fullmatch(r"[0-9a-f]{64}", sha):
+    sys.exit(1)
+if target and target != "aarch64-apple-darwin":
+    sys.exit(1)
+print(f"{ver}|{asset}|{sha}|{target}")
+PY
+      return $?
+    fi
+    LC_ALL=C awk '
+      function grab(txt, key,    pat, s) {
+        pat = "\"" key "\"[ \t]*:[ \t]*\"[^\"]*\""
+        if (match(txt, pat)) {
+          s = substr(txt, RSTART, RLENGTH)
+          sub("^\\\"" key "\\\"[ \t]*:[ \t]*\\\"", "", s)
+          sub(/"$/, "", s)
+          return s
+        }
+        return ""
+      }
+      { buf = buf " " $0 }
+      END {
+        ver = grab(buf, "version")
+        asset = grab(buf, "asset")
+        sha = tolower(grab(buf, "sha256"))
+        target = grab(buf, "target")
+        if (!(ver ~ /^[0-9A-Za-z._+-]+$/) || length(ver) > 32) exit 1
+        if (!(asset ~ /^[A-Za-z0-9._-]+\.tar\.gz$/) || index(asset, "..") > 0) exit 1
+        if (!(sha ~ /^[0-9a-f]+$/) || length(sha) != 64) exit 1
+        if (target != "" && target != "aarch64-apple-darwin") exit 1
+        printf "%s|%s|%s|%s\n", ver, asset, sha, target
+      }
+    ' "$manifest_file" 2>/dev/null
+  }
+
+  install_or_upgrade_apicloud_edge() {
+    if ! is_darwin_arm64; then
+      warn "apicloud-edge 目前仅支持 macOS Apple Silicon (Darwin arm64)；当前平台 ($(uname -s 2>/dev/null || echo unknown)/$(uname -m 2>/dev/null || echo unknown)) 可直接使用默认直连配置。"
+      return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1 || ! command -v shasum >/dev/null 2>&1; then
+      err "缺少安装依赖命令（需要 curl、tar、shasum）。"
+      return 1
+    fi
+    if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
+      err "HOME 目录无效，无法安装 apicloud-edge。"
+      return 1
+    fi
+
+    local clean_origin=""
+    clean_origin="$(trim_trailing_slashes "$APICLOUD_ORIGIN")"
+    local work_dir=""
+    work_dir="$(mktemp -d -- "${TMPDIR:-/tmp}/apicloud-edge-dl.XXXXXX")" || { err "无法创建临时下载目录"; return 1; }
+    chmod 700 "$work_dir" 2>/dev/null || true
+    register_temp_rm_dir "$work_dir"
+
+    local manifest_file="${work_dir}/manifest.json"
+    local source_base="${clean_origin}/downloads"
+    local fallback_base="${APICLOUD_EDGE_FALLBACK_BASE:-https://github.com/debug-zhang/apicloud/releases/latest/download}"
+    fallback_base="$(trim_trailing_slashes "$fallback_base")"
+
+    info "正在从 ${source_base}/manifest.json 获取 apicloud-edge 版本清单..."
+    local need_fallback=0
+    local fallback_reason=""
+    if ! edge_curl_download "${source_base}/manifest.json" "$manifest_file" 65536; then
+      if [ "$EDGE_DL_HTTP_CODE" = "404" ] && [ -n "$fallback_base" ]; then
+        need_fallback=1
+        fallback_reason="HTTP 404"
+      else
+        err "无法下载 apicloud-edge manifest.json (HTTP ${EDGE_DL_HTTP_CODE}, rc=${EDGE_DL_RC})。"
+        return 1
+      fi
+    elif is_spa_html_fallback "$EDGE_DL_CONTENT_TYPE" "$manifest_file" && [ -n "$fallback_base" ]; then
+      # APICloud SPA ServeDir fallback serves index.html (HTTP 200 text/html) when Nginx /downloads/ is not mounted
+      need_fallback=1
+      fallback_reason="SPA HTML fallback"
+    fi
+
+    if [ "$need_fallback" = "1" ]; then
+      warn "网关镜像暂未托管 /downloads/manifest.json (${fallback_reason})，自动回退至 GitHub Release 下载源..."
+      source_base="$fallback_base"
+      if ! edge_curl_download "${source_base}/manifest.json" "$manifest_file" 65536; then
+        err "无法下载 apicloud-edge manifest.json (HTTP ${EDGE_DL_HTTP_CODE}, rc=${EDGE_DL_RC})。"
+        return 1
+      fi
+    fi
+
+    local parsed=""
+    if ! parsed="$(parse_edge_manifest_json "$manifest_file")" || [ -z "$parsed" ]; then
+      err "manifest.json 格式非法或包含不安全字段，已中止安装。"
+      return 1
+    fi
+    local m_ver="${parsed%%|*}"
+    local m_rest="${parsed#*|}"
+    local m_asset="${m_rest%%|*}"
+    local m_rest2="${m_rest#*|}"
+    local m_sha="${m_rest2%%|*}"
+
+    local tar_file="${work_dir}/${m_asset}"
+    info "正在下载 ${m_asset} (v${m_ver})..."
+    if ! edge_curl_download "${source_base}/${m_asset}" "$tar_file" 31457280; then
+      err "下载 ${m_asset} 失败 (HTTP ${EDGE_DL_HTTP_CODE}, rc=${EDGE_DL_RC})。"
+      return 1
+    fi
+
+    local actual_sha=""
+    actual_sha="$(shasum -a 256 -- "$tar_file" 2>/dev/null | LC_ALL=C awk '{print tolower($1)}')"
+    if [ -z "$actual_sha" ] || [ "$actual_sha" != "$m_sha" ]; then
+      err "SHA-256 校验失败！期望 ${m_sha}，实际 ${actual_sha:-empty}，已中止安装。"
+      return 1
+    fi
+    ok "SHA-256 校验通过 (${actual_sha})。"
+
+    local members=""
+    members="$(tar -tzf "$tar_file" 2>/dev/null || true)"
+    if [ "$members" != "apicloud-edge" ]; then
+      err "压缩包成员校验失败（仅允许单文件 apicloud-edge），已中止安装。"
+      return 1
+    fi
+
+    local extract_dir="${work_dir}/extract"
+    mkdir -p -- "$extract_dir" || { err "无法创建解压目录"; return 1; }
+    if ! tar -xzf "$tar_file" -C "$extract_dir" apicloud-edge; then
+      err "解压 ${m_asset} 失败。"
+      return 1
+    fi
+    if [ ! -f "${extract_dir}/apicloud-edge" ] || [ -L "${extract_dir}/apicloud-edge" ]; then
+      err "解压产物不是普通文件，已中止安装。"
+      return 1
+    fi
+
+    local norm_home=""
+    norm_home="$(trim_trailing_slashes "$HOME")"
+    local install_dir="${norm_home}/.local/bin"
+    if [ "$norm_home" = "/" ]; then
+      install_dir="/.local/bin"
+    fi
+    mkdir -p -- "$install_dir" || { err "无法创建安装目录: ${install_dir}"; return 1; }
+
+    # Apple Silicon safe install: create a brand-new inode in the target directory, clear quarantine,
+    # ensure valid code signature, and atomically rename into place (prevents arm64 vnode SIGKILL).
+    local staging=""
+    staging="$(mktemp -- "${install_dir}/.apicloud-edge.new.XXXXXX")" || { err "无法创建目标目录临时文件"; return 1; }
+    register_temp_file "$staging"
+    if ! cp -- "${extract_dir}/apicloud-edge" "$staging"; then
+      err "复制新二进制失败。"
+      return 1
+    fi
+    chmod 0755 "$staging" || { err "设置可执行权限失败"; return 1; }
+    if command -v xattr >/dev/null 2>&1; then
+      xattr -d com.apple.quarantine "$staging" 2>/dev/null || true
+    fi
+    if command -v codesign >/dev/null 2>&1; then
+      if ! codesign --verify --strict "$staging" 2>/dev/null; then
+        codesign -s - --force "$staging" >/dev/null 2>&1 || {
+          err "macOS Apple Silicon 代码签名失败，已中止替换。"
+          return 1
+        }
+      fi
+    fi
+
+    local target_bin="${install_dir}/apicloud-edge"
+    if ! mv -f -- "$staging" "$target_bin"; then
+      err "原子替换 ${target_bin} 失败。"
+      return 1
+    fi
+    ok "已安装 apicloud-edge v${m_ver} 至 ${target_bin}。"
+
+    local plist=""
+    plist="$(edge_launchd_plist_path 2>/dev/null || true)"
+    local uid=""
+    uid="$(id -u 2>/dev/null || true)"
+    if [ -n "$plist" ] && [ -f "$plist" ] && [ -n "$uid" ] && command -v launchctl >/dev/null 2>&1 && launchctl print "gui/${uid}/io.apicloud.edge" >/dev/null 2>&1; then
+      info "检测到 io.apicloud.edge 已运行，正在热重启加载新版本..."
+      local need_reenable=0
+      if launchctl kickstart -k "gui/${uid}/io.apicloud.edge" >/dev/null 2>&1; then
+        # Verify Codex config & daemon upstream actually match current clean_origin after hot-upgrade
+        local cur_base=""
+        cur_base="$(detect_existing_openai_base_url || true)"
+        local post_st=""
+        post_st="$(query_edge_status_fields "$target_bin" || true)"
+        local post_up=""
+        if [ -n "$post_st" ]; then
+          local p_r1="${post_st#*|}"
+          local p_r2="${p_r1#*|}"
+          post_up="${p_r2%%|*}"
+        fi
+        if [ -z "$cur_base" ] || ! is_loopback_http_url "$cur_base" || [ "$post_up" != "$clean_origin" ]; then
+          need_reenable=1
+        else
+          ok "apicloud-edge 已无缝升级并重启完成。"
+        fi
+      else
+        warn "launchctl kickstart 返回非零，尝试重新执行 enable..."
+        need_reenable=1
+      fi
+      if [ "$need_reenable" = "1" ]; then
+        info "同步更新 apicloud-edge 上游与 Codex 本地加速配置 (${clean_origin})..."
+        "$target_bin" enable --upstream "$clean_origin" || return 1
+      fi
+    else
+      info "正在启用 apicloud-edge 并接入 ${clean_origin}..."
+      "$target_bin" enable --upstream "$clean_origin" || return 1
+    fi
+    return 0
+  }
+
+  manage_apicloud_edge_menu() {
+    if ! is_darwin_arm64; then
+      warn "apicloud-edge 本地网络加速目前仅支持 macOS Apple Silicon (Darwin arm64)。"
+      info "当前系统为 $(uname -s 2>/dev/null || echo unknown)/$(uname -m 2>/dev/null || echo unknown)，请使用菜单 1-5 的直连配置与菜单 7 的延迟诊断。"
+      return 0
+    fi
+
+    local edge_bin=""
+    edge_bin="$(find_apicloud_edge_bin 2>/dev/null || true)"
+    printf "\n%b==================================================%b\n" "$C_BLUE" "$C_RESET"
+    printf "%b  APICloud 本地网络加速 (apicloud-edge · Apple Silicon)%b\n" "$C_BOLD" "$C_RESET"
+    if [ -n "$edge_bin" ]; then
+      printf "  %b已安装路径: %s%b\n" "$C_DIM" "$edge_bin" "$C_RESET"
+    else
+      printf "  %b当前状态: 尚未安装%b\n" "$C_DIM" "$C_RESET"
+    fi
+    printf "%b==================================================%b\n" "$C_BLUE" "$C_RESET"
+    printf "  %b1)%b 安装 / 升级并启用本地加速\n" "$C_GREEN" "$C_RESET"
+    printf "  %b2)%b 关闭本地加速并恢复直连\n" "$C_YELLOW" "$C_RESET"
+    printf "  %b3)%b 查看加速状态与自检 (status / doctor)\n" "$C_BLUE" "$C_RESET"
+    printf "  %bq)%b 退出\n\n" "$C_DIM" "$C_RESET"
+
+    local sub_choice=""
+    if ! read_tty "请选择操作 [1-3, 默认 1]: " sub_choice; then
+      return 1
+    fi
+    sub_choice="$(trim_input "$sub_choice")"
+    sub_choice="${sub_choice:-1}"
+
+    case "$sub_choice" in
+      1)
+        install_or_upgrade_apicloud_edge
+        return $?
+        ;;
+      2)
+        if [ -n "$edge_bin" ]; then
+          "$edge_bin" disable
+          return $?
+        fi
+        if disable_edge_launchd_if_present; then
+          info "请重新运行菜单 1-5 将 Codex 配置同步为直连公网地址。"
+          return 0
+        fi
+        info "未检测到已安装的 apicloud-edge。"
+        return 0
+        ;;
+      3)
+        if [ -z "$edge_bin" ]; then
+          warn "尚未安装 apicloud-edge，请先选择 1 安装并启用。"
+          return 0
+        fi
+        "$edge_bin" status || true
+        printf "\n"
+        "$edge_bin" doctor || true
+        return 0
+        ;;
+      q|Q|0)
+        info "已取消。"
+        return 0
+        ;;
+      *)
+        warn "无效选项: ${sub_choice}"
+        return 1
+        ;;
+    esac
+  }
+
+  EFFECTIVE_PROBE_BASE_URL=""
+  EFFECTIVE_PROBE_ORIGIN=""
+  EFFECTIVE_PROBE_FORCE_NOPROXY=0
+
   # Non-destructively merge APICloud top-level keys & [model_providers.OpenAI] section,
   # preserving all user-defined sections ([mcp_servers.*], [profiles.*], [projects.*], multiline strings, etc.).
   write_apicloud_config() {
@@ -2647,12 +3291,57 @@ EOF
     clean_origin="$(trim_trailing_slashes "$APICLOUD_ORIGIN")"
     clean_base_url="$(trim_trailing_slashes "$APICLOUD_BASE_URL")"
 
-    local escaped_key escaped_model escaped_origin escaped_clean_origin escaped_base_url
+    local effective_base_url="$clean_base_url"
+    local effective_catalog_origin="$clean_origin"
+    local preserved_edge_origin=""
+    local existing_base=""
+    existing_base="$(detect_existing_openai_base_url || true)"
+    if [ -n "$existing_base" ] && is_loopback_http_url "$existing_base"; then
+      local existing_lb_origin=""
+      existing_lb_origin="$(extract_loopback_origin "$existing_base" || true)"
+      local edge_bin=""
+      edge_bin="$(find_apicloud_edge_bin 2>/dev/null || true)"
+      local edge_matched=0
+      if [ -n "$edge_bin" ] && [ -n "$existing_lb_origin" ]; then
+        local st_fields=""
+        st_fields="$(query_edge_status_fields "$edge_bin" || true)"
+        if [ -n "$st_fields" ]; then
+          local st_running="${st_fields%%|*}"
+          local st_r1="${st_fields#*|}"
+          local st_listen="${st_r1%%|*}"
+          local st_r2="${st_r1#*|}"
+          local st_upstream="${st_r2%%|*}"
+          if [ "$st_running" = "1" ] && [ "$st_upstream" = "$clean_origin" ]; then
+            if [ -n "$st_listen" ]; then
+              preserved_edge_origin="http://${st_listen}"
+            else
+              preserved_edge_origin="$existing_lb_origin"
+            fi
+            effective_base_url="${preserved_edge_origin}/v1"
+            effective_catalog_origin="$preserved_edge_origin"
+            edge_matched=1
+          fi
+        fi
+      fi
+      if [ "$edge_matched" = "0" ]; then
+        warn "检测到原配置指向本地回环加速地址 (${existing_base})，但 apicloud-edge 未运行或上游不匹配，已自动回退为直连公网地址 (${clean_base_url})。"
+      fi
+    fi
+
+    EFFECTIVE_PROBE_BASE_URL="$effective_base_url"
+    EFFECTIVE_PROBE_ORIGIN="$effective_catalog_origin"
+    if [ -n "$preserved_edge_origin" ]; then
+      EFFECTIVE_PROBE_FORCE_NOPROXY=1
+    else
+      EFFECTIVE_PROBE_FORCE_NOPROXY=0
+    fi
+
+    local escaped_key escaped_model escaped_origin escaped_catalog_origin escaped_base_url
     escaped_key="$(toml_escape "$api_key")"
     escaped_model="$(toml_escape "$model")"
     escaped_origin="$(toml_escape "$APICLOUD_ORIGIN")"
-    escaped_clean_origin="$(toml_escape "$clean_origin")"
-    escaped_base_url="$(toml_escape "$clean_base_url")"
+    escaped_catalog_origin="$(toml_escape "$effective_catalog_origin")"
+    escaped_base_url="$(toml_escape "$effective_base_url")"
 
     local target_file
     target_file="$(resolve_config_target "$CONFIG_FILE")" || return 1
@@ -2702,7 +3391,7 @@ EOF
       printf '\n[model_providers.OpenAI]\n'
       printf 'base_url = "%s"\n' "$escaped_base_url"
       printf 'experimental_bearer_token = "%s"\n' "$escaped_key"
-      printf 'model_catalog_url = "%s/backend-api/codex/models"\n' "$escaped_clean_origin"
+      printf 'model_catalog_url = "%s/backend-api/codex/models"\n' "$escaped_catalog_origin"
       printf 'name = "OpenAI"\n'
       printf 'requires_openai_auth = false\n'
       printf 'supports_websockets = true\n'
@@ -2729,7 +3418,11 @@ EOF
       return 1
     fi
     chmod -- 600 "$target_file" 2>/dev/null || true
-    ok "已无损合并写入 ${CONFIG_FILE} (model = ${model}，其余配置段已完整保留)"
+    if [ -n "$preserved_edge_origin" ]; then
+      ok "已无损合并写入 ${CONFIG_FILE} (model = ${model}，已保留 apicloud-edge 本地加速双地址 ${preserved_edge_origin}，其余配置段已完整保留)"
+    else
+      ok "已无损合并写入 ${CONFIG_FILE} (model = ${model}，其余配置段已完整保留)"
+    fi
     if has_flag "$tmp_flags" "CATALOG"; then
       warn "检测到旧配置包含顶层 model_catalog_json（本地静态模型表），会覆盖 APICloud 实时目录导致新模型显示为 Custom，已自动移除（原配置已备份至 ${LAST_TS_BACKUP:-$BACKUP_FILE}）。"
     fi
@@ -3048,7 +3741,7 @@ PY
 
     # `-q` MUST be the very first flag to ignore ~/.curlrc (prevents trace-ascii token leak / insecure overrides).
     local curl_args=(-q -sS -D "$hdr_file" -o "$raw_body" -w '%{http_code}|%{content_type}' --connect-timeout 6 --max-time 12 --max-filesize 5242880 --config -)
-    if [ "${APICLOUD_NO_PROXY:-0}" = "1" ]; then
+    if [ "${APICLOUD_NO_PROXY:-0}" = "1" ] || [ "${EFFECTIVE_PROBE_FORCE_NOPROXY:-0}" = "1" ]; then
       curl_args=(-q --noproxy '*' -sS -D "$hdr_file" -o "$raw_body" -w '%{http_code}|%{content_type}' --connect-timeout 6 --max-time 12 --max-filesize 5242880 --config -)
     fi
 
@@ -3181,8 +3874,8 @@ PY
       return 0
     fi
     local clean_base_url clean_origin
-    clean_base_url="$(trim_trailing_slashes "$APICLOUD_BASE_URL")"
-    clean_origin="$(trim_trailing_slashes "$APICLOUD_ORIGIN")"
+    clean_base_url="${EFFECTIVE_PROBE_BASE_URL:-$(trim_trailing_slashes "$APICLOUD_BASE_URL")}"
+    clean_origin="${EFFECTIVE_PROBE_ORIGIN:-$(trim_trailing_slashes "$APICLOUD_ORIGIN")}"
     info "正在验证 ${clean_base_url}/models 连通性与 API Key 有效性..."
     local safe_key
     if ! safe_key="$(printf '%s\n' "$api_key" | sanitize_api_key)"; then
@@ -3263,8 +3956,15 @@ PY
   # Reverse non-destructive merge: removes only APICloud-managed top-level keys & [model_providers.OpenAI],
   # preserving any MCP servers, profiles, or project settings added before OR after initial setup.
   restore_default_config() {
+    local edge_unloaded=0
+    if disable_edge_launchd_if_present; then
+      edge_unloaded=1
+    fi
+
     if [ ! -e "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ]; then
-      info "当前无 ${CONFIG_FILE}，已是默认配置。"
+      if [ "$edge_unloaded" = "0" ]; then
+        info "当前无 ${CONFIG_FILE}，已是默认配置。"
+      fi
       return 0
     fi
 
@@ -3770,6 +4470,13 @@ PY
             } else {
               cur_base_url = ""
             }
+          } else if (fname == "model_catalog_url") {
+            delete sres
+            if (parse_toml_string_value(raw_val, 1, sres)) {
+              cur_catalog_url = trim_slashes(sres["val"])
+            } else {
+              cur_catalog_url = ""
+            }
           } else if (fname == "supports_websockets") {
             bval = raw_val
             sub(/^[ \t]+/, "", bval)
@@ -3938,7 +4645,7 @@ PY
           init_toml()
           exp_base = trim_slashes(expected_base)
           in_sec = 0; in_mp = 0; in_oai = 0; in_inline_kind = ""; inline_oai_buf = ""
-          cur_provider = ""; cur_base_url = ""; ws_ok = 0; ws_to_digits = ""
+          cur_provider = ""; cur_base_url = ""; cur_catalog_url = ""; ws_ok = 0; ws_to_digits = ""
           st["in_dq"] = 0; st["in_sq"] = 0; st["bracket"] = 0; st["brace"] = 0
         }
         {
@@ -4013,8 +4720,14 @@ PY
         END {
           is_oai_prov = (cur_provider == "OpenAI") ? 1 : 0
           base_match = (is_oai_prov && cur_base_url != "" && cur_base_url == exp_base) ? 1 : 0
-          eff_ok = (is_oai_prov && base_match) ? 1 : 0
-          printf "%d|%d|%d|%s\n", is_oai_prov, base_match, (eff_ok && ws_ok) ? 1 : 0, eff_ok ? ws_to_digits : ""
+          low_base = tolower(cur_base_url)
+          is_lb = (is_oai_prov && low_base ~ /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):[0-9]+(\/|$)/ && index(low_base, "@") == 0) ? 1 : 0
+          eff_ok = (is_oai_prov && (base_match || is_lb)) ? 1 : 0
+          safe_base = cur_base_url
+          gsub(/[^]A-Za-z0-9._:\/[-]/, "", safe_base)
+          safe_cat = cur_catalog_url
+          gsub(/[^]A-Za-z0-9._:\/[-]/, "", safe_cat)
+          printf "%d|%d|%d|%d|%s|%s|%s\n", is_oai_prov, base_match, is_lb, (eff_ok && ws_ok) ? 1 : 0, eff_ok ? ws_to_digits : "", is_lb ? safe_base : "", is_lb ? safe_cat : ""
         }
       ' "$CONFIG_FILE" 2>/dev/null || true)"
 
@@ -4022,11 +4735,82 @@ PY
       local a_r1="${audit_res#*|}"
       local a_base_ok="${a_r1%%|*}"
       local a_r2="${a_r1#*|}"
-      local a_ws_ok="${a_r2%%|*}"
-      local a_ws_to="${a_r2#*|}"
+      local a_is_lb="${a_r2%%|*}"
+      local a_r3="${a_r2#*|}"
+      local a_ws_ok="${a_r3%%|*}"
+      local a_r4="${a_r3#*|}"
+      local a_ws_to="${a_r4%%|*}"
+      local a_r5="${a_r4#*|}"
+      local a_lb_base="${a_r5%%|*}"
+      local a_lb_cat="${a_r5#*|}"
 
       if [ "$a_is_oai" != "1" ]; then
         warn "本地配置审计: 当前 model_provider 未指向 APICloud (OpenAI)；建议运行菜单 1-5 完成一键配置。"
+      elif [ "$a_base_ok" != "1" ] && [ "$a_is_lb" = "1" ]; then
+        local diag_edge_bin=""
+        diag_edge_bin="$(find_apicloud_edge_bin 2>/dev/null || true)"
+        local diag_st=""
+        if [ -n "$diag_edge_bin" ]; then
+          diag_st="$(query_edge_status_fields "$diag_edge_bin" || true)"
+        fi
+        local d_run="0" d_listen="" d_up="" d_route="" d_pop="" d_ch="0" d_zr="0" d_zs="0" d_wh="0"
+        if [ -n "$diag_st" ]; then
+          d_run="${diag_st%%|*}"; diag_st="${diag_st#*|}"
+          d_listen="${diag_st%%|*}"; diag_st="${diag_st#*|}"
+          d_up="${diag_st%%|*}"; diag_st="${diag_st#*|}"
+          d_route="${diag_st%%|*}"; diag_st="${diag_st#*|}"
+          d_pop="${diag_st%%|*}"; diag_st="${diag_st#*|}"
+          d_ch="${diag_st%%|*}"; diag_st="${diag_st#*|}"
+          d_zr="${diag_st%%|*}"; diag_st="${diag_st#*|}"
+          d_zs="${diag_st%%|*}"; d_wh="${diag_st#*|}"
+        fi
+        if [ "$d_run" = "1" ]; then
+          ok "本地配置审计: 已启用 apicloud-edge 本地加速模式 (${a_lb_base} -> ${d_up:-unknown})。"
+          if [ -n "$d_up" ] && [ "$d_up" != "$clean_origin" ]; then
+            warn "本地配置审计: apicloud-edge 当前上游 (${d_up}) 与本脚本网关 (${clean_origin}) 不一致，建议运行菜单 a) 重新切换。"
+          fi
+          local lb_origin=""
+          lb_origin="$(extract_loopback_origin "$a_lb_base" || true)"
+          if [ -n "$lb_origin" ] && [ "$a_lb_cat" = "${lb_origin}/backend-api/codex/models" ]; then
+            ok "本地配置审计: model_catalog_url 已同步指向本地加速地址 (${a_lb_cat})。"
+          else
+            warn "本地配置审计: model_catalog_url (${a_lb_cat:-未设置}) 未与本地加速地址 (${lb_origin}/backend-api/codex/models) 对齐，建议运行菜单 a) 重新启用。"
+          fi
+          if [ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
+            local lb_port=""
+            lb_port="$(extract_url_port "$a_lb_base")"
+            local lb_host=""
+            lb_host="$(extract_url_host "$a_lb_base")"
+            local np_ok=0
+            if host_matches_no_proxy "127.0.0.1" "$lb_port" && host_matches_no_proxy "localhost" "$lb_port"; then
+              if [ "$lb_host" = "[::1]" ]; then
+                if host_matches_no_proxy "::1" "$lb_port"; then
+                  np_ok=1
+                fi
+              else
+                np_ok=1
+              fi
+            fi
+            if [ "$np_ok" = "1" ]; then
+              ok "本地配置审计: 当前终端代理已对回环地址 (127.0.0.1/localhost/::1) 放行 NO_PROXY。"
+            else
+              warn "本地配置审计: 检测到终端代理环境变量但 NO_PROXY 未豁免回环地址 (127.0.0.1/localhost/::1)，本地加速流量可能被代理劫持！"
+            fi
+          fi
+          info "apicloud-edge 运行状态: listen=${d_listen:-unknown} · route=${d_route:-unknown} · CF PoP=${d_pop:-N/A} · /models 命中=${d_ch} · Zstd=${d_zr} 次 (节省 ${d_zs} B) · WS 预热命中=${d_wh}"
+        else
+          warn "本地配置审计: base_url 指向本地加速地址 (${a_lb_base})，但 apicloud-edge 守护进程未运行或未安装；请运行菜单 a) 启动或切回直连。"
+        fi
+        if [ "$a_ws_ok" = "1" ]; then
+          ok "本地配置审计: supports_websockets = true 已启用。"
+        else
+          warn "本地配置审计: 未启用 supports_websockets = true（当前多轮将走 HTTP 全量重传；建议重跑菜单 1-5 升级配置）。"
+        fi
+        if [ -n "$a_ws_to" ]; then
+          ok "本地配置审计: websocket_connect_timeout_ms = ${a_ws_to}。"
+        else
+          info "本地配置审计: 未设置有效的 websocket_connect_timeout_ms（Codex 默认 15000ms；重跑菜单 1-5 将自动优化为 5000ms）。"
+        fi
       elif [ "$a_base_ok" != "1" ]; then
         warn "本地配置审计: [model_providers.OpenAI].base_url 未指向当前网关 (${clean_base_url})；建议重跑菜单 1-5 同步配置。"
       else
@@ -4108,6 +4892,11 @@ PY
     printf "  %b5)%b gpt-6.1-terra       %b(轻量稳健)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %b6)%b 恢复默认配置        %b(仅移除 APICloud 配置，保留其余配置)%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %b7)%b 网络延迟与配置诊断  %b(只读检测代理/直连延迟、WS 路径与当前配置)%b\n" "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
+    if is_darwin_arm64; then
+      printf "  %ba)%b 本地网络加速        %b(macOS Apple Silicon · apicloud-edge 安装/管理)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+    else
+      printf "  %ba)%b 本地网络加速        %b(仅 macOS Apple Silicon)%b\n" "$C_DIM" "$C_RESET" "$C_DIM" "$C_RESET"
+    fi
     printf "  %bq)%b 退出\n" "$C_DIM" "$C_RESET"
     printf "\n"
   }
@@ -4119,7 +4908,7 @@ PY
   # Loop menu prompt on invalid input with whitespace/CR trimming (R2-116)
   while true; do
     CHOICE=""
-    if ! read_tty "请选择菜单项 [1-7, 默认 1]: " CHOICE; then
+    if ! read_tty "请选择菜单项 [1-7/a, 默认 1]: " CHOICE; then
       exit 1
     fi
     CHOICE="$(trim_input "$CHOICE")"
@@ -4139,12 +4928,16 @@ PY
         diagnose_network_and_config
         exit $?
         ;;
+      a|A)
+        manage_apicloud_edge_menu
+        exit $?
+        ;;
       q|Q|0)
         info "已取消。"
         exit 0
         ;;
       *)
-        warn "无效选项: ${CHOICE}（请输入 1-7 或 q）。"
+        warn "无效选项: ${CHOICE}（请输入 1-7、a 或 q）。"
         ;;
     esac
   done

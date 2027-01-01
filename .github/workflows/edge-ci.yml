@@ -1,0 +1,74 @@
+name: Edge CI (apicloud-edge)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "edge/**"
+      - ".github/workflows/edge-ci.yml"
+      - ".github/workflows/edge-release.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "edge/**"
+      - ".github/workflows/edge-ci.yml"
+      - ".github/workflows/edge-release.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: edge-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  edge-macos:
+    name: Edge Clippy, Audit & Tests (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: edge -> target
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with:
+          tool: cargo-audit
+      - name: Guard zero aws-lc-rs dependency
+        working-directory: edge
+        run: |
+          set -euo pipefail
+          if cargo tree --locked | grep -qi 'aws-lc'; then
+            echo "ERROR: aws-lc-rs must not enter edge/ dependency graph" >&2
+            exit 1
+          fi
+      - name: RustSec cargo-audit
+        working-directory: edge
+        run: cargo audit
+      - name: Clippy (-D warnings)
+        working-directory: edge
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Unit & E2E integration tests
+        working-directory: edge
+        run: cargo test --locked
+
+  edge-linux-check:
+    name: Edge Linux Check (CodeQL compatibility)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: edge -> target
+      - name: Cargo check on Linux
+        working-directory: edge
+        run: cargo check --locked --all-targets
