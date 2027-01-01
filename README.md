@@ -29,6 +29,7 @@
   <a href="#-architecture">Architecture</a> •
   <a href="#-quick-start">Quick Start</a> •
   <a href="#-client-integration">Client Integration</a> •
+  <a href="#-performance--best-practices">Performance &amp; Best Practices</a> •
   <a href="#-configuration">Configuration</a> •
   <a href="#-development">Development</a>
 </p>
@@ -60,11 +61,11 @@ Unlike commercial or public-facing multi-provider relay platforms, APICloud is d
 
 | Area | What you can do |
 | :--- | :--- |
-| **OpenAI & Codex Protocols** | Full support for Responses API (HTTP SSE, non-streaming, `/compact`, `/input_tokens`, bidirectional WebSocket), Chat Completions bridge, passive `models-etag` catalog caching, Embeddings, Images, and Alpha Search |
+| **OpenAI & Codex Protocols** | Full support for Responses API (HTTP SSE, non-streaming, `/compact`, `/input_tokens`, bidirectional WebSocket with incremental `previous_response_id`), Chat Completions bridge, zero-copy pre-compressed (`br`/`gzip`/`zstd`) & passive `models-etag` catalog caching, `>= 16 KiB` non-`/compact` auto-zstd request compression, Embeddings, Images, and Alpha Search |
 | **High-Performance Routing** | Lock-free `ArcSwap` snapshots, FIFO sticky session queue, Efraimidis–Spirakis weighted Top-K scheduling, `CapacityShed` isolation & overload escape, proxy WAF cooldown & shared-proxy dispersion, adaptive concurrency throttling, and traffic-ratio preview |
 | **Zero-Money Quota Governance** | Calendar-window fair-use limits (**1d**: `00:00–23:59`, **7d**: `Mon 00:00–Sun 23:59`; `NULL` = unlimited, `0` = blocked) enforced in 2–3 RTT via Redis 8 integer micro-unit (`10^-8` USD) Lua scripts, plus Admin **1d/7d Quota Planner** recommendations & batch apply |
 | **Team Access Control (RBAC)** | Three-tier model in one console: **Member** (self-service API keys, Codex CLI config generator, usage/errors), **TL** (strictly read-only `GET`-only team dashboard), and **Admin** (full governance & audit trail) |
-| **Pool Reliability & Diagnostics** | Isolated per-account/proxy HTTP/2 & WebSocket pools with active keepalive, H2 burst-collapse & downgrade, OAuth anti-ban alignment (fingerprint stripping, OS profile & isolated infra cookies), first-output staging & timeouts, configurable 5h/7d & extended quota watermark auto-pause, non-SLA / pre-header `499` audit separation, and rich error-diagnostic context |
+| **Pool Reliability & Diagnostics** | Isolated per-account/proxy HTTP/2 (300s idle reuse, `TCP_NODELAY`, bounded 30s / 256-entry SSRF-safe DNS cache) & WebSocket pools with active keepalive, H2 burst-collapse & downgrade, OAuth anti-ban alignment (fingerprint stripping, OS profile & isolated infra cookies), progressive SSE/WS first-output commit (1.2s fault-observation grace preserving instant failover), configurable 5h/7d & extended quota watermark auto-pause, non-SLA / pre-header `499` audit separation, and rich error-diagnostic context |
 | **Unified Web Console** | Embedded React 19 + Tailwind CSS v4 **Luminescent Spatial M3** interface (Light & True Dark) with `⌘K` command palette, inline account status/schedulable switches, proxy expiry tracking & batch import, shareable 3-step OAuth PKCE onboarding, and live log-level reload |
 
 ### Protocols & Endpoints
@@ -173,6 +174,9 @@ Or run the built-in one-click setup script (macOS / Linux) to merge into `~/.cod
 bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
 ```
 
+> [!TIP]
+> **Why `supports_websockets = true` matters**: Codex CLI defaults custom `[model_providers.*]` entries to `supports_websockets = false`, which forces multi-megabyte full conversation history re-uploads over HTTP SSE on every turn. Enabling `supports_websockets = true` switches multi-turn sessions to persistent `wss://` with incremental `previous_response_id` (cutting per-turn upload size by >99%) while automatically falling back to HTTP SSE if a restricted network blocks WebSockets.
+
 ### OpenAI SDK (Python)
 
 ```python
@@ -189,6 +193,141 @@ resp = client.responses.create(
 )
 print(resp.output_text)
 ```
+
+---
+
+## 🚀 Performance & Best Practices
+
+APICloud is engineered for low-latency coding sessions out of the box, and pairs cleanly with modern Linux + Nginx 1.30+ edge stacks.
+
+### Built-in Gateway Optimizations
+
+| Layer | Default Behavior | Impact |
+| :--- | :--- | :--- |
+| **Codex WebSocket Transport** | Full `GET /v1/responses` WSS proxy + 8-slot per-bucket idle `UpstreamWsPool` | Eliminates per-turn TLS/HTTP handshakes and multi-MB full-context re-uploads when `supports_websockets = true` |
+| **Progressive SSE / WS Commit** | Commits staged frames after a `1.2s` fault-observation grace window once `>= 2` staged events arrive including a progress lifecycle frame (`response.in_progress` / `response.output_item.added`), and immediately on `response.output_item.done` | Removes 6–19s blank UI stalls during high-reasoning turns while preserving transparent pre-output failover and configured first-output timeouts |
+| **Pre-Compressed Models Cache** | Zero-copy `models_encoded_l1` (`br` / `gzip` / `zstd` via strict RFC 9110 `Accept-Encoding` + `ETag`/`304`) | Cuts ~800 KB Codex model catalog payloads to ~48 KB with `O(1)` memory serving (no per-request CPU recompression) |
+| **Auto-Zstd Request Compression** | Automatically compresses `>= 16 KiB` non-`/compact` OAuth request bodies with zstd level 1 (with automatic uncompressed retry fallback) | Shrinks mid/large HTTP SSE prompts by 70–85% across upstream proxy hops at minimal CPU cost |
+| **Low-Latency Socket & Pool Tuning** | Axum `backlog=4096` + per-connection `TCP_NODELAY`; upstream `pool_idle_timeout=300s`, `pool_max_idle_per_host=32`, `TCP_NODELAY`, bounded `30s` / `256`-entry SSRF-safe DNS cache | Keeps hot HTTP/2 & SOCKS5 connections warm across coding think-time and avoids repeated blocking DNS lookups |
+
+### Production Nginx Reverse Proxy (Nginx 1.30+ Stable)
+
+For production deployments, upgrade beyond the minimal starter in [deploy/nginx.conf.example](deploy/nginx.conf.example) with **official Nginx 1.30+ stable** (`http2`, native HTTP/3 `quic`, upstream keep-alive, and large in-memory request buffers):
+
+```nginx
+# /etc/nginx/conf.d/apicloud.conf
+# IMPORTANT: Map empty $http_upgrade to "" (NOT "close") so upstream keepalive stays active for HTTP/SSE POSTs!
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      "";
+}
+
+upstream apicloud_backend {
+    server 127.0.0.1:8080;
+    keepalive 128;
+    keepalive_requests 50000;
+    keepalive_timeout 120s;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    # Open UDP/443 in host & cloud firewalls for HTTP/3 QUIC.
+    # Declare `reuseport` on ONLY ONE server per ip:port (the default_server blackhole below;
+    # if you omit a separate default_server, append `reuseport` to these two `quic` lines).
+    listen 443 quic;
+    listen [::]:443 quic;
+    http2 on;
+    http3 on;
+    quic_gso on;
+    quic_retry on;
+    http2_max_concurrent_streams 512;
+
+    server_name your-team-apicloud.example;
+    server_tokens off;
+
+    ssl_certificate     /etc/letsencrypt/live/your-team-apicloud.example/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/your-team-apicloud.example/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    add_header Alt-Svc 'h3=":443"; ma=86400' always;
+
+    # 8 MiB in-memory read buffer for large Codex prompts (also prevents disk spooling on buffered routes)
+    client_max_body_size 256m;
+    client_body_buffer_size 8m;
+    http2_body_preread_size 256k;
+    ssl_buffer_size 4k;
+    # Keep origin `ssl_early_data` off (default): see TLS tip below regarding 0-RTT replay safety.
+
+    # Client-IP header rule (apply the SAME mode consistently across ALL three `location` blocks below):
+    # - Direct (non-CDN) vhost (shown below): overwrite X-Real-IP / X-Forwarded-For with $remote_addr
+    #   and clear CF-Connecting-IP "" to prevent client header spoofing.
+    # - Behind a trusted CDN (e.g. Cloudflare, with firewall restricted to CDN origin IPs):
+    #   set `PROXY_IP_HEADER=cf-connecting-ip` in `.env` and REPLACE those 3 lines in EVERY location with:
+    #     proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+    #     proxy_set_header X-Real-IP        $http_cf_connecting_ip;
+    #     proxy_set_header X-Forwarded-For  $http_cf_connecting_ip;
+
+    # Buffer immutable hashed frontend static assets
+    location ^~ /assets/ {
+        proxy_pass http://apicloud_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header Connection        "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header CF-Connecting-IP  "";
+        proxy_buffering on;
+        proxy_buffers 16 64k;
+    }
+
+    # Buffer pre-compressed models catalog endpoints (client-IP headers required for API key IP rules)
+    location ~ ^/(?:v1/models|models|backend-api/codex/models)$ {
+        proxy_pass http://apicloud_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header Connection        "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header CF-Connecting-IP  "";
+        proxy_buffering on;
+        proxy_buffers 16 64k;
+    }
+
+    # Unbuffered SSE streaming & long-lived WebSocket sessions
+    location / {
+        proxy_pass http://apicloud_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        $connection_upgrade;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header CF-Connecting-IP  "";
+
+        proxy_socket_keepalive on;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
+    }
+}
+```
+
+> [!TIP]
+> **TLS 1.3 Session Resumption, 0-RTT Safety & Hardening**:
+> - Leaving `ssl_session_tickets off` disables TLS 1.3 session resumption in OpenSSL 3. If you enable `ssl_session_tickets on`, store 3 rotating 80-byte keys in memory-only `tmpfs` (e.g. `/run/nginx-tls-tickets/`) and rotate every 12 hours via a `systemd` timer to preserve 36-hour Perfect Forward Secrecy (PFS).
+> - Keep origin `ssl_early_data` at its default (`off`): APICloud does not inspect `Early-Data` or reject replayed requests with `425 Too Early`, so raw origin 0-RTT exposes non-idempotent `POST /v1/responses` and mutating `/api/v1/*` endpoints to RFC 8470 replay attacks. If you want 0-RTT for safe `GET`/`HEAD` requests, enable it at the CDN edge or guard origin Nginx with `map "$ssl_early_data:$request_method"` returning `425` for non-`GET`/`HEAD` and forwarding `Early-Data $ssl_early_data`.
+> - Configure a default blackhole `server` covering both TCP and QUIC over IPv4/IPv6 (`listen 443 ssl default_server reuseport backlog=8192 fastopen=256;`, `listen [::]:443 ssl default_server reuseport backlog=8192 fastopen=256;`, `listen 443 quic default_server reuseport;`, `listen [::]:443 quic default_server reuseport;`) with `ssl_reject_handshake on;` to silently drop direct-IP scanners and unknown SNI probes (declaring `reuseport` once per `ip:port` here rather than on business vhosts).
+
+### Linux Host, Container & Edge Routing Tips
+
+- **BBR + Low-Queue `sysctl` Tuning**: Enable `net.core.default_qdisc=fq`, `net.ipv4.tcp_congestion_control=bbr`, `net.ipv4.tcp_notsent_lowat=16384` (minimizes H2/SSE kernel send-buffer bloat), `net.ipv4.tcp_slow_start_after_idle=0`, and `net.core.somaxconn=16384`. On multi-queue (`mq`) virtual NICs, verify `tc qdisc show dev eth0` and attach `fq pacing` per queue if the interface still defaults to `fq_codel`.
+- **Zero-NAT Host Networking (Dedicated Gateway Hosts)**: On a dedicated single-purpose VPS, running `apicloud`, PostgreSQL 19, and Redis 8 with `network_mode: host` removes `docker-proxy` / veth / SNAT latency and inherits host TCP tuning directly — **provided all three services strictly bind to `127.0.0.1` (`8080`, `5432`, `6379`) and host/cloud firewalls block external access**. Remember to set `TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128`, and `PROXY_IP_HEADER` accordingly.
+- **CDN Edge vs. Direct Trade-offs**: Keeping your primary domain behind a CDN/WAF (with HTTP/3, edge 0-RTT for safe `GET`/`HEAD`, H2 Prioritization, Brotli, and WebSockets enabled) hides the origin IP and absorbs scans/DDoS. Note that free-tier CDN Anycast may route unproxied cross-border traffic through distant PoPs; rather than exposing the primary origin to `0.0.0.0/0`, prefer either team proxy access, an allowlisted corporate-IP entry, or an isolated low-cost relay hop.
+- **Upstream Proxy Hygiene**: Place static SOCKS5/HTTPS exit proxies geographically close to the APICloud host (low TCP RTT), keep `≤ 5` OAuth accounts per proxy, and avoid frequently changing `proxy_id` on active OAuth accounts.
 
 ---
 

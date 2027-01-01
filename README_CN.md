@@ -29,6 +29,7 @@
   <a href="#-系统架构">系统架构</a> •
   <a href="#-快速开始">快速开始</a> •
   <a href="#-客户端接入">客户端接入</a> •
+  <a href="#-性能与最佳实践">性能与最佳实践</a> •
   <a href="#-环境变量配置">环境变量</a> •
   <a href="#-本地开发">本地开发</a>
 </p>
@@ -60,11 +61,11 @@
 
 | 能力领域 | 核心功能 |
 | :--- | :--- |
-| **OpenAI & Codex 全协议** | 完整支持 Responses API（HTTP SSE 流式、非流式、`/compact`、`/input_tokens`、双向 WebSocket）、Chat Completions 自动桥接、被动 `models-etag` 清单缓存、Embeddings、Images 与 Alpha Search |
+| **OpenAI & Codex 全协议** | 完整支持 Responses API（HTTP SSE 流式、非流式、`/compact`、`/input_tokens`、支持 `previous_response_id` 增量的双向 WebSocket）、Chat Completions 自动桥接、预压缩零拷贝（`br`/`gzip`/`zstd`）与被动 `models-etag` 清单缓存、`>= 16 KiB` 非 `/compact` 自动 zstd 上行压缩、Embeddings、Images 与 Alpha Search |
 | **高性能调度与容错** | 无锁 `ArcSwap` 路由快照、FIFO 粘性会话队列、Efraimidis–Spirakis 加权 Top-K 调度、`CapacityShed` 隔离与过载逃逸、代理 WAF 冷却与同代理并发分散、高报错账号自适应软降并发、后台流量分配比例试算 |
 | **无资金流配额治理** | 基于自然周期的虚拟 USD 公平限额（**1d**：`00:00–23:59`，**7d**：`周一 00:00–周日 23:59`；`NULL` = 不限，`0` = 禁调），经 Redis 8 定点整数微元（`10^-8` USD）Lua 脚本 2–3 RTT 原子执行，并内置后台 **分组 1d/7d 配额规划与批量应用** |
 | **三级团队权限（RBAC）** | 单一控制台覆盖三级角色：**普通成员**（自助密钥管理、Codex CLI 配置生成、个人用量与错误诊断）、**TL**（严格只读 `GET` 团队看板）、**超级管理员**（全站配置、团队/分组/号池管理与审计日志） |
-| **连接池稳定性与观测** | 按账号与出口代理隔离的 HTTP/2 与 WebSocket 连接池（主动保活、H2 突发折叠与自动降级）、OAuth 防风控对齐（指纹剥离、OS Profile 与隔离基础设施 Cookie）、首字暂存与超时切换、全局及单账号 5h/7d 与扩展配额水位自动暂停、非 SLA / pre-header `499` 审计分层与全视图错误诊断详情 |
+| **连接池稳定性与观测** | 按账号与出口代理隔离的 HTTP/2（300s 空闲复用、`TCP_NODELAY`、30s / 256 条有界 SSRF-safe DNS 缓存）与 WebSocket 连接池（主动保活、H2 突发折叠与自动降级）、OAuth 防风控对齐（指纹剥离、OS Profile 与隔离基础设施 Cookie）、SSE/WS 渐进式首帧提交（1.2s 故障观察窗，兼顾低延迟与瞬时切换）、全局及单账号 5h/7d 与扩展配额水位自动暂停、非 SLA / pre-header `499` 审计分层与全视图错误诊断详情 |
 | **统一 Material 3 控制台** | 内嵌 React 19 + Tailwind CSS v4 **Luminescent Spatial M3** 界面（浅色 / 纯暗黑双主题），支持 `⌘K` 全局命令面板、账号池内联状态/可调度开关、代理到期日管理与快捷批量导入、3 步可分享 OAuth PKCE 授权及运行时日志级别热切换 |
 
 ### 支持协议与接口端点
@@ -173,6 +174,9 @@ wire_api = "responses"
 bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
 ```
 
+> [!TIP]
+> **为什么强烈建议开启 `supports_websockets = true`**：Codex CLI 对自定义 `[model_providers.*]` 默认关闭 WebSocket（`false`），会导致每轮对话通过 HTTP SSE 重复上传数 MB 完整上下文。显式开启 `supports_websockets = true` 后，多轮会话自动切换至持久 `wss://` 长连接并按 `previous_response_id` 增量发送（单轮上行体积减少 99%+）；若遇企业防火墙拦截 WS，客户端仍会自动降级回 HTTP SSE。
+
 ### OpenAI SDK（Python）
 
 ```python
@@ -189,6 +193,141 @@ resp = client.responses.create(
 )
 print(resp.output_text)
 ```
+
+---
+
+## 🚀 性能与最佳实践
+
+APICloud 内置了面向高频编程会话的低延迟数据面优化，并可与现代 Linux + Nginx 1.30+ 边缘协议栈配合进一步压低端到端延迟。
+
+### 网关内置低延迟特性
+
+| 层级 | 默认机制 | 性能收益 |
+| :--- | :--- | :--- |
+| **Codex WebSocket 持久传输** | 完整 `GET /v1/responses` WSS 代理 + 每桶 8 条热连接 `UpstreamWsPool` | 配合 `supports_websockets = true` 消除每轮建连握手与数 MB 完整历史重传 |
+| **SSE / WS 渐进式首帧提交** | 收到 `>= 2` 条暂存事件且包含进度生命周期帧（`response.in_progress` / `response.output_item.added`）后经 `1.2s` 故障观察窗提交（`response.output_item.done` 0ms 立即提交） | 消除高推理模式下 6–19s 的白屏静默等待，同时完整保留瞬时故障切换与精准首字超时语义 |
+| **预压缩零拷贝模型缓存** | `models_encoded_l1` 按严格 RFC 9110 `Accept-Encoding` 缓存 `br`/`gzip`/`zstd` 并支持 `ETag`/`304` | 将 ~800 KB 模型目录压至 ~48 KB，`O(1)` 零拷贝直出（避免每次请求占用 CPU 现场重压） |
+| **请求体自动 Zstd 压缩** | 对 `>= 16 KiB` 非 `/compact` 的 OAuth 请求体自动启用 zstd level 1 压缩（上游拒绝时自动无损回退明文） | 低 CPU 开销下将中大型 HTTP SSE 上行体积压缩 70–85%，显著降低上游代理传输耗时 |
+| **低延迟套接字与连接池** | Axum 入站 `backlog=4096` + 每连接 `TCP_NODELAY`；上游 `pool_idle_timeout=300s`、`pool_max_idle_per_host=32`、`TCP_NODELAY`、`30s` / `256` 条有界 SSRF-safe DNS 缓存 | 跨越思考间隙保持热 HTTP/2 与 SOCKS5 连接复用，避免重连时的阻塞 DNS 解析开销 |
+
+### 生产级 Nginx 反向代理参考配置（推荐 Nginx 1.30+ 稳定版）
+
+生产环境建议在 [deploy/nginx.conf.example](deploy/nginx.conf.example) 基础上升级至 **官方 Nginx 1.30+ 稳定版**，并开启上游长连接复用、原生 HTTP/3 QUIC 与大尺寸内存请求缓冲：
+
+```nginx
+# /etc/nginx/conf.d/apicloud.conf
+# 关键：将空 $http_upgrade 映射为 ""（绝不要写 close），否则每次普通 HTTP/SSE POST 都会断开上游 keepalive 连接池！
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      "";
+}
+
+upstream apicloud_backend {
+    server 127.0.0.1:8080;
+    keepalive 128;
+    keepalive_requests 50000;
+    keepalive_timeout 120s;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    # 启用 HTTP/3 QUIC 须在宿主机与云防火墙放行 UDP/443。
+    # 每个 ip:port 仅允许在单一 server 中声明 reuseport（推荐放在下方 default_server 黑洞块；
+    # 若未配置独立黑洞块，请在这两条 quic 监听末尾追加 reuseport）。
+    listen 443 quic;
+    listen [::]:443 quic;
+    http2 on;
+    http3 on;
+    quic_gso on;
+    quic_retry on;
+    http2_max_concurrent_streams 512;
+
+    server_name your-team-apicloud.example;
+    server_tokens off;
+
+    ssl_certificate     /etc/letsencrypt/live/your-team-apicloud.example/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/your-team-apicloud.example/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    add_header Alt-Svc 'h3=":443"; ma=86400' always;
+
+    # 为大型 Codex 请求提供 8 MiB 内存读缓冲（同时避免开启请求缓冲的路由落盘临时文件）
+    client_max_body_size 256m;
+    client_body_buffer_size 8m;
+    http2_body_preread_size 256k;
+    ssl_buffer_size 4k;
+    # 源站保持 `ssl_early_data` 默认关闭（off）：0-RTT 重放安全说明见下方 TLS 提示。
+
+    # 客户端 IP 头约定（下方全部三个 location 必须保持同一种模式，不可混用）：
+    # - 直连（非 CDN）vhost（下方默认写法）：用 $remote_addr 覆盖 X-Real-IP / X-Forwarded-For，
+    #   并显式清空 CF-Connecting-IP "" 以防止客户端伪造请求头。
+    # - 位于受信任 CDN 后（如 Cloudflare，且防火墙已严格限制仅放行 CDN 回源 IP）：
+    #   在 `.env` 配置 `PROXY_IP_HEADER=cf-connecting-ip`，并将每个 location 中的这 3 行互斥替换为：
+    #     proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+    #     proxy_set_header X-Real-IP        $http_cf_connecting_ip;
+    #     proxy_set_header X-Forwarded-For  $http_cf_connecting_ip;
+
+    # 不可变哈希前端静态资源允许缓冲
+    location ^~ /assets/ {
+        proxy_pass http://apicloud_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header Connection        "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header CF-Connecting-IP  "";
+        proxy_buffering on;
+        proxy_buffers 16 64k;
+    }
+
+    # 预压缩模型目录端点允许缓冲（须同步透传真实客户端 IP 头以执行 API Key IP 规则）
+    location ~ ^/(?:v1/models|models|backend-api/codex/models)$ {
+        proxy_pass http://apicloud_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header Connection        "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header CF-Connecting-IP  "";
+        proxy_buffering on;
+        proxy_buffers 16 64k;
+    }
+
+    # SSE 零缓冲流式转发与长连接 WebSocket
+    location / {
+        proxy_pass http://apicloud_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        $connection_upgrade;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header CF-Connecting-IP  "";
+
+        proxy_socket_keepalive on;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
+    }
+}
+```
+
+> [!TIP]
+> **TLS 1.3 会话复用、0-RTT 安全与隐身加固**：
+> - 在 OpenSSL 3 下设置 `ssl_session_tickets off` 会导致 TLS 1.3 会话复用失效。建议启用 `ssl_session_tickets on`，但务必将 3 把 80 字节密钥存放在纯内存 `tmpfs`（如 `/run/nginx-tls-tickets/`）并配合 `systemd` 定时器每 12 小时自动轮换（保持 36 小时前向保密 PFS），避免静态密钥落盘。
+> - 源站 Nginx 保持 `ssl_early_data` 默认关闭（`off`）：APICloud 后端未检查 `Early-Data` 请求头或返回 `425 Too Early`，裸开 0-RTT 会让扣减配额的 `POST /v1/responses` 与写操作 `/api/v1/*` 暴露于 RFC 8470 重放攻击。若确实需要对安全 `GET`/`HEAD` 启用 0-RTT，请在 CDN 边缘开启，或在源站通过 `map "$ssl_early_data:$request_method"` 对非 `GET`/`HEAD` 返回 `425` 并透传 `Early-Data $ssl_early_data`。
+> - 配置同时覆盖 IPv4/IPv6 TCP 与 QUIC 的默认黑洞 `server`（`listen 443 ssl default_server reuseport backlog=8192 fastopen=256;`、`listen [::]:443 ssl default_server reuseport backlog=8192 fastopen=256;`、`listen 443 quic default_server reuseport;`、`listen [::]:443 quic default_server reuseport;`）并启用 `ssl_reject_handshake on;`，直接丢弃未知 SNI 与直扫 IP 探测（每个 `ip:port` 的 `reuseport` 统一声明在此黑洞块，业务 vhost 不再重复声明）。
+
+### Linux 宿主机、容器与边缘路由建议
+
+- **BBR + 低队列 `sysctl` 调优**：启用 `net.core.default_qdisc=fq`、`net.ipv4.tcp_congestion_control=bbr`、`net.ipv4.tcp_notsent_lowat=16384`（压低 H2/SSE 内核发送队列堆积）、`net.ipv4.tcp_slow_start_after_idle=0` 与 `net.core.somaxconn=16384`。注意多队列（`mq`）虚拟网卡不会自动替换已生效的 `fq_codel`，需通过 `tc qdisc show dev eth0` 核实并在开机服务中为各队列挂载 `fq pacing`。
+- **单机专属零 NAT 容器模式（可选）**：专属单机网关可将 `apicloud`、PostgreSQL 19 与 Redis 8 切至 `network_mode: host`，消除 `docker-proxy`/veth/SNAT 额外跳数并直接继承宿主机 TCP 调优——**前提是三者严格仅绑定 `127.0.0.1`（`8080`/`5432`/`6379`）且由宿主机/云防火墙兜底拦截外部访问**，并同步配置 `TRUST_PROXY_HEADERS=true`、`TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128` 与 `PROXY_IP_HEADER`。
+- **CDN 代理与直连路由权衡**：主域名建议保持在 CDN/WAF 后（开启 HTTP/3、安全 `GET`/`HEAD` 边缘 0-RTT、H2 优先级、Brotli 与 WebSockets）以隐藏源站 IP 并吸收扫描与 DDoS。注意部分免费 CDN 的 Anycast 可能将未挂代理的跨境直连绕道至远端节点；与其直接把源站 443 裸奔开放给 `0.0.0.0/0`，更推荐结合团队代理节点、办公网固定 IP 白名单入口或独立中转机做权衡。
+- **上游出口代理与账号池卫生**：静态 SOCKS5/HTTPS 出口代理建议靠近网关宿主机部署以降低 TCP RTT；单代理建议绑定 `≤ 5` 个 OAuth 账号，并避免频繁更换活跃 OAuth 账号的 `proxy_id`。
 
 ---
 
