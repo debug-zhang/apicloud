@@ -29,6 +29,7 @@ const WS_REJECTION_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const UPSTREAM_WS_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 pub const UPSTREAM_WS_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32 MiB
 pub const UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+const MAX_IDLE_WS_PER_BUCKET: usize = 8;
 const MIN_WS_MAX_MESSAGE_BYTES: usize = 4096;
 
 /// Parse `x-codex-websocket-max-message-bytes` response header into a validated message-size cap.
@@ -589,11 +590,11 @@ impl UpstreamWsPool {
         let bucket = self
             .idle
             .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(4))))
+            .or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(MAX_IDLE_WS_PER_BUCKET))))
             .clone();
         let mut guard = bucket.lock().await;
         guard.retain(|e| e.created_at.elapsed() < MAX_WS_CONN_AGE && !e.checkout_tx.is_closed());
-        if guard.len() >= 4 {
+        if guard.len() >= MAX_IDLE_WS_PER_BUCKET {
             guard.pop_front();
         }
         guard.push_back(IdleWsEntry {

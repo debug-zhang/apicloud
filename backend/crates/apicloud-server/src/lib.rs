@@ -261,6 +261,7 @@ pub async fn init_app_state(
         scheduler_reload_lock: Arc::new(Mutex::new(())),
         scheduler_reload_pending: Arc::new(AtomicBool::new(false)),
         models_l1: AppState::build_models_l1(),
+        models_encoded_l1: AppState::build_models_encoded_l1(),
         models_sf: Arc::new(DashMap::new()),
         channel_monitor_l1: AppState::build_channel_monitor_l1(),
         channel_monitor_sf: AppState::build_channel_monitor_sf(),
@@ -299,6 +300,7 @@ pub async fn init_app_state(
                         }
                         InvalidationEvent::ModelsCache => {
                             st.models_l1.invalidate_all();
+                            st.models_encoded_l1.invalidate_all();
                         }
                         InvalidationEvent::EwmaReset { account_id } => {
                             st.ewma.reset_account(account_id);
@@ -326,6 +328,7 @@ pub async fn init_app_state(
                     st.channel_monitor_l1.invalidate_all();
                     st.reload_pricing_overrides().await;
                     st.models_l1.invalidate_all();
+                    st.models_encoded_l1.invalidate_all();
                 });
             },
         ));
@@ -512,6 +515,18 @@ pub fn build_scoped_log_filter(level: &str) -> EnvFilter {
     EnvFilter::try_new(&expr).unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
+/// Bind an inbound TCP listener with a 4096 listen backlog (replacing OS default 128)
+/// and `SO_REUSEADDR` for fast restarts and burst resilience.
+fn bind_low_latency_tcp_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(4096)
+}
+
 pub async fn run_server() -> anyhow::Result<()> {
     // R2-209: Install structured panic hook so background task panics are always visible in logs.
     let prev_hook = std::panic::take_hook();
@@ -538,7 +553,12 @@ pub async fn run_server() -> anyhow::Result<()> {
     let cfg = Arc::new(BootstrapConfig::from_env()?);
     // R2-209: Bind listening socket BEFORE spawning background tasks so port conflicts fail fast cleanly.
     let addr: SocketAddr = format!("{}:{}", cfg.server_host, cfg.server_port).parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = {
+        use axum::serve::ListenerExt as _;
+        bind_low_latency_tcp_listener(addr)?.tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        })
+    };
 
     info!(
         host = %cfg.server_host,
@@ -699,11 +719,10 @@ fn should_enable_hsts(public_base_url: Option<&str>) -> bool {
 pub fn build_router(state: AppState) -> Router {
     let max_body = state.cfg.max_body_size_bytes;
 
-    // BE-03: Compress /v1/models JSON manifest responses (~900KB -> ~50KB) without ever wrapping SSE `/v1/responses`!
-    let models_router = Router::new()
-        .route("/v1/models", get(gateway_routes::list_models))
-        .route("/models", get(gateway_routes::list_models))
-        .route("/backend-api/codex/models", get(gateway_routes::list_models))
+    // BE-03: Single-model metadata routes use CompressionLayer; list_models routes handle
+    // zero-copy pre-compressed br/gzip/zstd responses directly in `build_cached_json_response_precompressed`
+    // (avoiding CompressionLayer 406 conflicts on `Accept-Encoding: zstd, identity;q=0` and double-Vary).
+    let single_model_router = Router::new()
         .route("/v1/models/{model}", get(gateway_routes::get_single_model))
         .route("/models/{model}", get(gateway_routes::get_single_model))
         .layer(CompressionLayer::new());
@@ -746,7 +765,10 @@ pub fn build_router(state: AppState) -> Router {
             post(gateway_routes::chat_completions),
         )
         .route("/chat/completions", post(gateway_routes::chat_completions))
-        .merge(models_router)
+        .route("/v1/models", get(gateway_routes::list_models))
+        .route("/models", get(gateway_routes::list_models))
+        .route("/backend-api/codex/models", get(gateway_routes::list_models))
+        .merge(single_model_router)
         .route("/v1/embeddings", post(gateway_routes::embeddings))
         .route("/embeddings", post(gateway_routes::embeddings))
         .route(
@@ -2457,5 +2479,24 @@ mod static_cache_tests {
             Some("127.0.0.1:443".parse().unwrap()),
             &[]
         ));
+    }
+
+    #[tokio::test]
+    async fn test_bind_low_latency_tcp_listener_accepts_nodelay_connection() {
+        use axum::serve::{Listener as _, ListenerExt as _};
+        let mut listener =
+            bind_low_latency_tcp_listener("127.0.0.1:0".parse().unwrap())
+                .unwrap()
+                .tap_io(|tcp_stream| {
+                    let _ = tcp_stream.set_nodelay(true);
+                });
+        let addr = listener.local_addr().unwrap();
+        let connect_fut = tokio::net::TcpStream::connect(addr);
+        let ((server_stream, _), connected) = tokio::join!(listener.accept(), connect_fut);
+        let _client_stream = connected.unwrap();
+        assert!(
+            server_stream.nodelay().unwrap(),
+            "tap_io callback must automatically enable TCP_NODELAY on accepted sockets"
+        );
     }
 }

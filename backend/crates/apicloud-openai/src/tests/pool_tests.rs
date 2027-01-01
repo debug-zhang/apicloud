@@ -258,7 +258,7 @@ async fn test_spawn_evictor_prunes_idle_clients_and_expired_h2_fallbacks() {
 
 #[tokio::test]
 async fn test_ssrf_safe_dns_resolver_blocks_loopback_and_unresolvable_hosts() {
-    let resolver = SsrfSafeDnsResolver;
+    let resolver = SsrfSafeDnsResolver::default();
 
     // BE-04: Non-public hosts MUST be unconditionally blocked
     for blocked in ["localhost", "127.0.0.1", "169.254.169.254", "::1"] {
@@ -269,12 +269,80 @@ async fn test_ssrf_safe_dns_resolver_blocks_loopback_and_unresolvable_hosts() {
             "unexpected resolver error for {blocked}: {err}"
         );
     }
+    assert!(
+        resolver.cache.is_empty(),
+        "blocked private addresses must never be cached"
+    );
 
-    // Public IP literal resolves locally without external DNS and passes SSRF gate
+    // Public IP literal resolves locally without external DNS, passes SSRF gate, and populates cache
     let public_ip = Name::new("1.1.1.1".into());
     let addrs: Vec<SocketAddr> = resolver.resolve(public_ip).await.unwrap().collect();
     assert!(!addrs.is_empty());
     assert_eq!(addrs[0].ip().to_string(), "1.1.1.1");
+    assert!(resolver.cache.contains_key("1.1.1.1"));
+
+    // Second lookup hits short-TTL cache and still returns the validated public address
+    let cached_addrs: Vec<SocketAddr> = resolver
+        .resolve(Name::new("1.1.1.1".into()))
+        .await
+        .unwrap()
+        .collect();
+    assert_eq!(cached_addrs, addrs);
+
+    // Defense-in-depth: even if a forbidden IP were somehow present in cache, get_cached_safe_addrs evicts & rejects it
+    resolver.cache.insert(
+        "poisoned.example".into(),
+        (Instant::now(), vec!["127.0.0.1:0".parse().unwrap()]),
+    );
+    assert!(
+        resolver
+            .get_cached_safe_addrs("poisoned.example", Instant::now())
+            .is_none()
+    );
+    assert!(!resolver.cache.contains_key("poisoned.example"));
+
+    // Write-side defense-in-depth rejects private IPs and normalizes/evicts by TTL and capacity bound
+    let base_t = Instant::now();
+    resolver.insert_cached_safe_addrs(
+        "private-insert.example".into(),
+        vec!["10.0.0.1:0".parse().unwrap()],
+        base_t,
+    );
+    assert!(!resolver.cache.contains_key("private-insert.example"));
+
+    // Case-insensitive lookup hits normalized lowercase entry and expires after DNS_CACHE_TTL
+    resolver.insert_cached_safe_addrs(
+        "case.example".into(),
+        vec!["1.1.1.1:0".parse().unwrap()],
+        base_t,
+    );
+    let ci_addrs: Vec<SocketAddr> = resolver
+        .resolve(Name::new("CASE.EXAMPLE".into()))
+        .await
+        .unwrap()
+        .collect();
+    assert_eq!(ci_addrs, vec!["1.1.1.1:0".parse::<SocketAddr>().unwrap()]);
+    assert!(
+        resolver
+            .get_cached_safe_addrs("case.example", base_t + DNS_CACHE_TTL)
+            .is_none(),
+        "entry must expire at DNS_CACHE_TTL"
+    );
+    assert!(!resolver.cache.contains_key("case.example"));
+
+    // Capacity bound evicts oldest entry once DNS_CACHE_MAX_ENTRIES (256) is reached
+    let cap_resolver = SsrfSafeDnsResolver::default();
+    let cap_base = Instant::now();
+    for i in 0..(DNS_CACHE_MAX_ENTRIES + 5) {
+        cap_resolver.insert_cached_safe_addrs(
+            format!("h{i}.example"),
+            vec!["1.1.1.1:0".parse().unwrap()],
+            cap_base + Duration::from_millis(i as u64),
+        );
+    }
+    assert!(cap_resolver.cache.len() <= DNS_CACHE_MAX_ENTRIES);
+    assert!(!cap_resolver.cache.contains_key("h0.example"));
+    assert!(cap_resolver.cache.contains_key(&format!("h{}.example", DNS_CACHE_MAX_ENTRIES + 4)));
 
     // Unresolvable TLD (.invalid per RFC 2606) returns DNS lookup error
     let bad_name = Name::new("nonexistent-apicloud-test.invalid".into());
@@ -290,7 +358,7 @@ async fn test_be04_dns_resolver_ignores_private_upstream_env_in_subprocess() {
             std::env::var("APICLOUD_ALLOW_PRIVATE_UPSTREAM").as_deref(),
             Ok("1")
         );
-        let resolver = SsrfSafeDnsResolver;
+        let resolver = SsrfSafeDnsResolver::default();
         for blocked in ["localhost", "127.0.0.1", "169.254.169.254", "::1"] {
             let name = Name::new(blocked.into());
             let err = resolver.resolve(name).await.err().unwrap();

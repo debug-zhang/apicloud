@@ -53,6 +53,10 @@ pub struct SseTelemetry {
     pub in_stream_overload: bool,
     pub in_stream_rate_limit: bool,
     pub saw_safety_buffering: bool,
+    /// True once upstream emits post-creation progress lifecycle frames (`response.in_progress`
+    /// or `response.output_item.added`), enabling fast progressive staging commit
+    /// after a short fault-observation grace window without blocking pre-output failover.
+    pub saw_progress_lifecycle: bool,
     pub retry_after_seconds: Option<u64>,
     pub invalid_encrypted_content: bool,
     pub error_message: Option<String>,
@@ -421,8 +425,16 @@ impl SseFrameInspector {
                 {
                     return;
                 }
-            } else if is_active_progress_event_type(ev_type) {
+            } else if is_active_progress_event_type(ev_type) || ev_type == "response.output_item.done"
+            {
                 *saw_semantic_output = true;
+                if !contains_subslice(payload, b"\"usage\"")
+                    && !contains_subslice(payload, b"\"error\"")
+                {
+                    return;
+                }
+            } else if ev_type == "response.in_progress" || ev_type == "response.output_item.added" {
+                telemetry.saw_progress_lifecycle = true;
                 if !contains_subslice(payload, b"\"usage\"")
                     && !contains_subslice(payload, b"\"error\"")
                 {

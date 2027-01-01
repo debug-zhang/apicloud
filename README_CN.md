@@ -163,6 +163,7 @@ experimental_bearer_token = "sk-your-generated-key"
 model_catalog_url = "https://your-team-apicloud.example/backend-api/codex/models"
 name = "OpenAI"
 requires_openai_auth = false
+supports_websockets = true
 wire_api = "responses"
 ```
 

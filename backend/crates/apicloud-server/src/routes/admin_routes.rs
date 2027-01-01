@@ -170,6 +170,7 @@ async fn audit_or_warn(
 
 async fn invalidate_models_everywhere(state: &AppState) {
     state.models_l1.invalidate_all();
+    state.models_encoded_l1.invalidate_all();
     if let Err(e) = invalidate_models_manifest_l2(&state.redis).await {
         warn!(error = %e, "Failed to clear Redis L2 models manifest cache");
     }

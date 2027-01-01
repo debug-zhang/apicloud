@@ -1772,3 +1772,31 @@ fn test_non_event_preview_bounds_huge_multibyte_line_cleanly() {
     assert_eq!(insp.telemetry.non_event_preview.chars().count(), 512);
     assert!(insp.telemetry.non_event_preview.chars().all(|c| c == '中'));
 }
+
+#[test]
+fn test_progressive_lifecycle_and_output_item_done_commit() {
+    // 1. response.in_progress + response.output_item.added mark saw_progress_lifecycle=true
+    //    while keeping saw_semantic_output=false so fast pre-commit failover still catches instant faults.
+    let mut insp = SseFrameInspector::new();
+    insp.feed(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_p1\"}}\n\n");
+    assert!(!insp.telemetry.saw_progress_lifecycle);
+    assert!(!insp.saw_semantic_output);
+
+    insp.feed(b"data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_p1\"}}\n\n");
+    assert!(insp.telemetry.saw_progress_lifecycle);
+    assert!(!insp.saw_semantic_output);
+
+    insp.feed(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n");
+    assert!(insp.telemetry.saw_progress_lifecycle);
+    assert!(!insp.saw_semantic_output);
+
+    // 2. response.output_item.done immediately commits semantic output
+    insp.feed(b"data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\"}}\n\n");
+    assert!(insp.saw_semantic_output);
+
+    // 3. Message output_item.added also marks saw_progress_lifecycle while preserving immediate failover
+    let mut msg_insp = SseFrameInspector::new();
+    msg_insp.feed(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"msg_1\",\"type\":\"message\"}}\n\n");
+    assert!(msg_insp.telemetry.saw_progress_lifecycle);
+    assert!(!msg_insp.saw_semantic_output);
+}

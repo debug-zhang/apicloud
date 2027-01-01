@@ -2688,6 +2688,7 @@ EOF
       printf 'model_catalog_url = "%s/backend-api/codex/models"\n' "$escaped_clean_origin"
       printf 'name = "OpenAI"\n'
       printf 'requires_openai_auth = false\n'
+      printf 'supports_websockets = true\n'
       printf 'wire_api = "responses"\n'
       if [ -s "$tmp_sec" ]; then
         printf '\n'

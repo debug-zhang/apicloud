@@ -202,6 +202,8 @@ pub struct AppState {
     pub scheduler_reload_pending: Arc<AtomicBool>,
     /// L1 Codex models manifest cache: cache_key -> (etag, body_json_string)
     pub models_l1: Cache<String, (String, String)>,
+    /// Pre-compressed L1 response payload cache keyed by (etag, content_encoding) for zero-copy serving
+    pub models_encoded_l1: Cache<(String, &'static str), bytes::Bytes>,
     /// Singleflight locks for upstream Codex manifest fetches
     pub models_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
     /// Short-TTL cache for `/api/v1/public/channel-monitor`
@@ -882,6 +884,13 @@ impl AppState {
         Cache::builder()
             .max_capacity(256)
             .time_to_live(Duration::from_secs(86_400))
+            .build()
+    }
+
+    pub fn build_models_encoded_l1() -> Cache<(String, &'static str), bytes::Bytes> {
+        Cache::builder()
+            .max_capacity(128)
+            .time_to_live(Duration::from_secs(3600))
             .build()
     }
 

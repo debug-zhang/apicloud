@@ -1376,7 +1376,7 @@ async fn test_models_cache_allowlist_and_single_model() {
     );
     assert_eq!(
         hdrs.get(header::VARY).and_then(|v| v.to_str().ok()),
-        Some("Authorization, x-api-key")
+        Some("Authorization, x-api-key, Accept-Encoding")
     );
 
     // Weak ETag conditional GET -> 304 Not Modified
@@ -12448,5 +12448,780 @@ async fn test_sync24_pre_header_499_models_etag_refresh_and_extra_quota_headers(
         "x-models-etag change inside 60s cooldown must be debounced"
     );
 
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_progressive_sse_commit_16kb_zstd_and_precompressed_models_end_to_end() {
+    let _lock = TEST_MUTEX.lock().await;
+
+    // 1. Upstream emitting created + in_progress + reasoning output_item.added immediately,
+    //    then thinking for 3.5s before sending text delta + completed.
+    let (prog_url, _prog_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_prog_1\",\"model\":\"gpt-5.4\"}}\n\n\
+event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_prog_1\",\"status\":\"in_progress\"}}\n\n\
+event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+                ),
+            ),
+            (
+                3500,
+                Bytes::from_static(
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"fast commit ok\"}\n\n\
+event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_prog_1\",\"model\":\"gpt-5.4\",\"usage\":{\"input_tokens\":20,\"output_tokens\":8}}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+
+    // 2. Upstream failing with capacity shed 50ms after reasoning placeholder -> must STILL failover inside 1.2s grace!
+    let (fail_fast_url, _fail_fast_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ff_1\"}}\n\n\
+event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_ff_1\"}}\n\n\
+event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"rs_ff\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+                ),
+            ),
+            (
+                50,
+                Bytes::from_static(
+                    b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"busy\"}}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+    let (backup_url, _backup_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: ok_sse_chunks("resp_ff_backup", "failover ok", 10, 5, 0),
+        abort_after_chunks: false,
+    })
+    .await;
+
+    // 3. OAuth mock for 24 KiB auto-zstd (>= 16 KiB) + large >2KB models manifest for precompressed br/gzip test
+    let (oauth_url, oauth_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: ok_response_json("resp_zstd_16k", "gpt-5.4", 20, 5, 0),
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+    let big_manifest = json!({
+        "models": (0..40).map(|i| json!({
+            "slug": format!("gpt-5.{i}"),
+            "display_name": format!("GPT-5.{i} High Speed"),
+            "description": "Precompressed zero-copy manifest entry verifying single-pass br/gzip without double encoding",
+            "visibility": "list",
+            "supported_in_api": true,
+            "priority": i
+        })).collect::<Vec<_>>()
+    });
+    let (models_url, _models_mock) = spawn_mock_upstream(MockAction::JsonOk {
+        body: big_manifest,
+        headers: vec![],
+        delay_ms: 0,
+    })
+    .await;
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("{oauth_url}/backend-api/codex/responses")),
+        codex_models_url: Some(format!("{models_url}/backend-api/codex/models")),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        s.codex_client.first_output_timeout_seconds = 5;
+        s.models_cache.min_codex_models = 1;
+        s.models_cache.min_visible_codex_models = 1;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    // 4. Non-high-reasoning SSE upstream that emits created + in_progress and then hangs forever:
+    //    must progressively commit at ~1.2s and abort at configured first_output_timeout (5s), NOT 120s!
+    let (sse_hang_url, _sse_hang_mock) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: vec![
+            (
+                0,
+                Bytes::from_static(
+                    b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_sse_hang\"}}\n\n\
+event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_sse_hang\"}}\n\n",
+                ),
+            ),
+            (
+                20_000,
+                Bytes::from_static(
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"too late\"}\n\n",
+                ),
+            ),
+        ],
+        abort_after_chunks: false,
+    })
+    .await;
+
+    // 5. Real WS mock upstreams for progressive commit, 50ms failover, and 5s post-commit first-output timeout
+    use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
+    use futures_util::StreamExt as _;
+    use wreq::ws::message::Message as WreqWsMsg;
+
+    let spawn_ws_mock = |mode: &'static str| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/responses",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(AxumWsMsg::Text(_))) = socket.recv().await {
+                        match mode {
+                            "progressive_ok" => {
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.created","response":{"id":"resp_ws_prog","model":"gpt-5.4"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.in_progress","response":{"id":"resp_ws_prog"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.output_item.added","item":{"id":"rs_ws","type":"reasoning","summary":[]}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                // MOCK-LATENCY: hold 3.2s before first semantic delta
+                                tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.output_text.delta","delta":"ws progressive ok"})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.completed","response":{"id":"resp_ws_prog","model":"gpt-5.4","usage":{"input_tokens":12,"output_tokens":6}}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                            }
+                            "fail_fast_50ms" => {
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.created","response":{"id":"resp_ws_ff"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.in_progress","response":{"id":"resp_ws_ff"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                // MOCK-LATENCY: emit capacity shed 50ms later inside 1.2s grace
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"error","error":{"code":"server_is_overloaded","message":"busy"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                break;
+                            }
+                            "backup_ok" => {
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.output_text.delta","delta":"ws failover ok"})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.completed","response":{"id":"resp_ws_bk","model":"gpt-5.4","usage":{"input_tokens":10,"output_tokens":4}}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                            }
+                            "progressive_hang" => {
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.created","response":{"id":"resp_ws_hang"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                let _ = socket
+                                    .send(AxumWsMsg::Text(
+                                        json!({"type":"response.in_progress","response":{"id":"resp_ws_hang"}})
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await;
+                                // MOCK-LATENCY: hang well past configured 5s first_output_timeout
+                                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                })
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    };
+
+    let (ws_prog_base, h_ws_prog) = spawn_ws_mock("progressive_ok").await;
+    let (ws_ff_base, h_ws_ff) = spawn_ws_mock("fail_fast_50ms").await;
+    let (ws_bk_base, h_ws_bk) = spawn_ws_mock("backup_ok").await;
+    let (ws_hang_base, h_ws_hang) = spawn_ws_mock("progressive_hang").await;
+
+    let g_prog = env.create_group("prog-sse-pool", GroupOpts::default()).await;
+    let g_ff = env.create_group("prog-ff-pool", GroupOpts::default()).await;
+    let g_sse_hang = env.create_group("prog-sse-hang-pool", GroupOpts::default()).await;
+    let g_ws_prog = env.create_group("prog-ws-pool", GroupOpts::default()).await;
+    let g_ws_ff = env.create_group("prog-ws-ff-pool", GroupOpts::default()).await;
+    let g_ws_hang = env.create_group("prog-ws-hang-pool", GroupOpts::default()).await;
+    let g_oauth = env
+        .create_group(
+            "prog-oauth-pool",
+            GroupOpts {
+                require_oauth_only: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let tid = env
+        .create_team(
+            "ProgTeam",
+            "prog-team",
+            &[g_prog, g_ff, g_sse_hang, g_ws_prog, g_ws_ff, g_ws_hang, g_oauth],
+        )
+        .await;
+    let uid = env
+        .create_user(
+            "prog@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(100)),
+            None,
+            20,
+            None,
+        )
+        .await;
+    let k_prog = "sk-prog-sse-11111111111111111111";
+    let k_ff = "sk-prog-ff-222222222222222222222";
+    let k_oauth = "sk-prog-oa-333333333333333333333";
+    let k_sse_hang = "sk-prog-sh-444444444444444444444";
+    let k_ws_prog = "sk-prog-wp-555555555555555555555";
+    let k_ws_ff = "sk-prog-wf-666666666666666666666";
+    let k_ws_hang = "sk-prog-wh-777777777777777777777";
+    for (g, k) in [
+        (g_prog, k_prog),
+        (g_ff, k_ff),
+        (g_oauth, k_oauth),
+        (g_sse_hang, k_sse_hang),
+        (g_ws_prog, k_ws_prog),
+        (g_ws_ff, k_ws_ff),
+        (g_ws_hang, k_ws_hang),
+    ] {
+        env.create_api_key(uid, g, k, "active", None, None, json!([]), json!([]))
+            .await;
+    }
+
+    env.create_account(
+        "prog-acc",
+        "apikey",
+        json!({"api_key": "sk-p", "base_url": prog_url}),
+        json!({}),
+        1,
+        5,
+        None,
+        &[g_prog],
+    )
+    .await;
+    env.create_account(
+        "ff-acc-1",
+        "apikey",
+        json!({"api_key": "sk-f1", "base_url": fail_fast_url}),
+        json!({}),
+        1,
+        5,
+        None,
+        &[g_ff],
+    )
+    .await;
+    env.create_account(
+        "ff-acc-2",
+        "apikey",
+        json!({"api_key": "sk-f2", "base_url": backup_url}),
+        json!({}),
+        10,
+        5,
+        None,
+        &[g_ff],
+    )
+    .await;
+    env.create_account(
+        "sse-hang-acc",
+        "apikey",
+        json!({"api_key": "sk-sh", "base_url": sse_hang_url}),
+        json!({}),
+        1,
+        5,
+        None,
+        &[g_sse_hang],
+    )
+    .await;
+    env.create_account(
+        "ws-prog-acc",
+        "apikey",
+        json!({"api_key": "sk-wp", "base_url": ws_prog_base}),
+        json!({}),
+        1,
+        5,
+        None,
+        &[g_ws_prog],
+    )
+    .await;
+    env.create_account(
+        "ws-ff-acc-1",
+        "apikey",
+        json!({"api_key": "sk-wf1", "base_url": ws_ff_base}),
+        json!({}),
+        1,
+        5,
+        None,
+        &[g_ws_ff],
+    )
+    .await;
+    env.create_account(
+        "ws-ff-acc-2",
+        "apikey",
+        json!({"api_key": "sk-wf2", "base_url": ws_bk_base}),
+        json!({}),
+        10,
+        5,
+        None,
+        &[g_ws_ff],
+    )
+    .await;
+    env.create_account(
+        "ws-hang-acc",
+        "apikey",
+        json!({"api_key": "sk-wh", "base_url": ws_hang_base}),
+        json!({}),
+        1,
+        5,
+        None,
+        &[g_ws_hang],
+    )
+    .await;
+    env.create_account(
+        "oauth-16k-acc",
+        "oauth",
+        json!({
+            "access_token": "tok-16k",
+            "refresh_token": "rt-16k",
+            "chatgpt_account_id": "org-16k"
+        }),
+        json!({}),
+        1,
+        5,
+        None,
+        &[g_oauth],
+    )
+    .await;
+    env.state.reload_scheduler_snapshot().await;
+
+    let ws_client = wreq::Client::builder().no_proxy().build().unwrap();
+    let gw_ws_url = format!("ws://{}/v1/responses", env.server_addr);
+
+    // Run timed SSE & WS scenarios concurrently so total test wall time stays ~6s!
+    let app_prog = env.app.clone();
+    let app_hang = env.app.clone();
+    let ws_c1 = ws_client.clone();
+    let ws_c2 = ws_client.clone();
+    let ws_c3 = ws_client.clone();
+    let gw_ws1 = gw_ws_url.clone();
+    let gw_ws2 = gw_ws_url.clone();
+    let gw_ws3 = gw_ws_url.clone();
+
+    let (
+        (header_elapsed, body_prog_str),
+        (sse_hang_elapsed, sse_hang_body),
+        (ws_first_frame_elapsed, ws_prog_frames),
+        ws_ff_frames,
+        (ws_hang_first_elapsed, ws_hang_total_elapsed, ws_hang_frames),
+    ) = tokio::join!(
+        async move {
+            let t = std::time::Instant::now();
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {k_prog}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-5.4",
+                        "stream": true,
+                        "reasoning": {"effort": "high"},
+                        "input": "reason deeply"
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp = app_prog.oneshot(req).await.unwrap();
+            let elapsed = t.elapsed();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (elapsed, String::from_utf8_lossy(&bytes).into_owned())
+        },
+        async move {
+            // Non-high-reasoning SSE progressive commit must still obey 5s first_output_timeout (NOT 120s)
+            let t = std::time::Instant::now();
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::USER_AGENT, CODEX_UA)
+                .header(header::AUTHORIZATION, format!("Bearer {k_sse_hang}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-5.4",
+                        "stream": true,
+                        "input": "normal effort hang"
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp = app_hang.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (t.elapsed(), String::from_utf8_lossy(&bytes).into_owned())
+        },
+        async move {
+            let mut ws = ws_c1
+                .websocket(&gw_ws1)
+                .header("User-Agent", CODEX_UA)
+                .header("Authorization", format!("Bearer {k_ws_prog}"))
+                .send()
+                .await
+                .unwrap()
+                .into_websocket()
+                .await
+                .unwrap();
+            let t = std::time::Instant::now();
+            ws.send(WreqWsMsg::text(
+                json!({"type": "response.create", "model": "gpt-5.4", "input": "ws prog"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+            let mut first_elapsed = None;
+            let mut frames = Vec::new();
+            while let Some(Ok(WreqWsMsg::Text(txt))) = ws.next().await {
+                if first_elapsed.is_none() {
+                    first_elapsed = Some(t.elapsed());
+                }
+                let s = txt.to_string();
+                let done = s.contains("response.completed");
+                frames.push(s);
+                if done {
+                    break;
+                }
+            }
+            (first_elapsed.expect("ws progressive frames"), frames)
+        },
+        async move {
+            let mut ws = ws_c2
+                .websocket(&gw_ws2)
+                .header("User-Agent", CODEX_UA)
+                .header("Authorization", format!("Bearer {k_ws_ff}"))
+                .send()
+                .await
+                .unwrap()
+                .into_websocket()
+                .await
+                .unwrap();
+            ws.send(WreqWsMsg::text(
+                json!({"type": "response.create", "model": "gpt-5.4", "input": "ws ff"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+            let mut frames = Vec::new();
+            while let Some(Ok(WreqWsMsg::Text(txt))) = ws.next().await {
+                let s = txt.to_string();
+                let done = s.contains("response.completed") || s.contains("\"type\":\"error\"");
+                frames.push(s);
+                if done {
+                    break;
+                }
+            }
+            frames
+        },
+        async move {
+            let mut ws = ws_c3
+                .websocket(&gw_ws3)
+                .header("User-Agent", CODEX_UA)
+                .header("Authorization", format!("Bearer {k_ws_hang}"))
+                .send()
+                .await
+                .unwrap()
+                .into_websocket()
+                .await
+                .unwrap();
+            let t = std::time::Instant::now();
+            ws.send(WreqWsMsg::text(
+                json!({"type": "response.create", "model": "gpt-5.4", "input": "ws hang"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+            let mut first_elapsed = None;
+            let mut frames = Vec::new();
+            while let Some(Ok(WreqWsMsg::Text(txt))) = ws.next().await {
+                if first_elapsed.is_none() {
+                    first_elapsed = Some(t.elapsed());
+                }
+                let s = txt.to_string();
+                let is_err = s.contains("\"type\":\"error\"");
+                frames.push(s);
+                if is_err {
+                    break;
+                }
+            }
+            (first_elapsed.expect("ws hang progress frame"), t.elapsed(), frames)
+        },
+    );
+
+    // Assert Test 1: Progressive SSE commit returns HTTP 200 headers well before 3.5s delta
+    assert!(
+        header_elapsed < std::time::Duration::from_millis(2600),
+        "progressive SSE commit must return HTTP 200 headers within ~1.2s grace instead of waiting 3.5s+; took {:?}",
+        header_elapsed
+    );
+    assert!(body_prog_str.contains("response.output_item.added"));
+    assert!(body_prog_str.contains("fast commit ok"));
+
+    // Assert Test 1b: Non-high-reasoning SSE progressive commit respects 5s first_output_timeout (NOT 120s)
+    assert!(
+        sse_hang_elapsed < std::time::Duration::from_secs(9),
+        "non-high-reasoning SSE progressive commit must time out at ~5s, NOT 120s; took {:?}",
+        sse_hang_elapsed
+    );
+    assert!(sse_hang_body.contains("response.in_progress"));
+    assert!(
+        sse_hang_body.contains("UPSTREAM_SSE_FIRST_OUTPUT_TIMEOUT"),
+        "expected UPSTREAM_SSE_FIRST_OUTPUT_TIMEOUT in SSE hang body: {sse_hang_body}"
+    );
+
+    // Assert Test 1c: WS progressive commit flushes progress frames within ~1.2s and finishes cleanly
+    assert!(
+        ws_first_frame_elapsed < std::time::Duration::from_millis(2600),
+        "WS progressive commit must flush before 3.2s delta; took {:?}",
+        ws_first_frame_elapsed
+    );
+    let ws_prog_joined = ws_prog_frames.join("\n");
+    assert!(ws_prog_joined.contains("response.output_item.added"));
+    assert!(ws_prog_joined.contains("ws progressive ok"));
+
+    // Assert Test 1d: WS 50ms in-stream error fails over cleanly inside 1.2s grace
+    let ws_ff_joined = ws_ff_frames.join("\n");
+    assert!(
+        ws_ff_joined.contains("ws failover ok"),
+        "expected WS transparent failover to backup account: {ws_ff_joined}"
+    );
+
+    // Assert Test 1e: WS progressive commit followed by hang aborts at 5s with UPSTREAM_WS_FIRST_OUTPUT_TIMEOUT (NOT 300s idle)
+    assert!(
+        ws_hang_first_elapsed < std::time::Duration::from_millis(2600),
+        "WS hang should still flush progress frames at ~1.2s; took {:?}",
+        ws_hang_first_elapsed
+    );
+    assert!(
+        ws_hang_total_elapsed < std::time::Duration::from_secs(9),
+        "WS progressive commit hang must abort at ~5s first_output_timeout, NOT 300s idle; took {:?}",
+        ws_hang_total_elapsed
+    );
+    let ws_hang_joined = ws_hang_frames.join("\n");
+    assert!(ws_hang_joined.contains("response.in_progress"));
+    assert!(
+        ws_hang_joined.contains("UPSTREAM_WS_FIRST_OUTPUT_TIMEOUT"),
+        "expected UPSTREAM_WS_FIRST_OUTPUT_TIMEOUT frame, got: {ws_hang_joined}"
+    );
+    assert!(!ws_hang_joined.contains("UPSTREAM_WS_IDLE_TIMEOUT"));
+
+    // Test 2: Instant SSE error 50ms after reasoning placeholder still fails over transparently
+    let (st_ff, _, body_ff) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &format!("Bearer {k_ff}")),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(
+            json!({
+                "model": "gpt-5.4",
+                "stream": true,
+                "reasoning": {"effort": "high"},
+                "input": "fail fast"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st_ff, StatusCode::OK);
+    assert!(
+        String::from_utf8_lossy(&body_ff).contains("failover ok"),
+        "expected transparent failover to backup account inside 1.2s grace"
+    );
+
+    // Test 3: 24 KiB OAuth request (>= 16 KiB AUTO_ZSTD_MIN_BYTES) auto-compresses with zstd
+    let pad_24k = "z".repeat(24 * 1024);
+    let (st_z, _, _) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &format!("Bearer {k_oauth}")),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(json!({"model": "gpt-5.4", "stream": false, "input": pad_24k}).to_string()),
+    )
+    .await;
+    assert_eq!(st_z, StatusCode::OK);
+    {
+        let rec = oauth_mock.recorded.lock().await;
+        assert_eq!(rec.len(), 1);
+        assert_eq!(
+            rec[0].header("content-encoding"),
+            Some("zstd"),
+            "24 KiB OAuth body must auto-compress via zstd"
+        );
+    }
+
+    // Test 4: /backend-api/codex/models serves single-pass precompressed br, gzip, and zstd
+    // (including `zstd, identity;q=0` without CompressionLayer 406 interference!)
+    for (accept_hdr, expected_enc) in [
+        ("br", "br"),
+        ("gzip", "gzip"),
+        ("zstd", "zstd"),
+        ("zstd, identity;q=0", "zstd"),
+    ] {
+        let req_m = Request::builder()
+            .method(Method::GET)
+            .uri("/backend-api/codex/models")
+            .header(header::USER_AGENT, CODEX_UA)
+            .header(header::AUTHORIZATION, format!("Bearer {k_oauth}"))
+            .header(header::ACCEPT_ENCODING, accept_hdr)
+            .body(Body::empty())
+            .unwrap();
+        let resp_m = env.app.clone().oneshot(req_m).await.unwrap();
+        assert_eq!(
+            resp_m.status(),
+            StatusCode::OK,
+            "Accept-Encoding: {accept_hdr} must return 200 OK"
+        );
+        assert_eq!(
+            resp_m
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_enc)
+        );
+        assert_eq!(
+            resp_m
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Authorization, x-api-key, Accept-Encoding")
+        );
+        let compressed = axum::body::to_bytes(resp_m.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let decoded = match expected_enc {
+            "br" => {
+                let mut out = Vec::new();
+                let mut dec = brotli::Decompressor::new(compressed.as_ref(), 4096);
+                std::io::Read::read_to_end(&mut dec, &mut out).unwrap();
+                out
+            }
+            "gzip" => {
+                let mut out = Vec::new();
+                let mut dec = flate2::read::GzDecoder::new(compressed.as_ref());
+                std::io::Read::read_to_end(&mut dec, &mut out).unwrap();
+                out
+            }
+            "zstd" => zstd::stream::decode_all(compressed.as_ref()).unwrap(),
+            _ => unreachable!(),
+        };
+        let parsed: Value = serde_json::from_slice(&decoded)
+            .unwrap_or_else(|e| panic!("single-pass {expected_enc} decode failed: {e}"));
+        assert_eq!(parsed["models"].as_array().map(|a| a.len()), Some(40));
+    }
+
+    // Verify ops_error_logs recorded exact WS first-output timeout (504 + first semantic output internal_message, NOT idle timeout)
+    env.state.batcher.flush_now().await.unwrap();
+    let ws_err_msgs: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT status_code, internal_message FROM ops_error_logs WHERE group_id = $1 AND status_code = 504",
+    )
+    .bind(g_ws_hang)
+    .fetch_all(&env.state.db)
+    .await
+    .unwrap();
+    assert!(
+        ws_err_msgs
+            .iter()
+            .any(|(st, msg)| *st == 504 && msg.contains("first semantic output")),
+        "ops_error_logs must record 504 WS first-output timeout after progressive commit, got: {ws_err_msgs:?}"
+    );
+    assert!(
+        ws_err_msgs
+            .iter()
+            .all(|(_, msg)| !msg.contains("waiting for next event")),
+        "ops_error_logs must NOT misclassify progressive-commit WS timeout as idle timeout: {ws_err_msgs:?}"
+    );
+
+    h_ws_prog.abort();
+    h_ws_ff.abort();
+    h_ws_bk.abort();
+    h_ws_hang.abort();
     env.shutdown().await;
 }

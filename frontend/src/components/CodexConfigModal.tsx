@@ -96,6 +96,7 @@ experimental_bearer_token = "${escapeTomlBasicString(effectiveKey)}"
 model_catalog_url = "${escapeTomlBasicString(origin)}/backend-api/codex/models"
 name = "OpenAI"
 requires_openai_auth = false
+supports_websockets = true
 wire_api = "responses"`;
 
   const setupScriptUrl = `${origin}/codex-apicloud-setup.sh`;

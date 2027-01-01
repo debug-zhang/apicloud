@@ -927,9 +927,10 @@ pub fn estimate_input_tokens_safe(val: &Value) -> i64 {
     (((text_bytes as f64) / 3.8).ceil() as i64) + media_tokens
 }
 
-/// Optional zstd level-3 body compression for `chatgpt.com/backend-api/codex/responses`.
+/// Optional zstd level-1 body compression for `chatgpt.com/backend-api/codex/responses`
+/// (fast CPU path with near-identical JSON compression ratio for low-latency gateway hops).
 pub fn compress_zstd(data: &[u8]) -> AppResult<Bytes> {
-    let out = zstd::stream::encode_all(data, 3)
+    let out = zstd::stream::encode_all(data, 1)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("zstd encode failed: {e}")))?;
     Ok(Bytes::from(out))
 }

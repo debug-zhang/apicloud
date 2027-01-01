@@ -743,6 +743,7 @@ fn test_fresh_install_umask_077_permissions_and_clean_temps() {
         server.origin()
     )));
     assert!(cfg.contains("requires_openai_auth = false"));
+    assert!(cfg.contains("supports_websockets = true"));
     assert!(cfg.contains("wire_api = \"responses\""));
 
     // No leftover temp files in .codex

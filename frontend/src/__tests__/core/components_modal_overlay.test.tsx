@@ -539,6 +539,7 @@ describe('CodexConfigModal: TOML escaping, model selector, shell safety & clipbo
     expect(
       screen.getByText(/model_catalog_url = "https:\/\/gw\.example\.com\/backend-api\/codex\/models"/),
     ).toBeInTheDocument();
+    expect(screen.getByText(/supports_websockets = true/)).toBeInTheDocument();
     expect(screen.getByText(/静态模型表会覆盖网关实时目录/)).toBeInTheDocument();
     expect(
       screen.getByText("bash <(curl -fsSL 'https://gw.example.com/codex-apicloud-setup.sh')"),

@@ -148,15 +148,74 @@ struct H2FallbackState {
     fallback_until: Option<Instant>,
 }
 
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
+
 /// Runtime DNS resolver that rejects any loopback/private/link-local/metadata/reserved IP
 /// on every outbound dial, eliminating DNS rebinding TOCTOU for both proxies and custom `base_url` (R2-007).
+/// Maintains a bounded short-TTL cache for validated public addresses to avoid repeated blocking
+/// DNS lookups on every reconnect while re-checking `is_forbidden_outbound_ip` on every return.
 #[derive(Debug, Default)]
-pub struct SsrfSafeDnsResolver;
+pub struct SsrfSafeDnsResolver {
+    cache: Arc<DashMap<String, (Instant, Vec<SocketAddr>)>>,
+}
+
+impl SsrfSafeDnsResolver {
+    fn get_cached_safe_addrs(&self, host_key: &str, now: Instant) -> Option<Vec<SocketAddr>> {
+        let stale_or_unsafe = {
+            let entry = self.cache.get(host_key)?;
+            let (cached_at, addrs) = entry.value();
+            if now.saturating_duration_since(*cached_at) < DNS_CACHE_TTL
+                && !addrs.is_empty()
+                && !addrs.iter().any(|a| is_forbidden_outbound_ip(a.ip()))
+            {
+                return Some(addrs.clone());
+            }
+            true
+        };
+        if stale_or_unsafe {
+            // Atomic predicate eviction prevents deleting a fresh entry inserted concurrently (TOCTOU-safe).
+            self.cache.remove_if(host_key, |_, (ts, addrs)| {
+                now.saturating_duration_since(*ts) >= DNS_CACHE_TTL
+                    || addrs.is_empty()
+                    || addrs.iter().any(|a| is_forbidden_outbound_ip(a.ip()))
+            });
+        }
+        None
+    }
+
+    fn insert_cached_safe_addrs(&self, host_key: String, addrs: Vec<SocketAddr>, now: Instant) {
+        if addrs.is_empty() || addrs.iter().any(|a| is_forbidden_outbound_ip(a.ip())) {
+            return;
+        }
+        if !self.cache.contains_key(&host_key) && self.cache.len() >= DNS_CACHE_MAX_ENTRIES {
+            self.cache
+                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < DNS_CACHE_TTL);
+            if self.cache.len() >= DNS_CACHE_MAX_ENTRIES
+                && let Some(oldest) = self
+                    .cache
+                    .iter()
+                    .min_by_key(|e| e.value().0)
+                    .map(|e| e.key().clone())
+            {
+                self.cache.remove(&oldest);
+            }
+        }
+        self.cache.insert(host_key, (now, addrs));
+    }
+}
 
 impl Resolve for SsrfSafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
+        let host_key = host.to_ascii_lowercase();
+        let cache = self.cache.clone();
+        let cached = self.get_cached_safe_addrs(&host_key, Instant::now());
         Box::pin(async move {
+            if let Some(safe_addrs) = cached {
+                let iter: Addrs = Box::new(safe_addrs.into_iter());
+                return Ok(iter);
+            }
             let resolved = match tokio::time::timeout(
                 Duration::from_secs(5),
                 tokio::net::lookup_host((host.as_str(), 0)),
@@ -194,6 +253,8 @@ impl Resolve for SsrfSafeDnsResolver {
                 );
                 return Err(err);
             }
+            let resolver_view = SsrfSafeDnsResolver { cache };
+            resolver_view.insert_cached_safe_addrs(host_key, safe_addrs.clone(), Instant::now());
             let iter: Addrs = Box::new(safe_addrs.into_iter());
             Ok(iter)
         })
@@ -338,6 +399,7 @@ pub struct UpstreamClientPool {
     clients: DashMap<PoolKey, Arc<PooledClient>>,
     h2_fallbacks: DashMap<i64, H2FallbackState>,
     infra_cookies: DashMap<(i64, Option<i64>), HashMap<String, StoredInfraCookie>>,
+    dns_resolver: Arc<SsrfSafeDnsResolver>,
 }
 
 impl Default for UpstreamClientPool {
@@ -352,6 +414,7 @@ impl UpstreamClientPool {
             clients: DashMap::new(),
             h2_fallbacks: DashMap::new(),
             infra_cookies: DashMap::new(),
+            dns_resolver: Arc::new(SsrfSafeDnsResolver::default()),
         }
     }
 
@@ -374,6 +437,9 @@ impl UpstreamClientPool {
                     in_fallback || recent_window
                 });
                 self.prune_expired_infra_cookies(now_inst);
+                self.dns_resolver
+                    .cache
+                    .retain(|_, (ts, _)| now_inst.saturating_duration_since(*ts) < DNS_CACHE_TTL);
             }
         })
     }
@@ -820,7 +886,7 @@ impl UpstreamClientPool {
             return Ok(InFlightClientGuard { entry });
         }
 
-        let client = build_wreq_client(key.mode, proxy)?;
+        let client = build_wreq_client(key.mode, proxy, self.dns_resolver.clone())?;
         debug!(?key, "Created isolated upstream connection pool entry");
         let entry = Arc::new(PooledClient {
             client,
@@ -843,16 +909,20 @@ impl UpstreamClientPool {
 fn build_wreq_client(
     mode: UpstreamProtocolMode,
     proxy: Option<&ProxySnapshot>,
+    dns_resolver: Arc<SsrfSafeDnsResolver>,
 ) -> AppResult<Client> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(300))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(16)
+        .pool_idle_timeout(Duration::from_secs(300))
+        .pool_max_idle_per_host(32)
+        .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30))
+        .tcp_keepalive_interval(Duration::from_secs(15))
+        .tcp_keepalive_retries(4)
         // R2-007: Disable 3xx auto-redirects globally and enforce runtime SSRF-safe DNS resolution.
         .redirect(redirect::Policy::none())
-        .dns_resolver(Arc::new(SsrfSafeDnsResolver));
+        .dns_resolver(dns_resolver);
 
     match mode {
         UpstreamProtocolMode::OAuthFirefoxH2 => {

@@ -450,7 +450,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
         ws_pool.idle.insert(stale_key, Arc::new(Mutex::new(q)));
     }
     let k_cap = UpstreamWsPool::make_key(3, None, "cap".into());
-    for _ in 0..5 {
+    for _ in 0..(MAX_IDLE_WS_PER_BUCKET + 1) {
         let c = ws_pool
             .checkout_or_dial(
                 &http_pool,
@@ -466,9 +466,9 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
             .unwrap();
         ws_pool.checkin(c).await;
     }
-    // Periodic pruning cleaned up the 260 dead buckets; k_cap retained at most 4 entries
+    // Periodic pruning cleaned up the 260 dead buckets; k_cap retained at most MAX_IDLE_WS_PER_BUCKET entries
     assert!(ws_pool.idle.len() < 10);
-    assert_eq!(ws_pool.idle.get(&k_cap).unwrap().lock().await.len(), 4);
+    assert_eq!(ws_pool.idle.get(&k_cap).unwrap().lock().await.len(), MAX_IDLE_WS_PER_BUCKET);
 
     // 5. evict_account and evict_proxy
     let proxy = mk_test_proxy(55, "http", "1.2.3.4", 8080, None, None);
