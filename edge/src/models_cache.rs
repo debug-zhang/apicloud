@@ -543,9 +543,16 @@ pub fn plan_models_client_encoding(headers: &HeaderMap) -> ModelsTranscodeTarget
     let eff_gzip = eff(q_gzip);
     let eff_best_modern = eff_br.max(eff_zstd);
     let best_compressed = eff_best_modern.max(eff_gzip);
+    let allows_identity = q_identity.or(q_star).unwrap_or(1000) > 0;
 
     if best_compressed == 0 {
-        return ModelsTranscodeTarget::Identity;
+        return if allows_identity {
+            ModelsTranscodeTarget::Identity
+        } else {
+            // Client explicitly rejected `identity` (e.g. `deflate, identity;q=0` or `*;q=0`):
+            // pass original Accept-Encoding through to upstream verbatim instead of forcing plain text.
+            ModelsTranscodeTarget::Passthrough
+        };
     }
     if let Some(id_q) = q_identity.or(q_star)
         && id_q > best_compressed
@@ -639,7 +646,10 @@ impl Drop for ColdFlightGuard {
 pub struct ModelsCache {
     boot_key: [u8; 32],
     cache: Cache<ModelsCacheKey, Arc<CachedModelsEntry>>,
-    auth_index: Arc<Mutex<HashMap<[u8; 32], HashSet<ModelsCacheKey>>>>,
+    /// Serializes slow-path mutations (`insert`, `touch_cached_at`, `evict_by_auth_hmac`,
+    /// `invalidate_all`, `sync_epoch`) while keeping the hot `get()` path 100% lock-free.
+    /// Eliminates `auth_index` orphan-entry races and `eviction_listener` re-entrancy deadlocks.
+    op_lock: Mutex<()>,
     inflight_swr: Mutex<HashSet<ModelsCacheKey>>,
     inflight_cold: Mutex<HashMap<ModelsCacheKey, tokio::sync::watch::Receiver<bool>>>,
     soft_ttl_ms: AtomicU64,
@@ -651,9 +661,6 @@ impl ModelsCache {
     pub fn new(soft_ttl: Duration, hard_ttl: Duration) -> Self {
         let mut boot_key = [0u8; 32];
         rand::rng().fill_bytes(&mut boot_key);
-        let auth_index: Arc<Mutex<HashMap<[u8; 32], HashSet<ModelsCacheKey>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let idx_for_evict = Arc::clone(&auth_index);
         let cache = Cache::builder()
             .max_capacity(MODELS_CACHE_MAX_BYTES)
             .weigher(|_k: &ModelsCacheKey, v: &Arc<CachedModelsEntry>| -> u32 {
@@ -661,22 +668,13 @@ impl ModelsCache {
                 let min_per_entry = (MODELS_CACHE_MAX_BYTES / MODELS_CACHE_MAX_ENTRIES) as usize;
                 v.body.len().max(min_per_entry).min(u32::MAX as usize) as u32
             })
-            .eviction_listener(move |k: Arc<ModelsCacheKey>, _v, _cause| {
-                let mut idx = idx_for_evict.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(set) = idx.get_mut(&k.auth_hmac) {
-                    set.remove(k.as_ref());
-                    if set.is_empty() {
-                        idx.remove(&k.auth_hmac);
-                    }
-                }
-            })
             .build();
         let soft_ms = soft_ttl.as_millis().min(u64::MAX as u128) as u64;
         let hard_ms = hard_ttl.max(soft_ttl).as_millis().min(u64::MAX as u128) as u64;
         Self {
             boot_key,
             cache,
-            auth_index,
+            op_lock: Mutex::new(()),
             inflight_swr: Mutex::new(HashSet::new()),
             inflight_cold: Mutex::new(HashMap::new()),
             soft_ttl_ms: AtomicU64::new(soft_ms),
@@ -686,11 +684,29 @@ impl ModelsCache {
     }
 
     /// Reclaim zombie entries from prior `topology_epoch`s (e.g. after sleep/wake Wi-Fi change)
-    /// without coupling `RouteManager` back to `ModelsCache`.
+    /// without coupling `RouteManager` back to `ModelsCache` and without deleting concurrently
+    /// inserted entries belonging to `>= current_epoch`.
     pub fn sync_epoch(&self, current_epoch: u64) {
-        let prev = self.observed_epoch.fetch_max(current_epoch, Ordering::AcqRel);
-        if prev != 0 && current_epoch > prev {
-            self.invalidate_all();
+        if self.observed_epoch.load(Ordering::Acquire) >= current_epoch {
+            return;
+        }
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = self.observed_epoch.load(Ordering::Acquire);
+        if current_epoch <= prev {
+            return;
+        }
+        self.observed_epoch.store(current_epoch, Ordering::Release);
+        if prev != 0 {
+            self.cache.run_pending_tasks();
+            let stale_keys: Vec<ModelsCacheKey> = self
+                .cache
+                .iter()
+                .filter_map(|(k, _)| (k.topology_epoch < current_epoch).then(|| (*k).clone()))
+                .collect();
+            for k in stale_keys {
+                self.cache.invalidate(&k);
+            }
+            self.cache.run_pending_tasks();
         }
     }
 
@@ -822,14 +838,18 @@ impl ModelsCache {
         if entry.body.len() as u64 > MODELS_CACHE_MAX_BYTES / 2 {
             return;
         }
-        {
-            let mut idx = self.auth_index.lock().unwrap_or_else(|e| e.into_inner());
-            idx.entry(key.auth_hmac).or_default().insert(key.clone());
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if key.topology_epoch < self.observed_epoch.load(Ordering::Acquire) {
+            return;
         }
         self.cache.insert(key, Arc::new(entry));
     }
 
     pub fn touch_cached_at(&self, key: &ModelsCacheKey) {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if key.topology_epoch < self.observed_epoch.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(existing) = self.cache.get(key) {
             let mut updated = (*existing).clone();
             updated.cached_at = Instant::now();
@@ -848,25 +868,29 @@ impl ModelsCache {
     }
 
     pub fn evict_by_auth_hmac(&self, auth_hmac: &[u8; 32]) -> usize {
-        let keys = {
-            let mut idx = self.auth_index.lock().unwrap_or_else(|e| e.into_inner());
-            idx.remove(auth_hmac)
-        };
-        let Some(keys) = keys else {
-            return 0;
-        };
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cache.run_pending_tasks();
+        // Cache capacity is bounded at <= 32 entries, so scanning moka directly under `op_lock`
+        // takes < 1 us and guarantees zero orphan entries can ever escape 401/403 revocation!
+        let keys: Vec<ModelsCacheKey> = self
+            .cache
+            .iter()
+            .filter_map(|(k, _)| (k.auth_hmac == *auth_hmac).then(|| (*k).clone()))
+            .collect();
         let count = keys.len();
         for k in keys {
             self.cache.invalidate(&k);
+        }
+        if count > 0 {
+            self.cache.run_pending_tasks();
         }
         count
     }
 
     pub fn invalidate_all(&self) {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.cache.invalidate_all();
         self.cache.run_pending_tasks();
-        let mut idx = self.auth_index.lock().unwrap_or_else(|e| e.into_inner());
-        idx.clear();
     }
 
     pub fn entry_count(&self) -> u64 {
@@ -983,6 +1007,17 @@ mod tests {
         let mut h_gz_over_zstd = h_codex.clone();
         h_gz_over_zstd.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("zstd;q=0.1, gzip;q=0.9"));
         assert_eq!(plan_models_client_encoding(&h_gz_over_zstd), ModelsTranscodeTarget::Gzip);
+
+        // Explicit rejection of `identity` (`identity;q=0` or `*;q=0`) MUST Passthrough instead of forcing plain text
+        for reject_id in ["deflate, identity;q=0", "*;q=0", "identity;q=0"] {
+            let mut h_rej = h_codex.clone();
+            h_rej.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(reject_id));
+            assert_eq!(
+                plan_models_client_encoding(&h_rej),
+                ModelsTranscodeTarget::Passthrough,
+                "expected Passthrough when client explicitly forbids identity: {reject_id}"
+            );
+        }
 
         let mut h_gz1 = h_codex.clone();
         h_gz1.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
@@ -1139,5 +1174,41 @@ mod tests {
         cache.invalidate_all();
         assert_eq!(cache.entry_count(), 0);
         assert_eq!(cache.evict_by_auth_hmac(&auth_hmac), 0);
+
+        // M1 regression: `sync_epoch` selectively removes ONLY `< current_epoch` entries without
+        // wiping concurrently inserted `>= current_epoch` entries, and rejects stale-epoch inserts.
+        let mk_entry = || CachedModelsEntry {
+            body: Bytes::from_static(b"{}"),
+            content_type: None,
+            content_encoding: None,
+            etag: None,
+            upstream_etag: None,
+            upstream_accept_encoding: None,
+            transcode_target: ModelsTranscodeTarget::Passthrough,
+            x_models_etag: None,
+            vary: None,
+            cache_control: None,
+            cached_at: Instant::now(),
+        };
+        let k_e1 = cache
+            .build_key("https://api.example", "r1", 1, "/v1/models", &req_h)
+            .unwrap();
+        let mut k_e2 = k_e1.clone();
+        k_e2.topology_epoch = 2;
+        cache.insert(k_e1.clone(), mk_entry());
+        cache.insert(k_e2.clone(), mk_entry()); // simulates concurrent insert for epoch 2 before sync_epoch(2)
+        assert_eq!(cache.entry_count(), 2);
+
+        cache.sync_epoch(2);
+        assert!(cache.get(&k_e1).is_none(), "epoch 1 zombie entry must be reclaimed");
+        assert!(cache.get(&k_e2).is_some(), "epoch 2 live entry must survive sync_epoch(2)");
+        assert_eq!(cache.entry_count(), 1);
+
+        // Late insert for stale epoch 1 must be ignored
+        cache.insert(k_e1.clone(), mk_entry());
+        assert!(cache.get(&k_e1).is_none());
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(cache.evict_by_auth_hmac(&auth_hmac), 1);
+        assert_eq!(cache.entry_count(), 0);
     }
 }
