@@ -1,4 +1,5 @@
-use std::io::{self, IsTerminal, Write};
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use apicloud_edge::http_proxy::EdgeAppState;
 use apicloud_edge::launchd::{LaunchdController, MacosLaunchdController};
 use apicloud_edge::models_cache::ModelsCache;
 use apicloud_edge::proxy_macos::{
-    EnvProxySnapshot, ScutilProxyProvider, SystemProxyProvider, scutil_excludes_loopback,
+    EnvProxySnapshot, ScutilProxyProvider, SystemProxyProvider, scutil_excludes_loopback_for,
 };
 use apicloud_edge::router::RouteManager;
 use apicloud_edge::server::{bind_loopback_listener, serve_edge_http};
@@ -51,6 +52,7 @@ async fn main() -> ExitCode {
         "status" => cmd_status(&args[1..]).await,
         "bench" => cmd_bench(&args[1..]).await,
         "route" => cmd_route(&args[1..]).await,
+        "reload" => cmd_reload(&args[1..]).await,
         "enable" => cmd_enable(&args[1..]).await,
         "disable" => cmd_disable(&args[1..]).await,
         "doctor" => cmd_doctor(&args[1..]).await,
@@ -89,6 +91,7 @@ Usage:\n  \
   apicloud-edge bench  [--json]\n  \
   apicloud-edge route  <auto|proxy|direct>\n  \
   apicloud-edge route  set-proxy <url|none>\n  \
+  apicloud-edge reload\n  \
   apicloud-edge enable [--upstream <origin>] [--capture-env-proxy] [--allow-gui-only] [--force]\n  \
   apicloud-edge disable [--no-codex-edit]\n  \
   apicloud-edge doctor [--json]\n  \
@@ -144,13 +147,17 @@ async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
         Duration::from_secs(cfg.models_soft_ttl_secs),
         Duration::from_secs(cfg.models_hard_ttl_secs),
     ));
-    let state = EdgeAppState::new(Arc::clone(&router), models_cache);
+    let shutdown = CancellationToken::new();
+    let state = EdgeAppState::new_with_shutdown(
+        Arc::clone(&router),
+        models_cache,
+        shutdown.clone(),
+    );
 
     // Bind BOTH loopback HTTP listener AND UDS control socket synchronously before background tasks
     // so failure on either immediately exits daemon instead of running a half-headless process.
     let listener = bind_loopback_listener(listen_addr).await?;
     let uds_listener = bind_ctl_uds_listener(&paths.ctl_sock_path)?;
-    let shutdown = CancellationToken::new();
 
     if !cfg.upstreams.is_empty() {
         let router_probe = Arc::clone(&router);
@@ -159,6 +166,39 @@ async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
         });
     }
     router.spawn_maintenance(shutdown.clone());
+
+    // Listen for SIGHUP to perform serialized zero-downtime config reload
+    // (shares `state.cfg_write_lock`, normalizes listen_addr, updates TTLs, preserves hot H2 pools).
+    #[cfg(unix)]
+    {
+        let hup_shutdown = shutdown.clone();
+        let hup_state = state.clone();
+        let hup_cfg_path = config_path.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                loop {
+                    tokio::select! {
+                        _ = hup_shutdown.cancelled() => break,
+                        Some(()) = sig.recv() => {
+                            match apicloud_edge::ctl::reload_config_from_disk(
+                                &hup_state,
+                                &hup_cfg_path,
+                            )
+                            .await
+                            {
+                                Ok(rebuilt) => {
+                                    info!(rebuilt, "Reloaded apicloud-edge config via SIGHUP");
+                                }
+                                Err(e) => warn!(error = %e, "SIGHUP config reload failed"),
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let uds_shutdown = shutdown.clone();
     let uds_state = state.clone();
@@ -399,6 +439,21 @@ async fn cmd_route(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
+async fn cmd_reload(args: &[String]) -> anyhow::Result<()> {
+    if !args.is_empty() {
+        bail!("unknown reload argument: {}", args[0]);
+    }
+    let paths = EdgePaths::from_env()?;
+    match send_ctl_request(&paths.ctl_sock_path, &CtlRequest::ReloadConfig).await? {
+        CtlResponse::Ok { message } => {
+            println!("{message}");
+            Ok(())
+        }
+        CtlResponse::Error { message } => bail!("{message}"),
+        other => bail!("unexpected reload response: {other:?}"),
+    }
+}
+
 async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
     let mut upstream_arg: Option<String> = None;
     let mut capture_env_proxy = false;
@@ -456,31 +511,50 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
         );
     };
 
-    if !cfg.upstreams.contains(&resolved_origin) {
-        cfg.upstreams.insert(0, resolved_origin.clone());
+    // Security boundary: replace `cfg.upstreams` with the single active upstream origin rather than
+    // accumulating distinct gateways into one failover pool (prevents leaking Gateway B's Bearer token
+    // to an older Gateway A during failover or lower-RTT selection!).
+    let upstream_changed = cfg.upstreams.first().map(String::as_str) != Some(resolved_origin.as_str())
+        || cfg.upstreams.len() != 1;
+    cfg.upstreams = vec![resolved_origin.clone()];
+
+    // Keep saved_base_url / saved_model_catalog_url synced with the active upstream so `disable`
+    // always restores to the current gateway rather than a stale gateway from a previous install.
+    let codex_matches_resolved = codex_snap.base_url.as_deref().is_some_and(|b| {
+        !url_is_loopback_edge(b, listen_addr)
+            && extract_origin_from_codex_base_url(b)
+                .is_ok_and(|orig| orig == resolved_origin)
+    });
+    if upstream_changed || cfg.saved_base_url.is_none() {
+        cfg.saved_base_url = if codex_matches_resolved {
+            codex_snap
+                .base_url
+                .as_deref()
+                .map(|b| b.trim_end_matches('/').to_string())
+        } else {
+            Some(format!("{resolved_origin}/v1"))
+        };
     }
-    if cfg.saved_base_url.is_none()
-        && let Some(ref b) = codex_snap.base_url
-        && !url_is_loopback_edge(b, listen_addr)
-    {
-        cfg.saved_base_url = Some(b.trim_end_matches('/').to_string());
-    }
-    if cfg.saved_model_catalog_url.is_none()
-        && let Some(ref c) = codex_snap.model_catalog_url
-        && !url_is_loopback_edge(c, listen_addr)
-    {
-        cfg.saved_model_catalog_url = Some(c.trim_end_matches('/').to_string());
+    if upstream_changed || cfg.saved_model_catalog_url.is_none() {
+        cfg.saved_model_catalog_url = if codex_matches_resolved
+            && let Some(ref c) = codex_snap.model_catalog_url
+            && !url_is_loopback_edge(c, listen_addr)
+        {
+            Some(c.trim_end_matches('/').to_string())
+        } else {
+            Some(format!("{resolved_origin}/backend-api/codex/models"))
+        };
     }
 
     // 2. Check shell NO_PROXY & macOS scutil ExceptionsList BEFORE switching ~/.codex/config.toml
     let mut env_snap = EnvProxySnapshot::from_process();
     let scutil = ScutilProxyProvider.query();
-    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let has_tty = has_interactive_tty();
     let mut rc_source_reminder: Option<PathBuf> = None;
 
-    if !scutil_excludes_loopback(&scutil) {
+    if !scutil_excludes_loopback_for(&scutil, listen_addr) {
         eprintln!(
-            "WARN: macOS system proxy (HTTP/SOCKS) is enabled without excluding 127.0.0.1 and localhost in ExceptionsList."
+            "WARN: macOS system proxy (HTTP/SOCKS) is enabled without excluding loopback ({listen_addr} / localhost) in ExceptionsList."
         );
         eprintln!(
             "      GUI apps (Codex Desktop / IDE) may route loopback traffic through the system proxy."
@@ -490,12 +564,12 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
     if !allow_gui_only && env_snap.would_hijack_loopback(listen_addr) {
         let rc_path = detect_default_shell_rc(&paths.home_dir);
         eprintln!(
-            "WARN: Current terminal has HTTP_PROXY/ALL_PROXY set without NO_PROXY/no_proxy exempting 127.0.0.1 and localhost."
+            "WARN: Current terminal has HTTP_PROXY/ALL_PROXY set without NO_PROXY/no_proxy exempting 127.0.0.1, localhost, and ::1."
         );
         eprintln!(
             "      Without this exemption, `codex` CLI will send http://{listen_addr} requests to your proxy (causing 502 / WS failures)."
         );
-        if is_tty && prompt_yes_no_default_yes(&format!(
+        if has_tty && prompt_yes_no_default_yes(&format!(
             "Append loopback NO_PROXY & no_proxy exemption to {} and continue? [Y/n]: ",
             rc_path.display()
         ))? {
@@ -548,7 +622,7 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
         if capture_env_proxy {
             cfg.explicit_proxy = env_proxy;
             println!("Captured shell proxy {redacted} into explicit_proxy for launchd daemon.");
-        } else if is_tty {
+        } else if has_tty {
             eprintln!(
                 "INFO: Detected terminal proxy {redacted}, while macOS system proxy (scutil) is OFF."
             );
@@ -617,30 +691,10 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
     }
 
     // 6. Atomically update BOTH `base_url` AND `model_catalog_url` in ~/.codex/config.toml
-    let (prev_base, prev_cat) = match enable_edge_in_codex_config(&paths.codex_config_path, listen_addr) {
-        Ok(pair) => pair,
-        Err(e) => {
-            rollback_if_fresh();
-            return Err(e);
-        }
-    };
-    let mut cfg_updated = false;
-    if cfg.saved_base_url.is_none()
-        && let Some(b) = prev_base
-        && !url_is_loopback_edge(&b, listen_addr)
-    {
-        cfg.saved_base_url = Some(b);
-        cfg_updated = true;
-    }
-    if cfg.saved_model_catalog_url.is_none()
-        && let Some(c) = prev_cat
-        && !url_is_loopback_edge(&c, listen_addr)
-    {
-        cfg.saved_model_catalog_url = Some(c);
-        cfg_updated = true;
-    }
-    if cfg_updated {
-        cfg.save_atomic(&paths.config_path)?;
+    //    (restore targets `saved_base_url` & `saved_model_catalog_url` are already populated & persisted above).
+    if let Err(e) = enable_edge_in_codex_config(&paths.codex_config_path, listen_addr) {
+        rollback_if_fresh();
+        return Err(e);
     }
 
     let edge_origin = format_loopback_origin(listen_addr);
@@ -730,7 +784,7 @@ async fn cmd_doctor(args: &[String]) -> anyhow::Result<()> {
     };
 
     let env_hijacks_loopback = env_snap.would_hijack_loopback(listen_addr);
-    let scutil_ok = scutil_excludes_loopback(&scutil);
+    let scutil_ok = scutil_excludes_loopback_for(&scutil, listen_addr);
     let base_points_edge = codex_snap
         .base_url
         .as_deref()
@@ -816,11 +870,46 @@ async fn wait_for_uds_ready(sock_path: &Path, timeout: Duration) -> anyhow::Resu
     }
 }
 
+fn has_interactive_tty() -> bool {
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 fn prompt_yes_no_default_yes(prompt: &str) -> anyhow::Result<bool> {
-    print!("{prompt}");
-    io::stdout().flush().context("flush stdout")?;
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).context("read stdin")?;
-    let ans = input.trim().to_ascii_lowercase();
-    Ok(ans.is_empty() || ans == "y" || ans == "yes")
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        print!("{prompt}");
+        io::stdout().flush().context("flush stdout")?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input).context("read stdin")?;
+        let ans = input.trim().to_ascii_lowercase();
+        return Ok(ans.is_empty() || ans == "y" || ans == "yes");
+    }
+    #[cfg(unix)]
+    {
+        let mut tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .context("open /dev/tty for interactive prompt")?;
+        tty.write_all(prompt.as_bytes()).context("write /dev/tty")?;
+        tty.flush().context("flush /dev/tty")?;
+        let mut reader = BufReader::new(tty);
+        let mut input = String::new();
+        reader.read_line(&mut input).context("read /dev/tty")?;
+        let ans = input.trim().to_ascii_lowercase();
+        Ok(ans.is_empty() || ans == "y" || ans == "yes")
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(false)
+    }
 }

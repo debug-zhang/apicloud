@@ -18,6 +18,7 @@ use crate::tls::SharedTlsContext;
 use crate::ws_tunnel::WsTransportPool;
 
 pub const EDGE_LOOP_HEADER: &str = "x-apicloud-edge-hop";
+pub const H2_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const H2_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 pub const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 pub const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,7 +46,7 @@ pub enum RouteKind {
     Direct,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RouteHandle {
     pub id: String,
     pub upstream: String,
@@ -53,6 +54,7 @@ pub struct RouteHandle {
     pub proxy_url: Option<String>,
     pub proxy_redacted: Option<String>,
     pub proxy_source: Option<&'static str>,
+    pub tls_ctx: SharedTlsContext,
     pub client: reqwest::Client,
 }
 
@@ -229,10 +231,29 @@ impl RouteManager {
             .clone()
     }
 
-    pub fn mark_traffic_activity(&self) {
+    /// Record a new inbound HTTP request or WS connection AND refresh active traffic timestamp.
+    pub fn record_inbound_request(&self) {
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.touch_traffic_activity();
+    }
+
+    /// Refresh active traffic timestamp WITHOUT incrementing `requests_total` (safe to call per WS frame).
+    pub fn touch_traffic_activity(&self) {
         let secs = self.started_at.elapsed().as_secs().max(1);
         self.last_traffic_elapsed_secs.store(secs, Ordering::Relaxed);
+    }
+
+    /// Speculatively pre-warm 1 clean TCP+Proxy+TLS(ALPN=http/1.1) WS tunnel on the active route
+    /// using that route's isolated `SharedTlsContext` (zero HTTP bytes, zero server concurrency slots).
+    pub fn prewarm_active_ws_tunnel(&self) {
+        if let Some(route) = self.active_route() {
+            self.ws_transport_pool.maybe_spawn_prewarm(
+                route.upstream,
+                route.id,
+                route.proxy_url,
+                route.tls_ctx,
+            );
+        }
     }
 
     pub fn is_within_active_window(&self) -> bool {
@@ -366,13 +387,32 @@ impl RouteManager {
         }
     }
 
-    /// Update configuration (e.g. `route auto|proxy|direct` or `set-proxy`) and rebuild pools.
-    pub async fn reload_config(&self, mut new_cfg: EdgeConfig) -> anyhow::Result<()> {
+    /// Update configuration (e.g. `route auto|proxy|direct`, `set-proxy`, or `reload` / `SIGHUP`).
+    /// Preserves existing hot HTTP/2 pools & TLS session caches when routing topology is unchanged;
+    /// rebuilds pools and clears prewarmed WS slots only when upstreams/proxy/route_mode changed.
+    pub async fn reload_config(&self, mut new_cfg: EdgeConfig) -> anyhow::Result<bool> {
         let listen = new_cfg.validate_and_normalize()?;
         let provider = Arc::clone(&self.proxy_provider);
         let scutil = tokio::task::spawn_blocking(move || provider.query())
             .await
             .unwrap_or_default();
+
+        let topology_changed = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            guard.config.upstreams != new_cfg.upstreams
+                || guard.config.route_mode != new_cfg.route_mode
+                || guard.config.explicit_proxy != new_cfg.explicit_proxy
+                || guard.config.proxy_discovery != new_cfg.proxy_discovery
+                || guard.last_scutil != scutil
+        };
+
+        if !topology_changed {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.config = new_cfg;
+            guard.listen_addr = listen;
+            return Ok(false);
+        }
+
         let new_routes = build_routes(
             &new_cfg,
             listen,
@@ -396,7 +436,7 @@ impl RouteManager {
         }
         self.ws_transport_pool.clear_all().await;
         self.probe_all_once().await;
-        Ok(())
+        Ok(true)
     }
 
     /// Rebuild all HTTP pools & clear WS prewarmed slots (e.g. after macOS sleep/wake or proxy change).
@@ -442,7 +482,8 @@ impl RouteManager {
         self.probe_all_once().await;
     }
 
-    /// Probe all candidate routes concurrently (startup, `bench`, or sleep/wake recovery).
+    /// Probe all candidate routes concurrently (startup, `bench`, or sleep/wake recovery),
+    /// then immediately pre-warm 1 clean WS TLS tunnel on the winning active route.
     pub async fn probe_all_once(&self) -> Vec<RouteStatusItem> {
         let routes: Vec<RouteHandle> = self
             .inner
@@ -451,6 +492,7 @@ impl RouteManager {
             .routes
             .clone();
         self.probe_route_subset(&routes, true).await;
+        self.prewarm_active_ws_tunnel();
         self.status_snapshot().2
     }
 
@@ -755,7 +797,9 @@ fn build_routes(
                 ProxySource::Env => "env",
                 ProxySource::Scutil => "scutil",
             };
-            let client = build_http_client(tls_ctx, Some(&rp.url), pool_idle_timeout)?;
+            // Route-isolated TLS session cache so Proxy vs Direct never share PSK tickets across exit IPs
+            let route_tls = tls_ctx.clone_with_fresh_session_cache();
+            let client = build_http_client(&route_tls, Some(&rp.url), pool_idle_timeout)?;
             routes.push(RouteHandle {
                 id: format!("{upstream}|proxy:{redacted}"),
                 upstream: upstream.clone(),
@@ -763,13 +807,15 @@ fn build_routes(
                 proxy_url: Some(rp.url.clone()),
                 proxy_redacted: Some(redacted),
                 proxy_source: Some(source_str),
+                tls_ctx: route_tls,
                 client,
             });
         }
 
         // Fail-closed: `RouteMode::Proxy` MUST NOT silently fall back to Direct when no proxy is available.
         if add_direct {
-            let client = build_http_client(tls_ctx, None, pool_idle_timeout)?;
+            let route_tls = tls_ctx.clone_with_fresh_session_cache();
+            let client = build_http_client(&route_tls, None, pool_idle_timeout)?;
             routes.push(RouteHandle {
                 id: format!("{upstream}|direct"),
                 upstream: upstream.clone(),
@@ -777,6 +823,7 @@ fn build_routes(
                 proxy_url: None,
                 proxy_redacted: None,
                 proxy_source: None,
+                tls_ctx: route_tls,
                 client,
             });
         }
@@ -791,6 +838,7 @@ fn build_http_client(
 ) -> anyhow::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls(tls_ctx.h2_client_config())
+        .connect_timeout(H2_CONNECT_TIMEOUT)
         .tcp_nodelay(true)
         .pool_idle_timeout(pool_idle_timeout)
         .http2_adaptive_window(true)

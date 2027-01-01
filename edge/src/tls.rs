@@ -19,11 +19,13 @@ pub fn install_ring_crypto_provider() {
     });
 }
 
-/// Shared TLS 1.3 context using pure `ring` crypto, OS native roots, and a single
-/// `ClientSessionMemoryCache(64)` shared across HTTP/2 (`reqwest`) and WebSocket (`tokio-rustls`).
+/// Shared TLS 1.3 context using pure `ring` crypto, OS native roots, and a route-local
+/// `ClientSessionMemoryCache(64)` shared across HTTP/2 (`reqwest`) and WebSocket (`tokio-rustls`)
+/// within the same route (isolated across `Proxy` vs `Direct` routes to prevent cross-IP TLS ticket correlation).
 /// `enable_early_data` is explicitly kept `false` to prevent cross-ALPN 0-RTT resumption failures.
 #[derive(Clone)]
 pub struct SharedTlsContext {
+    roots: Arc<RootCertStore>,
     h2_config: ClientConfig,
     ws_config: Arc<ClientConfig>,
 }
@@ -68,16 +70,23 @@ impl SharedTlsContext {
         let mut ws_config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("ring provider supports safe TLS protocol versions")
-            .with_root_certificates(roots)
+            .with_root_certificates(Arc::clone(&roots))
             .with_no_client_auth();
         ws_config.resumption = Resumption::store(session_cache as _);
         ws_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         ws_config.enable_early_data = false;
 
         Self {
+            roots,
             h2_config,
             ws_config: Arc::new(ws_config),
         }
+    }
+
+    /// Derive a new `SharedTlsContext` reusing the already-loaded `RootCertStore` (zero cert re-parsing)
+    /// while isolating its `ClientSessionMemoryCache(64)` for a distinct exit route (`Proxy` vs `Direct`).
+    pub fn clone_with_fresh_session_cache(&self) -> Self {
+        Self::from_root_store(Arc::clone(&self.roots))
     }
 
     pub fn h2_client_config(&self) -> ClientConfig {

@@ -4727,6 +4727,57 @@ esac
     assert!(cfg_after_2.contains("model = \"gpt-6.2-astra\""), "{cfg_after_2}");
     assert!(cfg_after_2.contains("[mcp_servers.demo]"), "{cfg_after_2}");
 
+    // 1b. Inline `[model_providers]\nOpenAI = { base_url = ... }` style ALSO preserves edge loopback;
+    //     while a DIFFERENT loopback port (unrelated local tool) MUST NOT be hijacked into apicloud-edge!
+    let codex_inline = tmp.path().join("codex_edge_inline");
+    fs::create_dir_all(&codex_inline).unwrap();
+    fs::write(
+        codex_inline.join("config.toml"),
+        format!(
+            "model_provider = \"OpenAI\"\n\n[model_providers]\nOpenAI = {{ base_url = \"{lb}/v1\", experimental_bearer_token = \"sk-inline\" }}\n",
+            lb = edge_srv.origin(),
+        ),
+    )
+    .unwrap();
+    let (rc_in, out_in, err_in) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", fake_home.to_str().unwrap()),
+            ("CODEX_HOME", codex_inline.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-inline"),
+        ],
+        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"],
+        "2\n",
+    );
+    assert_eq!(rc_in, 0, "inline table edge preserve failed: {out_in}\n{err_in}");
+    assert!(out_in.contains("已保留 apicloud-edge 本地加速双地址"), "{out_in}");
+
+    let codex_other_port = tmp.path().join("codex_other_lb_port");
+    fs::create_dir_all(&codex_other_port).unwrap();
+    let unrelated_port = if edge_srv.addr.port() == 19999 { 19998 } else { 19999 };
+    fs::write(
+        codex_other_port.join("config.toml"),
+        format!(
+            "model_provider = \"OpenAI\"\n\n[model_providers.OpenAI]\nbase_url = \"http://127.0.0.1:{unrelated_port}/v1\"\nexperimental_bearer_token = \"sk-other-lb\"\n"
+        ),
+    )
+    .unwrap();
+    let (rc_op, out_op, err_op) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", fake_home.to_str().unwrap()),
+            ("CODEX_HOME", codex_other_port.to_str().unwrap()),
+            ("APICLOUD_API_KEY", "sk-other-lb"),
+            ("APICLOUD_NO_PROXY", "1"),
+        ],
+        &[],
+        "1\n",
+    );
+    assert_eq!(rc_op, 0, "unrelated loopback port fallback failed: {out_op}\n{err_op}");
+    assert!(!out_op.contains("已保留 apicloud-edge 本地加速双地址"), "must NOT hijack unrelated local port:\n{out_op}");
+    let cfg_op = fs::read_to_string(codex_other_port.join("config.toml")).unwrap();
+    assert!(cfg_op.contains(&format!("base_url = \"{}\"", origin_srv.base_url())), "{cfg_op}");
+
     // 2. Menu 7 diagnostics recognizes accelerated mode without false warning, audits model_catalog_url & NO_PROXY
     let (code7, stdout7, stderr7) = run_script_headless_pipe(
         &script,
@@ -4991,20 +5042,28 @@ printf '{{"running":true,"version":"0.2.1","git_sha":"deadbee","pid":5151,"liste
         assert!(combined_bs.contains("SHA-256 校验失败"), "{combined_bs}");
         assert!(!install_home.join(".local/bin/apicloud-edge").exists());
 
-        // 5b. Valid SHA256 installs cleanly with 0755 & invokes `enable --upstream <origin>`
+        // 5b. Brand-new user (empty CODEX_HOME without config.toml!) picks menu a) -> 1):
+        //     script seamlessly bootstraps ~/.codex/config.toml FIRST, then invokes `enable --upstream <origin>`!
+        let fresh_codex_dir = tmp.path().join("fresh_codex_for_menu_a");
+        fs::create_dir_all(&fresh_codex_dir).unwrap();
         bad_sha.store(false, Ordering::SeqCst);
         let (rc_ok, out_ok, err_ok) = run_script_headless_pipe(
             &script,
             &[
                 ("HOME", install_home.to_str().unwrap()),
-                ("CODEX_HOME", codex_dir.to_str().unwrap()),
+                ("CODEX_HOME", fresh_codex_dir.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-first-time-edge"),
                 ("APICLOUD_EDGE_FALLBACK_BASE", &fallback_srv.origin()),
             ],
             &[],
             "a\n1\n",
         );
-        assert_eq!(rc_ok, 0, "menu a install failed: stdout={out_ok}\nstderr={err_ok}");
+        assert_eq!(rc_ok, 0, "menu a fresh-user install failed: stdout={out_ok}\nstderr={err_ok}");
         assert!(out_ok.contains("SHA-256 校验通过"), "{out_ok}");
+        assert!(out_ok.contains("先为您写入基础配置再开启本地加速"), "{out_ok}");
+        let fresh_cfg = fs::read_to_string(fresh_codex_dir.join("config.toml")).unwrap();
+        assert!(fresh_cfg.contains("[model_providers.OpenAI]"), "{fresh_cfg}");
+        assert!(fresh_cfg.contains("sk-first-time-edge"), "{fresh_cfg}");
         assert!(install_home.join(".local/bin/apicloud-edge").is_file());
         let mode = fs::metadata(install_home.join(".local/bin/apicloud-edge"))
             .unwrap()
@@ -5038,7 +5097,7 @@ printf '{{"running":true,"version":"0.2.1","git_sha":"deadbee","pid":5151,"liste
             &spa_script,
             &[
                 ("HOME", spa_home.to_str().unwrap()),
-                ("CODEX_HOME", codex_dir.to_str().unwrap()),
+                ("CODEX_HOME", fresh_codex_dir.to_str().unwrap()),
                 ("APICLOUD_EDGE_FALLBACK_BASE", &fallback_srv.origin()),
             ],
             &[],

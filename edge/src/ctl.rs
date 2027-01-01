@@ -2,18 +2,16 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::config::{RouteMode, ensure_private_dir, redact_proxy_url, validate_proxy_url};
+use crate::config::{EdgeConfig, RouteMode, ensure_private_dir, redact_proxy_url, validate_proxy_url};
 use crate::http_proxy::{EdgeAppState, ProbeObservation};
 use crate::router::{MetricsSnapshot, RouteStatusItem};
 
@@ -30,6 +28,7 @@ pub enum CtlRequest {
     RegisterProbe { nonce: String },
     TakeProbe { nonce: String },
     PurgeModelsCache,
+    ReloadConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,8 +94,6 @@ pub async fn serve_ctl_uds_with_listener(
     state: EdgeAppState,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    let cfg_write_lock = Arc::new(AsyncMutex::new(()));
-
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -107,9 +104,8 @@ pub async fn serve_ctl_uds_with_listener(
                     Ok((stream, _)) => {
                         let st = state.clone();
                         let cfg_p = config_path.clone();
-                        let lock = Arc::clone(&cfg_write_lock);
                         tokio::spawn(async move {
-                            if let Err(e) = handle_ctl_conn(stream, &cfg_p, &st, &lock).await {
+                            if let Err(e) = handle_ctl_conn(stream, &cfg_p, &st).await {
                                 debug!(error = %e, "UDS control connection ended");
                             }
                         });
@@ -126,11 +122,51 @@ pub async fn serve_ctl_uds_with_listener(
     Ok(())
 }
 
+/// Serialized zero-downtime config reload shared by UDS `CtlRequest::ReloadConfig` and Unix `SIGHUP`:
+/// - Serializes against concurrent UDS config writers via `state.cfg_write_lock`
+/// - Compares normalized `SocketAddr` for `listen_addr`
+/// - Hot-applies updated `/models` soft/hard TTLs even when routing topology is unchanged
+/// - Preserves hot H2 pools & `/models` cache when routing topology is unchanged
+pub async fn reload_config_from_disk(
+    state: &EdgeAppState,
+    config_path: &Path,
+) -> Result<bool, String> {
+    let _guard = state.cfg_write_lock.lock().await;
+    let cfg = EdgeConfig::load_or_default(config_path)
+        .map_err(|e| format!("failed to load config: {e}"))?;
+    let current_cfg = state.router.config_snapshot();
+    let new_listen = cfg
+        .parsed_listen_addr()
+        .map_err(|e| format!("invalid listen_addr in config: {e}"))?;
+    let cur_listen = current_cfg
+        .parsed_listen_addr()
+        .map_err(|e| format!("invalid active listen_addr: {e}"))?;
+    if new_listen != cur_listen {
+        return Err(format!(
+            "listen_addr changed ({cur_listen} -> {new_listen}); restart daemon via launchctl kickstart to rebind"
+        ));
+    }
+    let rebuilt = state
+        .router
+        .reload_config(cfg)
+        .await
+        .map_err(|e| format!("failed to reload config: {e}"))?;
+    // Read clamped/normalized TTLs from the active router snapshot after `validate_and_normalize()`.
+    let normalized = state.router.config_snapshot();
+    state.models_cache.update_ttls(
+        Duration::from_secs(normalized.models_soft_ttl_secs),
+        Duration::from_secs(normalized.models_hard_ttl_secs),
+    );
+    if rebuilt {
+        state.models_cache.invalidate_all();
+    }
+    Ok(rebuilt)
+}
+
 async fn handle_ctl_conn(
     stream: UnixStream,
     config_path: &Path,
     state: &EdgeAppState,
-    cfg_write_lock: &AsyncMutex<()>,
 ) -> anyhow::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half.take(MAX_CTL_LINE_BYTES as u64));
@@ -141,7 +177,7 @@ async fn handle_ctl_conn(
     }
 
     let resp = match serde_json::from_str::<CtlRequest>(line.trim()) {
-        Ok(req) => execute_ctl_request(req, config_path, state, cfg_write_lock).await,
+        Ok(req) => execute_ctl_request(req, config_path, state).await,
         Err(e) => CtlResponse::Error {
             message: format!("invalid control request JSON: {e}"),
         },
@@ -157,7 +193,6 @@ async fn execute_ctl_request(
     req: CtlRequest,
     config_path: &Path,
     state: &EdgeAppState,
-    cfg_write_lock: &AsyncMutex<()>,
 ) -> CtlResponse {
     match req {
         CtlRequest::Status => {
@@ -194,7 +229,7 @@ async fn execute_ctl_request(
             CtlResponse::Bench { routes }
         }
         CtlRequest::SetRouteMode { mode } => {
-            let _guard = cfg_write_lock.lock().await;
+            let _guard = state.cfg_write_lock.lock().await;
             let mut cfg = state.router.config_snapshot();
             cfg.route_mode = mode;
             if let Err(e) = cfg.save_atomic(config_path) {
@@ -220,7 +255,7 @@ async fn execute_ctl_request(
                     message: e.to_string(),
                 };
             }
-            let _guard = cfg_write_lock.lock().await;
+            let _guard = state.cfg_write_lock.lock().await;
             let mut cfg = state.router.config_snapshot();
             cfg.explicit_proxy = trimmed.clone();
             if let Err(e) = cfg.save_atomic(config_path) {
@@ -264,6 +299,15 @@ async fn execute_ctl_request(
                 message: "models cache and prewarmed WS slots cleared".into(),
             }
         }
+        CtlRequest::ReloadConfig => match reload_config_from_disk(state, config_path).await {
+            Ok(true) => CtlResponse::Ok {
+                message: "config reloaded (routing topology updated)".into(),
+            },
+            Ok(false) => CtlResponse::Ok {
+                message: "config reloaded (hot H2 pools & /models cache preserved)".into(),
+            },
+            Err(message) => CtlResponse::Error { message },
+        },
     }
 }
 

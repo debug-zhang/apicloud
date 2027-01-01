@@ -288,12 +288,22 @@ pub async fn verify_loopback_four_tuple_direct(
 
     let env_proxy = env_snap.resolve_for_url(&target_url);
     let client_local_addr = if let Some(proxy_str) = env_proxy {
-        // Send HTTP probe through the resolved proxy to prove whether the proxy hijacks loopback
+        // Send HTTP probe through the resolved proxy to prove whether the proxy hijacks loopback.
+        // For non-plain-HTTP proxies (https:// TLS proxy or socks5://), never send raw plaintext HTTP;
+        // the fact that env proxy resolved for a loopback URL already proves hijacking.
         let Ok(proxy_url) = Url::parse(&proxy_str) else {
             return LoopbackQuadCheck::HijackedByProxy {
                 reason: format!("invalid proxy URL in environment ({proxy_str})"),
             };
         };
+        if proxy_url.scheme() != "http" {
+            return LoopbackQuadCheck::HijackedByProxy {
+                reason: format!(
+                    "environment {} proxy would intercept loopback traffic to {listen_addr} (NO_PROXY missing exemption)",
+                    proxy_url.scheme()
+                ),
+            };
+        }
         let Some(phost) = proxy_url.host_str() else {
             return LoopbackQuadCheck::HijackedByProxy {
                 reason: "environment proxy missing host".into(),
@@ -315,16 +325,13 @@ pub async fn verify_loopback_four_tuple_direct(
                         };
                     }
                 };
-                if matches!(proxy_url.scheme(), "http" | "https") {
-                    let req = format!(
-                        "GET {target_url_str} HTTP/1.1\r\nHost: {host_hdr}\r\n{PROBE_NONCE_HEADER}: {nonce}\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(req.as_bytes()).await;
-                    let _ = stream.flush().await;
-                    let mut drain = [0u8; 256];
-                    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut drain))
-                        .await;
-                }
+                let req = format!(
+                    "GET {target_url_str} HTTP/1.1\r\nHost: {host_hdr}\r\n{PROBE_NONCE_HEADER}: {nonce}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(req.as_bytes()).await;
+                let _ = stream.flush().await;
+                let mut drain = [0u8; 256];
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut drain)).await;
                 local
             }
             _ => {

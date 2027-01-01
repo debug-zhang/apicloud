@@ -36,6 +36,7 @@ impl SystemProxyProvider for NoopProxyProvider {
 
 struct RunningEdge {
     addr: SocketAddr,
+    cfg_path: std::path::PathBuf,
     sock_path: std::path::PathBuf,
     state: EdgeAppState,
     shutdown: CancellationToken,
@@ -80,8 +81,8 @@ async fn start_edge_instance(
         Duration::from_secs(cfg.models_soft_ttl_secs),
         Duration::from_secs(cfg.models_hard_ttl_secs),
     ));
-    let state = EdgeAppState::new(router, cache);
     let shutdown = CancellationToken::new();
+    let state = EdgeAppState::new_with_shutdown(router, cache, shutdown.clone());
 
     let http_st = state.clone();
     let http_sd = shutdown.clone();
@@ -92,8 +93,9 @@ async fn start_edge_instance(
     let uds_st = state.clone();
     let uds_sd = shutdown.clone();
     let uds_sock = sock_path.clone();
+    let uds_cfg = cfg_path.clone();
     tokio::spawn(async move {
-        let _ = serve_ctl_uds(uds_sock, cfg_path, uds_st, uds_sd).await;
+        let _ = serve_ctl_uds(uds_sock, uds_cfg, uds_st, uds_sd).await;
     });
 
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -103,6 +105,7 @@ async fn start_edge_instance(
 
     RunningEdge {
         addr,
+        cfg_path,
         sock_path,
         state,
         shutdown,
@@ -1048,7 +1051,7 @@ fn test_cli_binary_version_help_and_unknown_flag() {
         .expect("run apicloud-edge --help");
     assert!(help.status.success());
     let help_out = String::from_utf8_lossy(&help.stdout);
-    for sub in ["daemon", "status", "bench", "route", "enable", "disable", "doctor", "version"] {
+    for sub in ["daemon", "status", "bench", "route", "reload", "enable", "disable", "doctor", "version"] {
         assert!(help_out.contains(sub), "missing subcommand {sub} in --help");
     }
 
@@ -1062,6 +1065,7 @@ fn test_cli_binary_version_help_and_unknown_flag() {
     for sub_args in [
         &["status", "--bogus"][..],
         &["bench", "--bogus"][..],
+        &["reload", "--bogus"][..],
         &["disable", "--no-codex-edi"][..],
         &["doctor", "--bogus"][..],
         &["route", "auto", "extra"][..],
@@ -1231,4 +1235,651 @@ async fn test_cr_regressions_purge_cache_multi_hop_508_zstd_401_and_parent_mode(
     assert!(payload.running);
     assert_eq!(payload.active_upstream.as_deref(), Some(up_origin.as_str()));
     assert_eq!(payload.zstd_saved_bytes, 0);
+}
+
+#[tokio::test]
+async fn test_e2e_models_singleflight_zstd_to_gzip_transcode_reload_and_ws_shutdown() {
+    use std::io::Read as _;
+
+    // 1. Upstream returning zstd when offered `zstd` (simulating Cloudflare 49KB zstd vs 186KB gzip)
+    //    with a 120ms delay to verify 4 concurrent cold requests coalesce via Singleflight into 1 upstream hit!
+    let upstream_models_hits = Arc::new(AtomicUsize::new(0));
+    let umh = Arc::clone(&upstream_models_hits);
+    let saw_zstd_ae = Arc::new(AtomicUsize::new(0));
+    let sza = Arc::clone(&saw_zstd_ae);
+
+    let up_app = Router::new()
+        .route(
+            "/backend-api/codex/models",
+            get(move |headers: HeaderMap| {
+                let umh = Arc::clone(&umh);
+                let sza = Arc::clone(&sza);
+                async move {
+                    umh.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let ae = headers
+                        .get(header::ACCEPT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let json_body = format!(
+                        r#"{{"models":[{{"slug":"gpt-6.3-astra","desc":"{}"}}]}}"#,
+                        "codex-catalog-entry ".repeat(200)
+                    );
+                    if ae.contains("zstd") {
+                        sza.fetch_add(1, Ordering::SeqCst);
+                        let comp = zstd::bulk::compress(json_body.as_bytes(), 1).unwrap();
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                                (header::CONTENT_ENCODING, HeaderValue::from_static("zstd")),
+                                (header::ETAG, HeaderValue::from_static("\"up-zstd-1\"")),
+                            ],
+                            Bytes::from(comp),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                                (header::CONTENT_ENCODING, HeaderValue::from_static("identity")),
+                                (header::ETAG, HeaderValue::from_static("\"up-id-1\"")),
+                            ],
+                            Bytes::from(json_body),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/responses",
+            get(|ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
+                let Ok(ws) = ws else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                ws.on_upgrade(|mut sock| async move {
+                    while let Some(Ok(msg)) = sock.recv().await {
+                        if let AxumWsMsg::Text(t) = msg {
+                            let _ = sock.send(AxumWsMsg::Text(t)).await;
+                        } else if matches!(msg, AxumWsMsg::Close(_)) {
+                            break;
+                        }
+                    }
+                })
+            })
+            .post(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"ok":true}"#,
+                )
+            }),
+        );
+
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, up_app).await;
+    });
+
+    let cfg = EdgeConfig {
+        upstreams: vec![format!("http://{up_addr}")],
+        zstd_min_bytes: 8192,
+        ..Default::default()
+    };
+    let edge = start_edge_instance(cfg, Duration::from_secs(30)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1a. Fire 4 concurrent cold `/backend-api/codex/models` requests with `Accept-Encoding: gzip`:
+    //     - Singleflight MUST coalesce into exactly 1 upstream request
+    //     - Upstream MUST receive `zstd, gzip` and return zstd
+    //     - Edge MUST transcode locally to valid `gzip` + derived `"edge-gz-..."` ETag
+    let mut futs = Vec::new();
+    for _ in 0..4 {
+        let c = client.clone();
+        let url = format!("http://{}/backend-api/codex/models", edge.addr);
+        futs.push(tokio::spawn(async move {
+            let resp = c
+                .get(url)
+                .header(header::AUTHORIZATION, "Bearer sk-sf-test")
+                .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let ce = resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let etag = resp
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let bytes = resp.bytes().await.unwrap();
+            (status, ce, etag, bytes)
+        }));
+    }
+
+    let mut local_etag = String::new();
+    for f in futs {
+        let (status, ce, etag, bytes) = f.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ce.as_deref(), Some("gzip"));
+        let et = etag.unwrap();
+        assert!(et.starts_with("\"edge-gz-"), "expected edge-derived gzip ETag, got {et}");
+        local_etag = et;
+        let mut dec = flate2::read::MultiGzDecoder::new(bytes.as_ref());
+        let mut plain = String::new();
+        dec.read_to_string(&mut plain).unwrap();
+        assert!(plain.contains("gpt-6.3-astra"));
+    }
+    assert_eq!(
+        upstream_models_hits.load(Ordering::SeqCst),
+        1,
+        "4 concurrent cold misses must coalesce into 1 upstream request via Singleflight"
+    );
+    assert_eq!(saw_zstd_ae.load(Ordering::SeqCst), 1);
+
+    // 1b. Client `If-None-Match` with derived `"edge-gz-..."` ETag -> instant local 304
+    let r304 = client
+        .get(format!("http://{}/backend-api/codex/models", edge.addr))
+        .header(header::AUTHORIZATION, "Bearer sk-sf-test")
+        .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .header(header::IF_NONE_MATCH, &local_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(upstream_models_hits.load(Ordering::SeqCst), 1);
+
+    // 2. `CtlRequest::ReloadConfig` with unchanged topology MUST preserve /models cache!
+    let reload_resp = send_ctl_request(&edge.sock_path, &CtlRequest::ReloadConfig)
+        .await
+        .unwrap();
+    assert!(
+        matches!(reload_resp, CtlResponse::Ok { ref message } if message.contains("preserved")),
+        "unexpected reload response: {reload_resp:?}"
+    );
+    assert_eq!(edge.state.models_cache.entry_count(), 1);
+
+    // 3. Active WS session: sending 10 frames MUST NOT inflate `requests_total`, AND cancelling
+    //    `edge.shutdown` MUST actively close the WS with Close(1001) well under 2 seconds!
+    let reqs_before_ws = edge
+        .state
+        .router
+        .metrics
+        .requests_total
+        .load(Ordering::Relaxed);
+    let ws_req = http::Request::builder()
+        .uri(format!("ws://{}/v1/responses", edge.addr))
+        .header("Host", edge.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Authorization", "Bearer sk-sf-test")
+        .body(())
+        .unwrap();
+    let (mut ws_stream, ws_resp) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    assert_eq!(ws_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    for i in 0..10 {
+        ws_stream
+            .send(TungMsg::Text(format!("msg-{i}").into()))
+            .await
+            .unwrap();
+        let echoed = ws_stream.next().await.unwrap().unwrap();
+        assert_eq!(echoed, TungMsg::Text(format!("msg-{i}").into()));
+    }
+    let reqs_after_ws = edge
+        .state
+        .router
+        .metrics
+        .requests_total
+        .load(Ordering::Relaxed);
+    assert_eq!(
+        reqs_after_ws - reqs_before_ws,
+        1,
+        "10 WS frames must count as 1 inbound connection, NOT 21 requests"
+    );
+
+    // Trigger graceful shutdown while WS is actively open -> client must promptly receive Close(1001)
+    let t_sd = Instant::now();
+    edge.shutdown.cancel();
+    let next_frame = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("WS relay must not hang on daemon shutdown");
+    assert!(t_sd.elapsed() < Duration::from_secs(2));
+    match next_frame {
+        Some(Ok(TungMsg::Close(Some(cf)))) => {
+            assert_eq!(u16::from(cf.code), 1001);
+        }
+        Some(Ok(TungMsg::Close(None))) | None => {}
+        other => panic!("expected graceful Close on shutdown, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_e2e_short_json_post_gets_0byte_connect_failover_to_secondary_route() {
+    // Secondary (healthy) upstream server
+    let good_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good_addr = good_listener.local_addr().unwrap();
+    let good_app = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"id":"resp_failover_ok"}"#,
+            )
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(good_listener, good_app).await;
+    });
+
+    // Dead local port for primary proxy (immediate ECONNREFUSED -> `e.is_connect() == true`)
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    // Auto mode with dead explicit proxy + direct route to `good_addr`:
+    // Primary route is `proxy:127.0.0.1:<dead_port>`, secondary is `direct`!
+    let cfg = EdgeConfig {
+        upstreams: vec![format!("http://{good_addr}")],
+        route_mode: RouteMode::Auto,
+        explicit_proxy: format!("http://127.0.0.1:{dead_port}"),
+        zstd_min_bytes: 8192, // short body (< 8 KiB) does NOT compress, yet MUST still failover!
+        ..Default::default()
+    };
+    let edge = start_edge_instance(cfg, Duration::from_secs(30)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let short_body = r#"{"model":"gpt-6.3-astra","input":"hi"}"#;
+    let resp = client
+        .post(format!("http://{}/v1/responses", edge.addr))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer sk-short")
+        .body(short_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = resp.text().await.unwrap();
+    assert!(txt.contains("resp_failover_ok"), "{txt}");
+}
+
+#[tokio::test]
+async fn test_e2e_models_swr_if_none_match_zstd_identity_gzip_and_large_overflow_fallback() {
+    use std::io::{Read as _, Write as _};
+
+    let gzip_route_hits = Arc::new(AtomicUsize::new(0));
+    let grh = Arc::clone(&gzip_route_hits);
+    let large_hits = Arc::new(AtomicUsize::new(0));
+    let lh = Arc::clone(&large_hits);
+
+    let up_app = Router::new()
+        .route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                let grh = Arc::clone(&grh);
+                async move {
+                    let hit = grh.fetch_add(1, Ordering::SeqCst) + 1;
+                    let ua = headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if ua == "identity-only-client" {
+                        // Simulate upstream that ignores zstd and returns gzip to an Identity client
+                        let body = r#"{"object":"list","data":[{"id":"identity-decoded-ok"}]}"#;
+                        let mut gz = Vec::new();
+                        let mut enc =
+                            flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+                        enc.write_all(body.as_bytes()).unwrap();
+                        enc.finish().unwrap();
+                        return (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                                (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
+                                (header::ETAG, HeaderValue::from_static("\"up-gz-id\"")),
+                            ],
+                            Bytes::from(gz),
+                        );
+                    }
+                    // Gzip client: first hit returns v1 zstd, second (SWR refresh) returns v2 zstd
+                    let version = if hit == 1 { "v1-catalog" } else { "v2-catalog" };
+                    let json_body = format!(r#"{{"version":"{version}"}}"#);
+                    let comp = zstd::bulk::compress(json_body.as_bytes(), 1).unwrap();
+                    let etag = if hit == 1 {
+                        HeaderValue::from_static("\"up-zstd-v1\"")
+                    } else {
+                        HeaderValue::from_static("\"up-zstd-v2\"")
+                    };
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                            (header::CONTENT_ENCODING, HeaderValue::from_static("zstd")),
+                            (header::ETAG, etag),
+                        ],
+                        Bytes::from(comp),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/backend-api/codex/models",
+            get(move |headers: HeaderMap| {
+                let lh = Arc::clone(&lh);
+                async move {
+                    lh.fetch_add(1, Ordering::SeqCst);
+                    let ae = headers
+                        .get(header::ACCEPT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if ae.contains("zstd") {
+                        // > 4 MiB body with zstd triggers content_len_hint > 4 MiB verbatim fallback!
+                        let huge = vec![b'z'; 4 * 1024 * 1024 + 64];
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                                (header::CONTENT_ENCODING, HeaderValue::from_static("zstd")),
+                            ],
+                            Bytes::from(huge),
+                        )
+                    } else {
+                        // Verbatim fallback with client's original `Accept-Encoding: gzip`
+                        let mut gz = Vec::new();
+                        let mut enc =
+                            flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+                        enc.write_all(br#"{"fallback":"gzip-ok"}"#).unwrap();
+                        enc.finish().unwrap();
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                                (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
+                            ],
+                            Bytes::from(gz),
+                        )
+                    }
+                }
+            }),
+        );
+
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, up_app).await;
+    });
+
+    let cfg = EdgeConfig {
+        upstreams: vec![format!("http://{up_addr}")],
+        ..Default::default()
+    };
+    let edge = start_edge_instance(cfg, Duration::from_secs(30)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Blocker #1 regression: Gzip client fetches v1 (zstd->gzip), soft TTL expires, client sends
+    //    `If-None-Match: "edge-gz-..."` -> gets 304 + triggers SWR -> upstream sends v2 zstd ->
+    //    SWR MUST transcode v2 zstd -> gzip instead of poisoning cache with raw zstd!
+    let r1 = client
+        .get(format!("http://{}/v1/models", edge.addr))
+        .header(header::AUTHORIZATION, "Bearer sk-swr-gz")
+        .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(
+        r1.headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let etag_v1 = r1
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(etag_v1.starts_with("\"edge-gz-"));
+    let b1 = r1.bytes().await.unwrap();
+    let mut s1 = String::new();
+    flate2::read::MultiGzDecoder::new(b1.as_ref())
+        .read_to_string(&mut s1)
+        .unwrap();
+    assert!(s1.contains("v1-catalog"));
+
+    // Force entry stale immediately without waiting 300s
+    edge.state
+        .models_cache
+        .update_ttls(Duration::from_millis(0), Duration::from_secs(60));
+
+    // Trigger SWR via an `If-None-Match` hit!
+    let r_304 = client
+        .get(format!("http://{}/v1/models", edge.addr))
+        .header(header::AUTHORIZATION, "Bearer sk-swr-gz")
+        .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .header(header::IF_NONE_MATCH, &etag_v1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+
+    // Wait deterministically for background SWR refresh to replace cached v1 with v2
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_v2 = false;
+    while Instant::now() < deadline {
+        let r2 = client
+            .get(format!("http://{}/v1/models", edge.addr))
+            .header(header::AUTHORIZATION, "Bearer sk-swr-gz")
+            .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(
+            r2.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip"),
+            "SWR refresh triggered by If-None-Match must NEVER poison gzip slot with raw zstd!"
+        );
+        let b2 = r2.bytes().await.unwrap();
+        let mut s2 = String::new();
+        flate2::read::MultiGzDecoder::new(b2.as_ref())
+            .read_to_string(&mut s2)
+            .expect("cached gzip payload must remain valid gzip after SWR");
+        if s2.contains("v2-catalog") {
+            got_v2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(got_v2, "background SWR refresh should have installed transcoded v2 gzip");
+
+    // 2. Blocker #2a regression: Identity client vs upstream returning gzip -> Edge MUST decompress to plain JSON
+    let r_id = client
+        .get(format!("http://{}/v1/models", edge.addr))
+        .header(header::AUTHORIZATION, "Bearer sk-id-client")
+        .header(header::USER_AGENT, "identity-only-client")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_id.status(), StatusCode::OK);
+    assert!(
+        r_id.headers().get(header::CONTENT_ENCODING).is_none(),
+        "Identity client must receive plain body without Content-Encoding"
+    );
+    let et_id = r_id
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(et_id.starts_with("\"edge-id-"), "got {et_id}");
+    let txt_id = r_id.text().await.unwrap();
+    assert!(txt_id.contains("identity-decoded-ok"), "{txt_id}");
+
+    // 3. Blocker #2b regression: > 4 MiB Content-Length zstd response must trigger verbatim fallback
+    let r_large = client
+        .get(format!("http://{}/backend-api/codex/models", edge.addr))
+        .header(header::AUTHORIZATION, "Bearer sk-large")
+        .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_large.status(), StatusCode::OK);
+    assert_eq!(
+        r_large
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let b_large = r_large.bytes().await.unwrap();
+    let mut s_large = String::new();
+    flate2::read::MultiGzDecoder::new(b_large.as_ref())
+        .read_to_string(&mut s_large)
+        .unwrap();
+    assert!(s_large.contains("gzip-ok"), "{s_large}");
+    assert_eq!(large_hits.load(Ordering::SeqCst), 2, "expected 1 negotiated + 1 verbatim fallback");
+}
+
+#[tokio::test]
+async fn test_e2e_reload_hot_updates_ttls_and_ws_replenish_on_take_clears_debounce() {
+    let up_app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"object":"list","data":[]}"#,
+                )
+            }),
+        )
+        .route(
+            "/v1/responses",
+            get(|ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>| async move {
+                let Ok(ws) = ws else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                ws.on_upgrade(|mut sock| async move {
+                    while let Some(Ok(msg)) = sock.recv().await {
+                        if let AxumWsMsg::Text(t) = msg {
+                            let _ = sock.send(AxumWsMsg::Text(t)).await;
+                        } else if matches!(msg, AxumWsMsg::Close(_)) {
+                            break;
+                        }
+                    }
+                })
+            }),
+        );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, up_app).await;
+    });
+
+    let cfg = EdgeConfig {
+        upstreams: vec![format!("http://{up_addr}")],
+        models_soft_ttl_secs: 300,
+        models_hard_ttl_secs: 1800,
+        ..Default::default()
+    };
+    let edge = start_edge_instance(cfg, Duration::from_secs(30)).await;
+
+    // 1. Major #2 regression: update TTLs & non-canonical whitespace listen_addr on disk, then ReloadConfig
+    let mut disk_cfg = EdgeConfig::load_or_default(&edge.cfg_path).unwrap();
+    disk_cfg.listen_addr = format!("  {}  ", edge.addr);
+    disk_cfg.models_soft_ttl_secs = 120;
+    disk_cfg.models_hard_ttl_secs = 900;
+    // Write raw TOML with spaces around listen_addr to prove SocketAddr normalization
+    let raw_toml = toml::to_string_pretty(&disk_cfg).unwrap();
+    std::fs::write(&edge.cfg_path, raw_toml).unwrap();
+
+    let reload_resp = send_ctl_request(&edge.sock_path, &CtlRequest::ReloadConfig)
+        .await
+        .unwrap();
+    assert!(
+        matches!(reload_resp, CtlResponse::Ok { ref message } if message.contains("preserved")),
+        "expected hot reload preserved response, got {reload_resp:?}"
+    );
+    assert_eq!(
+        edge.state.models_cache.ttl_pair(),
+        (Duration::from_secs(120), Duration::from_secs(900)),
+        "reload must hot-apply updated models_soft_ttl_secs and models_hard_ttl_secs"
+    );
+
+    // 2. Major #3 regression: /models triggers prewarm -> immediate WS upgrade takes slot ->
+    //    Replenish-on-Take MUST refill slot in < 1.5s (breaking through 2s debounce!)
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let rm = client
+        .get(format!("http://{}/v1/models", edge.addr))
+        .header(header::AUTHORIZATION, "Bearer sk-replenish")
+        .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rm.status(), StatusCode::OK);
+
+    // Wait for initial prewarmed slot
+    let t0 = Instant::now();
+    while edge.state.router.ws_transport_pool.active_slot_count() == 0
+        && t0.elapsed() < Duration::from_secs(2)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(edge.state.router.ws_transport_pool.active_slot_count(), 1);
+
+    // Consume slot immediately via WS upgrade (< 200ms after prewarm, well inside 2s debounce!)
+    let ws_req = http::Request::builder()
+        .uri(format!("ws://{}/v1/responses", edge.addr))
+        .header("Host", edge.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Authorization", "Bearer sk-replenish")
+        .body(())
+        .unwrap();
+    let (mut ws_stream, ws_resp) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    assert_eq!(ws_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        edge.state
+            .router
+            .metrics
+            .ws_prewarm_hits
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // Replenish-on-Take MUST refill slot well before 2s debounce expires!
+    let t_replenish = Instant::now();
+    while edge.state.router.ws_transport_pool.active_slot_count() == 0
+        && t_replenish.elapsed() < Duration::from_millis(1500)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        edge.state.router.ws_transport_pool.active_slot_count(),
+        1,
+        "Replenish-on-Take must refill 1 hot WS slot immediately after take_fresh without being blocked by 2s debounce"
+    );
+
+    let _ = ws_stream.close(None).await;
 }

@@ -18,8 +18,10 @@ use crate::tls::SharedTlsContext;
 
 pub const WS_TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WS_PREWARM_TTL: Duration = Duration::from_secs(30);
-pub const WS_PREWARM_DEBOUNCE: Duration = Duration::from_secs(10);
+pub const WS_PREWARM_DEBOUNCE: Duration = Duration::from_secs(2);
 pub const WS_PREWARM_MAX_SLOTS: usize = 2;
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+const PER_ADDR_TCP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONNECT_RESPONSE_BYTES: usize = 16 * 1024;
 
 /// Async stream that replays any pre-read trailing bytes received right after an HTTP `CONNECT 200`
@@ -200,10 +202,9 @@ async fn dial_ws_transport_inner(
 
     let tunnel = match proxy_url {
         None => {
-            let tcp = TcpStream::connect((target_host.as_str(), target_port))
+            let tcp = connect_tcp_happy_eyeballs(&target_host, target_port)
                 .await
                 .with_context(|| format!("direct TCP connect to {target_host}:{target_port}"))?;
-            let _ = tcp.set_nodelay(true);
             TunnelStream::Tcp(tcp)
         }
         Some(raw_proxy) => {
@@ -233,6 +234,97 @@ async fn dial_ws_transport_inner(
         .await
         .context("upstream WS TLS handshake failed")?;
     Ok(WsStream::Tls(Box::new(tls_stream)))
+}
+
+/// Lightweight RFC 8305 Happy Eyeballs TCP dialer:
+/// Interleaves IPv6 and IPv4 candidates from DNS resolution and staggers attempts by 250ms
+/// so a blackholed AAAA record never stalls direct WebSocket connections until total timeout.
+async fn connect_tcp_happy_eyeballs(host: &str, port: u16) -> anyhow::Result<TcpStream> {
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("DNS lookup failed for {host}:{port}"))?
+        .collect();
+    if resolved.is_empty() {
+        bail!("DNS returned no addresses for {host}:{port}");
+    }
+
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for addr in resolved {
+        if addr.is_ipv6() {
+            v6.push(addr);
+        } else {
+            v4.push(addr);
+        }
+    }
+    let mut ordered = Vec::with_capacity(v6.len() + v4.len());
+    let max_len = v6.len().max(v4.len());
+    for idx in 0..max_len {
+        if let Some(a) = v6.get(idx) {
+            ordered.push(*a);
+        }
+        if let Some(a) = v4.get(idx) {
+            ordered.push(*a);
+        }
+    }
+    ordered.truncate(8);
+
+    if ordered.len() == 1 {
+        let tcp = tokio::time::timeout(PER_ADDR_TCP_TIMEOUT, TcpStream::connect(ordered[0]))
+            .await
+            .map_err(|_| anyhow::anyhow!("TCP connect to {} timed out", ordered[0]))??;
+        let _ = tcp.set_nodelay(true);
+        return Ok(tcp);
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for addr in ordered {
+        join_set.spawn(async move {
+            match tokio::time::timeout(PER_ADDR_TCP_TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => {
+                    let _ = tcp.set_nodelay(true);
+                    Ok(tcp)
+                }
+                Ok(Err(e)) => Err(anyhow::anyhow!("{addr}: {e}")),
+                Err(_) => Err(anyhow::anyhow!("{addr}: connect timed out")),
+            }
+        });
+
+        // Observe in-flight candidates for up to 250ms; if an earlier candidate fails quickly
+        // while a newer candidate is still connecting, hold the stagger window until `deadline`
+        // (or until all in-flight attempts finish) before starting the next address.
+        let deadline = tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER;
+        while !join_set.is_empty() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, join_set.join_next()).await {
+                Ok(Some(Ok(Ok(stream)))) => {
+                    join_set.abort_all();
+                    return Ok(stream);
+                }
+                Ok(Some(Ok(Err(e)))) => last_err = Some(e),
+                Ok(Some(Err(e))) => last_err = Some(e.into()),
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(stream)) => {
+                join_set.abort_all();
+                return Ok(stream);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(e.into()),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all TCP connect attempts failed for {host}:{port}")))
 }
 
 async fn connect_http_proxy(
@@ -517,6 +609,9 @@ impl WsTransportPool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = guard.slots.remove(key)?;
         if slot.created_at.elapsed() <= self.ttl {
+            // Clear debounce after a real hot-slot consumption so Replenish-on-Take can immediately
+            // refill one fresh standby tunnel (failures still respect WS_PREWARM_DEBOUNCE).
+            guard.last_attempt.remove(key);
             Some(slot.stream)
         } else {
             let mut expired = slot.stream;

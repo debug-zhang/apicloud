@@ -2745,7 +2745,10 @@ EOF
     return 0
   }
 
-  detect_existing_openai_base_url() {
+  # Inspect `$CONFIG_FILE` across ALL 5 TOML 1.0 provider styles (standard table, dotted key,
+  # `[model_providers]` sub-key, inline `OpenAI = { ... }`, top-level `model_providers = { ... }`).
+  # Outputs `has_openai_table|base_url` (empty when file is missing or unreadable).
+  inspect_existing_openai_provider() {
     if [ ! -f "$CONFIG_FILE" ] || [ -d "$CONFIG_FILE" ]; then
       return 0
     fi
@@ -2753,47 +2756,292 @@ EOF
       return 0
     fi
     LC_ALL=C awk "${TOML_AWK_LIB}"'
+      function scan_inline_oai_base(raw_tbl,    n, i, ch, tri, idq, isq, idq1, isq1, esc, bd, cd, qrun, close_cnt, cur_seg, ep, ecnt, vraw, done_tbl, bres) {
+        sub(/^[ \t]+/, "", raw_tbl)
+        if (substr(raw_tbl, 1, 1) != "{") return
+        has_oai = 1
+        n = length(raw_tbl)
+        idq = 0; isq = 0; idq1 = 0; isq1 = 0; esc = 0; bd = 0; cd = 0
+        cur_seg = ""; done_tbl = 0
+        for (i = 2; i <= n; i++) {
+          ch = substr(raw_tbl, i, 1)
+          if (idq) {
+            if (esc) { esc = 0; cur_seg = cur_seg ch; continue }
+            if (ch == BS) { esc = 1; cur_seg = cur_seg ch; continue }
+            if (substr(raw_tbl, i, 3) == TRI_DQ) {
+              qrun = 0
+              while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == DQ) qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              idq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+            }
+            cur_seg = cur_seg ch; continue
+          }
+          if (isq) {
+            if (substr(raw_tbl, i, 3) == TRI_SQ) {
+              qrun = 0
+              while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == SQ) qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              isq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+            }
+            cur_seg = cur_seg ch; continue
+          }
+          if (idq1) {
+            if (esc) { esc = 0 } else if (ch == BS) { esc = 1 } else if (ch == DQ) { idq1 = 0 }
+            cur_seg = cur_seg ch; continue
+          }
+          if (isq1) {
+            if (ch == SQ) { isq1 = 0 }
+            cur_seg = cur_seg ch; continue
+          }
+          if (ch == "#") {
+            while (i <= n && substr(raw_tbl, i, 1) != "\n") i++
+            cur_seg = cur_seg " "; continue
+          }
+          tri = substr(raw_tbl, i, 3)
+          if (tri == TRI_DQ) { idq = 1; cur_seg = cur_seg TRI_DQ; i += 2; continue }
+          if (tri == TRI_SQ) { isq = 1; cur_seg = cur_seg TRI_SQ; i += 2; continue }
+          if (ch == DQ) { idq1 = 1; cur_seg = cur_seg ch; continue }
+          if (ch == SQ) { isq1 = 1; cur_seg = cur_seg ch; continue }
+          if (ch == "[") { bd++; cur_seg = cur_seg ch; continue }
+          if (ch == "]") { if (bd > 0) bd--; cur_seg = cur_seg ch; continue }
+          if (ch == "{") { cd++; cur_seg = cur_seg ch; continue }
+          if (ch == "}") {
+            if (cd == 0) { done_tbl = 1 } else { cd--; cur_seg = cur_seg ch; continue }
+          }
+          if ((done_tbl || ch == ",") && bd == 0 && cd == 0) {
+            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", cur_seg)
+            if (cur_seg != "") {
+              delete ep
+              ecnt = parse_key_path(cur_seg, ep)
+              if (ecnt == 1 && ep[1] == "base_url") {
+                vraw = substr(cur_seg, ep["eq_pos"])
+                delete bres
+                if (parse_toml_string_value(vraw, 1, bres)) cur_base = bres["val"]
+              }
+            }
+            cur_seg = ""
+            if (done_tbl) break
+            continue
+          }
+          if (ch == "\n" || ch == "\r") { cur_seg = cur_seg " " } else { cur_seg = cur_seg ch }
+        }
+      }
+      function scan_inline_mp_base(raw_tbl,    n, i, ch, tri, idq, isq, idq1, isq1, esc, bd, cd, qrun, close_cnt, cur_seg, ep, ecnt, vraw, done_tbl, bres) {
+        sub(/^[ \t]+/, "", raw_tbl)
+        if (substr(raw_tbl, 1, 1) != "{") return
+        n = length(raw_tbl)
+        idq = 0; isq = 0; idq1 = 0; isq1 = 0; esc = 0; bd = 0; cd = 0
+        cur_seg = ""; done_tbl = 0
+        for (i = 2; i <= n; i++) {
+          ch = substr(raw_tbl, i, 1)
+          if (idq) {
+            if (esc) { esc = 0; cur_seg = cur_seg ch; continue }
+            if (ch == BS) { esc = 1; cur_seg = cur_seg ch; continue }
+            if (substr(raw_tbl, i, 3) == TRI_DQ) {
+              qrun = 0
+              while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == DQ) qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              idq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+            }
+            cur_seg = cur_seg ch; continue
+          }
+          if (isq) {
+            if (substr(raw_tbl, i, 3) == TRI_SQ) {
+              qrun = 0
+              while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == SQ) qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              isq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+            }
+            cur_seg = cur_seg ch; continue
+          }
+          if (idq1) {
+            if (esc) { esc = 0 } else if (ch == BS) { esc = 1 } else if (ch == DQ) { idq1 = 0 }
+            cur_seg = cur_seg ch; continue
+          }
+          if (isq1) {
+            if (ch == SQ) { isq1 = 0 }
+            cur_seg = cur_seg ch; continue
+          }
+          if (ch == "#") {
+            while (i <= n && substr(raw_tbl, i, 1) != "\n") i++
+            cur_seg = cur_seg " "; continue
+          }
+          tri = substr(raw_tbl, i, 3)
+          if (tri == TRI_DQ) { idq = 1; cur_seg = cur_seg TRI_DQ; i += 2; continue }
+          if (tri == TRI_SQ) { isq = 1; cur_seg = cur_seg TRI_SQ; i += 2; continue }
+          if (ch == DQ) { idq1 = 1; cur_seg = cur_seg ch; continue }
+          if (ch == SQ) { isq1 = 1; cur_seg = cur_seg ch; continue }
+          if (ch == "[") { bd++; cur_seg = cur_seg ch; continue }
+          if (ch == "]") { if (bd > 0) bd--; cur_seg = cur_seg ch; continue }
+          if (ch == "{") { cd++; cur_seg = cur_seg ch; continue }
+          if (ch == "}") {
+            if (cd == 0) { done_tbl = 1 } else { cd--; cur_seg = cur_seg ch; continue }
+          }
+          if ((done_tbl || ch == ",") && bd == 0 && cd == 0) {
+            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", cur_seg)
+            if (cur_seg != "") {
+              delete ep
+              ecnt = parse_key_path(cur_seg, ep)
+              if (ecnt == 1 && ep[1] == "OpenAI") {
+                vraw = substr(cur_seg, ep["eq_pos"])
+                scan_inline_oai_base(vraw)
+              } else if (ecnt == 2 && ep[1] == "OpenAI") {
+                has_oai = 1
+                if (ep[2] == "base_url") {
+                  vraw = substr(cur_seg, ep["eq_pos"])
+                  delete bres
+                  if (parse_toml_string_value(vraw, 1, bres)) cur_base = bres["val"]
+                }
+              }
+            }
+            cur_seg = ""
+            if (done_tbl) break
+            continue
+          }
+          if (ch == "\n" || ch == "\r") { cur_seg = cur_seg " " } else { cur_seg = cur_seg ch }
+        }
+      }
       BEGIN {
         init_toml()
-        in_sec = 0; in_oai = 0; cur_provider = ""; cur_base = ""
+        in_sec = 0; in_mp = 0; in_oai = 0; has_oai = 0
+        in_inline_kind = ""; inline_buf = ""
+        cur_provider = ""; cur_base = ""
         st["in_dq"] = 0; st["in_sq"] = 0; st["bracket"] = 0; st["brace"] = 0
       }
       {
         line = $0
         if (NR == 1) sub(/^\357\273\277/, "", line)
         sub(/\r$/, "", line)
+        if (in_inline_kind != "") {
+          inline_buf = inline_buf "\n" line
+          scan_toml_state(line, st)
+          if (!st["in_dq"] && !st["in_sq"] && st["bracket"] == 0 && st["brace"] == 0) {
+            if (in_inline_kind == "mp") scan_inline_mp_base(inline_buf)
+            else scan_inline_oai_base(inline_buf)
+            in_inline_kind = ""; inline_buf = ""
+          }
+          next
+        }
         in_ml = (st["in_dq"] || st["in_sq"])
         if (!in_ml && st["bracket"] == 0 && st["brace"] == 0) {
           delete hparts
           hcnt = parse_table_header(line, hparts)
           if (hcnt > 0) {
             in_sec = 1
+            in_mp = (!hparts["is_arr"] && hcnt == 1 && hparts[1] == "model_providers") ? 1 : 0
             in_oai = (!hparts["is_arr"] && hcnt == 2 && hparts[1] == "model_providers" && hparts[2] == "OpenAI") ? 1 : 0
+            if (in_oai) has_oai = 1
             next
           }
           delete kparts
           kcnt = parse_key_path(line, kparts)
-          if (!in_sec && kcnt == 1 && kparts[1] == "model_provider") {
-            delete pres
-            if (parse_toml_string_value(line, kparts["eq_pos"], pres)) cur_provider = pres["val"]
-          } else if ((in_oai && kcnt == 1 && kparts[1] == "base_url") || (!in_sec && kcnt == 3 && kparts[1] == "model_providers" && kparts[2] == "OpenAI" && kparts[3] == "base_url")) {
-            delete bres
-            if (parse_toml_string_value(line, kparts["eq_pos"], bres)) cur_base = bres["val"]
+          if (kcnt > 0) {
+            raw_v = substr(line, kparts["eq_pos"])
+            if (!in_sec && kcnt == 1 && kparts[1] == "model_provider") {
+              delete pres
+              if (parse_toml_string_value(line, kparts["eq_pos"], pres)) cur_provider = pres["val"]
+            } else if ((in_oai && kcnt == 1 && kparts[1] == "base_url") || (in_mp && kcnt == 2 && kparts[1] == "OpenAI" && kparts[2] == "base_url") || (!in_sec && kcnt == 3 && kparts[1] == "model_providers" && kparts[2] == "OpenAI" && kparts[3] == "base_url")) {
+              has_oai = 1
+              delete bres
+              if (parse_toml_string_value(line, kparts["eq_pos"], bres)) cur_base = bres["val"]
+            } else if ((in_mp && kcnt == 2 && kparts[1] == "OpenAI") || (!in_sec && kcnt == 3 && kparts[1] == "model_providers" && kparts[2] == "OpenAI")) {
+              has_oai = 1
+            } else if (!in_sec && kcnt == 1 && kparts[1] == "model_providers") {
+              trim_v = raw_v
+              sub(/^[ \t]+/, "", trim_v)
+              if (substr(trim_v, 1, 1) == "{") {
+                scan_toml_state(line, st)
+                if (st["in_dq"] || st["in_sq"] || st["bracket"] > 0 || st["brace"] > 0) {
+                  in_inline_kind = "mp"; inline_buf = trim_v
+                } else {
+                  scan_inline_mp_base(trim_v)
+                }
+                next
+              }
+            } else if ((in_mp && kcnt == 1 && kparts[1] == "OpenAI") || (!in_sec && kcnt == 2 && kparts[1] == "model_providers" && kparts[2] == "OpenAI")) {
+              trim_v = raw_v
+              sub(/^[ \t]+/, "", trim_v)
+              if (substr(trim_v, 1, 1) == "{") {
+                scan_toml_state(line, st)
+                if (st["in_dq"] || st["in_sq"] || st["bracket"] > 0 || st["brace"] > 0) {
+                  in_inline_kind = "oai"; inline_buf = trim_v
+                } else {
+                  scan_inline_oai_base(trim_v)
+                }
+                next
+              }
+            }
           }
         }
         scan_toml_state(line, st)
       }
       END {
-        if (cur_provider == "OpenAI" && cur_base != "") {
-          sub(/\/+$/, "", cur_base)
-          print cur_base
-        }
+        sub(/\/+$/, "", cur_base)
+        if (cur_provider != "OpenAI") cur_base = ""
+        printf "%d|%s\n", has_oai, cur_base
       }
     ' "$CONFIG_FILE" 2>/dev/null || true
   }
 
+  detect_existing_openai_base_url() {
+    local info_line=""
+    info_line="$(inspect_existing_openai_provider || true)"
+    [ -n "$info_line" ] || return 0
+    local base_val="${info_line#*|}"
+    if [ -n "$base_val" ]; then
+      printf '%s\n' "$base_val"
+    fi
+  }
+
+  has_openai_provider_section() {
+    local info_line=""
+    info_line="$(inspect_existing_openai_provider || true)"
+    [ "${info_line%%|*}" = "1" ]
+  }
+
+  # Wait up to ~4s for restarted apicloud-edge daemon UDS to become ready after `launchctl kickstart -k`.
+  # When `prev_pid` is given, prefer waiting until a new PID takes over so we do not inspect the old
+  # process while it is still inside its 3s graceful drain window.
+  wait_for_edge_status_fields() {
+    local edge_bin="$1"
+    local prev_pid="${2:-}"
+    local attempts=0
+    local fields=""
+    local last_running=""
+    while [ "$attempts" -lt 20 ]; do
+      fields="$(query_edge_status_fields "$edge_bin" || true)"
+      if [ -n "$fields" ] && [ "${fields%%|*}" = "1" ]; then
+        local cur_pid="${fields##*|}"
+        if [ -z "$prev_pid" ] || [ "$prev_pid" = "0" ] || [ -z "$cur_pid" ] || [ "$cur_pid" = "0" ] || [ "$cur_pid" != "$prev_pid" ]; then
+          printf '%s\n' "$fields"
+          return 0
+        fi
+        last_running="$fields"
+      fi
+      sleep 0.2 2>/dev/null || sleep 1
+      attempts=$((attempts + 1))
+    done
+    if [ -n "$last_running" ]; then
+      printf '%s\n' "$last_running"
+      return 0
+    fi
+    return 1
+  }
+
+  # Invoke `apicloud-edge enable` with `/dev/tty` attached when launched from a pipe (`curl ... | bash`)
+  # so interactive NO_PROXY & shell-proxy confirmation prompts remain usable.
+  run_edge_enable() {
+    local edge_bin="$1"
+    local clean_origin="$2"
+    if has_usable_tty && [ ! -t 0 ]; then
+      "$edge_bin" enable --upstream "$clean_origin" < /dev/tty
+    else
+      "$edge_bin" enable --upstream "$clean_origin"
+    fi
+  }
+
   # Query `apicloud-edge status --json` (real `DaemonStatusPayload` schema) and output safe single-line pipe-delimited fields:
-  # running|listen_addr|active_upstream|active_route_id|active_cf_pop|models_cache_hits|zstd_compressed_requests|zstd_saved_bytes|ws_prewarm_hits
+  # running|listen_addr|active_upstream|active_route_id|active_cf_pop|models_cache_hits|zstd_compressed_requests|zstd_saved_bytes|ws_prewarm_hits|pid
   query_edge_status_fields() {
     local edge_bin="$1"
     local raw_json=""
@@ -2837,7 +3085,8 @@ raw_b = int(m.get("zstd_raw_bytes", 0))
 comp_b = int(m.get("zstd_compressed_bytes", 0))
 zs = str(int(d.get("zstd_saved_bytes", max(0, raw_b - comp_b))))
 wh = str(int(m.get("ws_prewarm_hits", 0)))
-print(f"{running}|{listen}|{upstream}|{route}|{pop}|{ch}|{zr}|{zs}|{wh}")
+pid = str(int(d.get("pid", 0) or 0))
+print(f"{running}|{listen}|{upstream}|{route}|{pop}|{ch}|{zr}|{zs}|{wh}|{pid}")
 ' 2>/dev/null
       return $?
     fi
@@ -2897,7 +3146,8 @@ print(f"{running}|{listen}|{upstream}|{route}|{pop}|{ch}|{zr}|{zs}|{wh}")
           if (rb > cb) zs = sprintf("%.0f", rb - cb)
         }
         wh = grab_num(buf, "ws_prewarm_hits")
-        printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n", run, listen, up, route, pop, ch, zr, zs, wh
+        pid = grab_num(buf, "pid")
+        printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n", run, listen, up, route, pop, ch, zr, zs, wh, pid
       }
     ' 2>/dev/null
   }
@@ -3172,26 +3422,57 @@ PY
     fi
     ok "已安装 apicloud-edge v${m_ver} 至 ${target_bin}。"
 
+    # First-time onboarding: if `~/.codex/config.toml` has no `[model_providers.OpenAI]` yet,
+    # seamlessly guide model + API key setup BEFORE calling `apicloud-edge enable`.
+    if ! has_openai_provider_section; then
+      info "检测到尚未初始化 Codex APICloud 基础配置，先为您写入基础配置再开启本地加速..."
+      if ! confirm_transport_security; then
+        return 1
+      fi
+      if ! prompt_api_key; then
+        return 1
+      fi
+      if ! write_apicloud_config "gpt-6.3-astra" "$SELECTED_KEY"; then
+        return 1
+      fi
+    fi
+
     local plist=""
     plist="$(edge_launchd_plist_path 2>/dev/null || true)"
     local uid=""
     uid="$(id -u 2>/dev/null || true)"
     if [ -n "$plist" ] && [ -f "$plist" ] && [ -n "$uid" ] && command -v launchctl >/dev/null 2>&1 && launchctl print "gui/${uid}/io.apicloud.edge" >/dev/null 2>&1; then
       info "检测到 io.apicloud.edge 已运行，正在热重启加载新版本..."
+      local prev_pid=""
+      local pre_st=""
+      pre_st="$(query_edge_status_fields "$target_bin" || true)"
+      if [ -n "$pre_st" ] && [ "${pre_st%%|*}" = "1" ]; then
+        prev_pid="${pre_st##*|}"
+      fi
       local need_reenable=0
       if launchctl kickstart -k "gui/${uid}/io.apicloud.edge" >/dev/null 2>&1; then
-        # Verify Codex config & daemon upstream actually match current clean_origin after hot-upgrade
+        # Poll briefly (up to 4s) until restarted daemon reports a new PID before comparing active upstream
         local cur_base=""
         cur_base="$(detect_existing_openai_base_url || true)"
         local post_st=""
-        post_st="$(query_edge_status_fields "$target_bin" || true)"
+        post_st="$(wait_for_edge_status_fields "$target_bin" "$prev_pid" || true)"
+        local post_listen=""
         local post_up=""
         if [ -n "$post_st" ]; then
           local p_r1="${post_st#*|}"
+          post_listen="${p_r1%%|*}"
           local p_r2="${p_r1#*|}"
           post_up="${p_r2%%|*}"
         fi
-        if [ -z "$cur_base" ] || ! is_loopback_http_url "$cur_base" || [ "$post_up" != "$clean_origin" ]; then
+        local cur_port=""
+        local post_port=""
+        if [ -n "$cur_base" ]; then
+          cur_port="$(extract_url_port "$cur_base")"
+        fi
+        if [ -n "$post_listen" ]; then
+          post_port="$(extract_url_port "http://${post_listen}")"
+        fi
+        if [ -z "$cur_base" ] || ! is_loopback_http_url "$cur_base" || [ "$post_up" != "$clean_origin" ] || { [ -n "$post_port" ] && [ "$cur_port" != "$post_port" ]; }; then
           need_reenable=1
         else
           ok "apicloud-edge 已无缝升级并重启完成。"
@@ -3202,11 +3483,11 @@ PY
       fi
       if [ "$need_reenable" = "1" ]; then
         info "同步更新 apicloud-edge 上游与 Codex 本地加速配置 (${clean_origin})..."
-        "$target_bin" enable --upstream "$clean_origin" || return 1
+        run_edge_enable "$target_bin" "$clean_origin" || return 1
       fi
     else
       info "正在启用 apicloud-edge 并接入 ${clean_origin}..."
-      "$target_bin" enable --upstream "$clean_origin" || return 1
+      run_edge_enable "$target_bin" "$clean_origin" || return 1
     fi
     return 0
   }
@@ -3311,7 +3592,15 @@ PY
           local st_listen="${st_r1%%|*}"
           local st_r2="${st_r1#*|}"
           local st_upstream="${st_r2%%|*}"
-          if [ "$st_running" = "1" ] && [ "$st_upstream" = "$clean_origin" ]; then
+          local existing_lb_port=""
+          existing_lb_port="$(extract_url_port "$existing_lb_origin")"
+          local st_listen_port=""
+          if [ -n "$st_listen" ]; then
+            st_listen_port="$(extract_url_port "http://${st_listen}")"
+          fi
+          # Only preserve loopback acceleration when BOTH upstream AND listening port match apicloud-edge
+          # (avoids silently hijacking configs pointing at another unrelated local proxy port).
+          if [ "$st_running" = "1" ] && [ "$st_upstream" = "$clean_origin" ] && { [ -z "$st_listen_port" ] || [ "$existing_lb_port" = "$st_listen_port" ]; }; then
             if [ -n "$st_listen" ]; then
               preserved_edge_origin="http://${st_listen}"
             else
@@ -4762,7 +5051,8 @@ PY
           d_pop="${diag_st%%|*}"; diag_st="${diag_st#*|}"
           d_ch="${diag_st%%|*}"; diag_st="${diag_st#*|}"
           d_zr="${diag_st%%|*}"; diag_st="${diag_st#*|}"
-          d_zs="${diag_st%%|*}"; d_wh="${diag_st#*|}"
+          d_zs="${diag_st%%|*}"; diag_st="${diag_st#*|}"
+          d_wh="${diag_st%%|*}"
         fi
         if [ "$d_run" = "1" ]; then
           ok "本地配置审计: 已启用 apicloud-edge 本地加速模式 (${a_lb_base} -> ${d_up:-unknown})。"

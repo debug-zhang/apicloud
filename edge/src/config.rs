@@ -422,6 +422,10 @@ fn write_atomic_file_only(
     Ok(())
 }
 
+/// Rotate log file safely under `launchd` `StandardOutPath`/`StandardErrorPath`:
+/// `launchd` opens `daemon.log` BEFORE `exec`, so renaming it would keep fd 1/2 writing into
+/// `daemon.log.1` forever. Instead, copy to `daemon.log.1` (0600) and truncate `daemon.log` in-place
+/// preserving the original inode.
 pub fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> Result<(), ConfigError> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
@@ -432,7 +436,15 @@ pub fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> Result<(), ConfigErr
         return Ok(());
     }
     let rotated = path.with_extension("log.1");
-    fs::rename(path, &rotated).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
+    fs::copy(path, &rotated).map_err(|e| ConfigError::Io(rotated.clone(), e))?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+    let f = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
+    let _ = f.sync_all();
     Ok(())
 }
 
@@ -521,8 +533,19 @@ mod tests {
 
         let log_path = dir.path().join("daemon.log");
         fs::write(&log_path, vec![b'x'; 200]).unwrap();
+        #[cfg(unix)]
+        let orig_ino = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&log_path).unwrap().ino()
+        };
         rotate_log_if_needed(&log_path, 100).unwrap();
-        assert!(!log_path.exists());
+        assert!(log_path.exists(), "in-place truncation must preserve original log inode");
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&log_path).unwrap().ino(), orig_ino);
+        }
         assert_eq!(fs::metadata(dir.path().join("daemon.log.1")).unwrap().len(), 200);
     }
 }

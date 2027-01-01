@@ -21,6 +21,7 @@ jobs:
     outputs:
       backend: ${{ steps.filter.outputs.backend }}
       frontend: ${{ steps.filter.outputs.frontend }}
+      edge: ${{ steps.filter.outputs.edge }}
       full_dockerfile: ${{ steps.filter.outputs.full_dockerfile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -36,12 +37,14 @@ jobs:
           set -euo pipefail
           backend="false"
           frontend="false"
+          edge="false"
           full_dockerfile="false"
           changed=""
 
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             backend="true"
             frontend="true"
+            edge="true"
             full_dockerfile="true"
           elif [ "${EVENT_NAME}" = "pull_request" ] && git rev-parse --verify -q HEAD^2 >/dev/null; then
             changed="$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD)"
@@ -54,6 +57,7 @@ jobs:
             # Fail safe to full suite when diff base is unavailable (e.g. initial or force push)
             backend="true"
             frontend="true"
+            edge="true"
             full_dockerfile="true"
           fi
 
@@ -64,6 +68,9 @@ jobs:
             if printf '%s\n' "${changed}" | grep -Eq '^(frontend/|deploy/|\.dockerignore$|\.github/workflows/|scripts/verify-cross-stack-contracts\.py$|scripts/tests/|scripts/coverage-report\.sh$)'; then
               frontend="true"
             fi
+            if printf '%s\n' "${changed}" | grep -Eq '^(edge/|LICENSE$|\.github/workflows/(ci|edge-ci|edge-release)\.yml$)'; then
+              edge="true"
+            fi
             if printf '%s\n' "${changed}" | grep -Eq '^(deploy/Dockerfile$|\.dockerignore$)'; then
               full_dockerfile="true"
             fi
@@ -72,9 +79,10 @@ jobs:
           {
             echo "backend=${backend}"
             echo "frontend=${frontend}"
+            echo "edge=${edge}"
             echo "full_dockerfile=${full_dockerfile}"
           } >> "${GITHUB_OUTPUT}"
-          echo "Detected changes: backend=${backend}, frontend=${frontend}, full_dockerfile=${full_dockerfile}"
+          echo "Detected changes: backend=${backend}, frontend=${frontend}, edge=${edge}, full_dockerfile=${full_dockerfile}"
 
   hygiene:
     name: Hygiene, Lint & Security Audit
@@ -141,6 +149,11 @@ jobs:
       upload-dist: false
       smoke-dockerfile: true
 
+  edge:
+    needs: changes
+    if: needs.changes.outputs.edge == 'true'
+    uses: ./.github/workflows/edge-ci.yml
+
   docker-source-smoke:
     name: Full Source Dockerfile Smoke Test
     needs: changes
@@ -177,7 +190,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [changes, hygiene, backend, frontend, docker-source-smoke]
+    needs: [changes, hygiene, backend, frontend, edge, docker-source-smoke]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -186,13 +199,14 @@ jobs:
       HYGIENE_RESULT: ${{ needs.hygiene.result }}
       BACKEND_RESULT: ${{ needs.backend.result }}
       FRONTEND_RESULT: ${{ needs.frontend.result }}
+      EDGE_RESULT: ${{ needs.edge.result }}
       DOCKER_SOURCE_RESULT: ${{ needs.docker-source-smoke.result }}
     steps:
       - name: Verify required checks
         shell: bash
         run: |
           set -euo pipefail
-          echo "changes=${CHANGES_RESULT} hygiene=${HYGIENE_RESULT} backend=${BACKEND_RESULT} frontend=${FRONTEND_RESULT} docker_source=${DOCKER_SOURCE_RESULT}"
+          echo "changes=${CHANGES_RESULT} hygiene=${HYGIENE_RESULT} backend=${BACKEND_RESULT} frontend=${FRONTEND_RESULT} edge=${EDGE_RESULT} docker_source=${DOCKER_SOURCE_RESULT}"
           if [ "${CHANGES_RESULT}" != "success" ]; then
             echo "Change detection job did not succeed." >&2
             exit 1
@@ -208,6 +222,10 @@ jobs:
           case "${FRONTEND_RESULT}" in
             success|skipped) ;;
             *) echo "Frontend job failed (${FRONTEND_RESULT})." >&2; exit 1 ;;
+          esac
+          case "${EDGE_RESULT}" in
+            success|skipped) ;;
+            *) echo "Edge job failed (${EDGE_RESULT})." >&2; exit 1 ;;
           esac
           case "${DOCKER_SOURCE_RESULT}" in
             success|skipped) ;;

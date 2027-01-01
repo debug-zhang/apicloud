@@ -8,7 +8,7 @@ fn main() {
         .filter(|s| !s.is_empty())
         .or_else(|| {
             Command::new("git")
-                .args(["rev-parse", "--short=12", "HEAD"])
+                .args(["rev-parse", "--short=7", "HEAD"])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())

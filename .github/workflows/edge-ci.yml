@@ -1,23 +1,8 @@
 name: Edge CI (apicloud-edge)
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "edge/**"
-      - ".github/workflows/edge-ci.yml"
-      - ".github/workflows/edge-release.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "edge/**"
-      - ".github/workflows/edge-ci.yml"
-      - ".github/workflows/edge-release.yml"
+  workflow_call:
   workflow_dispatch:
-
-concurrency:
-  group: edge-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read

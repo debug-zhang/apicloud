@@ -182,15 +182,16 @@ bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
 
 For macOS Apple Silicon (`arm64`) workstations experiencing high cold-dial latency or proxy jitter, APICloud includes a standalone local loopback accelerator (`edge/`, single Rust binary, zero Codex Plugin / zero MCP) listening on `127.0.0.1:18789`:
 
-- **Hot Connection & Tunnel Prewarming**: Persistent HTTP/2 pool (`900s` idle + `25s` H2 `PING`, zero origin `/health` noise), shared TLS 1.3 session cache (`rustls` + `ring`), and `/models`-triggered single-slot prewarmed `TCP + Proxy (HTTP CONNECT / SOCKS5h) + TLS 1.3 (ALPN=http/1.1)` WebSocket tunnel so Codex's first `wss://` turn skips cold handshake latency without holding any server concurrency slot.
-- **Transparent Single-Frame Zstd Upload & Gate-Safe `/models` SWR Cache**: Compresses eligible `8 KiB–16 MiB` JSON POST payloads with single-frame `zstd` (auto `415` plaintext fallback), serves cached `/v1/models` & `/backend-api/codex/models` in `< 1 ms` with client `If-None-Match` 304 support and instant `401` / permission-`403` eviction.
-- **macOS Route & Anti-Hijack Safety**: Reads `scutil --proxy` & env proxies with automatic loop prevention (`508`), validates local loopback traffic via a TCP 4-tuple anti-hijack probe before switching `~/.codex/config.toml` (`base_url` + `model_catalog_url`), and manages a `launchd` user agent (`io.apicloud.edge`).
+- **Hot Connection & Tunnel Prewarming**: Persistent HTTP/2 pool (`900s` idle + `25s` H2 `PING`, zero origin `/health` noise), per-route isolated TLS 1.3 session cache (`rustls` + `ring`, shared across H2 & WS on the same route), RFC 8305 Happy Eyeballs dialing, and startup / `/models` / replenish-on-take single-slot prewarmed `TCP + Proxy (HTTP CONNECT / SOCKS5h) + TLS 1.3 (ALPN=http/1.1)` WebSocket tunnel so Codex's `wss://` turns skip cold handshake latency without holding any server concurrency slot.
+- **Transparent Single-Frame Zstd Upload & Gate-Safe `/models` SWR Cache**: Compresses eligible `8 KiB–16 MiB` JSON POST payloads with single-frame `zstd` (auto `415` plaintext fallback + 0-byte connect failover across buffered JSON POSTs), deduplicates cold `/models` misses via Singleflight with `zstd → gzip/identity` local transcoding, and serves cached `/v1/models` & `/backend-api/codex/models` in `< 1 ms` with client `If-None-Match` 304 support and instant `401` / permission-`403` eviction.
+- **macOS Route & Anti-Hijack Safety**: Reads `scutil --proxy` & env proxies with automatic loop prevention (`508`), validates local loopback traffic via a TCP 4-tuple anti-hijack probe before switching `~/.codex/config.toml` (`base_url` + `model_catalog_url`), supports zero-downtime `reload` (`SIGHUP`) preserving hot H2 pools when routes are unchanged, and manages a `launchd` user agent (`io.apicloud.edge`).
 
 Install and enable directly from menu `a)` of `codex-apicloud-setup.sh`, or manage manually once installed:
 
 ```bash
 apicloud-edge enable --upstream https://your-team-apicloud.example
 apicloud-edge status
+apicloud-edge reload
 apicloud-edge bench
 apicloud-edge doctor
 apicloud-edge disable

@@ -371,9 +371,15 @@ impl EnvProxySnapshot {
             return false;
         }
         let np = self.effective_no_proxy().unwrap_or("");
-        let covers_v4 = host_matches_no_proxy("127.0.0.1", Some(listen_addr.port()), np);
-        let covers_localhost = host_matches_no_proxy("localhost", Some(listen_addr.port()), np);
-        !(covers_v4 && covers_localhost)
+        let port = Some(listen_addr.port());
+        let covers_localhost = host_matches_no_proxy("localhost", port, np);
+        if listen_addr.ip().is_ipv6() {
+            let covers_v6 = host_matches_no_proxy("::1", port, np);
+            !(covers_v6 && covers_localhost)
+        } else {
+            let covers_v4 = host_matches_no_proxy("127.0.0.1", port, np);
+            !(covers_v4 && covers_localhost)
+        }
     }
 }
 
@@ -541,14 +547,22 @@ pub fn resolve_upstream_proxy(
     None
 }
 
-/// Helper for checking whether a loopback IP literal (IPv4 or IPv6) is covered by `scutil` exceptions.
+/// Helper for checking whether loopback literals (including `::1` when listening on IPv6)
+/// are covered by macOS `scutil` `ExceptionsList`.
 pub fn scutil_excludes_loopback(scutil: &ScutilProxyState) -> bool {
+    scutil_excludes_loopback_for(scutil, SocketAddr::from(([127, 0, 0, 1], 18789)))
+}
+
+pub fn scutil_excludes_loopback_for(scutil: &ScutilProxyState, listen_addr: SocketAddr) -> bool {
     if !scutil.http_enabled && !scutil.socks_enabled {
         return true;
     }
-    let v4 = scutil.is_excluded(&Ipv4Addr::LOCALHOST.to_string());
     let lh = scutil.is_excluded("localhost");
-    v4 && lh
+    if listen_addr.ip().is_ipv6() {
+        scutil.is_excluded("::1") && lh
+    } else {
+        scutil.is_excluded(&Ipv4Addr::LOCALHOST.to_string()) && lh
+    }
 }
 
 #[cfg(test)]
@@ -610,6 +624,22 @@ mod tests {
             "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 7897\n}\n",
         );
         assert!(!scutil_excludes_loopback(&socks_only));
+
+        // IPv6 listen_addr requires `::1` in ExceptionsList and NO_PROXY
+        let v6_addr: SocketAddr = "[::1]:18789".parse().unwrap();
+        assert!(!scutil_excludes_loopback_for(&parsed, v6_addr));
+        let mut env_v6 = EnvProxySnapshot::default();
+        env_v6
+            .vars
+            .insert("HTTP_PROXY".into(), "http://127.0.0.1:7897".into());
+        env_v6
+            .vars
+            .insert("NO_PROXY".into(), "127.0.0.1,localhost".into());
+        assert!(env_v6.would_hijack_loopback(v6_addr));
+        env_v6
+            .vars
+            .insert("NO_PROXY".into(), "127.0.0.1,localhost,::1".into());
+        assert!(!env_v6.would_hijack_loopback(v6_addr));
     }
 
     #[test]

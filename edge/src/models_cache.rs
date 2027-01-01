@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,25 +47,20 @@ pub enum CredentialExtraction {
     Conflicting,
 }
 
-/// Extract API key credential matching `backend/crates/apicloud-server/src/auth.rs:431-452`:
-/// `Authorization: Bearer <token>` takes precedence over `x-api-key: <token>`.
-/// Multiple conflicting non-empty values return `Conflicting` (forcing cache bypass).
+/// Strictly extract API key credential for `/models` cache read/write, mirroring
+/// `backend/crates/apicloud-server/src/auth.rs:431-449`:
+/// - Does NOT trim leading whitespace on `Authorization` and ONLY accepts exact `"Bearer "` or
+///   `"bearer "` prefixes (never `"BEARER "` or malformed headers that the server would reject with 401).
+/// - Any non-Bearer `Authorization` alongside `x-api-key`, or multiple conflicting headers,
+///   returns `Conflicting` (forcing conservative cache bypass).
 pub fn extract_credential(headers: &HeaderMap) -> CredentialExtraction {
     let mut bearer_vals: Vec<String> = Vec::new();
     for val in headers.get_all(header::AUTHORIZATION) {
         let Ok(s) = val.to_str() else {
             return CredentialExtraction::Conflicting;
         };
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed
-            .as_bytes()
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer "))
-        {
-            let tok = trimmed.get(7..).unwrap_or("").trim();
+        if let Some(rest) = s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")) {
+            let tok = rest.trim();
             if tok.is_empty() {
                 return CredentialExtraction::Conflicting;
             }
@@ -85,7 +81,10 @@ pub fn extract_credential(headers: &HeaderMap) -> CredentialExtraction {
             return CredentialExtraction::Conflicting;
         };
         let trimmed = s.trim();
-        if !trimmed.is_empty() && !xkey_vals.iter().any(|x| x == trimmed) {
+        if trimmed.is_empty() {
+            return CredentialExtraction::Conflicting;
+        }
+        if !xkey_vals.iter().any(|x| x == trimmed) {
             xkey_vals.push(trimmed.to_string());
         }
     }
@@ -99,6 +98,38 @@ pub fn extract_credential(headers: &HeaderMap) -> CredentialExtraction {
         (None, Some(x)) => CredentialExtraction::Valid(x),
         (None, None) => CredentialExtraction::Missing,
     }
+}
+
+/// Extract ALL candidate API key tokens from `Authorization` and `x-api-key` headers for
+/// cross-endpoint `401`/permission-`403` cache eviction. Even if a request carried a non-Bearer
+/// `Authorization: Basic ...` alongside `x-api-key: sk-valid` (which the server falls back to),
+/// `sk-valid` will still be evicted cleanly.
+pub fn extract_all_eviction_candidates(headers: &HeaderMap) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for val in headers.get_all(header::AUTHORIZATION) {
+        if let Ok(s) = val.to_str() {
+            let trimmed = s.trim();
+            if trimmed
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+            {
+                let tok = trimmed.get(7..).unwrap_or("").trim();
+                if !tok.is_empty() && !out.iter().any(|x| x == tok) {
+                    out.push(tok.to_string());
+                }
+            }
+        }
+    }
+    for val in headers.get_all("x-api-key") {
+        if let Ok(s) = val.to_str() {
+            let tok = s.trim();
+            if !tok.is_empty() && !out.iter().any(|x| x == tok) {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Mirror `gateway_routes.rs:1594-1645` MITNC / Anthropic bypass check across ALL header instances
@@ -420,12 +451,32 @@ pub struct ModelsCacheKey {
     pub accept_encoding_canonical: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelsTranscodeTarget {
+    /// Client already accepts `br` or `zstd` (or cold miss carried `If-None-Match`): pass through verbatim.
+    Passthrough,
+    /// Client accepts `gzip` (not `zstd`/`br`): negotiate `Accept-Encoding: zstd, gzip` upstream (~50 KB
+    /// instead of CF's inflated ~186 KB gzip) and transcode `zstd -> gzip` locally.
+    Gzip,
+    /// Client accepts identity only: negotiate `Accept-Encoding: zstd, gzip` upstream and decompress
+    /// `zstd`/`gzip` locally to identity.
+    Identity,
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedModelsEntry {
     pub body: Bytes,
     pub content_type: Option<HeaderValue>,
     pub content_encoding: Option<HeaderValue>,
+    /// ETag exposed to local clients (matches `body` representation; derived locally if transcoded).
     pub etag: Option<HeaderValue>,
+    /// Original ETag returned by upstream for `upstream_accept_encoding` (used on background SWR 304).
+    pub upstream_etag: Option<HeaderValue>,
+    /// Exact `Accept-Encoding` sent upstream when fetching this entry (used on background SWR 304).
+    pub upstream_accept_encoding: Option<HeaderValue>,
+    /// Persisted transcode target matching `upstream_accept_encoding` for this cache slot so
+    /// background SWR refreshes (even when triggered by an `If-None-Match` hit) transcode consistently.
+    pub transcode_target: ModelsTranscodeTarget,
     pub x_models_etag: Option<HeaderValue>,
     pub vary: Option<HeaderValue>,
     pub cache_control: Option<HeaderValue>,
@@ -438,13 +489,40 @@ pub enum CacheFreshness {
     StaleNeedsRefresh,
 }
 
+pub enum ColdFlightSlot {
+    Leader(ColdFlightGuard),
+    Waiter(tokio::sync::watch::Receiver<bool>),
+}
+
+pub struct ColdFlightGuard {
+    cache: Arc<ModelsCache>,
+    key: ModelsCacheKey,
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for ColdFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = self
+                .cache
+                .inflight_cold
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.key);
+        }
+        // State-bearing watch signal eliminates Notify::notify_waiters() lost-wakeup races.
+        let _ = self.tx.send(true);
+    }
+}
+
 pub struct ModelsCache {
     boot_key: [u8; 32],
     cache: Cache<ModelsCacheKey, Arc<CachedModelsEntry>>,
     auth_index: Arc<Mutex<HashMap<[u8; 32], HashSet<ModelsCacheKey>>>>,
     inflight_swr: Mutex<HashSet<ModelsCacheKey>>,
-    soft_ttl: Duration,
-    hard_ttl: Duration,
+    inflight_cold: Mutex<HashMap<ModelsCacheKey, tokio::sync::watch::Receiver<bool>>>,
+    soft_ttl_ms: AtomicU64,
+    hard_ttl_ms: AtomicU64,
 }
 
 impl ModelsCache {
@@ -471,14 +549,61 @@ impl ModelsCache {
                 }
             })
             .build();
+        let soft_ms = soft_ttl.as_millis().min(u64::MAX as u128) as u64;
+        let hard_ms = hard_ttl.max(soft_ttl).as_millis().min(u64::MAX as u128) as u64;
         Self {
             boot_key,
             cache,
             auth_index,
             inflight_swr: Mutex::new(HashSet::new()),
-            soft_ttl,
-            hard_ttl: hard_ttl.max(soft_ttl),
+            inflight_cold: Mutex::new(HashMap::new()),
+            soft_ttl_ms: AtomicU64::new(soft_ms),
+            hard_ttl_ms: AtomicU64::new(hard_ms),
         }
+    }
+
+    /// Hot-update soft/hard TTLs (e.g. via `apicloud-edge reload` or `SIGHUP`) without dropping cache entries.
+    pub fn update_ttls(&self, soft_ttl: Duration, hard_ttl: Duration) {
+        let soft_ms = soft_ttl.as_millis().min(u64::MAX as u128) as u64;
+        let hard_ms = hard_ttl.max(soft_ttl).as_millis().min(u64::MAX as u128) as u64;
+        self.soft_ttl_ms.store(soft_ms, Ordering::Relaxed);
+        self.hard_ttl_ms.store(hard_ms, Ordering::Relaxed);
+    }
+
+    pub fn ttl_pair(&self) -> (Duration, Duration) {
+        (
+            Duration::from_millis(self.soft_ttl_ms.load(Ordering::Relaxed)),
+            Duration::from_millis(self.hard_ttl_ms.load(Ordering::Relaxed)),
+        )
+    }
+
+    pub fn acquire_cold_flight(self: &Arc<Self>, key: &ModelsCacheKey) -> ColdFlightSlot {
+        let mut map = self.inflight_cold.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing_rx) = map.get(key) {
+            return ColdFlightSlot::Waiter(existing_rx.clone());
+        }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        map.insert(key.clone(), rx);
+        ColdFlightSlot::Leader(ColdFlightGuard {
+            cache: Arc::clone(self),
+            key: key.clone(),
+            tx,
+        })
+    }
+
+    pub fn extract_all_eviction_auth_hmacs(&self, headers: &HeaderMap) -> Vec<[u8; 32]> {
+        extract_all_eviction_candidates(headers)
+            .into_iter()
+            .map(|c| self.auth_hmac(&c))
+            .collect()
+    }
+
+    pub fn evict_all_hmacs(&self, hmacs: &[[u8; 32]]) -> usize {
+        let mut total = 0;
+        for h in hmacs {
+            total += self.evict_by_auth_hmac(h);
+        }
+        total
     }
 
     pub fn auth_hmac(&self, credential: &str) -> [u8; 32] {
@@ -537,11 +662,12 @@ impl ModelsCache {
     pub fn get(&self, key: &ModelsCacheKey) -> Option<(Arc<CachedModelsEntry>, CacheFreshness)> {
         let entry = self.cache.get(key)?;
         let age = entry.cached_at.elapsed();
-        if age > self.hard_ttl {
+        let (soft_ttl, hard_ttl) = self.ttl_pair();
+        if age > hard_ttl {
             self.cache.invalidate(key);
             return None;
         }
-        let freshness = if age <= self.soft_ttl {
+        let freshness = if age <= soft_ttl {
             CacheFreshness::Fresh
         } else {
             CacheFreshness::StaleNeedsRefresh
@@ -635,11 +761,27 @@ mod tests {
         h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer sk-other"));
         assert_eq!(extract_credential(&h), CredentialExtraction::Conflicting);
 
-        // Empty Bearer token MUST NOT silently fall back to x-api-key or cache
+        // Empty Bearer token, uppercase `BEARER `, or leading space MUST NOT match strict cache key
         let mut empty_b = HeaderMap::new();
         empty_b.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer   "));
         empty_b.insert("x-api-key", HeaderValue::from_static("sk-xkey"));
         assert_eq!(extract_credential(&empty_b), CredentialExtraction::Conflicting);
+
+        let mut upper_b = HeaderMap::new();
+        upper_b.insert(header::AUTHORIZATION, HeaderValue::from_static("BEARER sk-valid"));
+        assert_eq!(extract_credential(&upper_b), CredentialExtraction::Conflicting);
+
+        let mut leading_ws = HeaderMap::new();
+        leading_ws.insert(header::AUTHORIZATION, HeaderValue::from_static(" Bearer sk-valid"));
+        assert_eq!(extract_credential(&leading_ws), CredentialExtraction::Conflicting);
+
+        // Non-Bearer Authorization + valid x-api-key -> bypass cache key (Conflicting),
+        // BUT eviction candidates MUST still include `sk-valid` so 401/403 evicts its cached entries!
+        let mut mixed = HeaderMap::new();
+        mixed.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic dXNlcjpwYXNz"));
+        mixed.insert("x-api-key", HeaderValue::from_static("sk-valid"));
+        assert_eq!(extract_credential(&mixed), CredentialExtraction::Conflicting);
+        assert_eq!(extract_all_eviction_candidates(&mixed), vec!["sk-valid"]);
     }
 
     #[test]
@@ -776,6 +918,9 @@ mod tests {
                 content_type: None,
                 content_encoding: None,
                 etag: Some(HeaderValue::from_static(r#""etag-1""#)),
+                upstream_etag: Some(HeaderValue::from_static(r#""etag-1""#)),
+                upstream_accept_encoding: None,
+                transcode_target: ModelsTranscodeTarget::Passthrough,
                 x_models_etag: None,
                 vary: None,
                 cache_control: None,
@@ -794,6 +939,9 @@ mod tests {
                 content_type: None,
                 content_encoding: None,
                 etag: None,
+                upstream_etag: None,
+                upstream_accept_encoding: None,
+                transcode_target: ModelsTranscodeTarget::Passthrough,
                 x_models_etag: None,
                 vary: None,
                 cache_control: None,

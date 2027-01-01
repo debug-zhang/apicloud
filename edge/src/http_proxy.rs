@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,12 +15,15 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::Semaphore;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::models_cache::{
-    CacheFreshness, CachedModelsEntry, MAX_403_INSPECT_BYTES, ModelsCache, ModelsCacheKey,
-    if_none_match_matches, inspect_403_body_for_revocation, is_cacheable_models_path,
+    CacheFreshness, CachedModelsEntry, ColdFlightSlot, MAX_403_INSPECT_BYTES, ModelsCache,
+    ModelsCacheKey, ModelsTranscodeTarget, canonical_accept_encoding, if_none_match_matches,
+    inspect_403_body_for_revocation, is_cacheable_models_path,
 };
 use crate::router::{EDGE_LOOP_HEADER, RouteHandle, RouteManager, ZstdSupport};
 
@@ -28,6 +32,7 @@ pub const PROBE_NONCE_HEADER: &str = "x-apicloud-edge-probe-nonce";
 const MAX_CONCURRENT_COMPRESS: usize = 4;
 const ZSTD_KEEP_RAW_RETRY_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_CACHEABLE_MODELS_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TRANSCODE_UNCOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
 const PROBE_NONCE_TTL: Duration = Duration::from_secs(10);
 const MAX_PROBE_ENTRIES: usize = 16;
 
@@ -172,15 +177,27 @@ pub struct EdgeAppState {
     pub models_cache: Arc<ModelsCache>,
     pub probes: Arc<ProbeRegistry>,
     pub compress_sem: Arc<Semaphore>,
+    pub cfg_write_lock: Arc<AsyncMutex<()>>,
+    pub shutdown: CancellationToken,
 }
 
 impl EdgeAppState {
     pub fn new(router: Arc<RouteManager>, models_cache: Arc<ModelsCache>) -> Self {
+        Self::new_with_shutdown(router, models_cache, CancellationToken::new())
+    }
+
+    pub fn new_with_shutdown(
+        router: Arc<RouteManager>,
+        models_cache: Arc<ModelsCache>,
+        shutdown: CancellationToken,
+    ) -> Self {
         Self {
             router,
             models_cache,
             probes: Arc::new(ProbeRegistry::default()),
             compress_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_COMPRESS)),
+            cfg_write_lock: Arc::new(AsyncMutex::new(())),
+            shutdown,
         }
     }
 }
@@ -289,7 +306,7 @@ pub async fn handle_http_request(
         );
     }
 
-    state.router.mark_traffic_activity();
+    state.router.record_inbound_request();
 
     let Some(route) = state.router.active_route() else {
         return json_error_response(
@@ -302,14 +319,14 @@ pub async fn handle_http_request(
     let (parts, body) = req.into_parts();
     let method = parts.method;
     let headers = parts.headers;
-    let auth_hmac = state.models_cache.auth_hmac_from_headers(&headers);
+    let evict_hmacs = state.models_cache.extract_all_eviction_auth_hmacs(&headers);
 
     // 3. Local gate-safe SWR cache for the 3 `/models` list endpoints
     if method == Method::GET && is_cacheable_models_path(&path) {
-        return handle_models_get(&state, &route, &path_and_query, &headers, auth_hmac).await;
+        return handle_models_get(&state, &route, &path_and_query, &headers, evict_hmacs).await;
     }
 
-    // 4. General HTTP/SSE forwarding with transparent single-frame Zstd compression on eligible JSON POSTs
+    // 4. General HTTP/SSE forwarding with transparent single-frame Zstd compression & 0-byte failover
     forward_http_with_optional_zstd(
         &state,
         route,
@@ -318,9 +335,160 @@ pub async fn handle_http_request(
         &path_and_query,
         headers,
         body,
-        auth_hmac,
+        evict_hmacs,
     )
     .await
+}
+
+/// Decide client-facing target encoding purely from client `Accept-Encoding` (ignoring `If-None-Match`).
+fn plan_models_client_encoding(headers: &HeaderMap) -> ModelsTranscodeTarget {
+    let mut accepts_zstd = false;
+    let mut accepts_br = false;
+    let mut accepts_gzip = false;
+    for val in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(raw) = val.to_str() else {
+            return ModelsTranscodeTarget::Passthrough;
+        };
+        for item in raw.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let q_zero = parts.any(|p| {
+                let p = p.trim();
+                p.strip_prefix("q=")
+                    .or_else(|| p.strip_prefix("Q="))
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            });
+            if q_zero {
+                continue;
+            }
+            match coding.as_str() {
+                "zstd" => accepts_zstd = true,
+                "br" => accepts_br = true,
+                "gzip" | "x-gzip" => accepts_gzip = true,
+                _ => {}
+            }
+        }
+    }
+    if accepts_zstd || accepts_br {
+        ModelsTranscodeTarget::Passthrough
+    } else if accepts_gzip {
+        ModelsTranscodeTarget::Gzip
+    } else {
+        ModelsTranscodeTarget::Identity
+    }
+}
+
+/// For cold misses carrying `If-None-Match`, preserve client headers verbatim so upstream 304 validation
+/// matches client's existing ETag; otherwise negotiate compact upstream `zstd, gzip` + local transcoding.
+fn plan_models_cold_transcode(headers: &HeaderMap) -> ModelsTranscodeTarget {
+    if headers.contains_key(header::IF_NONE_MATCH) {
+        return ModelsTranscodeTarget::Passthrough;
+    }
+    plan_models_client_encoding(headers)
+}
+
+fn needs_local_models_transcode(target: ModelsTranscodeTarget, resp_enc: &str) -> bool {
+    match target {
+        ModelsTranscodeTarget::Passthrough => false,
+        ModelsTranscodeTarget::Gzip => resp_enc == "zstd",
+        ModelsTranscodeTarget::Identity => matches!(resp_enc, "zstd" | "gzip" | "x-gzip"),
+    }
+}
+
+/// True when `build_models_upstream_headers` altered `Accept-Encoding` and upstream answered with an
+/// encoding that the client cannot consume directly without local transcoding (e.g. `zstd` for gzip/identity
+/// clients, or `gzip`/`x-gzip` for identity-only clients).
+fn encoding_incompatible_with_client(target: ModelsTranscodeTarget, resp_enc: &str) -> bool {
+    match target {
+        ModelsTranscodeTarget::Passthrough => false,
+        ModelsTranscodeTarget::Gzip => {
+            !resp_enc.is_empty() && !matches!(resp_enc, "identity" | "gzip" | "x-gzip")
+        }
+        ModelsTranscodeTarget::Identity => !resp_enc.is_empty() && resp_enc != "identity",
+    }
+}
+
+fn build_models_upstream_headers(
+    client_headers: &HeaderMap,
+    plan: ModelsTranscodeTarget,
+) -> (HeaderMap, Option<HeaderValue>) {
+    let mut out = client_headers.clone();
+    match plan {
+        ModelsTranscodeTarget::Passthrough => {
+            // Join multi-line Accept-Encoding headers identically to cache key canonicalization so
+            // cold upstream fetch and background SWR refresh always send the exact same value.
+            let canon = canonical_accept_encoding(client_headers);
+            let ae = if canon.is_empty() {
+                None
+            } else {
+                HeaderValue::from_str(&canon).ok()
+            };
+            if let Some(ref val) = ae {
+                out.remove(header::ACCEPT_ENCODING);
+                out.insert(header::ACCEPT_ENCODING, val.clone());
+            }
+            (out, ae)
+        }
+        ModelsTranscodeTarget::Gzip | ModelsTranscodeTarget::Identity => {
+            let neg = HeaderValue::from_static("zstd, gzip");
+            out.remove(header::ACCEPT_ENCODING);
+            out.insert(header::ACCEPT_ENCODING, neg.clone());
+            (out, Some(neg))
+        }
+    }
+}
+
+async fn transcode_models_body(
+    raw_bytes: Bytes,
+    resp_enc: String,
+    target: ModelsTranscodeTarget,
+) -> anyhow::Result<(Bytes, Option<HeaderValue>, HeaderValue)> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(Bytes, Option<HeaderValue>, HeaderValue)> {
+        let mut plain =
+            Vec::with_capacity((raw_bytes.len() * 4).min(MAX_TRANSCODE_UNCOMPRESSED_BYTES));
+        match resp_enc.as_str() {
+            "zstd" => {
+                let mut dec = zstd::stream::read::Decoder::new(raw_bytes.as_ref())?;
+                let _ = dec.window_log_max(23);
+                let mut limited = dec.take((MAX_TRANSCODE_UNCOMPRESSED_BYTES + 1) as u64);
+                limited.read_to_end(&mut plain)?;
+            }
+            "gzip" | "x-gzip" => {
+                let dec = flate2::read::MultiGzDecoder::new(raw_bytes.as_ref());
+                let mut limited = dec.take((MAX_TRANSCODE_UNCOMPRESSED_BYTES + 1) as u64);
+                limited.read_to_end(&mut plain)?;
+            }
+            other => anyhow::bail!("unsupported upstream encoding '{other}' for local transcode"),
+        }
+        if plain.len() > MAX_TRANSCODE_UNCOMPRESSED_BYTES {
+            anyhow::bail!(
+                "decompressed /models payload exceeded {MAX_TRANSCODE_UNCOMPRESSED_BYTES} bytes"
+            );
+        }
+        match target {
+            ModelsTranscodeTarget::Gzip => {
+                let mut gz = Vec::with_capacity(plain.len() / 3);
+                let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::new(4));
+                enc.write_all(&plain)?;
+                enc.finish()?;
+                let digest = Sha256::digest(&gz);
+                let etag_str = format!("\"edge-gz-{}\"", hex::encode(&digest[..8]));
+                let etag = HeaderValue::from_str(&etag_str)?;
+                Ok((Bytes::from(gz), Some(HeaderValue::from_static("gzip")), etag))
+            }
+            ModelsTranscodeTarget::Identity => {
+                let digest = Sha256::digest(&plain);
+                let etag_str = format!("\"edge-id-{}\"", hex::encode(&digest[..8]));
+                let etag = HeaderValue::from_str(&etag_str)?;
+                Ok((Bytes::from(plain), None, etag))
+            }
+            ModelsTranscodeTarget::Passthrough => {
+                anyhow::bail!("unexpected Passthrough transcode call")
+            }
+        }
+    })
+    .await?
 }
 
 async fn handle_models_get(
@@ -328,7 +496,7 @@ async fn handle_models_get(
     route: &RouteHandle,
     path_and_query: &str,
     headers: &HeaderMap,
-    auth_hmac: Option<[u8; 32]>,
+    evict_hmacs: Vec<[u8; 32]>,
 ) -> Response {
     let cache_key = state
         .models_cache
@@ -337,34 +505,29 @@ async fn handle_models_get(
     if let Some(ref key) = cache_key
         && let Some((entry, freshness)) = state.models_cache.get(key)
     {
-        state
-            .router
-            .metrics
-            .models_cache_hits
-            .fetch_add(1, Ordering::Relaxed);
-
-        // Speculatively pre-warm a single clean TCP+Proxy+TLS(ALPN=http/1.1) WS tunnel
-        state.router.ws_transport_pool.maybe_spawn_prewarm(
-            route.upstream.clone(),
-            route.id.clone(),
-            route.proxy_url.clone(),
-            state.router.tls_context(),
-        );
-
-        if freshness == CacheFreshness::StaleNeedsRefresh
-            && state.models_cache.try_begin_swr_refresh(key)
-        {
-            spawn_models_swr_refresh(
-                state.clone(),
-                route.clone(),
-                key.clone(),
-                headers.clone(),
-                entry.etag.clone(),
-            );
-        }
-
-        return build_cached_models_response(&entry, headers);
+        return serve_cached_models_hit(state, route, key, &entry, freshness, headers);
     }
+
+    // Cold-cache Singleflight: coalesce concurrent identical cold misses into 1 upstream request.
+    // Uses watch::Receiver<bool> so fast leader completion can never cause a lost wakeup.
+    let _cold_guard = if let Some(ref key) = cache_key {
+        match state.models_cache.acquire_cold_flight(key) {
+            ColdFlightSlot::Leader(g) => Some(g),
+            ColdFlightSlot::Waiter(mut rx) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    rx.wait_for(|&done| done),
+                )
+                .await;
+                if let Some((entry, freshness)) = state.models_cache.get(key) {
+                    return serve_cached_models_hit(state, route, key, &entry, freshness, headers);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     state
         .router
@@ -372,55 +535,71 @@ async fn handle_models_get(
         .models_cache_misses
         .fetch_add(1, Ordering::Relaxed);
 
-    let upstream_resp = match send_simple_get_with_failover(
+    let transcode_plan = if cache_key.is_some() {
+        plan_models_cold_transcode(headers)
+    } else {
+        ModelsTranscodeTarget::Passthrough
+    };
+    let (up_headers, negotiated_ae) = build_models_upstream_headers(headers, transcode_plan);
+
+    let (resp, used_route) = match send_simple_get_with_failover(
         state,
         route,
         path_and_query,
-        headers,
+        &up_headers,
     )
     .await
     {
-        Ok((r, used_route)) => (r, used_route),
+        Ok(pair) => pair,
         Err(err_resp) => return err_resp,
     };
 
-    let (resp, used_route) = upstream_resp;
     let status = resp.status();
 
     if status == StatusCode::UNAUTHORIZED {
-        if let Some(ah) = auth_hmac {
-            state.models_cache.evict_by_auth_hmac(&ah);
-        }
-        return stream_reqwest_response_passthrough(resp, None, None).await;
+        state.models_cache.evict_all_hmacs(&evict_hmacs);
+        return stream_reqwest_response_passthrough(resp, None, Vec::new()).await;
     }
 
     if status == StatusCode::FORBIDDEN {
         return stream_reqwest_response_passthrough(
             resp,
             Some(Arc::clone(&state.models_cache)),
-            auth_hmac,
+            evict_hmacs,
         )
         .await;
     }
 
-    // 304 Not Modified: pass through untouched without overwriting cache
+    // 304 Not Modified or non-200: pass through untouched without overwriting cache
     if status == StatusCode::NOT_MODIFIED || status != StatusCode::OK {
-        return stream_reqwest_response_passthrough(resp, None, None).await;
+        return stream_reqwest_response_passthrough(resp, None, Vec::new()).await;
     }
 
-    // 200 OK: buffer up to 4 MiB for caching (otherwise stream directly)
+    // 200 OK: buffer up to 4 MiB for caching (otherwise stream directly — re-fetching verbatim if
+    // upstream responded with an encoding the client cannot decode itself).
     let resp_headers = resp.headers().clone();
+    let resp_enc = resp_headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let content_len_hint = resp.content_length();
     if cache_key.is_none()
         || content_len_hint.is_some_and(|l| l > MAX_CACHEABLE_MODELS_BODY_BYTES as u64)
     {
-        state.router.ws_transport_pool.maybe_spawn_prewarm(
-            used_route.upstream.clone(),
-            used_route.id.clone(),
-            used_route.proxy_url.clone(),
-            state.router.tls_context(),
-        );
-        return stream_reqwest_response_passthrough(resp, None, None).await;
+        state.router.prewarm_active_ws_tunnel();
+        if encoding_incompatible_with_client(transcode_plan, &resp_enc) {
+            return match send_simple_get_with_failover(state, &used_route, path_and_query, headers)
+                .await
+            {
+                Ok((fallback_resp, _)) => {
+                    stream_reqwest_response_passthrough(fallback_resp, None, Vec::new()).await
+                }
+                Err(err_resp) => err_resp,
+            };
+        }
+        return stream_reqwest_response_passthrough(resp, None, Vec::new()).await;
     }
 
     let (prefix_bytes, overflow_stream) =
@@ -434,37 +613,118 @@ async fn handle_models_get(
     };
 
     // Pre-warm single clean WS TLS transport slot upon successful /models 200
-    state.router.ws_transport_pool.maybe_spawn_prewarm(
-        used_route.upstream.clone(),
-        used_route.id.clone(),
-        used_route.proxy_url.clone(),
-        state.router.tls_context(),
-    );
+    state.router.prewarm_active_ws_tunnel();
 
     if let Some(rest) = overflow_stream {
-        // Response exceeded 4 MiB: stream seamlessly without caching
+        // Response exceeded 4 MiB: if we altered Accept-Encoding and upstream returned an encoding
+        // the client does not accept, re-fetch verbatim with original client headers.
+        if encoding_incompatible_with_client(transcode_plan, &resp_enc) {
+            return match send_simple_get_with_failover(state, &used_route, path_and_query, headers)
+                .await
+            {
+                Ok((fallback_resp, _)) => {
+                    stream_reqwest_response_passthrough(fallback_resp, None, Vec::new()).await
+                }
+                Err(err_resp) => err_resp,
+            };
+        }
         return build_streaming_response(status, &resp_headers, PrefixBodyStream::new(bytes, rest));
     }
 
-    if let Some(key) = cache_key {
-        let entry = CachedModelsEntry {
-            body: bytes.clone(),
-            content_type: resp_headers.get(header::CONTENT_TYPE).cloned(),
-            content_encoding: resp_headers.get(header::CONTENT_ENCODING).cloned(),
-            etag: resp_headers.get(header::ETAG).cloned(),
-            x_models_etag: resp_headers.get("x-models-etag").cloned(),
-            vary: resp_headers.get(header::VARY).cloned(),
-            cache_control: resp_headers.get(header::CACHE_CONTROL).cloned(),
-            cached_at: Instant::now(),
+    let (final_body, final_ce, local_etag) =
+        if needs_local_models_transcode(transcode_plan, &resp_enc) {
+            match transcode_models_body(bytes, resp_enc.clone(), transcode_plan).await {
+                Ok((b, ce, etag)) => (b, ce, Some(etag)),
+                Err(_) => {
+                    // Fail-safe fallback to verbatim client Accept-Encoding if local transcode fails
+                    return match send_simple_get_with_failover(
+                        state,
+                        &used_route,
+                        path_and_query,
+                        headers,
+                    )
+                    .await
+                    {
+                        Ok((fallback_resp, _)) => {
+                            stream_reqwest_response_passthrough(fallback_resp, None, Vec::new())
+                                .await
+                        }
+                        Err(err_resp) => err_resp,
+                    };
+                }
+            }
+        } else if encoding_incompatible_with_client(transcode_plan, &resp_enc) {
+            return match send_simple_get_with_failover(state, &used_route, path_and_query, headers)
+                .await
+            {
+                Ok((fallback_resp, _)) => {
+                    stream_reqwest_response_passthrough(fallback_resp, None, Vec::new()).await
+                }
+                Err(err_resp) => err_resp,
+            };
+        } else {
+            (
+                bytes,
+                resp_headers.get(header::CONTENT_ENCODING).cloned(),
+                resp_headers.get(header::ETAG).cloned(),
+            )
         };
+
+    let entry = CachedModelsEntry {
+        body: final_body,
+        content_type: resp_headers.get(header::CONTENT_TYPE).cloned(),
+        content_encoding: final_ce,
+        etag: local_etag,
+        upstream_etag: resp_headers.get(header::ETAG).cloned(),
+        upstream_accept_encoding: negotiated_ae,
+        transcode_target: transcode_plan,
+        x_models_etag: resp_headers.get("x-models-etag").cloned(),
+        vary: resp_headers.get(header::VARY).cloned(),
+        cache_control: resp_headers.get(header::CACHE_CONTROL).cloned(),
+        cached_at: Instant::now(),
+    };
+
+    let resp_out = build_cached_models_response(&entry, headers);
+    if let Some(key) = cache_key {
         state.models_cache.insert(key, entry);
     }
+    resp_out
+}
 
-    let mut builder = Response::builder().status(status);
-    copy_safe_response_headers(&resp_headers, builder.headers_mut().unwrap());
-    builder
-        .body(Body::from(bytes))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+fn serve_cached_models_hit(
+    state: &EdgeAppState,
+    route: &RouteHandle,
+    key: &ModelsCacheKey,
+    entry: &CachedModelsEntry,
+    freshness: CacheFreshness,
+    headers: &HeaderMap,
+) -> Response {
+    state
+        .router
+        .metrics
+        .models_cache_hits
+        .fetch_add(1, Ordering::Relaxed);
+
+    // Speculatively pre-warm a single clean TCP+Proxy+TLS(ALPN=http/1.1) WS tunnel using route's isolated TLS
+    state.router.prewarm_active_ws_tunnel();
+
+    if freshness == CacheFreshness::StaleNeedsRefresh
+        && state.models_cache.try_begin_swr_refresh(key)
+    {
+        // Always reuse `entry.transcode_target` paired with `entry.upstream_accept_encoding` so
+        // an `If-None-Match` hit triggering SWR NEVER downgrades transcode_target to Passthrough!
+        spawn_models_swr_refresh(
+            state.clone(),
+            route.clone(),
+            key.clone(),
+            headers.clone(),
+            entry.upstream_etag.clone().or_else(|| entry.etag.clone()),
+            entry.upstream_accept_encoding.clone(),
+            entry.transcode_target,
+        );
+    }
+
+    build_cached_models_response(entry, headers)
 }
 
 fn build_cached_models_response(entry: &CachedModelsEntry, req_headers: &HeaderMap) -> Response {
@@ -536,7 +796,9 @@ fn spawn_models_swr_refresh(
     route: RouteHandle,
     key: ModelsCacheKey,
     orig_headers: HeaderMap,
-    cached_etag: Option<HeaderValue>,
+    upstream_etag: Option<HeaderValue>,
+    upstream_accept_encoding: Option<HeaderValue>,
+    transcode_plan: ModelsTranscodeTarget,
 ) {
     tokio::spawn(async move {
         struct SwrGuard {
@@ -556,12 +818,18 @@ fn spawn_models_swr_refresh(
         let url = format!("{}{}", route.upstream, key.path_and_query);
         let mut req = route.client.get(&url);
         for (name, val) in &orig_headers {
-            if is_hop_by_hop_header(name) || name == header::IF_NONE_MATCH {
+            if is_hop_by_hop_header(name)
+                || name == header::IF_NONE_MATCH
+                || (upstream_accept_encoding.is_some() && name == header::ACCEPT_ENCODING)
+            {
                 continue;
             }
             req = req.header(name, val);
         }
-        if let Some(etag) = cached_etag {
+        if let Some(ref ae) = upstream_accept_encoding {
+            req = req.header(header::ACCEPT_ENCODING, ae.clone());
+        }
+        if let Some(etag) = upstream_etag {
             req = req.header(header::IF_NONE_MATCH, etag);
         }
         req = req.header(EDGE_LOOP_HEADER, state.router.instance_id());
@@ -585,10 +853,11 @@ fn spawn_models_swr_refresh(
                 .and_then(|v| v.to_str().ok())
                 .map(ToString::to_string);
             let (prefix, _) = read_reqwest_prefix_up_to(resp, MAX_403_INSPECT_BYTES).await;
-            if let Some(bytes) = prefix
-                && inspect_403_body_for_revocation(enc.as_deref(), &bytes)
-            {
-                state.models_cache.evict_by_auth_hmac(&key.auth_hmac);
+            if let Some(bytes) = prefix {
+                let bounded = &bytes[..bytes.len().min(MAX_403_INSPECT_BYTES)];
+                if inspect_403_body_for_revocation(enc.as_deref(), bounded) {
+                    state.models_cache.evict_by_auth_hmac(&key.auth_hmac);
+                }
             }
             return;
         }
@@ -599,13 +868,38 @@ fn spawn_models_swr_refresh(
             if let Some(body) = bytes
                 && overflow.is_none()
             {
+                let resp_enc = resp_headers
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let (final_body, final_ce, local_etag) =
+                    if needs_local_models_transcode(transcode_plan, &resp_enc) {
+                        match transcode_models_body(body, resp_enc.clone(), transcode_plan).await {
+                            Ok((b, ce, et)) => (b, ce, Some(et)),
+                            Err(_) => return,
+                        }
+                    } else if encoding_incompatible_with_client(transcode_plan, &resp_enc) {
+                        // Never poison cache slot with an incompatible Content-Encoding
+                        return;
+                    } else {
+                        (
+                            body,
+                            resp_headers.get(header::CONTENT_ENCODING).cloned(),
+                            resp_headers.get(header::ETAG).cloned(),
+                        )
+                    };
                 state.models_cache.insert(
                     key,
                     CachedModelsEntry {
-                        body,
+                        body: final_body,
                         content_type: resp_headers.get(header::CONTENT_TYPE).cloned(),
-                        content_encoding: resp_headers.get(header::CONTENT_ENCODING).cloned(),
-                        etag: resp_headers.get(header::ETAG).cloned(),
+                        content_encoding: final_ce,
+                        etag: local_etag,
+                        upstream_etag: resp_headers.get(header::ETAG).cloned(),
+                        upstream_accept_encoding,
+                        transcode_target: transcode_plan,
                         x_models_etag: resp_headers.get("x-models-etag").cloned(),
                         vary: resp_headers.get(header::VARY).cloned(),
                         cache_control: resp_headers.get(header::CACHE_CONTROL).cloned(),
@@ -624,7 +918,10 @@ async fn send_simple_get_with_failover(
     headers: &HeaderMap,
 ) -> Result<(reqwest::Response, RouteHandle), Response> {
     let mut active = initial_route.clone();
-    for attempt in 0..2 {
+    let mut tried_secondary = false;
+    let mut same_route_stale_retried = false;
+
+    loop {
         let url = format!("{}{}", active.upstream, path_and_query);
         let mut req = active.client.get(&url);
         for (name, val) in headers {
@@ -640,12 +937,21 @@ async fn send_simple_get_with_failover(
                 return Ok((resp, active));
             }
             Err(e) => {
+                // Normal idle connection FIN on current route -> retry ONCE on same route with zero penalty
+                // so a healthy proxy is never needlessly failed over to a slower standby route!
+                if !e.is_connect() && is_stale_http1_retryable(&e) && !same_route_stale_retried {
+                    same_route_stale_retried = true;
+                    continue;
+                }
+                // Count at most 1 transport error per route per inbound request.
                 state.router.record_transport_error(&active.id).await;
-                if attempt == 0 && (e.is_connect() || is_stale_http1_retryable(&e)) {
-                    if let Some(sec) = state.router.secondary_route(&active.id) {
-                        active = sec;
-                    }
-                    // Idempotent GET allows 1 reconnect retry even on single-route stale HTTP/1.1 reset
+                if !tried_secondary
+                    && (e.is_connect() || is_stale_http1_retryable(&e))
+                    && let Some(sec) = state.router.secondary_route(&active.id)
+                {
+                    tried_secondary = true;
+                    same_route_stale_retried = false;
+                    active = sec;
                     continue;
                 }
                 return Err(json_error_response(
@@ -656,11 +962,6 @@ async fn send_simple_get_with_failover(
             }
         }
     }
-    Err(json_error_response(
-        StatusCode::BAD_GATEWAY,
-        "UPSTREAM_TRANSPORT_ERROR",
-        "Failed to reach upstream APICloud gateway",
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -672,7 +973,7 @@ async fn forward_http_with_optional_zstd(
     path_and_query: &str,
     headers: HeaderMap,
     body: Body,
-    auth_hmac: Option<[u8; 32]>,
+    evict_hmacs: Vec<[u8; 32]>,
 ) -> Response {
     let cfg = state.router.config_snapshot();
     let content_len_hdr = headers
@@ -680,47 +981,44 @@ async fn forward_http_with_optional_zstd(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok());
 
-    let eligible_for_zstd = method == Method::POST
-        && cfg.zstd_min_bytes > 0
-        && cfg.zstd_max_bytes >= cfg.zstd_min_bytes
+    let is_eligible_json_post = method == Method::POST
         && is_zstd_eligible_path(path)
         && is_json_content_type(&headers)
-        && is_identity_or_absent_content_encoding(&headers)
-        && content_len_hdr.is_none_or(|len| len >= cfg.zstd_min_bytes && len <= cfg.zstd_max_bytes);
+        && is_identity_or_absent_content_encoding(&headers);
 
     let zstd_state = state.router.zstd_state(&route.upstream);
-    let can_attempt_zstd = eligible_for_zstd
-        && !matches!(zstd_state, ZstdSupport::Unsupported(_))
-        && !(zstd_state == ZstdSupport::Unknown
-            && content_len_hdr.is_some_and(|len| len > ZSTD_KEEP_RAW_RETRY_LIMIT));
 
-    if can_attempt_zstd
-        && let Ok(compress_permit) = state.compress_sem.clone().try_acquire_owned()
-    {
-        // Bounded read up to `cfg.zstd_max_bytes` (or 8 MiB if upstream Zstd support is still Unknown)
-        let read_cap = match zstd_state {
-            ZstdSupport::Confirmed => cfg.zstd_max_bytes,
-            ZstdSupport::Unknown => cfg.zstd_max_bytes.min(ZSTD_KEEP_RAW_RETRY_LIMIT),
-            ZstdSupport::Unsupported(_) => 0,
-        };
+    // Buffer all eligible JSON POSTs up to `buffer_cap` (including short `< 8 KiB` turns and
+    // `ZstdSupport::Unsupported` upstreams!) so short prompts also receive full 0-byte connect
+    // failover across routes, without holding `compress_sem` during client body reads!
+    let buffer_cap = match zstd_state {
+        ZstdSupport::Confirmed => cfg.zstd_max_bytes,
+        ZstdSupport::Unknown | ZstdSupport::Unsupported(_) => {
+            cfg.zstd_max_bytes.min(ZSTD_KEEP_RAW_RETRY_LIMIT)
+        }
+    };
+    let should_buffer_json_post = is_eligible_json_post
+        && buffer_cap > 0
+        && content_len_hdr.is_none_or(|len| len <= buffer_cap);
+
+    if should_buffer_json_post {
         let mut data_stream = body.into_data_stream();
         let mut buf = Vec::with_capacity(
             content_len_hdr
                 .unwrap_or(0)
-                .min(read_cap)
+                .min(buffer_cap)
                 .min(256 * 1024),
         );
         let mut overflowed = false;
         while let Some(chunk_res) = data_stream.next().await {
             let Ok(chunk) = chunk_res else {
-                drop(compress_permit);
                 return json_error_response(
                     StatusCode::BAD_REQUEST,
                     "CLIENT_BODY_READ_ERROR",
                     "Failed reading request body from local client",
                 );
             };
-            if buf.len().saturating_add(chunk.len()) > read_cap {
+            if buf.len().saturating_add(chunk.len()) > buffer_cap {
                 buf.extend_from_slice(&chunk);
                 overflowed = true;
                 break;
@@ -729,8 +1027,6 @@ async fn forward_http_with_optional_zstd(
         }
 
         if overflowed {
-            drop(compress_permit);
-            // Stream seamlessly without further buffering
             let prefix = Bytes::from(buf);
             let client_errored = Arc::new(AtomicBool::new(false));
             let stream = TrackedBodyStream::new(
@@ -745,19 +1041,26 @@ async fn forward_http_with_optional_zstd(
                 &headers,
                 reqwest::Body::wrap_stream(stream),
                 client_errored,
-                auth_hmac,
+                evict_hmacs,
             )
             .await;
         }
 
         let raw_bytes = Bytes::from(buf);
-        let compressed_candidate = if raw_bytes.len() >= cfg.zstd_min_bytes {
+        let want_zstd = cfg.zstd_min_bytes > 0
+            && raw_bytes.len() >= cfg.zstd_min_bytes
+            && raw_bytes.len() <= cfg.zstd_max_bytes
+            && !matches!(zstd_state, ZstdSupport::Unsupported(_));
+
+        // Acquire `compress_sem` ONLY around CPU compression (never during body read or upstream RTT!)
+        let compressed_candidate = if want_zstd
+            && let Ok(compress_permit) = state.compress_sem.clone().try_acquire_owned()
+        {
             let raw_len = raw_bytes.len();
             let raw_for_compress = raw_bytes.clone();
             let compressed_res =
                 tokio::task::spawn_blocking(move || zstd::bulk::compress(&raw_for_compress, 1))
                     .await;
-            // Release CPU compression permit immediately — NEVER hold across network RTT!
             drop(compress_permit);
             match compressed_res {
                 Ok(Ok(comp_vec)) if comp_vec.len() * 10 < raw_len * 9 => {
@@ -766,7 +1069,6 @@ async fn forward_http_with_optional_zstd(
                 _ => None,
             }
         } else {
-            drop(compress_permit);
             None
         };
 
@@ -776,7 +1078,6 @@ async fn forward_http_with_optional_zstd(
             let fallback_raw = if keep_raw_for_415 {
                 Some(raw_bytes)
             } else {
-                // For 8-16 MiB on Confirmed upstream, release raw buffer immediately before dispatch
                 drop(raw_bytes);
                 None
             };
@@ -810,17 +1111,15 @@ async fn forward_http_with_optional_zstd(
                             .await
                             {
                                 Ok((retry_resp, _)) => {
-                                    finalize_upstream_http_response(state, retry_resp, auth_hmac)
+                                    finalize_upstream_http_response(state, retry_resp, evict_hmacs)
                                         .await
                                 }
                                 Err(err_resp) => err_resp,
                             };
                         }
-                        return finalize_upstream_http_response(state, upstream_resp, auth_hmac)
+                        return finalize_upstream_http_response(state, upstream_resp, evict_hmacs)
                             .await;
                     }
-                    // Only confirm Zstd support & count savings when upstream returned 2xx,
-                    // preventing pre-decompression 401/403/5xx from falsely locking Confirmed state.
                     if upstream_resp.status().is_success() {
                         state.router.mark_zstd_confirmed(&used_route.upstream);
                         state
@@ -839,13 +1138,13 @@ async fn forward_http_with_optional_zstd(
                             .zstd_compressed_bytes
                             .fetch_add(comp_len as u64, Ordering::Relaxed);
                     }
-                    finalize_upstream_http_response(state, upstream_resp, auth_hmac).await
+                    finalize_upstream_http_response(state, upstream_resp, evict_hmacs).await
                 }
                 Err(err_resp) => err_resp,
             };
         }
 
-        // Did not compress (below threshold or high entropy) -> forward buffered plaintext with 0-byte failover
+        // Plaintext JSON POST (including short < 8 KiB turns) -> enjoys full 0-byte connect failover!
         return match send_buffered_body_with_0byte_failover(
             state,
             route,
@@ -857,12 +1156,12 @@ async fn forward_http_with_optional_zstd(
         )
         .await
         {
-            Ok((resp, _)) => finalize_upstream_http_response(state, resp, auth_hmac).await,
+            Ok((resp, _)) => finalize_upstream_http_response(state, resp, evict_hmacs).await,
             Err(err_resp) => err_resp,
         };
     }
 
-    // Zero-buffer streaming passthrough (multipart/form-data, >16 MiB, GET/DELETE/etc., or semaphore busy)
+    // Zero-buffer streaming passthrough (multipart/form-data, >16 MiB, GET/DELETE/etc.)
     let client_errored = Arc::new(AtomicBool::new(false));
     let stream_body = reqwest::Body::wrap_stream(TrackedBodyStream::new(
         body.into_data_stream(),
@@ -876,7 +1175,7 @@ async fn forward_http_with_optional_zstd(
         &headers,
         stream_body,
         client_errored,
-        auth_hmac,
+        evict_hmacs,
     )
     .await
 }
@@ -892,8 +1191,10 @@ async fn send_buffered_body_with_0byte_failover(
 ) -> Result<(reqwest::Response, RouteHandle), Response> {
     let mut active = initial_route;
     let is_idempotent = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let mut tried_secondary = false;
+    let mut same_route_stale_retried = false;
 
-    for attempt in 0..2 {
+    loop {
         let url = format!("{}{}", active.upstream, path_and_query);
         let mut req = active.client.request(method.clone(), &url);
         for (name, val) in orig_headers {
@@ -919,19 +1220,25 @@ async fn send_buffered_body_with_0byte_failover(
                 return Ok((resp, active));
             }
             Err(e) => {
+                // Idempotent stale idle reset on current route -> 1 zero-penalty reconnect on same route
+                if is_idempotent
+                    && !e.is_connect()
+                    && is_stale_http1_retryable(&e)
+                    && !same_route_stale_retried
+                {
+                    same_route_stale_retried = true;
+                    continue;
+                }
+                // Count at most 1 transport error per route per inbound request.
                 state.router.record_transport_error(&active.id).await;
-                // Non-idempotent POST may retry ONLY on pre-send connection failure (`e.is_connect()`).
-                let can_retry = attempt == 0
+                // Non-idempotent POST may failover ONLY on pre-send connect failure (`e.is_connect()`).
+                let can_failover = !tried_secondary
                     && (e.is_connect() || (is_idempotent && is_stale_http1_retryable(&e)));
-                if can_retry {
-                    if let Some(sec) = state.router.secondary_route(&active.id) {
-                        active = sec;
-                        continue;
-                    }
-                    if e.is_connect() || is_idempotent {
-                        // Single stale-connection reconnect retry on same route when 0 bytes sent
-                        continue;
-                    }
+                if can_failover && let Some(sec) = state.router.secondary_route(&active.id) {
+                    tried_secondary = true;
+                    same_route_stale_retried = false;
+                    active = sec;
+                    continue;
                 }
                 return Err(json_error_response(
                     StatusCode::BAD_GATEWAY,
@@ -941,11 +1248,6 @@ async fn send_buffered_body_with_0byte_failover(
             }
         }
     }
-    Err(json_error_response(
-        StatusCode::BAD_GATEWAY,
-        "UPSTREAM_TRANSPORT_ERROR",
-        "Failed to reach upstream APICloud gateway",
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -957,7 +1259,7 @@ async fn send_streaming_body_request(
     orig_headers: &HeaderMap,
     stream_body: reqwest::Body,
     client_errored: Arc<AtomicBool>,
-    auth_hmac: Option<[u8; 32]>,
+    evict_hmacs: Vec<[u8; 32]>,
 ) -> Response {
     let url = format!("{}{}", route.upstream, path_and_query);
     let mut req = route.client.request(method, &url);
@@ -974,7 +1276,7 @@ async fn send_streaming_body_request(
     match req.send().await {
         Ok(resp) => {
             state.router.record_request_success(&route.id);
-            finalize_upstream_http_response(state, resp, auth_hmac).await
+            finalize_upstream_http_response(state, resp, evict_hmacs).await
         }
         Err(e) => {
             // Client body read error / cancellation must NEVER penalize the upstream route!
@@ -1026,36 +1328,35 @@ where
 async fn finalize_upstream_http_response(
     state: &EdgeAppState,
     resp: reqwest::Response,
-    auth_hmac: Option<[u8; 32]>,
+    evict_hmacs: Vec<[u8; 32]>,
 ) -> Response {
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED {
-        if let Some(ah) = auth_hmac {
-            state.models_cache.evict_by_auth_hmac(&ah);
-        }
-        return stream_reqwest_response_passthrough(resp, None, None).await;
+        state.models_cache.evict_all_hmacs(&evict_hmacs);
+        return stream_reqwest_response_passthrough(resp, None, Vec::new()).await;
     }
     if status == StatusCode::FORBIDDEN {
         return stream_reqwest_response_passthrough(
             resp,
             Some(Arc::clone(&state.models_cache)),
-            auth_hmac,
+            evict_hmacs,
         )
         .await;
     }
-    stream_reqwest_response_passthrough(resp, None, None).await
+    stream_reqwest_response_passthrough(resp, None, Vec::new()).await
 }
 
 async fn stream_reqwest_response_passthrough(
     resp: reqwest::Response,
     evict_403_cache: Option<Arc<ModelsCache>>,
-    auth_hmac: Option<[u8; 32]>,
+    evict_hmacs: Vec<[u8; 32]>,
 ) -> Response {
     let status = resp.status();
     let resp_headers = resp.headers().clone();
 
     if status == StatusCode::FORBIDDEN
-        && let (Some(cache), Some(ah)) = (evict_403_cache, auth_hmac)
+        && !evict_hmacs.is_empty()
+        && let Some(cache) = evict_403_cache
     {
         let enc = resp_headers
             .get(header::CONTENT_ENCODING)
@@ -1063,8 +1364,11 @@ async fn stream_reqwest_response_passthrough(
             .map(ToString::to_string);
         let (prefix_opt, rest_opt) = read_reqwest_prefix_up_to(resp, MAX_403_INSPECT_BYTES).await;
         if let Some(prefix) = prefix_opt {
-            if inspect_403_body_for_revocation(enc.as_deref(), &prefix) {
-                cache.evict_by_auth_hmac(&ah);
+            // Strictly bound slice passed to 403 inspector even if first H2 DATA chunk exceeded 8 KiB,
+            // while forwarding the complete unmodified `prefix` downstream.
+            let inspect_slice = &prefix[..prefix.len().min(MAX_403_INSPECT_BYTES)];
+            if inspect_403_body_for_revocation(enc.as_deref(), inspect_slice) {
+                cache.evict_all_hmacs(&evict_hmacs);
             }
             if let Some(rest) = rest_opt {
                 return build_streaming_response(

@@ -2,6 +2,7 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -16,6 +17,7 @@ use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode as TungCloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame as TungCloseFrame, WebSocketConfig};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use url::Url;
 
@@ -67,7 +69,7 @@ pub async fn handle_responses_get(
         );
     }
 
-    state.router.mark_traffic_activity();
+    state.router.record_inbound_request();
     state
         .router
         .metrics
@@ -88,7 +90,7 @@ pub async fn handle_responses_get(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| req.uri().path().to_string());
     let req_headers = req.headers().clone();
-    let auth_hmac = state.models_cache.auth_hmac_from_headers(&req_headers);
+    let evict_hmacs = state.models_cache.extract_all_eviction_auth_hmacs(&req_headers);
 
     // Pre-upgrade upstream WSS handshake: NEVER call `ws_upgrade.on_upgrade(...)` until upstream returns 101!
     let handshake_res = dial_and_handshake_upstream_ws(
@@ -96,7 +98,7 @@ pub async fn handle_responses_get(
         initial_route,
         &path_and_query,
         &req_headers,
-        auth_hmac,
+        &evict_hmacs,
     )
     .await;
 
@@ -115,8 +117,9 @@ pub async fn handle_responses_get(
     }
 
     let router_for_relay = Arc::clone(&state.router);
+    let shutdown_for_relay = state.shutdown.clone();
     let mut resp = configured.on_upgrade(move |client_ws| async move {
-        relay_bidirectional_ws(client_ws, upstream_ws, router_for_relay).await;
+        relay_bidirectional_ws(client_ws, upstream_ws, router_for_relay, shutdown_for_relay).await;
     });
 
     for (name, val) in safe_resp_headers {
@@ -132,10 +135,9 @@ async fn dial_and_handshake_upstream_ws(
     initial_route: RouteHandle,
     path_and_query: &str,
     client_headers: &HeaderMap,
-    auth_hmac: Option<[u8; 32]>,
+    evict_hmacs: &[[u8; 32]],
 ) -> Result<(UpstreamWsSocket, Option<String>, Vec<(HeaderName, HeaderValue)>), Response> {
     let mut active = initial_route;
-    let tls_ctx = state.router.tls_context();
     let ws_cfg = upstream_ws_config();
 
     for route_attempt in 0..2 {
@@ -177,7 +179,7 @@ async fn dial_and_handshake_upstream_ws(
                         path_and_query,
                         client_headers,
                         state.router.instance_id(),
-                        &tls_ctx,
+                        &active.tls_ctx,
                         ws_cfg,
                     )
                     .await
@@ -190,7 +192,7 @@ async fn dial_and_handshake_upstream_ws(
                 path_and_query,
                 client_headers,
                 state.router.instance_id(),
-                &tls_ctx,
+                &active.tls_ctx,
                 ws_cfg,
             )
             .await
@@ -199,6 +201,9 @@ async fn dial_and_handshake_upstream_ws(
         match attempt_res {
             Ok((ws_stream, resp)) => {
                 state.router.record_request_success(&active.id);
+                // Replenish-on-Take: immediately pre-warm 1 fresh TLS tunnel slot asynchronously
+                // so the next Codex WS session also skips cold TCP+Proxy+TLS handshake latency!
+                state.router.prewarm_active_ws_tunnel();
                 let selected_protocol = resp
                     .headers()
                     .get(header::SEC_WEBSOCKET_PROTOCOL)
@@ -213,7 +218,7 @@ async fn dial_and_handshake_upstream_ws(
                 // preserve exact status, cleaned headers, and bounded JSON body so Codex handles
                 // 426 WS_FALLBACK_TO_HTTP and diagnostics accurately.
                 state.router.record_request_success(&active.id);
-                return Err(build_non_101_ws_error_response(state, *resp, auth_hmac));
+                return Err(build_non_101_ws_error_response(state, *resp, evict_hmacs));
             }
             Err(_transport_err) => {
                 state.router.record_transport_error(&active.id).await;
@@ -354,15 +359,17 @@ fn build_upstream_ws_request(
 }
 
 fn extract_safe_ws_upgrade_response_headers(src: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
-    const ALLOWED: &[&str] = &[
-        "x-codex-websocket-max-message-bytes",
-        "x-request-id",
-        "cf-ray",
-        "openai-processing-ms",
-    ];
     let mut out = Vec::new();
     for (name, val) in src {
-        if ALLOWED.contains(&name.as_str()) {
+        if is_hop_by_hop_header(name) {
+            continue;
+        }
+        let lower = name.as_str();
+        if lower == "x-request-id"
+            || lower == "cf-ray"
+            || lower.starts_with("x-codex-")
+            || lower.starts_with("openai-")
+        {
             out.push((name.clone(), val.clone()));
         }
     }
@@ -372,7 +379,7 @@ fn extract_safe_ws_upgrade_response_headers(src: &HeaderMap) -> Vec<(HeaderName,
 fn build_non_101_ws_error_response(
     state: &EdgeAppState,
     resp: http::Response<Option<Vec<u8>>>,
-    auth_hmac: Option<[u8; 32]>,
+    evict_hmacs: &[[u8; 32]],
 ) -> Response {
     let status = resp.status();
     let enc = resp
@@ -386,12 +393,15 @@ fn build_non_101_ws_error_response(
         raw_body.truncate(MAX_NON_101_ERROR_BODY_BYTES);
     }
 
-    if let Some(ah) = auth_hmac
+    if !evict_hmacs.is_empty()
         && (status == StatusCode::UNAUTHORIZED
             || (status == StatusCode::FORBIDDEN
-                && inspect_403_body_for_revocation(enc.as_deref(), &raw_body)))
+                && inspect_403_body_for_revocation(
+                    enc.as_deref(),
+                    &raw_body[..raw_body.len().min(crate::models_cache::MAX_403_INSPECT_BYTES)],
+                )))
     {
-        state.models_cache.evict_by_auth_hmac(&ah);
+        state.models_cache.evict_all_hmacs(evict_hmacs);
     }
 
     let mut builder = Response::builder().status(status);
@@ -418,72 +428,121 @@ fn build_non_101_ws_error_response(
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
-/// Full-duplex WebSocket relay using two independent tasks (prevents bidirectional backpressure
-/// deadlocks) while continuously refreshing router traffic activity for long-lived WS sessions.
+const WS_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// Full-duplex WebSocket relay using two independent tasks:
+/// - Eliminates bidirectional backpressure deadlocks
+/// - Calls `touch_traffic_activity()` (never inflating `requests_total` per WS frame)
+/// - Preserves RFC 6455 half-close tail frames with a 2.5s drain window when one side finishes first
+/// - Listens to `shutdown` and sends Close(1001 GoingAway) so daemon restarts never hang into SIGKILL
 async fn relay_bidirectional_ws(
     client_ws: WebSocket,
     upstream_ws: UpstreamWsSocket,
     router: Arc<crate::router::RouteManager>,
+    shutdown: CancellationToken,
 ) {
     let (mut c_sink, mut c_stream) = client_ws.split();
     let (mut u_sink, mut u_stream) = upstream_ws.split();
 
     let r_c2u = Arc::clone(&router);
+    let sd_c2u = shutdown.clone();
     let mut c2u = tokio::spawn(async move {
-        while let Some(next) = c_stream.next().await {
-            match next {
-                Ok(msg) => {
-                    r_c2u.mark_traffic_activity();
-                    let is_close = matches!(msg, AxumMsg::Close(_));
-                    if let Some(t_msg) = axum_to_tung_msg(msg)
-                        && u_sink.send(t_msg).await.is_err()
-                    {
-                        break;
-                    }
-                    if is_close {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    let _ = u_sink.send(TungMsg::Close(None)).await;
+        let mut graceful_close_forwarded = false;
+        loop {
+            tokio::select! {
+                _ = sd_c2u.cancelled() => {
+                    let _ = u_sink
+                        .send(TungMsg::Close(Some(TungCloseFrame {
+                            code: TungCloseCode::Away,
+                            reason: "edge daemon shutting down".into(),
+                        })))
+                        .await;
                     break;
+                }
+                next = c_stream.next() => {
+                    match next {
+                        Some(Ok(msg)) => {
+                            r_c2u.touch_traffic_activity();
+                            let is_close = matches!(msg, AxumMsg::Close(_));
+                            if let Some(t_msg) = axum_to_tung_msg(msg)
+                                && u_sink.send(t_msg).await.is_err()
+                            {
+                                break;
+                            }
+                            if is_close {
+                                // `send()` already flushed the Close frame; avoid calling `u_sink.close()`
+                                // here so we do not trigger TLS close_notify / TCP FIN before upstream
+                                // finishes draining tail frames or Close ACK within WS_HALF_CLOSE_DRAIN_TIMEOUT.
+                                graceful_close_forwarded = true;
+                                break;
+                            }
+                        }
+                        Some(Err(_)) | None => {
+                            let _ = u_sink.send(TungMsg::Close(None)).await;
+                            break;
+                        }
+                    }
                 }
             }
         }
-        let _ = u_sink.close().await;
+        if !graceful_close_forwarded {
+            let _ = u_sink.close().await;
+        }
     });
 
     let r_u2c = router;
+    let sd_u2c = shutdown;
     let mut u2c = tokio::spawn(async move {
-        while let Some(next) = u_stream.next().await {
-            match next {
-                Ok(msg) => {
-                    r_u2c.mark_traffic_activity();
-                    let is_close = matches!(msg, TungMsg::Close(_));
-                    if let Some(a_msg) = tung_to_axum_msg(msg)
-                        && c_sink.send(a_msg).await.is_err()
-                    {
-                        break;
-                    }
-                    if is_close {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    let _ = c_sink.send(AxumMsg::Close(None)).await;
+        let mut graceful_close_forwarded = false;
+        loop {
+            tokio::select! {
+                _ = sd_u2c.cancelled() => {
+                    let _ = c_sink
+                        .send(AxumMsg::Close(Some(AxumCloseFrame {
+                            code: 1001,
+                            reason: "edge daemon shutting down".into(),
+                        })))
+                        .await;
                     break;
+                }
+                next = u_stream.next() => {
+                    match next {
+                        Some(Ok(msg)) => {
+                            r_u2c.touch_traffic_activity();
+                            let is_close = matches!(msg, TungMsg::Close(_));
+                            if let Some(a_msg) = tung_to_axum_msg(msg)
+                                && c_sink.send(a_msg).await.is_err()
+                            {
+                                break;
+                            }
+                            if is_close {
+                                graceful_close_forwarded = true;
+                                break;
+                            }
+                        }
+                        Some(Err(_)) | None => {
+                            let _ = c_sink.send(AxumMsg::Close(None)).await;
+                            break;
+                        }
+                    }
                 }
             }
         }
-        let _ = c_sink.close().await;
+        if !graceful_close_forwarded {
+            let _ = c_sink.close().await;
+        }
     });
 
     tokio::select! {
         _ = &mut c2u => {
-            u2c.abort();
+            if tokio::time::timeout(WS_HALF_CLOSE_DRAIN_TIMEOUT, &mut u2c).await.is_err() {
+                u2c.abort();
+            }
         }
         _ = &mut u2c => {
-            c2u.abort();
+            if tokio::time::timeout(WS_HALF_CLOSE_DRAIN_TIMEOUT, &mut c2u).await.is_err() {
+                c2u.abort();
+            }
         }
     }
 }

@@ -113,7 +113,7 @@ impl LaunchdController for MacosLaunchdController {
             let _ = Command::new("/bin/launchctl")
                 .args(["bootout", &domain, &plist_path.to_string_lossy()])
                 .output();
-            let unload_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let unload_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while self.is_loaded() && std::time::Instant::now() < unload_deadline {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -153,6 +153,10 @@ impl LaunchdController for MacosLaunchdController {
                     let _ = Command::new("/bin/launchctl")
                         .args(["bootout", &domain, &plist_path.to_string_lossy()])
                         .output();
+                }
+                let unload_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while self.is_loaded() && std::time::Instant::now() < unload_deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
         }

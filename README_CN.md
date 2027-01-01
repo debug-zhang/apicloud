@@ -182,15 +182,16 @@ bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
 
 针对跨境网络冷建连偏慢或本机代理抖动的 macOS Apple Silicon（`arm64`）开发机，仓库提供独立单二进制本地回环加速器（`edge/`，零 Codex Plugin / 零 MCP，默认监听 `127.0.0.1:18789`）：
 
-- **热连接池与单槽热 TLS 隧道预建**：持久 HTTP/2 热池（`900s` 空闲 + `25s` H2 `PING`，对源站零 `/health` 噪音）、共享 TLS 1.3 会话缓存（纯 `rustls` + `ring`），以及由 `/models` 触发的单槽 `TCP + Proxy (HTTP CONNECT / SOCKS5h) + TLS 1.3 (ALPN=http/1.1)` 热隧道预建，让 Codex 首轮 `wss://` 跳过冷握手延迟且不占任何服务端并发槽。
-- **透明单帧 Zstd 上行与门禁安全 `/models` SWR 缓存**：对 17 条 JSON POST 路由的 `8 KiB–16 MiB` 请求自动启用单帧 `zstd` 压缩（遇 `415` 无感明文重试），`< 1 ms` 响应 `/v1/models` 与 `/backend-api/codex/models`（支持客户端 `If-None-Match` 304 并在遇到 `401` 或权限 `403` 时跨端点即时驱逐）。
-- **macOS 自动选路与防劫持安全护栏**：原生解析 `scutil --proxy` 与环境变量代理、双层防环（含 `508`）、启用前通过原生 TCP 四元组探针检测是否被本机透明代理劫持，随后使用 `toml_edit` 无损切换 `~/.codex/config.toml` 双 URL（`base_url` + `model_catalog_url`）并由 `launchd`（`io.apicloud.edge`）常驻托管。
+- **热连接池与单槽热 TLS 隧道预建**：持久 HTTP/2 热池（`900s` 空闲 + `25s` H2 `PING`，对源站零 `/health` 噪音）、按路由隔离的 TLS 1.3 会话缓存（纯 `rustls` + `ring`，同路由 H2/WS 复用）、RFC 8305 Happy Eyeballs 并发建连，以及启动自动预热 / `/models` 触发 / 消费后即时补槽的单槽 `TCP + Proxy (HTTP CONNECT / SOCKS5h) + TLS 1.3 (ALPN=http/1.1)` 热隧道，让 Codex 的 `wss://` 轮次跳过冷握手延迟且不占任何服务端并发槽。
+- **透明单帧 Zstd 上行与门禁安全 `/models` SWR 缓存**：对 17 条 JSON POST 路由的 `8 KiB–16 MiB` 请求自动启用单帧 `zstd` 压缩（遇 `415` 无感明文重试，且所有可缓冲 JSON POST 均支持 0-byte 建连故障转移），冷缓存 `/models` 走 Singleflight 去重并在本地完成 `zstd → gzip/identity` 转码，`< 1 ms` 响应 `/v1/models` 与 `/backend-api/codex/models`（支持客户端 `If-None-Match` 304 并在遇到 `401` 或权限 `403` 时跨端点即时驱逐）。
+- **macOS 自动选路与防劫持安全护栏**：原生解析 `scutil --proxy` 与环境变量代理、双层防环（含 `508`）、启用前通过原生 TCP 四元组探针检测是否被本机透明代理劫持，随后使用 `toml_edit` 无损切换 `~/.codex/config.toml` 双 URL（`base_url` + `model_catalog_url`），支持零中断 `reload`（`SIGHUP`；路由拓扑未变时保留热连接池与缓存）并由 `launchd`（`io.apicloud.edge`）常驻托管。
 
 可直接运行 `codex-apicloud-setup.sh` 选择菜单 `a)` 一键安装并启用，或安装后使用命令行管理：
 
 ```bash
 apicloud-edge enable --upstream https://your-team-apicloud.example
 apicloud-edge status
+apicloud-edge reload
 apicloud-edge bench
 apicloud-edge doctor
 apicloud-edge disable

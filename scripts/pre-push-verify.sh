@@ -2,7 +2,7 @@
 # APICloud local pre-push verification script (Bash 3.2 & ShellCheck 0.9.0 clean)
 #
 # Usage:
-#   ./scripts/pre-push-verify.sh [--quick] [--frontend] [--edge] [--with-coverage] [-h|--help]
+#   ./scripts/pre-push-verify.sh [--quick] [--frontend] [--edge] [--no-edge] [--with-coverage] [-h|--help]
 
 set -euo pipefail
 
@@ -12,14 +12,18 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 QUICK_MODE=0
 RUN_FRONTEND=0
 RUN_EDGE=0
+if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [ -f "${ROOT_DIR}/edge/Cargo.toml" ]; then
+  RUN_EDGE=1
+fi
 RUN_COVERAGE=0
 
 print_usage() {
-  printf "Usage: %s [--quick] [--frontend] [--edge] [--with-coverage] [-h|--help]\n" "$0"
+  printf "Usage: %s [--quick] [--frontend] [--edge] [--no-edge] [--with-coverage] [-h|--help]\n" "$0"
   printf "\nOptions:\n"
   printf "  --quick          Run fast Rust unit/guard tests instead of full workspace suite\n"
   printf "  --frontend       Run frontend typecheck, tests, build, and C6 dist check\n"
-  printf "  --edge           Run standalone edge/ (apicloud-edge) clippy, zero aws-lc-rs guard, and tests\n"
+  printf "  --edge           Run standalone edge/ (apicloud-edge) clippy, zero aws-lc-rs guard, and tests (default ON on macOS)\n"
+  printf "  --no-edge        Skip standalone edge/ checks\n"
   printf "  --with-coverage  Run ./scripts/coverage-report.sh --enforce-thresholds\n"
   printf "  -h, --help       Show this help message and exit\n"
 }
@@ -34,6 +38,9 @@ for arg in "$@"; do
       ;;
     --edge)
       RUN_EDGE=1
+      ;;
+    --no-edge)
+      RUN_EDGE=0
       ;;
     --with-coverage)
       RUN_COVERAGE=1
