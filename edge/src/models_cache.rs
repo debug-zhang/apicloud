@@ -442,19 +442,60 @@ fn strip_weak_etag_prefix(s: &str) -> &str {
     s.strip_prefix("W/").unwrap_or(s).trim()
 }
 
-/// Decide client-facing target encoding purely from client `Accept-Encoding` (RFC 9110 §12.5.3).
-/// - Explicit `zstd` or `br` (q > 0) -> `Passthrough`
-/// - Wildcard `*` (q > 0) without forbidding both `zstd` and `br` -> `Passthrough`
-/// - Otherwise `gzip`/`x-gzip` (or `*` when zstd/br are q=0 and gzip is allowed) -> `Gzip`
-/// - Otherwise -> `Identity`
+/// Strict RFC 9110 §12.4.2 `qvalue` parser (`0..=1000`, mirroring backend `gateway_routes.rs`).
+/// Accepts `0`, `0.[0-9]{0,3}`, `1`, `1.0{0,3}`; rejects `NaN`, non-digits, negatives, and `> 1`.
+fn parse_rfc9110_qvalue(raw: &str) -> Option<u16> {
+    let b = raw.as_bytes();
+    if b.is_empty() || b.len() > 5 {
+        return None;
+    }
+    match b[0] {
+        b'1' => {
+            if b.len() == 1 {
+                return Some(1000);
+            }
+            if b[1] != b'.' || b[2..].iter().any(|&c| c != b'0') {
+                return None;
+            }
+            Some(1000)
+        }
+        b'0' => {
+            if b.len() == 1 {
+                return Some(0);
+            }
+            if b[1] != b'.' {
+                return None;
+            }
+            let frac = &b[2..];
+            if frac.iter().any(|c| !c.is_ascii_digit()) {
+                return None;
+            }
+            let mut mult = 100u16;
+            let mut acc = 0u16;
+            for &d in frac {
+                acc += u16::from(d - b'0') * mult;
+                mult /= 10;
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
+/// Decide client-facing target encoding from client `Accept-Encoding` (RFC 9110 §12.5.3).
+/// Mirrors backend `negotiate_precompressed_encoding` integer `0..=1000` `qvalue` semantics:
+/// - Rejects malformed `q` values (e.g. `q=NaN`, `q=abc`) rather than treating them as acceptable
+/// - Respects explicit `identity` preference (e.g. `identity;q=1.0, gzip;q=0.1` -> `Identity`)
+/// - Merges duplicate codings by max `qvalue`
 pub fn plan_models_client_encoding(headers: &HeaderMap) -> ModelsTranscodeTarget {
-    let mut accepts_zstd = false;
-    let mut accepts_br = false;
-    let mut accepts_gzip = false;
-    let mut accepts_star = false;
-    let mut forbids_zstd = false;
-    let mut forbids_br = false;
-    let mut forbids_gzip = false;
+    let mut q_br: Option<u16> = None;
+    let mut q_zstd: Option<u16> = None;
+    let mut q_gzip: Option<u16> = None;
+    let mut q_identity: Option<u16> = None;
+    let mut q_star: Option<u16> = None;
+    let merge_q = |slot: &mut Option<u16>, q: u16| {
+        *slot = Some(slot.map_or(q, |prev| prev.max(q)));
+    };
 
     for val in headers.get_all(header::ACCEPT_ENCODING) {
         let Ok(raw) = val.to_str() else {
@@ -466,46 +507,54 @@ pub fn plan_models_client_encoding(headers: &HeaderMap) -> ModelsTranscodeTarget
             if coding.is_empty() {
                 continue;
             }
-            let q_zero = parts.any(|p| {
-                let p = p.trim();
-                p.strip_prefix("q=")
-                    .or_else(|| p.strip_prefix("Q="))
-                    .and_then(|v| v.trim().parse::<f32>().ok())
-                    .is_some_and(|q| q <= 0.0)
-            });
+            let mut q: u16 = 1000;
+            let mut valid = true;
+            for param in parts {
+                let p = param.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = p.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                {
+                    match parse_rfc9110_qvalue(v.trim()) {
+                        Some(parsed) => q = parsed,
+                        None => valid = false,
+                    }
+                }
+            }
+            if !valid {
+                continue;
+            }
             match coding.as_str() {
-                "zstd" => {
-                    if q_zero {
-                        forbids_zstd = true;
-                    } else {
-                        accepts_zstd = true;
-                    }
-                }
-                "br" => {
-                    if q_zero {
-                        forbids_br = true;
-                    } else {
-                        accepts_br = true;
-                    }
-                }
-                "gzip" | "x-gzip" => {
-                    if q_zero {
-                        forbids_gzip = true;
-                    } else {
-                        accepts_gzip = true;
-                    }
-                }
-                "*" if !q_zero => {
-                    accepts_star = true;
-                }
+                "br" => merge_q(&mut q_br, q),
+                "zstd" => merge_q(&mut q_zstd, q),
+                "gzip" | "x-gzip" => merge_q(&mut q_gzip, q),
+                "identity" => merge_q(&mut q_identity, q),
+                "*" => merge_q(&mut q_star, q),
                 _ => {}
             }
         }
     }
 
-    if accepts_zstd || accepts_br || (accepts_star && !(forbids_zstd && forbids_br)) {
+    let eff = |specific: Option<u16>| specific.or(q_star).unwrap_or(0);
+    let eff_br = eff(q_br);
+    let eff_zstd = eff(q_zstd);
+    let eff_gzip = eff(q_gzip);
+    let eff_best_modern = eff_br.max(eff_zstd);
+    let best_compressed = eff_best_modern.max(eff_gzip);
+
+    if best_compressed == 0 {
+        return ModelsTranscodeTarget::Identity;
+    }
+    if let Some(id_q) = q_identity.or(q_star)
+        && id_q > best_compressed
+    {
+        return ModelsTranscodeTarget::Identity;
+    }
+    if eff_best_modern > 0 && eff_best_modern >= eff_gzip {
         ModelsTranscodeTarget::Passthrough
-    } else if accepts_gzip || (accepts_star && !forbids_gzip) {
+    } else if eff_gzip > 0 {
         ModelsTranscodeTarget::Gzip
     } else {
         ModelsTranscodeTarget::Identity
@@ -525,7 +574,7 @@ pub struct ModelsCacheKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelsTranscodeTarget {
-    /// Client already accepts `br` or `zstd` (or cold miss carried `If-None-Match`): pass through verbatim.
+    /// Client already accepts `br` or `zstd` (or wildcard `*` with modern coding preferred): pass through verbatim.
     Passthrough,
     /// Client accepts `gzip` (not `zstd`/`br`): negotiate `Accept-Encoding: zstd, gzip` upstream (~50 KB
     /// instead of CF's inflated ~186 KB gzip) and transcode `zstd -> gzip` locally.
@@ -595,6 +644,7 @@ pub struct ModelsCache {
     inflight_cold: Mutex<HashMap<ModelsCacheKey, tokio::sync::watch::Receiver<bool>>>,
     soft_ttl_ms: AtomicU64,
     hard_ttl_ms: AtomicU64,
+    observed_epoch: AtomicU64,
 }
 
 impl ModelsCache {
@@ -631,6 +681,16 @@ impl ModelsCache {
             inflight_cold: Mutex::new(HashMap::new()),
             soft_ttl_ms: AtomicU64::new(soft_ms),
             hard_ttl_ms: AtomicU64::new(hard_ms),
+            observed_epoch: AtomicU64::new(0),
+        }
+    }
+
+    /// Reclaim zombie entries from prior `topology_epoch`s (e.g. after sleep/wake Wi-Fi change)
+    /// without coupling `RouteManager` back to `ModelsCache`.
+    pub fn sync_epoch(&self, current_epoch: u64) {
+        let prev = self.observed_epoch.fetch_max(current_epoch, Ordering::AcqRel);
+        if prev != 0 && current_epoch > prev {
+            self.invalidate_all();
         }
     }
 
@@ -718,6 +778,7 @@ impl ModelsCache {
         path_and_query: &str,
         headers: &HeaderMap,
     ) -> Option<ModelsCacheKey> {
+        self.sync_epoch(topology_epoch);
         if is_anthropic_or_claude_bypass(headers) {
             return None;
         }
@@ -905,6 +966,23 @@ mod tests {
         let mut h_star_no_zb = h_codex.clone();
         h_star_no_zb.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("zstd;q=0, br;q=0, *"));
         assert_eq!(plan_models_client_encoding(&h_star_no_zb), ModelsTranscodeTarget::Gzip);
+
+        // RFC 9110 strict qvalue edge cases: malformed q, spaced `q = 0`, explicit identity preference, duplicate max q
+        for bad_ae in ["gzip;q=NaN", "gzip;q=abc", "gzip;q = 0", "gzip;q=1.5", "identity;q=1.0, gzip;q=0.1"] {
+            let mut h_bad = h_codex.clone();
+            h_bad.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(bad_ae));
+            assert_eq!(
+                plan_models_client_encoding(&h_bad),
+                ModelsTranscodeTarget::Identity,
+                "expected Identity for Accept-Encoding: {bad_ae}"
+            );
+        }
+        let mut h_dup_q = h_codex.clone();
+        h_dup_q.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0, gzip;q=0.5"));
+        assert_eq!(plan_models_client_encoding(&h_dup_q), ModelsTranscodeTarget::Gzip);
+        let mut h_gz_over_zstd = h_codex.clone();
+        h_gz_over_zstd.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("zstd;q=0.1, gzip;q=0.9"));
+        assert_eq!(plan_models_client_encoding(&h_gz_over_zstd), ModelsTranscodeTarget::Gzip);
 
         let mut h_gz1 = h_codex.clone();
         h_gz1.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));

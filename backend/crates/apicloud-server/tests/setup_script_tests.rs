@@ -5109,6 +5109,61 @@ printf '{{"running":true,"version":"0.2.1","git_sha":"deadbee","pid":5151,"liste
         );
         assert!(reactivated_cfg.contains("sk-reactivated-oai"), "{reactivated_cfg}");
 
+        // 5b-3 (M4): Placeholder key `sk-your-apicloud-key` MUST trigger onboarding (not bypass it!),
+        //     while a real key inside inline table `model_providers = { OpenAI = { ... } }` MUST be
+        //     detected by `detect_existing_key` without re-triggering onboarding!
+        let placeholder_codex = tmp.path().join("placeholder_key_codex_menu_a");
+        fs::create_dir_all(&placeholder_codex).unwrap();
+        fs::write(
+            placeholder_codex.join("config.toml"),
+            format!(
+                "model_provider = \"OpenAI\"\n\n[model_providers.OpenAI]\nbase_url = \"{}/v1\"\nexperimental_bearer_token = \"sk-your-apicloud-key\"\n",
+                origin_srv.origin()
+            ),
+        )
+        .unwrap();
+        let (rc_ph, out_ph, err_ph) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", install_home.to_str().unwrap()),
+                ("CODEX_HOME", placeholder_codex.to_str().unwrap()),
+                ("APICLOUD_API_KEY", "sk-real-key-after-placeholder"),
+                ("APICLOUD_EDGE_FALLBACK_BASE", &fallback_srv.origin()),
+            ],
+            &[],
+            "a\n1\n",
+        );
+        assert_eq!(rc_ph, 0, "placeholder onboarding failed: stdout={out_ph}\nstderr={err_ph}");
+        assert!(out_ph.contains("先为您完成基础配置再开启本地加速"), "{out_ph}");
+        let ph_cfg = fs::read_to_string(placeholder_codex.join("config.toml")).unwrap();
+        assert!(ph_cfg.contains("sk-real-key-after-placeholder"), "{ph_cfg}");
+
+        let inline_key_codex = tmp.path().join("inline_key_codex_menu_a");
+        fs::create_dir_all(&inline_key_codex).unwrap();
+        fs::write(
+            inline_key_codex.join("config.toml"),
+            format!(
+                "model_provider = \"OpenAI\"\nmodel_providers = {{ OpenAI = {{ base_url = \"{}/v1\", experimental_bearer_token = \"sk-inline-real-key\" }} }}\n",
+                origin_srv.origin()
+            ),
+        )
+        .unwrap();
+        let (rc_ik, out_ik, err_ik) = run_script_headless_pipe(
+            &script,
+            &[
+                ("HOME", install_home.to_str().unwrap()),
+                ("CODEX_HOME", inline_key_codex.to_str().unwrap()),
+                ("APICLOUD_EDGE_FALLBACK_BASE", &fallback_srv.origin()),
+            ],
+            &[],
+            "a\n1\n",
+        );
+        assert_eq!(rc_ik, 0, "inline-key existing config menu a failed: stdout={out_ik}\nstderr={err_ik}");
+        assert!(
+            !out_ik.contains("先为您完成基础配置再开启本地加速"),
+            "valid inline-table key must NOT trigger redundant onboarding: {out_ik}"
+        );
+
         // 5c. Primary origin returning SPA `200 text/html` for `/downloads/manifest.json` MUST ALSO
         //     automatically fall back to GitHub Release (`APICLOUD_EDGE_FALLBACK_BASE`) and succeed!
         let spa_origin_srv = MockRouterServer::start(|_path, _auth| {

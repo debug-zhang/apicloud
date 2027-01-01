@@ -675,8 +675,9 @@ PY
     '
   }
 
-  # Extract existing bearer token STRICTLY inside [model_providers.OpenAI].
-  # Uses strict TOML 1.0 header & basic-string escape decoding; rejects unclosed quotes/invalid escapes (R2-081, R2-085).
+  # Extract existing bearer token STRICTLY inside `[model_providers.OpenAI]` across all 5 TOML 1.0
+  # provider styles (standard table, dotted key, `[model_providers]` sub-key, inline `OpenAI = {...}`,
+  # top-level `model_providers = {...}`). Rejects unclosed quotes/invalid escapes/control bytes (R2-081, R2-085).
   detect_existing_key() {
     if [ ! -f "$CONFIG_FILE" ] || [ -d "$CONFIG_FILE" ]; then
       return 0
@@ -685,79 +686,212 @@ PY
       return 0
     fi
     LC_ALL=C awk "${TOML_AWK_LIB}"'
+      function scan_inline_oai_tok(raw_tbl,    n, i, ch, tri, idq, isq, idq1, isq1, esc, bd, cd, qrun, close_cnt, cur_seg, ep, ecnt, vraw, done_tbl, tres) {
+        sub(/^[ \t]+/, "", raw_tbl)
+        if (substr(raw_tbl, 1, 1) != "{") return
+        n = length(raw_tbl)
+        idq = 0; isq = 0; idq1 = 0; isq1 = 0; esc = 0; bd = 0; cd = 0
+        cur_seg = ""; done_tbl = 0
+        for (i = 2; i <= n; i++) {
+          ch = substr(raw_tbl, i, 1)
+          if (idq) {
+            if (esc) { esc = 0; cur_seg = cur_seg ch; continue }
+            if (ch == BS) { esc = 1; cur_seg = cur_seg ch; continue }
+            if (substr(raw_tbl, i, 3) == TRI_DQ) {
+              qrun = 0
+              while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == DQ) qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              idq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+            }
+            cur_seg = cur_seg ch; continue
+          }
+          if (isq) {
+            if (substr(raw_tbl, i, 3) == TRI_SQ) {
+              qrun = 0
+              while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == SQ) qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              isq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+            }
+            cur_seg = cur_seg ch; continue
+          }
+          if (idq1) {
+            if (esc) { esc = 0 } else if (ch == BS) { esc = 1 } else if (ch == DQ) { idq1 = 0 }
+            cur_seg = cur_seg ch; continue
+          }
+          if (isq1) {
+            if (ch == SQ) { isq1 = 0 }
+            cur_seg = cur_seg ch; continue
+          }
+          if (ch == "#") {
+            while (i <= n && substr(raw_tbl, i, 1) != "\n") i++
+            cur_seg = cur_seg " "; continue
+          }
+          tri = substr(raw_tbl, i, 3)
+          if (tri == TRI_DQ) { idq = 1; cur_seg = cur_seg TRI_DQ; i += 2; continue }
+          if (tri == TRI_SQ) { isq = 1; cur_seg = cur_seg TRI_SQ; i += 2; continue }
+          if (ch == DQ) { idq1 = 1; cur_seg = cur_seg ch; continue }
+          if (ch == SQ) { isq1 = 1; cur_seg = cur_seg ch; continue }
+          if (ch == "[") { bd++; cur_seg = cur_seg ch; continue }
+          if (ch == "]") { if (bd > 0) bd--; cur_seg = cur_seg ch; continue }
+          if (ch == "{") { cd++; cur_seg = cur_seg ch; continue }
+          if (ch == "}") {
+            if (cd == 0) { done_tbl = 1 } else { cd--; cur_seg = cur_seg ch; continue }
+          }
+          if ((done_tbl || ch == ",") && bd == 0 && cd == 0) {
+            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", cur_seg)
+            if (cur_seg != "") {
+              delete ep
+              ecnt = parse_key_path(cur_seg, ep)
+              if (ecnt == 1 && ep[1] == "experimental_bearer_token") {
+                vraw = substr(cur_seg, ep["eq_pos"])
+                delete tres
+                if (parse_toml_string_value(vraw, 1, tres)) { print tres["val"] }
+                exit 0
+              }
+            }
+            cur_seg = ""
+            if (done_tbl) break
+            continue
+          }
+          if (ch == "\n" || ch == "\r") { cur_seg = cur_seg " " } else { cur_seg = cur_seg ch }
+        }
+      }
+      function scan_inline_mp_tok(raw_tbl,    n, i, ch, tri, idq, isq, idq1, isq1, esc, bd, cd, qrun, close_cnt, cur_seg, ep, ecnt, vraw, done_tbl, tres) {
+        sub(/^[ \t]+/, "", raw_tbl)
+        if (substr(raw_tbl, 1, 1) != "{") return
+        n = length(raw_tbl)
+        idq = 0; isq = 0; idq1 = 0; isq1 = 0; esc = 0; bd = 0; cd = 0
+        cur_seg = ""; done_tbl = 0
+        for (i = 2; i <= n; i++) {
+          ch = substr(raw_tbl, i, 1)
+          if (idq) {
+            if (esc) { esc = 0; cur_seg = cur_seg ch; continue }
+            if (ch == BS) { esc = 1; cur_seg = cur_seg ch; continue }
+            if (substr(raw_tbl, i, 3) == TRI_DQ) {
+              qrun = 0
+              while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == DQ) qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              idq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+            }
+            cur_seg = cur_seg ch; continue
+          }
+          if (isq) {
+            if (substr(raw_tbl, i, 3) == TRI_SQ) {
+              qrun = 0
+              while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == SQ) qrun++
+              close_cnt = (qrun > 5) ? 5 : qrun
+              isq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+            }
+            cur_seg = cur_seg ch; continue
+          }
+          if (idq1) {
+            if (esc) { esc = 0 } else if (ch == BS) { esc = 1 } else if (ch == DQ) { idq1 = 0 }
+            cur_seg = cur_seg ch; continue
+          }
+          if (isq1) {
+            if (ch == SQ) { isq1 = 0 }
+            cur_seg = cur_seg ch; continue
+          }
+          if (ch == "#") {
+            while (i <= n && substr(raw_tbl, i, 1) != "\n") i++
+            cur_seg = cur_seg " "; continue
+          }
+          tri = substr(raw_tbl, i, 3)
+          if (tri == TRI_DQ) { idq = 1; cur_seg = cur_seg TRI_DQ; i += 2; continue }
+          if (tri == TRI_SQ) { isq = 1; cur_seg = cur_seg TRI_SQ; i += 2; continue }
+          if (ch == DQ) { idq1 = 1; cur_seg = cur_seg ch; continue }
+          if (ch == SQ) { isq1 = 1; cur_seg = cur_seg ch; continue }
+          if (ch == "[") { bd++; cur_seg = cur_seg ch; continue }
+          if (ch == "]") { if (bd > 0) bd--; cur_seg = cur_seg ch; continue }
+          if (ch == "{") { cd++; cur_seg = cur_seg ch; continue }
+          if (ch == "}") {
+            if (cd == 0) { done_tbl = 1 } else { cd--; cur_seg = cur_seg ch; continue }
+          }
+          if ((done_tbl || ch == ",") && bd == 0 && cd == 0) {
+            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", cur_seg)
+            if (cur_seg != "") {
+              delete ep
+              ecnt = parse_key_path(cur_seg, ep)
+              if (ecnt == 1 && ep[1] == "OpenAI") {
+                vraw = substr(cur_seg, ep["eq_pos"])
+                scan_inline_oai_tok(vraw)
+              } else if (ecnt == 2 && ep[1] == "OpenAI" && ep[2] == "experimental_bearer_token") {
+                vraw = substr(cur_seg, ep["eq_pos"])
+                delete tres
+                if (parse_toml_string_value(vraw, 1, tres)) { print tres["val"] }
+                exit 0
+              }
+            }
+            cur_seg = ""
+            if (done_tbl) break
+            continue
+          }
+          if (ch == "\n" || ch == "\r") { cur_seg = cur_seg " " } else { cur_seg = cur_seg ch }
+        }
+      }
       BEGIN {
         init_toml()
-        in_openai = 0
+        in_sec = 0; in_mp = 0; in_openai = 0
+        in_inline_kind = ""; inline_buf = ""
         st["in_dq"] = 0; st["in_sq"] = 0; st["bracket"] = 0; st["brace"] = 0
       }
       {
         line = $0
         if (NR == 1) sub(/^\357\273\277/, "", line)
         sub(/\r$/, "", line)
+        if (in_inline_kind != "") {
+          inline_buf = inline_buf "\n" line
+          scan_toml_state(line, st)
+          if (!st["in_dq"] && !st["in_sq"] && st["bracket"] == 0 && st["brace"] == 0) {
+            if (in_inline_kind == "mp") scan_inline_mp_tok(inline_buf)
+            else scan_inline_oai_tok(inline_buf)
+            in_inline_kind = ""; inline_buf = ""
+          }
+          next
+        }
         in_ml = (st["in_dq"] || st["in_sq"])
 
         if (!in_ml && st["bracket"] == 0 && st["brace"] == 0) {
           delete hparts
           hcnt = parse_table_header(line, hparts)
           if (hcnt > 0) {
-            if (!hparts["is_arr"] && hcnt == 2 && hparts[1] == "model_providers" && hparts[2] == "OpenAI") {
-              in_openai = 1
-            } else {
-              in_openai = 0
-            }
+            in_sec = 1
+            in_mp = (!hparts["is_arr"] && hcnt == 1 && hparts[1] == "model_providers") ? 1 : 0
+            in_openai = (!hparts["is_arr"] && hcnt == 2 && hparts[1] == "model_providers" && hparts[2] == "OpenAI") ? 1 : 0
             next
           }
 
-          if (in_openai) {
-            delete kparts
-            kcnt = parse_key_path(line, kparts)
-            if (kcnt == 1 && kparts[1] == "experimental_bearer_token") {
-              p = kparts["eq_pos"]
-              n = length(line)
-              while (p <= n && (substr(line, p, 1) == " " || substr(line, p, 1) == TAB)) p++
-              q = (p <= n) ? substr(line, p, 1) : ""
-              if (q == DQ && substr(line, p, 3) != TRI_DQ) {
-                p++
-                out = ""
-                closed = 0
-                while (p <= n) {
-                  ch = substr(line, p, 1)
-                  if (ch == BS) {
-                    delete res
-                    if (!decode_basic_esc(line, p, res)) exit 0
-                    out = out res["val"]
-                    p += res["len"]
-                    continue
-                  }
-                  if (ch == DQ) { closed = 1; p++; break }
-                  code = byte_ord(ch)
-                  if (!is_valid_str_ctrl(code, 1)) exit 0
-                  out = out ch
-                  p++
+          delete kparts
+          kcnt = parse_key_path(line, kparts)
+          if (kcnt > 0) {
+            raw_v = substr(line, kparts["eq_pos"])
+            if ((in_openai && kcnt == 1 && kparts[1] == "experimental_bearer_token") || (in_mp && kcnt == 2 && kparts[1] == "OpenAI" && kparts[2] == "experimental_bearer_token") || (!in_sec && kcnt == 3 && kparts[1] == "model_providers" && kparts[2] == "OpenAI" && kparts[3] == "experimental_bearer_token")) {
+              delete tres
+              if (parse_toml_string_value(line, kparts["eq_pos"], tres)) { print tres["val"] }
+              exit 0
+            } else if (!in_sec && kcnt == 1 && kparts[1] == "model_providers") {
+              trim_v = raw_v
+              sub(/^[ \t]+/, "", trim_v)
+              if (substr(trim_v, 1, 1) == "{") {
+                scan_toml_state(line, st)
+                if (st["in_dq"] || st["in_sq"] || st["bracket"] > 0 || st["brace"] > 0) {
+                  in_inline_kind = "mp"; inline_buf = trim_v
+                } else {
+                  scan_inline_mp_tok(trim_v)
                 }
-                if (!closed) exit 0
-                rest = substr(line, p)
-                if (!(rest ~ /^[ \t]*(#.*)?$/)) exit 0
-                print out
-                exit 0
+                next
               }
-              if (q == SQ && substr(line, p, 3) != TRI_SQ) {
-                p++
-                out = ""
-                closed = 0
-                while (p <= n) {
-                  ch = substr(line, p, 1)
-                  if (ch == SQ) { closed = 1; p++; break }
-                  code = byte_ord(ch)
-                  if (!is_valid_str_ctrl(code, 1)) exit 0
-                  out = out ch
-                  p++
+            } else if ((in_mp && kcnt == 1 && kparts[1] == "OpenAI") || (!in_sec && kcnt == 2 && kparts[1] == "model_providers" && kparts[2] == "OpenAI")) {
+              trim_v = raw_v
+              sub(/^[ \t]+/, "", trim_v)
+              if (substr(trim_v, 1, 1) == "{") {
+                scan_toml_state(line, st)
+                if (st["in_dq"] || st["in_sq"] || st["bracket"] > 0 || st["brace"] > 0) {
+                  in_inline_kind = "oai"; inline_buf = trim_v
+                } else {
+                  scan_inline_oai_tok(trim_v)
                 }
-                if (!closed) exit 0
-                rest = substr(line, p)
-                if (!(rest ~ /^[ \t]*(#.*)?$/)) exit 0
-                print out
-                exit 0
+                next
               }
             }
           }
@@ -3451,28 +3585,34 @@ PY
     ok "已安装 apicloud-edge v${m_ver} 至 ${target_bin}。"
 
     # First-time or non-OpenAI onboarding: if `~/.codex/config.toml` has no active `model_provider = "OpenAI"`
-    # section or lacks a configured key, guide model selection + API key + connection validation BEFORE `enable`.
+    # section or lacks a valid non-placeholder key, guide model selection + API key + validation BEFORE `enable`.
     local existing_edge_key=""
     existing_edge_key="$(detect_existing_key 2>/dev/null || true)"
+    if [ -n "$existing_edge_key" ]; then
+      if ! existing_edge_key="$(printf '%s\n' "$existing_edge_key" | sanitize_api_key)"; then
+        existing_edge_key=""
+      fi
+    fi
+    if [ -n "$existing_edge_key" ] && is_placeholder_key "$existing_edge_key"; then
+      existing_edge_key=""
+    fi
     if ! has_active_openai_provider || [ -z "$existing_edge_key" ]; then
       info "检测到尚未激活 Codex APICloud 基础配置（model_provider = \"OpenAI\"），先为您完成基础配置再开启本地加速..."
       if ! confirm_transport_security; then
         return 1
       fi
-      local bootstrap_model="gpt-6.3-astra"
+      select_preset_model_by_choice "1"
+      local bootstrap_model="$SELECTED_MODEL"
       if has_usable_tty; then
-        printf "  1) gpt-6.3-astra (默认推荐)  2) gpt-6.2-astra  3) gpt-6.2-sol  4) gpt-6.1-sol  5) gpt-6.1-terra\n"
+        print_model_preset_lines
         local m_pick=""
         if read_tty "请选择默认模型 [1-5, 默认 1]: " m_pick; then
           m_pick="$(trim_input "$m_pick")"
-          case "${m_pick:-1}" in
-            1) bootstrap_model="gpt-6.3-astra" ;;
-            2) bootstrap_model="gpt-6.2-astra" ;;
-            3) bootstrap_model="gpt-6.2-sol" ;;
-            4) bootstrap_model="gpt-6.1-sol" ;;
-            5) bootstrap_model="gpt-6.1-terra" ;;
-            *) warn "未识别选项 '${m_pick}'，使用默认模型 gpt-6.3-astra。" ;;
-          esac
+          if select_preset_model_by_choice "${m_pick:-1}"; then
+            bootstrap_model="$SELECTED_MODEL"
+          else
+            warn "未识别选项 '${m_pick}'，使用默认模型 ${bootstrap_model}。"
+          fi
         fi
       fi
       if ! prompt_api_key; then
@@ -5238,6 +5378,28 @@ PY
     return 0
   }
 
+  # Single source of truth for Codex preset models (guarded by C9 in verify-cross-stack-contracts.py;
+  # reused by both the main menu and menu a) onboarding).
+  print_model_preset_lines() {
+    printf "  %b1)%b gpt-6.3-astra       %b(默认推荐 · 旗舰推理)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf "  %b2)%b gpt-6.2-astra       %b(高精度代码与架构)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf "  %b3)%b gpt-6.2-sol         %b(均衡主力)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf "  %b4)%b gpt-6.1-sol         %b(快速开发)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf "  %b5)%b gpt-6.1-terra       %b(轻量稳健)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+  }
+
+  select_preset_model_by_choice() {
+    local pick="$1"
+    case "$pick" in
+      1) SELECTED_MODEL="gpt-6.3-astra"; return 0 ;;
+      2) SELECTED_MODEL="gpt-6.2-astra"; return 0 ;;
+      3) SELECTED_MODEL="gpt-6.2-sol"; return 0 ;;
+      4) SELECTED_MODEL="gpt-6.1-sol"; return 0 ;;
+      5) SELECTED_MODEL="gpt-6.1-terra"; return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+
   print_menu() {
     local current_model=""
     current_model="$(detect_current_apicloud_model || true)"
@@ -5253,11 +5415,7 @@ PY
       printf "  %b当前配置: APICloud (%s)%b\n" "$C_DIM" "$current_model" "$C_RESET"
     fi
     printf "%b==================================================%b\n" "$C_BLUE" "$C_RESET"
-    printf "  %b1)%b gpt-6.3-astra       %b(默认推荐 · 旗舰推理)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b2)%b gpt-6.2-astra       %b(高精度代码与架构)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b3)%b gpt-6.2-sol         %b(均衡主力)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b4)%b gpt-6.1-sol         %b(快速开发)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
-    printf "  %b5)%b gpt-6.1-terra       %b(轻量稳健)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
+    print_model_preset_lines
     printf "  %b6)%b 恢复默认配置        %b(仅移除 APICloud 配置，保留其余配置)%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %b7)%b 网络延迟与配置诊断  %b(只读检测代理/直连延迟、WS 路径与当前配置)%b\n" "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
     if is_darwin_arm64; then
@@ -5283,11 +5441,10 @@ PY
     CHOICE="${CHOICE:-1}"
 
     case "$CHOICE" in
-      1) SELECTED_MODEL="gpt-6.3-astra"; break ;;
-      2) SELECTED_MODEL="gpt-6.2-astra"; break ;;
-      3) SELECTED_MODEL="gpt-6.2-sol"; break ;;
-      4) SELECTED_MODEL="gpt-6.1-sol"; break ;;
-      5) SELECTED_MODEL="gpt-6.1-terra"; break ;;
+      1|2|3|4|5)
+        select_preset_model_by_choice "$CHOICE"
+        break
+        ;;
       6)
         restore_default_config
         exit $?

@@ -570,17 +570,27 @@ impl RouteManager {
                                     None => rtt_ms,
                                 });
                             } else {
-                                st.consecutive_errors = st.consecutive_errors.saturating_add(1);
-                                if st.consecutive_errors >= FAILOVER_ERROR_THRESHOLD {
+                                if allow_initial_pick && st.ewma_rtt_ms.is_none() {
+                                    st.consecutive_errors = FAILOVER_ERROR_THRESHOLD;
                                     st.healthy = false;
+                                } else {
+                                    st.consecutive_errors = st.consecutive_errors.saturating_add(1);
+                                    if st.consecutive_errors >= FAILOVER_ERROR_THRESHOLD {
+                                        st.healthy = false;
+                                    }
                                 }
                             }
                         }
                         Err(_) => {
-                            st.consecutive_errors = st.consecutive_errors.saturating_add(1);
                             st.better_streak = 0;
-                            if st.consecutive_errors >= FAILOVER_ERROR_THRESHOLD {
+                            if allow_initial_pick && st.ewma_rtt_ms.is_none() {
+                                st.consecutive_errors = FAILOVER_ERROR_THRESHOLD;
                                 st.healthy = false;
+                            } else {
+                                st.consecutive_errors = st.consecutive_errors.saturating_add(1);
+                                if st.consecutive_errors >= FAILOVER_ERROR_THRESHOLD {
+                                    st.healthy = false;
+                                }
                             }
                         }
                     }

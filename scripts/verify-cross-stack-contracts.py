@@ -4084,7 +4084,7 @@ def check_c9_coverage_and_codex_models_alignment(root: Optional[Path] = None) ->
             setup_txt,
         )
         sh_case = re.findall(
-            r'^\s*([0-9]+)\)\s*SELECTED_MODEL="([^"]+)";\s*break\s*;;',
+            r'^\s*([0-9]+)\)\s*SELECTED_MODEL="([^"]+)";\s*(?:break|return 0)\s*;;',
             setup_txt,
             re.MULTILINE,
         )
@@ -4122,6 +4122,14 @@ def check_c9_coverage_and_codex_models_alignment(root: Optional[Path] = None) ->
         if missing_defaults:
             errors.append(
                 f"C9 backend/assets/codex_defaults.json missing preset model(s): {missing_defaults}"
+            )
+        # Guard against a second unguarded hardcoded preset list drifting inside setup.sh:
+        # every preset model literal must appear ONLY in the single menu print + single case selector (2x5 = 10).
+        all_preset_literals = re.findall(r"\bgpt-[0-9]+\.[0-9]+-[a-z0-9-]+\b", setup_txt)
+        if len(all_preset_literals) != len(fe_presets) * 2:
+            errors.append(
+                f"C9 setup.sh must keep a single source of truth for model presets "
+                f"(expected {len(fe_presets) * 2} occurrences across menu+selector, found {len(all_preset_literals)}: {all_preset_literals})"
             )
 
     # Forbid raw fetch('/api/v1/...') outside frontend/src/api/client.ts

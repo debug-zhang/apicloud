@@ -202,6 +202,9 @@ async fn execute_ctl_request(
                 .map(|r| r.upstream.clone())
                 .or_else(|| cfg.upstreams.first().cloned());
             let active_cf_pop = active_item.and_then(|r| r.cf_pop.clone());
+            state
+                .models_cache
+                .sync_epoch(state.router.topology_epoch());
             let zstd_saved_bytes = metrics
                 .zstd_raw_bytes
                 .saturating_sub(metrics.zstd_compressed_bytes);

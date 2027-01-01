@@ -87,7 +87,7 @@ fn print_usage() {
     println!(
         "apicloud-edge {} — Local macOS Apple Silicon network accelerator for APICloud\n\n\
 Usage:\n  \
-  apicloud-edge daemon [--config <path>]\n  \
+  apicloud-edge daemon [--config <path>] [--log-file <path>]\n  \
   apicloud-edge status [--json]\n  \
   apicloud-edge bench  [--json]\n  \
   apicloud-edge route  <auto|proxy|direct>\n  \
@@ -101,13 +101,37 @@ Usage:\n  \
     );
 }
 
-fn init_tracing(log_path: &Path) {
+#[cfg(unix)]
+fn stderr_matches_log_path(log_path: &Path) -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(path_meta) = std::fs::metadata(log_path) else {
+        return false;
+    };
+    let Ok(dup_fd) = io::stderr().as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    let file = std::fs::File::from(dup_fd);
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
+    };
+    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+}
+
+#[cfg(not(unix))]
+fn stderr_matches_log_path(_log_path: &Path) -> bool {
+    false
+}
+
+fn init_tracing(log_path: &Path, explicit_log_file: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // When running in foreground on an interactive terminal, log directly to stderr.
-    // When running under `launchd` (non-TTY), write through `RotatingLogWriter` (`O_APPEND` + continuous
-    // 5 MiB in-place rotation preserving the inode) so long-lived daemons never grow daemon.log unboundedly.
-    if !io::stderr().is_terminal()
+    // Activate `RotatingLogWriter` ONLY when `--log-file` was explicitly requested OR when `stderr`
+    // is bound to the exact same `(dev, ino)` as `log_path` (i.e. launched by `launchd` with
+    // `StandardErrorPath = daemon.log`). Pipe/custom-redirect/TTY invocations keep writing to stderr
+    // without hijacking or polluting `$HOME/Library/Logs/apicloud-edge/daemon.log`.
+    let use_rotating_file = explicit_log_file || stderr_matches_log_path(log_path);
+    if use_rotating_file
         && let Ok(rot) = RotatingLogWriter::open(log_path.to_path_buf(), DEFAULT_LOG_MAX_BYTES)
     {
         let _ = tracing_subscriber::fmt()
@@ -118,7 +142,9 @@ fn init_tracing(log_path: &Path) {
             .try_init();
         return;
     }
-    let _ = rotate_log_if_needed(log_path, DEFAULT_LOG_MAX_BYTES);
+    if use_rotating_file {
+        let _ = rotate_log_if_needed(log_path, DEFAULT_LOG_MAX_BYTES);
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -128,6 +154,8 @@ fn init_tracing(log_path: &Path) {
 async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
     let paths = EdgePaths::from_env()?;
     let mut config_path = paths.config_path.clone();
+    let mut log_path = paths.log_path.clone();
+    let mut explicit_log_file = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -138,12 +166,20 @@ async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
                 };
                 config_path = PathBuf::from(p);
             }
+            "--log-file" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    bail!("--log-file requires a path argument");
+                };
+                log_path = PathBuf::from(p);
+                explicit_log_file = true;
+            }
             other => bail!("unknown daemon argument: {other}"),
         }
         i += 1;
     }
 
-    init_tracing(&paths.log_path);
+    init_tracing(&log_path, explicit_log_file);
 
     let mut cfg = EdgeConfig::load_or_default(&config_path)?;
     let listen_addr = cfg.validate_and_normalize()?;
@@ -691,13 +727,27 @@ async fn cmd_enable(args: &[String]) -> anyhow::Result<()> {
     let expected_plist = render_launchd_plist(&launchd_bin, &paths.config_path, &paths.log_path);
     let plist_matches = std::fs::read_to_string(&paths.plist_path)
         .is_ok_and(|existing| existing == expected_plist);
-    let can_hot_reload = was_loaded_before
+    let running_same_build = if was_loaded_before
         && plist_matches
         && prev_listen_addr == Some(listen_addr)
-        && paths.ctl_sock_path.exists();
+        && paths.ctl_sock_path.exists()
+    {
+        // Only hot-reload when the running daemon binary matches THIS CLI's version & non-unknown git_sha;
+        // after an in-place binary upgrade (or unknown/tarball build), restart via `install_and_start`!
+        let my_sha = env!("APICLOUD_EDGE_GIT_SHA");
+        !my_sha.is_empty()
+            && my_sha != "unknown"
+            && matches!(
+                send_ctl_request(&paths.ctl_sock_path, &CtlRequest::Status).await,
+                Ok(CtlResponse::Status(st))
+                    if st.version == env!("CARGO_PKG_VERSION") && st.git_sha == my_sha
+            )
+    } else {
+        false
+    };
 
     let mut did_hot_reload = false;
-    if can_hot_reload
+    if running_same_build
         && let Ok(CtlResponse::Ok { .. }) =
             send_ctl_request(&paths.ctl_sock_path, &CtlRequest::ReloadConfig).await
     {

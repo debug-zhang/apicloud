@@ -2156,3 +2156,153 @@ async fn test_e2e_b1_cold_if_none_match_transcode_m1_epoch_invalidation_and_m2_w
     assert_eq!(doc_json["codex_model_provider_is_openai"], false);
     assert_eq!(doc_json["codex_model_provider"], "other");
 }
+
+#[tokio::test]
+async fn test_e2e_m1_pipe_stderr_m2_epoch_reclaim_singleflight_failover_and_m3_initial_dead_probe() {
+    // 1. Upstream with 100ms delay so 3 concurrent cold requests reliably enter Singleflight together
+    let models_hits = Arc::new(AtomicUsize::new(0));
+    let mh = Arc::clone(&models_hits);
+    let up_app = Router::new()
+        .route(
+            "/health",
+            get(|| async { (StatusCode::OK, "ok") }),
+        )
+        .route(
+            "/backend-api/codex/models",
+            get(move || {
+                let mh = Arc::clone(&mh);
+                async move {
+                    mh.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                        r#"{"models":[{"slug":"gpt-6.3-astra"}]}"#,
+                    )
+                }
+            }),
+        );
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(up_listener, up_app).await;
+    });
+
+    // Dead local proxy port (immediate ECONNREFUSED)
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    // 2. M2b: Singleflight Leader fails over once from dead primary proxy -> healthy direct secondary;
+    //    both concurrent Waiters MUST hit the secondary-keyed cache entry (total upstream hits == 1)!
+    let cfg = EdgeConfig {
+        upstreams: vec![format!("http://{up_addr}")],
+        route_mode: RouteMode::Auto,
+        explicit_proxy: format!("http://127.0.0.1:{dead_port}"),
+        ..Default::default()
+    };
+    let edge = start_edge_instance(cfg, Duration::from_secs(30)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let mut futs = Vec::new();
+    for _ in 0..3 {
+        let c = client.clone();
+        let url = format!("http://{}/backend-api/codex/models", edge.addr);
+        futs.push(tokio::spawn(async move {
+            let resp = c
+                .get(url)
+                .header(header::AUTHORIZATION, "Bearer sk-sf-fo")
+                .header(header::USER_AGENT, "codex_cli_rs/0.180.0")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let txt = resp.text().await.unwrap();
+            assert!(txt.contains("gpt-6.3-astra"), "{txt}");
+        }));
+    }
+    for f in futs {
+        f.await.unwrap();
+    }
+    assert_eq!(
+        models_hits.load(Ordering::SeqCst),
+        1,
+        "Singleflight waiters must hit Leader's secondary-route cache entry instead of re-hitting upstream"
+    );
+
+    // 3. M2a + m3: `invalidate_pools_and_reprobe()` bumps topology_epoch AND runs initial full probe:
+    //    - UDS `Status` must reclaim zombie cache entries (`models_cache_entries == 0`)
+    //    - Dead proxy route that failed on initial probe MUST be marked `healthy == false` immediately!
+    edge.state.router.invalidate_pools_and_reprobe().await;
+    let CtlResponse::Status(st) = send_ctl_request(&edge.sock_path, &CtlRequest::Status)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Status");
+    };
+    assert_eq!(
+        st.models_cache_entries, 0,
+        "Status must reclaim stale topology_epoch zombie entries"
+    );
+    let dead_route = st
+        .routes
+        .iter()
+        .find(|r| r.id.contains(&dead_port.to_string()))
+        .expect("dead proxy route present");
+    assert!(
+        !dead_route.healthy && dead_route.consecutive_errors >= 2,
+        "dead route failing initial probe must immediately become unhealthy, got {dead_route:?}"
+    );
+
+    // 4. M1: Spawning `apicloud-edge daemon` with piped stderr (NOT bound to daemon.log) MUST keep
+    //    logs on stderr/stdout without creating or polluting `$HOME/Library/Logs/apicloud-edge/daemon.log`!
+    let bin = env!("CARGO_BIN_EXE_apicloud-edge");
+    let iso_home = tempfile::tempdir().unwrap();
+    let probe_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let free_port = probe_l.local_addr().unwrap().port();
+    drop(probe_l);
+    let iso_cfg_path = iso_home.path().join("custom.toml");
+    std::fs::write(
+        &iso_cfg_path,
+        format!("listen_addr = \"127.0.0.1:{free_port}\"\nupstreams = [\"http://{up_addr}\"]\n"),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(bin)
+        .args(["daemon", "--config", iso_cfg_path.to_str().unwrap()])
+        .env("HOME", iso_home.path())
+        .env("RUST_LOG", "info")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn daemon with piped stdio");
+
+    // Wait for daemon TCP listener to bind
+    let bind_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < bind_deadline {
+        if tokio::net::TcpStream::connect(("127.0.0.1", free_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains(&format!("127.0.0.1:{free_port}")),
+        "piped daemon startup log must stay on stdio, got: {combined}"
+    );
+    let default_log = iso_home
+        .path()
+        .join("Library/Logs/apicloud-edge/daemon.log");
+    assert!(
+        !default_log.exists(),
+        "piped daemon invocation must NOT hijack or create default daemon.log"
+    );
+}

@@ -510,7 +510,7 @@ async fn handle_models_get(
     headers: &HeaderMap,
     evict_hmacs: Vec<[u8; 32]>,
 ) -> Response {
-    let epoch_before = state.router.topology_epoch();
+    let mut epoch_before = state.router.topology_epoch();
     let cache_key = state.models_cache.build_key(
         &route.upstream,
         &route.id,
@@ -527,6 +527,7 @@ async fn handle_models_get(
 
     // Cold-cache Singleflight: coalesce concurrent identical cold misses into 1 upstream request.
     // Uses watch::Receiver<bool> so fast leader completion can never cause a lost wakeup.
+    let mut active_route_for_fetch = route.clone();
     let _cold_guard = if let Some(ref key) = cache_key {
         match state.models_cache.acquire_cold_flight(key) {
             ColdFlightSlot::Leader(g) => Some(g),
@@ -536,9 +537,48 @@ async fn handle_models_get(
                     rx.wait_for(|&done| done),
                 )
                 .await;
-                if let Some((entry, freshness)) = state.models_cache.get(key) {
+                let cur_epoch = state.router.topology_epoch();
+                if cur_epoch == epoch_before
+                    && let Some((entry, freshness)) = state.models_cache.get(key)
+                {
                     return serve_cached_models_hit(state, route, key, &entry, freshness, headers);
                 }
+                // If Leader failed over (writing under secondary/new active route) OR topology_epoch
+                // advanced while waiting, check current active + secondary routes under `cur_epoch`.
+                let mut alt_candidates = Vec::with_capacity(2);
+                if let Some(cur_active) = state.router.active_route() {
+                    if cur_active.id != route.id || cur_epoch != epoch_before {
+                        alt_candidates.push(cur_active.clone());
+                    }
+                    active_route_for_fetch = cur_active;
+                }
+                if let Some(sec) = state.router.secondary_route(&active_route_for_fetch.id)
+                    && !alt_candidates.iter().any(|r| r.id == sec.id)
+                {
+                    alt_candidates.push(sec);
+                }
+                for cand in alt_candidates {
+                    if let Some(alt_key) = state.models_cache.build_key(
+                        &cand.upstream,
+                        &cand.id,
+                        cur_epoch,
+                        path_and_query,
+                        headers,
+                    ) && let Some((entry, freshness)) = state.models_cache.get(&alt_key)
+                    {
+                        return serve_cached_models_hit(
+                            state,
+                            &cand,
+                            &alt_key,
+                            &entry,
+                            freshness,
+                            headers,
+                        );
+                    }
+                }
+                // Refresh `epoch_before` before fallback fetch so a response fetched under the
+                // newer `cur_epoch` is properly persisted into cache instead of silently dropped!
+                epoch_before = cur_epoch;
                 None
             }
         }
@@ -562,7 +602,7 @@ async fn handle_models_get(
 
     let (resp, used_route) = match send_simple_get_with_failover(
         state,
-        route,
+        &active_route_for_fetch,
         path_and_query,
         &up_headers,
     )
@@ -608,6 +648,8 @@ async fn handle_models_get(
     {
         state.router.prewarm_active_ws_tunnel();
         if encoding_incompatible_with_client(transcode_plan, &resp_enc) {
+            // Immediately drop unread upstream H2 stream (emits RST_STREAM) before fallback fetch.
+            drop(resp);
             return match send_simple_get_with_failover(state, &used_route, path_and_query, headers)
                 .await
             {
@@ -635,8 +677,9 @@ async fn handle_models_get(
 
     if let Some(rest) = overflow_stream {
         // Response exceeded 4 MiB: if we altered Accept-Encoding and upstream returned an encoding
-        // the client does not accept, re-fetch verbatim with original client headers.
+        // the client does not accept, drop the 4 MiB buffer + H2 stream first, then re-fetch verbatim.
         if encoding_incompatible_with_client(transcode_plan, &resp_enc) {
+            drop((bytes, rest));
             return match send_simple_get_with_failover(state, &used_route, path_and_query, headers)
                 .await
             {
@@ -672,6 +715,7 @@ async fn handle_models_get(
                 }
             }
         } else if encoding_incompatible_with_client(transcode_plan, &resp_enc) {
+            drop(bytes);
             return match send_simple_get_with_failover(state, &used_route, path_and_query, headers)
                 .await
             {
@@ -851,6 +895,7 @@ fn spawn_models_swr_refresh(
         for (name, val) in &orig_headers {
             if is_hop_by_hop_header(name)
                 || name == header::IF_NONE_MATCH
+                || name == header::IF_MODIFIED_SINCE
                 || (upstream_accept_encoding.is_some() && name == header::ACCEPT_ENCODING)
             {
                 continue;
