@@ -1917,15 +1917,7 @@ fn g7_no_dead_fields_in_runtime_settings_and_snapshots() {
         "reasoning_effort_mappings",
         "parent_account_id",
         "quota_dimension",
-        "key_quota_limit",
-        "key_rate_limit_5h",
-        "key_rate_limit_1d",
-        "key_rate_limit_7d",
         "user_email",
-        "user_quota_limit_5h",
-        "user_quota_limit_1d",
-        "user_quota_limit_7d",
-        "user_quota_limit_total",
     ];
 
     let config_rs =
@@ -4686,8 +4678,8 @@ fn g18_ewma_per_hop_ttft_isolation() {
 
     let (calls, violations) = check_g18_ewma_per_hop_latency(gw_rel, &gw_cleaned);
     assert!(
-        calls >= 3,
-        "G18 non-vacuous guard: expected >= 3 `ewma.record_success(` calls in {gw_rel}, found {calls}"
+        calls >= 2,
+        "G18 non-vacuous guard: expected >= 2 `ewma.record_success(` calls (unified SSE + WS) in {gw_rel}, found {calls}"
     );
     assert!(
         violations.is_empty(),

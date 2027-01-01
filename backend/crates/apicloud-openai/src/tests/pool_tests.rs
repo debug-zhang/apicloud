@@ -617,6 +617,31 @@ fn test_shared_is_h2_protocol_error_message_strict_boundaries_and_pool_recording
 
     // Default `transport_cfg = None` uses TransportCooldownSettings::default() without panic
     assert!(pool.record_proxy_h2_transport_error(Some(502), &h2_wrapped, None));
+
+    // `handle_transport_error_with_options(..., record_h2 = false)` MUST NOT record H2 cooldowns
+    // or evict sibling pooled clients while still redacting credentials from the returned error chain.
+    let h2_secret = OuterErr(
+        "proxy socks5://alice:supersecret@10.0.0.1:1080 failed",
+        InnerErr("http2 error: received GOAWAY"),
+    );
+    let (h2_rec_false, redacted_false) =
+        pool.handle_transport_error_with_options(99, Some(503), &h2_secret, Some(&cfg), false);
+    assert!(
+        !h2_rec_false,
+        "record_h2 = false must skip proxy H2 downgrade recording"
+    );
+    assert!(
+        !pool.h2_fallbacks.contains_key(&503),
+        "proxy 503 must have zero H2 fallback state when record_h2 = false"
+    );
+    assert!(
+        !redacted_false.contains("supersecret"),
+        "error chain must remain redacted when record_h2 = false: {redacted_false}"
+    );
+    let (h2_rec_true, _) =
+        pool.handle_transport_error_with_options(99, Some(503), &h2_secret, Some(&cfg), true);
+    assert!(h2_rec_true, "record_h2 = true must record proxy H2 error normally");
+    assert!(pool.h2_fallbacks.contains_key(&503));
 }
 
 #[test]

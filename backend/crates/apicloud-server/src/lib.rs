@@ -1307,6 +1307,39 @@ const TDMREP_JSON_CONTENT: &str = "[\n  {\n    \"location\": \"/\",\n    \"tdm-r
 
 const ANTHROPIC_451_BODY: &str = "Unavailable For Legal Reasons: Access by Anthropic / Claude crawlers, agents, and infrastructure is prohibited (MITNC-1.0).\n";
 
+const EARLY_DATA_425_BODY: &str = "{\"error\":{\"type\":\"too_early\",\"code\":\"TOO_EARLY\",\"message\":\"TLS 1.3 0-RTT early data is not allowed for this request; please retry\"}}\n";
+
+/// RFC 8470 §5.1 / §5.2 defense-in-depth guard: reject non-idempotent requests (or WebSocket
+/// upgrade handshakes) arriving with `Early-Data` from a reverse proxy / CDN with `425 Too Early`.
+/// Per RFC 8470 §5.1, multiple, folded (e.g. `1, 1` / `0, 1`), malformed, or non-UTF-8 `Early-Data`
+/// header values MUST fail closed and be treated as `Early-Data: 1`.
+fn is_unsafe_early_data_request(method: &Method, headers: &axum::http::HeaderMap) -> bool {
+    let mut saw_header = false;
+    let mut all_explicit_zero_or_empty = true;
+    for v in headers.get_all("early-data") {
+        saw_header = true;
+        match v.to_str() {
+            Ok(s) => {
+                let t = s.trim();
+                if !t.is_empty() && t != "0" {
+                    all_explicit_zero_or_empty = false;
+                    break;
+                }
+            }
+            Err(_) => {
+                all_explicit_zero_or_empty = false;
+                break;
+            }
+        }
+    }
+    if !saw_header || all_explicit_zero_or_empty {
+        return false;
+    }
+    let is_safe_method = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let is_upgrade = headers.contains_key(header::UPGRADE);
+    !is_safe_method || is_upgrade
+}
+
 const MITNC_LICENSE_LINK: &str = "<https://github.com/the-shop/mitnc/blob/v1.0/LICENSE>; rel=\"license\"";
 
 /// Machine-readable policy documents that must remain readable (`200 OK`) via `GET`/`HEAD`
@@ -1459,6 +1492,8 @@ async fn security_headers_middleware_inner(
         && (matches_crawler_or_agent
             || ((matches_any_claude || has_anthropic_proto_header) && !is_gateway_gate));
 
+    let should_return_425 = !should_return_451 && is_unsafe_early_data_request(req.method(), req.headers());
+
     let mut res = if should_return_451 {
         if is_head {
             (
@@ -1472,6 +1507,28 @@ async fn security_headers_middleware_inner(
                 StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
                 ANTHROPIC_451_BODY,
+            )
+                .into_response()
+        }
+    } else if should_return_425 {
+        if is_head {
+            (
+                StatusCode::TOO_EARLY,
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                axum::body::Body::empty(),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::TOO_EARLY,
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                EARLY_DATA_425_BODY,
             )
                 .into_response()
         }
@@ -2498,5 +2555,133 @@ mod static_cache_tests {
             server_stream.nodelay().unwrap(),
             "tap_io callback must automatically enable TCP_NODELAY on accepted sockets"
         );
+    }
+
+    #[tokio::test]
+    async fn test_rfc8470_early_data_replay_guard() {
+        let app = Router::new()
+            .route("/v1/responses", axum::routing::get(|| async { "ok" }).post(|| async { "ok" }))
+            .route("/api/v1/me/keys", axum::routing::post(|| async { "ok" }).delete(|| async { "ok" }))
+            .route("/v1/models", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(security_headers_middleware));
+
+        // 1. Safe GET/HEAD/OPTIONS without Upgrade pass through even with Early-Data: 1
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/v1/models")
+                        .header("early-data", "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(r.status(), StatusCode::TOO_EARLY);
+        }
+
+        // 2. Non-idempotent POST / DELETE with Early-Data: 1 MUST be rejected with 425 Too Early
+        for (method, uri) in [
+            (Method::POST, "/v1/responses"),
+            (Method::POST, "/api/v1/me/keys"),
+            (Method::DELETE, "/api/v1/me/keys"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("early-data", "1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::TOO_EARLY, "expected 425 for {uri}");
+            assert!(r.headers().contains_key(header::X_CONTENT_TYPE_OPTIONS));
+        }
+
+        // 3. WebSocket GET Upgrade with Early-Data: 1 MUST be rejected with 425 Too Early
+        let ws_early = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/responses")
+                    .header("early-data", "1")
+                    .header(header::UPGRADE, "websocket")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_early.status(), StatusCode::TOO_EARLY);
+
+        // 3b. RFC 8470 §5.1 fail-closed: folded/malformed/non-UTF-8 Early-Data headers MUST be rejected
+        for folded in ["1, 1", "0, 1", "1;foo", "true", "0, 0"] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/responses")
+                        .header("early-data", folded)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::TOO_EARLY,
+                "RFC 8470 fail-closed must reject folded/malformed Early-Data: {folded:?}"
+            );
+        }
+        let non_utf8_early = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/responses")
+                    .header("early-data", HeaderValue::from_bytes(&[0x31, 0xff]).unwrap())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_utf8_early.status(), StatusCode::TOO_EARLY);
+
+        // 3c. RFC 9110 §9.3.2: HEAD hitting 425 MUST return an empty body
+        let head_early = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/v1/models")
+                    .header("early-data", "1")
+                    .header(header::UPGRADE, "websocket")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_early.status(), StatusCode::TOO_EARLY);
+        let head_body = axum::body::to_bytes(head_early.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(head_body.is_empty(), "HEAD 425 response must have empty body");
+
+        // 4. Normal POST without Early-Data (or with Early-Data: 0 / empty) succeeds normally
+        for ed in [None, Some("0"), Some("")] {
+            let mut b = Request::builder().method(Method::POST).uri("/v1/responses");
+            if let Some(v) = ed {
+                b = b.header("early-data", v);
+            }
+            let r = app.clone().oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
     }
 }

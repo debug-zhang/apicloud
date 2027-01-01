@@ -1101,7 +1101,13 @@ pub fn compute_pool_scores_with_waits(
             _ => acc_load_factor,
         };
         let error_factor = (1.0 - ewma.error_rate).clamp(0.0, 1.0);
-        let ttft_factor = (1.0 - (ewma.ttft_ms / 20_000.0)).clamp(0.0, 1.0);
+        // Smooth exponential decay (tau=3500ms) keeps strong separation across 0.5s–15s+ links
+        // without saturating slow accounts into an undifferentiated flat floor.
+        let ttft_factor = if ewma.ttft_ms.is_finite() {
+            (-ewma.ttft_ms.max(0.0) / 3_500.0).exp().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         // R2-070: Real queue depth factor instead of hardcoded 1.0
         let wait_len = wait_map.get(&acc.id).copied().unwrap_or(0).max(0) as f64;
         let queue_factor = 1.0 / (1.0 + wait_len);
@@ -2877,5 +2883,52 @@ mod tests {
         assert!((scored_busy[2].base_score - 10.0).abs() < 1e-9);
         assert!(scored_busy[2].base_score > scored_busy[1].base_score);
         assert!(scored_busy[1].base_score > scored_busy[0].base_score);
+    }
+
+    #[test]
+    fn test_exponential_ttft_factor_separates_fast_and_slow_accounts() {
+        let ewma = EwmaTracker::new();
+        let quota_cfg = apicloud_core::config::QuotaAutoPauseDefaults::default();
+        let now = Utc::now();
+        let ttft_only_cfg = apicloud_core::config::SchedulerSettings {
+            weight_priority: 0.0,
+            weight_load: 0.0,
+            weight_queue: 0.0,
+            weight_error_rate: 0.0,
+            weight_ttft: 2.5,
+            weight_reset: 0.0,
+            weight_quota_headroom: 0.0,
+            weight_upstream_cost: 0.0,
+            ..apicloud_core::config::RuntimeSettings::default().scheduler
+        };
+
+        // Fast account (~1500ms) vs medium-slow (~5600ms) vs very slow (~10200ms)
+        for _ in 0..8 {
+            ewma.record_success(1, 1_500.0);
+            ewma.record_success(2, 5_600.0);
+            ewma.record_success(3, 10_200.0);
+        }
+        let accounts = vec![mk_acc(1, 1), mk_acc(2, 1), mk_acc(3, 1)];
+        let scored = compute_pool_scores_with_waits(
+            &accounts,
+            &HashMap::new(),
+            &HashMap::new(),
+            &ewma,
+            &ttft_only_cfg,
+            &quota_cfg,
+            now,
+        );
+        assert!(
+            scored[0].base_score - scored[1].base_score > 0.9,
+            "1.5s fast account must strongly outscore 5.6s slow account: {scored:?}"
+        );
+        assert!(
+            scored[1].base_score > scored[2].base_score,
+            "exponential decay must continue distinguishing 5.6s vs 10.2s accounts: {scored:?}"
+        );
+        assert!(
+            scored[0].probability > scored[2].probability * 2.0,
+            "fast account should receive >2x sampling probability over 10.2s slow account: {scored:?}"
+        );
     }
 }

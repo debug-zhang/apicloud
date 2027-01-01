@@ -204,9 +204,9 @@ APICloud 内置了面向高频编程会话的低延迟数据面优化，并可�
 
 | 层级 | 默认机制 | 性能收益 |
 | :--- | :--- | :--- |
-| **Codex WebSocket 持久传输** | 完整 `GET /v1/responses` WSS 代理 + 每桶 8 条热连接 `UpstreamWsPool` | 配合 `supports_websockets = true` 消除每轮建连握手与数 MB 完整历史重传 |
+| **Codex WebSocket 持久传输** | 完整 `GET /v1/responses` WSS 代理 + 每桶 8 条热连接 `UpstreamWsPool` + 握手后投机预拨号 | 配合 `supports_websockets = true` 消除每轮建连握手与数 MB 完整历史重传，并隐藏 400–800ms 冷代理+WSS 建连耗时 |
 | **SSE / WS 渐进式首帧提交** | 收到 `>= 2` 条暂存事件且包含进度生命周期帧（`response.in_progress` / `response.output_item.added`）后经 `1.2s` 故障观察窗提交（`response.output_item.done` 0ms 立即提交） | 消除高推理模式下 6–19s 的白屏静默等待，同时完整保留瞬时故障切换与精准首字超时语义 |
-| **预压缩零拷贝模型缓存** | `models_encoded_l1` 按严格 RFC 9110 `Accept-Encoding` 缓存 `br`/`gzip`/`zstd` 并支持 `ETag`/`304` | 将 ~800 KB 模型目录压至 ~48 KB，`O(1)` 零拷贝直出（避免每次请求占用 CPU 现场重压） |
+| **预压缩零拷贝模型缓存** | 单飞防击穿 `models_encoded_l1`（严格 RFC 9110 `Accept-Encoding` 缓存 `br`/`gzip`/`zstd` + 编码隔离强 `ETag`/`304` + 后台预热） | 将 ~800 KB 模型目录压至 ~48 KB，`O(1)` 零拷贝直出并消除失效瞬间并发压缩抖动 |
 | **请求体自动 Zstd 压缩** | 对 `>= 16 KiB` 非 `/compact` 的 OAuth 请求体自动启用 zstd level 1 压缩（上游拒绝时自动无损回退明文） | 低 CPU 开销下将中大型 HTTP SSE 上行体积压缩 70–85%，显著降低上游代理传输耗时 |
 | **低延迟套接字与连接池** | Axum 入站 `backlog=4096` + 每连接 `TCP_NODELAY`；上游 `pool_idle_timeout=300s`、`pool_max_idle_per_host=32`、`TCP_NODELAY`、`30s` / `256` 条有界 SSRF-safe DNS 缓存 | 跨越思考间隙保持热 HTTP/2 与 SOCKS5 连接复用，避免重连时的阻塞 DNS 解析开销 |
 
@@ -319,14 +319,14 @@ server {
 > [!TIP]
 > **TLS 1.3 会话复用、0-RTT 安全与隐身加固**：
 > - 在 OpenSSL 3 下设置 `ssl_session_tickets off` 会导致 TLS 1.3 会话复用失效。建议启用 `ssl_session_tickets on`，但务必将 3 把 80 字节密钥存放在纯内存 `tmpfs`（如 `/run/nginx-tls-tickets/`）并配合 `systemd` 定时器每 12 小时自动轮换（保持 36 小时前向保密 PFS），避免静态密钥落盘。
-> - 源站 Nginx 保持 `ssl_early_data` 默认关闭（`off`）：APICloud 后端未检查 `Early-Data` 请求头或返回 `425 Too Early`，裸开 0-RTT 会让扣减配额的 `POST /v1/responses` 与写操作 `/api/v1/*` 暴露于 RFC 8470 重放攻击。若确实需要对安全 `GET`/`HEAD` 启用 0-RTT，请在 CDN 边缘开启，或在源站通过 `map "$ssl_early_data:$request_method"` 对非 `GET`/`HEAD` 返回 `425` 并透传 `Early-Data $ssl_early_data`。
+> - 源站 Nginx 保持 `ssl_early_data` 默认关闭（`off`）：APICloud 已内置 RFC 8470 纵深防重放守卫（当反代透传 `Early-Data: 1` 且为非幂等请求或 WebSocket 升级时返回 `425 Too Early`），但若源站裸开 `ssl_early_data on` 而未透传 `Early-Data $ssl_early_data`，该守卫将被绕过，使 `POST /v1/responses` 与写操作 `/api/v1/*` 暴露于重放攻击。若确实需要对安全 `GET`/`HEAD` 启用 0-RTT，优先在 CDN 边缘开启（或在源站同时透传 `proxy_set_header Early-Data $ssl_early_data;` 并确保非 `GET`/`HEAD` 拒绝并返回 `425`）。
 > - 配置同时覆盖 IPv4/IPv6 TCP 与 QUIC 的默认黑洞 `server`（`listen 443 ssl default_server reuseport backlog=8192 fastopen=256;`、`listen [::]:443 ssl default_server reuseport backlog=8192 fastopen=256;`、`listen 443 quic default_server reuseport;`、`listen [::]:443 quic default_server reuseport;`）并启用 `ssl_reject_handshake on;`，直接丢弃未知 SNI 与直扫 IP 探测（每个 `ip:port` 的 `reuseport` 统一声明在此黑洞块，业务 vhost 不再重复声明）。
 
 ### Linux 宿主机、容器与边缘路由建议
 
 - **BBR + 低队列 `sysctl` 调优**：启用 `net.core.default_qdisc=fq`、`net.ipv4.tcp_congestion_control=bbr`、`net.ipv4.tcp_notsent_lowat=16384`（压低 H2/SSE 内核发送队列堆积）、`net.ipv4.tcp_slow_start_after_idle=0` 与 `net.core.somaxconn=16384`。注意多队列（`mq`）虚拟网卡不会自动替换已生效的 `fq_codel`，需通过 `tc qdisc show dev eth0` 核实并在开机服务中为各队列挂载 `fq pacing`。
 - **单机专属零 NAT 容器模式（可选）**：专属单机网关可将 `apicloud`、PostgreSQL 19 与 Redis 8 切至 `network_mode: host`，消除 `docker-proxy`/veth/SNAT 额外跳数并直接继承宿主机 TCP 调优——**前提是三者严格仅绑定 `127.0.0.1`（`8080`/`5432`/`6379`）且由宿主机/云防火墙兜底拦截外部访问**，并同步配置 `TRUST_PROXY_HEADERS=true`、`TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128` 与 `PROXY_IP_HEADER`。
-- **CDN 代理与直连路由权衡**：主域名建议保持在 CDN/WAF 后（开启 HTTP/3、安全 `GET`/`HEAD` 边缘 0-RTT、H2 优先级、Brotli 与 WebSockets）以隐藏源站 IP 并吸收扫描与 DDoS。注意部分免费 CDN 的 Anycast 可能将未挂代理的跨境直连绕道至远端节点；与其直接把源站 443 裸奔开放给 `0.0.0.0/0`，更推荐结合团队代理节点、办公网固定 IP 白名单入口或独立中转机做权衡。
+- **CDN 代理与直连路由权衡**：主域名建议保持在 CDN/WAF 后（开启 HTTP/3、安全 `GET`/`HEAD` 边缘 0-RTT、H2 优先级、Brotli、WebSockets 与免费 **Smart Tiered Caching** 智能分层缓存，使远端边缘经近源上层节点复用 H2 回源）以隐藏源站 IP 并吸收扫描与 DDoS。注意部分免费 CDN 的 Anycast 可能将未挂代理的跨境直连绕道至远端节点；与其直接把源站 443 裸奔开放给 `0.0.0.0/0`，更推荐结合团队代理节点、办公网固定 IP 白名单入口或独立无状态中转机做权衡。
 - **上游出口代理与账号池卫生**：静态 SOCKS5/HTTPS 出口代理建议靠近网关宿主机部署以降低 TCP RTT；单代理建议绑定 `≤ 5` 个 OAuth 账号，并避免频繁更换活跃 OAuth 账号的 `proxy_id`。
 
 ---

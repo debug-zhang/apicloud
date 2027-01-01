@@ -5643,3 +5643,249 @@ async fn test_sync24_ws_max_message_bytes_pre_send_reject_reuses_conn_and_zero_p
     env.assert_ws_leases_zero(uid, &[kid], &[aid]).await;
     env.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_ws_speculative_predial_sticky_reuse_escape_and_eviction_invariants() {
+    let _lock = WS_TEST_MUTEX.lock().await;
+    let env = WsTestEnv::setup().await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        env.state.settings.store(Arc::new(s));
+    }
+
+    let (up1_url, up1) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_pd_up1".into(),
+        delta: "From UP1".into(),
+        input_tokens: 100,
+        output_tokens: 20,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+    let (up2_url, up2) = spawn_mock_ws_upstream(MockWsTurn::Normal {
+        resp_id: "resp_pd_up2".into(),
+        delta: "From UP2".into(),
+        input_tokens: 100,
+        output_tokens: 20,
+        delay_before_complete_ms: 0,
+        send_ping: false,
+        close_after_ms: None,
+    })
+    .await;
+    let gid = env
+        .create_group("pd-group", ModelAllowlist::default(), false, false)
+        .await;
+    let tid = env.create_team("PdTeam", "pd-team", &[gid]).await;
+    let uid = env.create_user("pd@test.local", tid, 10).await;
+    let aid1 = env
+        .create_account(
+            "pd-acc-1",
+            "apikey",
+            json!({"api_key": "sk-pd-1", "base_url": up1_url}),
+            json!({}),
+            1,
+            5,
+            &[gid],
+        )
+        .await;
+    let aid2 = env
+        .create_account(
+            "pd-acc-2",
+            "apikey",
+            json!({"api_key": "sk-pd-2", "base_url": up2_url}),
+            json!({}),
+            2,
+            5,
+            &[gid],
+        )
+        .await;
+    let key1 = "sk-pd-k1-1111111111111111111111";
+    let key2 = "sk-pd-k2-2222222222222222222222";
+    let key3 = "sk-pd-k3-3333333333333333333333";
+    let key_zero = "sk-pd-z0-0000000000000000000000";
+    let kid1 = env.create_api_key(uid, gid, key1).await;
+    let kid2 = env.create_api_key(uid, gid, key2).await;
+    let kid3 = env.create_api_key(uid, gid, key3).await;
+    let kid_zero = env.create_api_key(uid, gid, key_zero).await;
+    sqlx::query("UPDATE api_keys SET quota_limit = 0 WHERE id = $1")
+        .bind(kid_zero)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.caches.auth_l1.invalidate_all();
+
+    let pin_sticky = |state: AppState, sid: &str, aid: i64| {
+        let sid = sid.to_string();
+        async move {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert("session-id", HeaderValue::from_str(&sid).unwrap());
+            let sh = apicloud_openai::transform::derive_session_hash(&h, None).unwrap();
+            let mut conn = state.redis.manager();
+            let _: () = redis::cmd("SET")
+                .arg(apicloud_redis::lua::sticky_session_key(gid, &sh))
+                .arg(aid.to_string())
+                .arg("EX")
+                .arg(300)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+    };
+
+    // 1. Sticky hit pre-dials upstream BEFORE client sends first `response.create`, and first turn
+    //    claims the warm in-flight/ready socket with total upstream handshakes == 1 (zero duplicate dial).
+    pin_sticky(env.state.clone(), "pd-sticky-1", aid1).await;
+    {
+        let mut ws = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {key1}"))
+            .header("session-id", "pd-sticky-1")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+
+        let mut warmed = false;
+        for _ in 0..100 {
+            if up1.recorded_handshakes().await.len() == 1 {
+                warmed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(warmed, "speculative pre-dial must warm upstream WS after upgrade before first turn");
+
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "claim warm"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let frames = recv_ws_json_until_terminal(&mut ws).await;
+        assert_eq!(frames.last().unwrap()["response"]["id"], "resp_pd_up1");
+        assert_eq!(
+            up1.recorded_handshakes().await.len(),
+            1,
+            "first turn must reuse pre-dialed connection with zero duplicate upstream handshake"
+        );
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+    }
+
+    // 2. Zero-quota blocked key MUST NOT trigger speculative pre-dial upstream handshakes.
+    env.state.ws_pool.evict_all();
+    pin_sticky(env.state.clone(), "pd-zero-q", aid2).await;
+    {
+        let mut ws = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {key_zero}"))
+            .header("session-id", "pd-zero-q")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "blocked"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let frames = recv_ws_json_until_terminal(&mut ws).await;
+        assert_eq!(frames.last().unwrap()["error"]["code"], "ADMISSION_REJECTED");
+        assert_eq!(
+            up2.recorded_handshakes().await.len(),
+            0,
+            "zero-quota key must never trigger upstream speculative WS pre-dial"
+        );
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+    }
+
+    // 3. `overload_streak >= 2` sticky hard-escape MUST skip pre-dialing the overloaded account
+    //    and let the turn escape cleanly to aid2.
+    env.state.ws_pool.evict_all();
+    let up1_before_escape = up1.recorded_handshakes().await.len();
+    env.state.ewma.record_overload(aid1);
+    env.state.ewma.record_overload(aid1);
+    pin_sticky(env.state.clone(), "pd-escape", aid1).await;
+    {
+        let mut ws = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {key2}"))
+            .header("session-id", "pd-escape")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "escape"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let frames = recv_ws_json_until_terminal(&mut ws).await;
+        assert_eq!(frames.last().unwrap()["response"]["id"], "resp_pd_up2");
+        assert_eq!(
+            up1.recorded_handshakes().await.len(),
+            up1_before_escape,
+            "overloaded sticky account (overload_streak >= 2) must not be speculatively pre-dialed"
+        );
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+    }
+
+    // 4. Pool eviction (`eviction_epoch` bump) invalidates an already pre-dialed socket so the
+    //    first turn redials fresh rather than reusing a pre-eviction connection.
+    env.state.ws_pool.evict_all();
+    let up2_before_evict = up2.recorded_handshakes().await.len();
+    pin_sticky(env.state.clone(), "pd-evict", aid2).await;
+    {
+        let mut ws = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {key3}"))
+            .header("session-id", "pd-evict")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+
+        let mut warmed = false;
+        for _ in 0..100 {
+            if up2.recorded_handshakes().await.len() == up2_before_evict + 1 {
+                warmed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(warmed, "expected pre-dial handshake to UP2 before eviction");
+
+        // Trigger eviction_epoch bump (simulates ProxyEvict / EwmaReset / Settings reload)
+        env.state.ws_pool.evict_all();
+
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "after evict"}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let frames = recv_ws_json_until_terminal(&mut ws).await;
+        assert_eq!(frames.last().unwrap()["response"]["id"], "resp_pd_up2");
+        assert_eq!(
+            up2.recorded_handshakes().await.len(),
+            up2_before_evict + 2,
+            "eviction_epoch bump must discard pre-eviction pre-dialed socket and redial fresh"
+        );
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+    }
+
+    env.assert_ws_leases_zero(uid, &[kid1, kid2, kid3, kid_zero], &[aid1, aid2])
+        .await;
+    env.shutdown().await;
+}

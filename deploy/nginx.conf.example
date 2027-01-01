@@ -1,13 +1,22 @@
 # =============================================================================
-# APICloud Reverse Proxy Example (Nginx + TLS + SSE/WebSocket Streaming)
+# APICloud Reverse Proxy Example (Nginx + TLS + Upstream Keepalive + SSE/WS)
 # Replace `apicloud.example.com` and certificate paths with your own values.
 # Set `TRUST_PROXY_HEADERS=true` and `PUBLIC_BASE_URL=https://apicloud.example.com`
 # in APICloud's environment so HSTS, CORS, and client IP extraction work properly.
 # =============================================================================
 
+# IMPORTANT: Map empty $http_upgrade to "" (NOT "close") so upstream keepalive
+# stays active for HTTP/SSE POST requests!
 map $http_upgrade $connection_upgrade {
     default upgrade;
-    ''      close;
+    ''      "";
+}
+
+upstream apicloud_backend {
+    server 127.0.0.1:8080;
+    keepalive 128;
+    keepalive_requests 50000;
+    keepalive_timeout 120s;
 }
 
 server {
@@ -22,6 +31,7 @@ server {
     listen 443 ssl;
     listen [::]:443 ssl;
     http2 on;
+    http2_max_concurrent_streams 512;
     server_name apicloud.example.com;
     server_tokens off;
 
@@ -30,50 +40,68 @@ server {
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_session_cache   shared:APICLOUD_SSL:10m;
     ssl_session_timeout 10m;
+    # Keep origin ssl_early_data off (default) to avoid RFC 8470 0-RTT replay on POST/WS.
 
-    # Match backend MAX_BODY_SIZE_BYTES (default 256m)
+    # Match backend MAX_BODY_SIZE_BYTES (default 256m); 8m in-memory read buffer for large Codex prompts
     client_max_body_size 256m;
+    client_body_buffer_size 8m;
+    http2_body_preread_size 256k;
 
     # Deduplicate HSTS emitted by the Rust backend and enforce a single canonical header.
     proxy_hide_header Strict-Transport-Security;
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
+    # Client-IP header rule (keep identical across ALL three locations below):
+    # - Direct (non-CDN) vhost: overwrite X-Real-IP / X-Forwarded-For with $remote_addr and clear CF-Connecting-IP "".
+    # - Behind a trusted CDN (with firewall restricted to CDN IPs): set `PROXY_IP_HEADER=cf-connecting-ip` in `.env`
+    #   and replace those 3 lines with `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-For` = `$http_cf_connecting_ip`.
+
     # Immutable hashed frontend static assets: buffer for throughput and keep precompressed .br/.gz.
     location ^~ /assets/ {
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://apicloud_backend;
         proxy_http_version 1.1;
         proxy_buffering on;
+        proxy_buffers 16 64k;
+        proxy_socket_keepalive on;
         proxy_set_header Host              $host;
+        proxy_set_header Connection        "";
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header CF-Connecting-IP  "";
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # Large JSON model manifest endpoints: allow buffering so Axum compression streams smoothly.
+    # Large JSON model manifest endpoints: allow buffering so pre-compressed responses stream smoothly.
     location ~ ^/(?:v1/models|models|backend-api/codex/models)$ {
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://apicloud_backend;
         proxy_http_version 1.1;
         proxy_buffering on;
+        proxy_buffers 16 64k;
+        proxy_socket_keepalive on;
         proxy_set_header Host              $host;
+        proxy_set_header Connection        "";
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header CF-Connecting-IP  "";
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
     # Default gateway/API/SPA location: disable buffering for SSE and support WebSocket upgrades.
     location / {
-        proxy_pass http://127.0.0.1:8080;
+        proxy_pass http://apicloud_backend;
         proxy_http_version 1.1;
+        proxy_socket_keepalive on;
         proxy_buffering off;
         proxy_request_buffering off;
-        proxy_read_timeout 600s;
-        proxy_send_timeout 600s;
+        proxy_read_timeout 1800s;
+        proxy_send_timeout 1800s;
 
         proxy_set_header Host              $host;
         proxy_set_header Upgrade           $http_upgrade;
         proxy_set_header Connection        $connection_upgrade;
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header CF-Connecting-IP  "";
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 }

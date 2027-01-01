@@ -22,11 +22,11 @@ use apicloud_openai::catalog::{
     find_standard_model, validate_codex_manifest_health,
 };
 use apicloud_openai::fingerprint::{
-    apply_fingerprint_body, apply_fingerprint_headers, effective_fingerprint_mode,
-    resolve_account_os_profile, resolve_codex_fingerprint_ids,
+    CodexFingerprintIds, apply_fingerprint_body, apply_fingerprint_headers,
+    effective_fingerprint_mode, resolve_account_os_profile, resolve_codex_fingerprint_ids,
 };
 use apicloud_openai::oauth::build_codex_oauth_client_headers_for_profile;
-use apicloud_openai::pool::read_response_bytes_bounded_tracked;
+use apicloud_openai::pool::{proxy_config_fingerprint, read_response_bytes_bounded_tracked};
 use apicloud_openai::sse::{
     FirstOutputStage, MAX_FIRST_OUTPUT_STAGE_BYTES, ResponsesToChatSseTranslator,
     SseCapacityShedRewriter, SseFrameInspector, extract_usage_from_value,
@@ -55,7 +55,7 @@ use apicloud_redis::lua::{
 };
 use apicloud_redis::state::{
     acquire_ws_ingress_lease, check_ip_rate_limit, clear_sticky_session, get_models_manifest_cache,
-    invalidate_models_manifest_l2, parse_response_owner, refresh_request_slots,
+    get_sticky_session, invalidate_models_manifest_l2, parse_response_owner, refresh_request_slots,
     refresh_ws_ingress_lease, release_account_concurrency_slot, release_ws_ingress_lease,
     rollback_rpm_counters, set_models_manifest_cache, set_response_owner,
 };
@@ -769,6 +769,83 @@ static LOCAL_429_LOG_DEBOUNCE: LazyLock<DashMap<(String, i64, String), Instant>>
 
 const LOCAL_429_DEBOUNCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const LOCAL_429_DEBOUNCE_MAX_ENTRIES: usize = 4096;
+
+/// Bounded per-(node_id, api_key_id) cooldown deadline map preventing rapid connect/disconnect
+/// loops or quota-exhausted keys from amplifying speculative upstream WS handshakes.
+static WS_PREDIAL_DEBOUNCE: LazyLock<DashMap<(String, i64), Instant>> =
+    LazyLock::new(DashMap::new);
+const WS_PREDIAL_DEBOUNCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+const WS_PREDIAL_ADMISSION_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+const WS_PREDIAL_DEBOUNCE_MAX_ENTRIES: usize = 4096;
+const WS_PREDIAL_STICKY_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(80);
+const WS_PREDIAL_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const WS_PREDIAL_OK_HANDOFF_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const WS_PREDIAL_ERR_HANDOFF_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn prune_ws_predial_debounce_if_full(key: &(String, i64), now_inst: Instant) {
+    if !WS_PREDIAL_DEBOUNCE.contains_key(key)
+        && WS_PREDIAL_DEBOUNCE.len() >= WS_PREDIAL_DEBOUNCE_MAX_ENTRIES
+    {
+        WS_PREDIAL_DEBOUNCE.retain(|_, until| *until > now_inst);
+        if WS_PREDIAL_DEBOUNCE.len() >= WS_PREDIAL_DEBOUNCE_MAX_ENTRIES
+            && let Some(oldest_key) = WS_PREDIAL_DEBOUNCE
+                .iter()
+                .min_by_key(|entry| *entry.value())
+                .map(|entry| entry.key().clone())
+        {
+            WS_PREDIAL_DEBOUNCE.remove(&oldest_key);
+        }
+    }
+}
+
+fn allow_ws_predial_debounce(node_id: &str, api_key_id: i64, now_inst: Instant) -> bool {
+    let key = (node_id.to_string(), api_key_id);
+    prune_ws_predial_debounce_if_full(&key, now_inst);
+    match WS_PREDIAL_DEBOUNCE.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+            if now_inst < *occ.get() {
+                false
+            } else {
+                *occ.get_mut() = now_inst + WS_PREDIAL_DEBOUNCE_WINDOW;
+                true
+            }
+        }
+        dashmap::mapref::entry::Entry::Vacant(vac) => {
+            vac.insert(now_inst + WS_PREDIAL_DEBOUNCE_WINDOW);
+            true
+        }
+    }
+}
+
+fn record_ws_predial_admission_backoff(node_id: &str, api_key_id: i64, now_inst: Instant) {
+    let key = (node_id.to_string(), api_key_id);
+    prune_ws_predial_debounce_if_full(&key, now_inst);
+    let backoff_until = now_inst + WS_PREDIAL_ADMISSION_BACKOFF;
+    WS_PREDIAL_DEBOUNCE
+        .entry(key)
+        .and_modify(|until| {
+            if *until < backoff_until {
+                *until = backoff_until;
+            }
+        })
+        .or_insert(backoff_until);
+}
+
+fn api_key_has_zero_quota_block(snap: &ApiKeyAuthSnapshot) -> bool {
+    [
+        snap.key_quota_limit,
+        snap.key_rate_limit_5h,
+        snap.key_rate_limit_1d,
+        snap.key_rate_limit_7d,
+        snap.user_quota_limit_5h,
+        snap.user_quota_limit_1d,
+        snap.user_quota_limit_7d,
+        snap.user_quota_limit_total,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|limit| limit <= rust_decimal::Decimal::ZERO)
+}
 
 fn allow_local_429_log_debounce(
     node_id: &str,
@@ -3204,7 +3281,7 @@ async fn handle_responses_inner(
             let mut stage = FirstOutputStage::default();
             let mut staged_chunks_count: usize = 0;
             let mut first_token_ms: Option<i32> = None;
-            let mut attempt_first_token_ms: Option<f64> = None;
+            let mut attempt_first_frame_ms: Option<f64> = None;
             let mut safety_buffering_deadline_capped = false;
             let mut progress_commit_deadline_capped = false;
             let mut hop2_commit_deadline_capped = false;
@@ -3230,45 +3307,43 @@ async fn handle_responses_inner(
                 if remaining.is_zero() {
                     let saw_progress_commit = inspector.telemetry.saw_progress_lifecycle
                         && inspector.telemetry.staged_event_count >= 2;
-                    let hop2_already_started = attempt > 0
-                        && inspector.telemetry.staged_event_count > 0
-                        && first_output_timeout_switches >= 1;
-                    if should_commit_sse_on_stage_timeout(
+                    stage_exit = classify_sse_stage_timeout_exit(
                         use_slow_reasoning_commit,
                         inspector.telemetry.saw_safety_buffering,
                         saw_progress_commit,
+                        progress_commit_deadline_capped,
                         attempt,
                         inspector.telemetry.staged_event_count,
                         first_output_timeout_switches,
-                    ) {
-                        let is_slow_or_extended = use_slow_reasoning_commit
-                            || inspector.telemetry.saw_safety_buffering
-                            || hop2_already_started;
-                        if is_slow_or_extended {
-                            if !use_slow_reasoning_commit {
-                                info!(
-                                    req_id = %req_id,
-                                    attempt = attempt + 1,
-                                    account_id = acc.id,
-                                    staged_events = inspector.telemetry.staged_event_count,
-                                    saw_safety_buffering = inspector.telemetry.saw_safety_buffering,
-                                    first_output_timeout_switches,
-                                    "Committing SSE 200 with keepalive instead of failing over or returning 504"
-                                );
-                            }
-                            stage_exit = SseStageExit::SlowReasoningCommit;
-                        } else {
-                            stage_exit = SseStageExit::ProgressiveCommit;
-                        }
-                    } else {
+                    );
+                    if matches!(stage_exit, SseStageExit::SlowReasoningCommit)
+                        && !use_slow_reasoning_commit
+                    {
+                        info!(
+                            req_id = %req_id,
+                            attempt = attempt + 1,
+                            account_id = acc.id,
+                            staged_events = inspector.telemetry.staged_event_count,
+                            saw_safety_buffering = inspector.telemetry.saw_safety_buffering,
+                            first_output_timeout_switches,
+                            "Committing SSE 200 with keepalive instead of failing over or returning 504"
+                        );
+                    } else if matches!(stage_exit, SseStageExit::FirstOutputTimeout) {
                         warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
-                        stage_exit = SseStageExit::FirstOutputTimeout;
                     }
                     break;
                 }
                 match tokio::time::timeout(remaining, stream.next()).await {
                     Ok(Some(Ok(chunk))) => {
                         inspector.feed(&chunk);
+                        if attempt_first_frame_ms.is_none()
+                            && (inspector.telemetry.staged_event_count > 0
+                                || inspector.saw_semantic_output
+                                || inspector.telemetry.completed)
+                        {
+                            attempt_first_frame_ms =
+                                Some(attempt_started.elapsed().as_millis() as f64);
+                        }
                         if inspector.telemetry.saw_progress_lifecycle
                             && inspector.telemetry.staged_event_count >= 2
                             && !progress_commit_deadline_capped
@@ -3359,8 +3434,6 @@ async fn handle_responses_inner(
                         {
                             if inspector.saw_semantic_output || inspector.telemetry.completed {
                                 first_token_ms = Some(started.elapsed().as_millis() as i32);
-                                attempt_first_token_ms =
-                                    Some(attempt_started.elapsed().as_millis() as f64);
                             }
                             stage_exit = SseStageExit::Ready;
                             break;
@@ -3391,39 +3464,29 @@ async fn handle_responses_inner(
                     Err(_) => {
                         let saw_progress_commit = inspector.telemetry.saw_progress_lifecycle
                             && inspector.telemetry.staged_event_count >= 2;
-                        let hop2_already_started = attempt > 0
-                            && inspector.telemetry.staged_event_count > 0
-                            && first_output_timeout_switches >= 1;
-                        if should_commit_sse_on_stage_timeout(
+                        stage_exit = classify_sse_stage_timeout_exit(
                             use_slow_reasoning_commit,
                             inspector.telemetry.saw_safety_buffering,
                             saw_progress_commit,
+                            progress_commit_deadline_capped,
                             attempt,
                             inspector.telemetry.staged_event_count,
                             first_output_timeout_switches,
-                        ) {
-                            let is_slow_or_extended = use_slow_reasoning_commit
-                                || inspector.telemetry.saw_safety_buffering
-                                || hop2_already_started;
-                            if is_slow_or_extended {
-                                if !use_slow_reasoning_commit {
-                                    info!(
-                                        req_id = %req_id,
-                                        attempt = attempt + 1,
-                                        account_id = acc.id,
-                                        staged_events = inspector.telemetry.staged_event_count,
-                                        saw_safety_buffering = inspector.telemetry.saw_safety_buffering,
-                                        first_output_timeout_switches,
-                                        "Committing SSE 200 with keepalive instead of failing over or returning 504"
-                                    );
-                                }
-                                stage_exit = SseStageExit::SlowReasoningCommit;
-                            } else {
-                                stage_exit = SseStageExit::ProgressiveCommit;
-                            }
-                        } else {
+                        );
+                        if matches!(stage_exit, SseStageExit::SlowReasoningCommit)
+                            && !use_slow_reasoning_commit
+                        {
+                            info!(
+                                req_id = %req_id,
+                                attempt = attempt + 1,
+                                account_id = acc.id,
+                                staged_events = inspector.telemetry.staged_event_count,
+                                saw_safety_buffering = inspector.telemetry.saw_safety_buffering,
+                                first_output_timeout_switches,
+                                "Committing SSE 200 with keepalive instead of failing over or returning 504"
+                            );
+                        } else if matches!(stage_exit, SseStageExit::FirstOutputTimeout) {
                             warn!(account_id = acc.id, "Upstream SSE first-output timeout during staging");
-                            stage_exit = SseStageExit::FirstOutputTimeout;
                         }
                         break;
                     }
@@ -3824,7 +3887,7 @@ async fn handle_responses_inner(
             let header_latency_ms_bg = header_latency_ms;
             let attempt_started_bg = attempt_started;
             let is_extended_keepalive_commit = inspector.telemetry.saw_safety_buffering
-                || (is_slow_reasoning_commit && hop2_already_started);
+                || ((is_slow_reasoning_commit || is_progressive_commit) && hop2_already_started);
             let post_commit_first_output_timeout = if is_extended_keepalive_commit {
                 first_output_timeout.max(std::time::Duration::from_secs(120))
             } else {
@@ -3995,6 +4058,15 @@ async fn handle_responses_inner(
                                         let already_completed_before_chunk =
                                             post_complete_drain_deadline.is_some();
                                         inspector.feed(&c);
+                                        if attempt_first_frame_ms.is_none()
+                                            && (inspector.telemetry.staged_event_count > 0
+                                                || inspector.saw_semantic_output
+                                                || inspector.telemetry.completed)
+                                        {
+                                            attempt_first_frame_ms = Some(
+                                                attempt_started_bg.elapsed().as_millis() as f64,
+                                            );
+                                        }
                                         if !already_completed_before_chunk
                                             && inspector.telemetry.completed
                                         {
@@ -4003,20 +4075,12 @@ async fn handle_responses_inner(
                                             );
                                         }
                                         // BE-02: Capture first_token_ms when staging exited early at the 4 MiB cap before semantic output.
-                                        if (first_token_ms.is_none()
-                                            || attempt_first_token_ms.is_none())
+                                        if first_token_ms.is_none()
                                             && (inspector.saw_semantic_output
                                                 || inspector.telemetry.completed)
                                         {
-                                            if first_token_ms.is_none() {
-                                                first_token_ms =
-                                                    Some(started.elapsed().as_millis() as i32);
-                                            }
-                                            if attempt_first_token_ms.is_none() {
-                                                attempt_first_token_ms = Some(
-                                                    attempt_started_bg.elapsed().as_millis() as f64,
-                                                );
-                                            }
+                                            first_token_ms =
+                                                Some(started.elapsed().as_millis() as i32);
                                         }
                                         for outbound_chunk in cs_rewriter.push(&c) {
                                             if let Some(tr) = chat_translator.as_mut() {
@@ -4215,16 +4279,10 @@ async fn handle_responses_inner(
                 {
                     client_alive = false;
                 }
-                if (first_token_ms.is_none() || attempt_first_token_ms.is_none())
+                if first_token_ms.is_none()
                     && (inspector.saw_semantic_output || inspector.telemetry.completed)
                 {
-                    if first_token_ms.is_none() {
-                        first_token_ms = Some(started.elapsed().as_millis() as i32);
-                    }
-                    if attempt_first_token_ms.is_none() {
-                        attempt_first_token_ms =
-                            Some(attempt_started_bg.elapsed().as_millis() as f64);
-                    }
+                    first_token_ms = Some(started.elapsed().as_millis() as i32);
                 }
                 // R2-034: Apply fallback input-token estimate if stream ended without terminal usage.
                 inspector.apply_fallback_input_tokens(estimated_input_tokens);
@@ -4370,26 +4428,14 @@ async fn handle_responses_inner(
                 } else if effective_abort_reason == SseAbortReason::ClientDisconnected {
                     // CODE P0-4: Client disconnect drain stop or shutdown exit MUST NOT penalize
                     // account EWMA or clear sticky session.
-                } else if is_high_reasoning_effort(meta_bg.reasoning_effort.as_deref()) {
-                    // BE-02: Decouple account health EWMA latency from high-reasoning thinking time;
-                    // `usage_logs.first_token_ms` still faithfully records true semantic TTFT.
-                    state_bg.ewma.record_success(acc_bg.id, header_latency_ms_bg);
-                    state_bg
-                        .ewma
-                        .record_model_success(acc_bg.id, &upstream_model_bg);
-                    if let Some(pid) = used_proxy_id {
-                        state_bg.ewma.record_proxy_success(pid);
-                    }
-                } else if let Some(ft) = attempt_first_token_ms {
-                    state_bg.ewma.record_success(acc_bg.id, ft);
-                    state_bg
-                        .ewma
-                        .record_model_success(acc_bg.id, &upstream_model_bg);
-                    if let Some(pid) = used_proxy_id {
-                        state_bg.ewma.record_proxy_success(pid);
-                    }
                 } else {
-                    state_bg.ewma.record_success_no_ttft(acc_bg.id);
+                    // Unify EWMA latency across ALL reasoning efforts (symmetric with WS `first_frame_ms`):
+                    // measure network + upstream queue latency (first SSE event frame, falling back to
+                    // HTTP response header latency) so model reasoning time never pollutes routing EWMA.
+                    // `usage_logs.first_token_ms` still faithfully records true semantic TTFT.
+                    let ewma_net_latency_ms =
+                        attempt_first_frame_ms.unwrap_or(header_latency_ms_bg);
+                    state_bg.ewma.record_success(acc_bg.id, ewma_net_latency_ms);
                     state_bg
                         .ewma
                         .record_model_success(acc_bg.id, &upstream_model_bg);
@@ -5522,6 +5568,37 @@ async fn checkout_or_dial_ws_with_proxy_failover(
     force_fresh: bool,
 ) -> Result<(apicloud_openai::ws::CheckedOutWs, Option<i64>), (Box<apicloud_openai::ws::WsDialFailure>, Option<i64>)>
 {
+    checkout_or_dial_ws_with_proxy_failover_inner(
+        state,
+        acc_id,
+        is_oauth,
+        primary_proxy,
+        backup_proxy,
+        compat_key,
+        ws_url,
+        bearer,
+        extra_headers,
+        force_fresh,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn checkout_or_dial_ws_with_proxy_failover_inner(
+    state: &AppState,
+    acc_id: i64,
+    is_oauth: bool,
+    primary_proxy: Option<&ProxySnapshot>,
+    backup_proxy: Option<&ProxySnapshot>,
+    compat_key: &str,
+    ws_url: &str,
+    bearer: &str,
+    extra_headers: &[(String, String)],
+    force_fresh: bool,
+    apply_h2_cooldowns: bool,
+) -> Result<(apicloud_openai::ws::CheckedOutWs, Option<i64>), (Box<apicloud_openai::ws::WsDialFailure>, Option<i64>)>
+{
     let mut proxies_to_try: Vec<(Option<&ProxySnapshot>, Option<i64>)> =
         vec![(primary_proxy, primary_proxy.map(|p| p.id))];
     if let Some(bp) = backup_proxy {
@@ -5538,7 +5615,7 @@ async fn checkout_or_dial_ws_with_proxy_failover(
         }
     }
 
-    let cooldowns = state.settings.load().cooldowns.clone();
+    let cooldowns = apply_h2_cooldowns.then(|| state.settings.load().cooldowns.clone());
     let has_explicit_cookie = extra_headers
         .iter()
         .any(|(hk, _)| hk.eq_ignore_ascii_case("cookie"));
@@ -5559,7 +5636,7 @@ async fn checkout_or_dial_ws_with_proxy_failover(
         let ws_key = UpstreamWsPool::make_key(acc_id, *px, compat_key.to_string());
         match state
             .ws_pool
-            .checkout_or_dial_with_cooldowns(
+            .checkout_or_dial_with_options(
                 &state.http_pool,
                 ws_key,
                 is_oauth,
@@ -5568,7 +5645,8 @@ async fn checkout_or_dial_ws_with_proxy_failover(
                 bearer,
                 attempt_headers,
                 force_fresh,
-                Some(&cooldowns),
+                cooldowns.as_ref(),
+                apply_h2_cooldowns,
             )
             .await
         {
@@ -5741,6 +5819,567 @@ async fn send_client_ws_bounded(ws: &mut AxumWebSocket, msg: AxumWsMsg) -> bool 
     matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, ws.send(msg)).await, Ok(Ok(())))
 }
 
+struct PreparedWsDialParams {
+    ws_url: String,
+    bearer: String,
+    extra_hdrs: Vec<(String, String)>,
+    compat_key: String,
+    turn_state_header: Option<String>,
+    fp_ids: Option<CodexFingerprintIds>,
+}
+
+/// Build canonical upstream WebSocket dial URL, credentials, converged headers, and `WsPoolKey`
+/// compatibility key. Shared between live WS turns and speculative post-upgrade pre-dial so both
+/// hit the exact same `UpstreamWsPool` bucket with identical anti-ban headers & fingerprints.
+fn prepare_ws_dial_params(
+    state: &AppState,
+    acc: &AccountSnapshot,
+    api_key_id: i64,
+    sticky_hash: Option<&str>,
+    inbound_headers: &HeaderMap,
+    codex_policy: &CodexClientPolicy,
+) -> Result<PreparedWsDialParams, Option<AppError>> {
+    let is_oauth = acc.auth_type.is_codex_oauth_like();
+    let (ws_url, bearer) = if is_oauth {
+        let tok = acc
+            .credentials
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(t) = tok else {
+            return Err(None);
+        };
+        let ws_base = state
+            .test_upstream_overrides
+            .codex_ws_url
+            .as_deref()
+            .unwrap_or(CHATGPT_CODEX_WS_URL);
+        (ws_base.to_string(), t.to_string())
+    } else {
+        let key = acc
+            .credentials
+            .get("api_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(k) = key else {
+            return Err(None);
+        };
+        match build_apikey_ws_url(&acc.base_url()) {
+            Ok(u) => (u, k.to_string()),
+            Err(e) => return Err(Some(e)),
+        }
+    };
+
+    let fp_mode = effective_fingerprint_mode(acc, &codex_policy.default_fingerprint_mode);
+    let fp_ids = if is_oauth {
+        resolve_codex_fingerprint_ids(acc, inbound_headers, &codex_policy.default_fingerprint_mode)
+    } else {
+        None
+    };
+
+    // R2-062 / R2-200: Attach Codex/ChatGPT private headers ONLY for OAuth accounts!
+    let ws_beta = resolve_ws_openai_beta(inbound_headers);
+    let mut extra_hdrs: Vec<(String, String)> = Vec::new();
+    let turn_state_header = if is_oauth {
+        extra_hdrs.push(("OpenAI-Beta".into(), ws_beta));
+        for (hk, hv) in build_codex_oauth_client_headers_for_profile(
+            Some(codex_policy),
+            resolve_account_os_profile(acc).as_deref(),
+        ) {
+            extra_hdrs.push((hk.to_string(), hv));
+        }
+        if let Some(cid) = acc
+            .credentials
+            .get("chatgpt_account_id")
+            .and_then(|v| v.as_str())
+            && !cid.is_empty()
+        {
+            extra_hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
+        }
+        for hname in CODEX_WS_PASSTHROUGH_HEADERS {
+            if let Some(hv) = inbound_headers.get(*hname).and_then(|v| v.to_str().ok()) {
+                extra_hdrs.push(((*hname).to_string(), hv.to_string()));
+            }
+        }
+        if let Some(fp) = fp_ids.as_ref() {
+            apply_fingerprint_headers(&mut extra_hdrs, fp);
+        }
+        let mut turn_state_header = None;
+        if let Some(ts) = inbound_headers
+            .get("x-codex-turn-state")
+            .and_then(|v| v.to_str().ok())
+        {
+            let same_acc = sticky_hash
+                .and_then(|sh| {
+                    state
+                        .caches
+                        .turn_state_provenance
+                        .get(&(api_key_id, sh.to_string()))
+                })
+                .map(|m| m == acc.id)
+                .unwrap_or(false);
+            if same_acc {
+                turn_state_header = Some(ts.to_string());
+                extra_hdrs.push(("x-codex-turn-state".into(), ts.to_string()));
+            }
+        }
+        turn_state_header
+    } else {
+        extra_hdrs.push(("OpenAI-Beta".into(), ws_beta));
+        None
+    };
+
+    // Use converged outbound headers for OAuth accounts so heterogeneous inbound
+    // telemetry headers never fragment the WS pool; keep inbound session isolation
+    // for non-OAuth apikey accounts whose `extra_hdrs` omits `session-id`/`user-agent`.
+    let compat_key = if is_oauth {
+        compute_outbound_handshake_compat_key(
+            api_key_id,
+            &extra_hdrs,
+            &ws_url,
+            fp_mode.as_str(),
+            &bearer,
+        )
+    } else {
+        compute_handshake_compat_key(
+            api_key_id,
+            inbound_headers,
+            &ws_url,
+            fp_mode.as_str(),
+            &bearer,
+        )
+    };
+
+    Ok(PreparedWsDialParams {
+        ws_url,
+        bearer,
+        extra_hdrs,
+        compat_key,
+        turn_state_header,
+        fp_ids,
+    })
+}
+
+type WsDialOutcome = Result<
+    (apicloud_openai::ws::CheckedOutWs, Option<i64>),
+    (Box<apicloud_openai::ws::WsDialFailure>, Option<i64>),
+>;
+
+/// Full isolation match key for speculative WS pre-dial handoff.
+/// Covers account, primary/backup proxy IDs + full config fingerprints + primary fallback_mode,
+/// handshake `compat_key`, and exact `x-codex-turn-state` header attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PredialMatchKey {
+    account_id: i64,
+    primary_proxy_id: Option<i64>,
+    primary_proxy_fp: u64,
+    primary_fallback_mode: Option<String>,
+    backup_proxy_id: Option<i64>,
+    backup_proxy_fp: u64,
+    compat_key: String,
+    turn_state_header: Option<String>,
+}
+
+impl PredialMatchKey {
+    fn build(
+        account_id: i64,
+        primary_proxy: Option<&ProxySnapshot>,
+        backup_proxy: Option<&ProxySnapshot>,
+        compat_key: String,
+        turn_state_header: Option<String>,
+    ) -> Self {
+        Self {
+            account_id,
+            primary_proxy_id: primary_proxy.map(|p| p.id),
+            primary_proxy_fp: proxy_config_fingerprint(primary_proxy),
+            primary_fallback_mode: primary_proxy.map(|p| p.fallback_mode.clone()),
+            backup_proxy_id: backup_proxy.map(|p| p.id),
+            backup_proxy_fp: proxy_config_fingerprint(backup_proxy),
+            compat_key,
+            turn_state_header,
+        }
+    }
+}
+
+type PredialClaimReq = (
+    PredialMatchKey,
+    tokio::sync::oneshot::Sender<Option<WsDialOutcome>>,
+);
+
+/// Non-blocking session-owned speculative upstream WS pre-dial handle.
+/// Dropping this handle cancels only an in-progress dial (never interrupting `ws_pool.checkin`),
+/// with zero bare `tokio::spawn` and zero TOCTOU socket leaks.
+struct PendingWsPredial {
+    claim_tx: Option<tokio::sync::oneshot::Sender<PredialClaimReq>>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl PendingWsPredial {
+    async fn claim(mut self, key: PredialMatchKey) -> Option<WsDialOutcome> {
+        let tx = self.claim_tx.take()?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if tx.send((key, reply_tx)).is_err() {
+            return None;
+        }
+        reply_rx.await.ok().flatten()
+    }
+}
+
+impl Drop for PendingWsPredial {
+    fn drop(&mut self) {
+        let _ = self.claim_tx.take();
+        self.cancel.cancel();
+    }
+}
+
+async fn return_or_close_predial_conn(
+    ws_pool: &UpstreamWsPool,
+    shutdown_token: &tokio_util::sync::CancellationToken,
+    conn: apicloud_openai::ws::CheckedOutWs,
+    start_epoch: u64,
+) {
+    if !shutdown_token.is_cancelled()
+        && !conn.is_expired()
+        && ws_pool.eviction_epoch() == start_epoch
+    {
+        ws_pool.checkin(conn).await;
+    } else {
+        ws_close_with_timeout(conn.ws);
+    }
+}
+
+/// Immediately spawn (0ms non-blocking) a session-owned speculative upstream WSS pre-dial task
+/// tracked by `state.bg_tasks`. Guards against amplification via `(node_id, api_key_id)` debounce,
+/// zero-quota blocking, per-key `UpstreamWsPool::try_acquire_predial_slot` dedup & global cap,
+/// `force_fresh = true`, `apply_h2_cooldowns = false`, full `PredialMatchKey` + `eviction_epoch`
+/// verification, and bounded handoff TTLs (5s Ok -> `checkin` into keepalive pool, 2s Err -> drop).
+fn spawn_session_ws_predial(
+    state: &AppState,
+    snap: &Arc<ApiKeyAuthSnapshot>,
+    base_sticky_hash: Option<&str>,
+    inbound_headers: &HeaderMap,
+    client_kind: InboundClientKind,
+) -> Option<PendingWsPredial> {
+    if state.shutdown_token.is_cancelled() || api_key_has_zero_quota_block(snap) {
+        return None;
+    }
+    if !allow_ws_predial_debounce(&state.node_id, snap.api_key_id, Instant::now()) {
+        return None;
+    }
+
+    let (claim_tx, mut claim_rx) = tokio::sync::oneshot::channel::<PredialClaimReq>();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    let state_bg = state.clone();
+    let snap_bg = snap.clone();
+    let sticky_bg = base_sticky_hash.map(ToString::to_string);
+    let hdrs_bg = inbound_headers.clone();
+
+    state.bg_tasks.spawn(async move {
+        if cancel_bg.is_cancelled() || state_bg.shutdown_token.is_cancelled() {
+            return;
+        }
+        let settings = state_bg.settings.load();
+        let pool_snap = state_bg.snapshots.load();
+        let Some(accs) = pool_snap.by_group.get(&snap_bg.group.id) else {
+            return;
+        };
+
+        #[derive(Clone)]
+        struct PredialCandidate {
+            acc: Arc<AccountSnapshot>,
+            primary: Option<Arc<ProxySnapshot>>,
+            backup: Option<Arc<ProxySnapshot>>,
+        }
+
+        let now = Utc::now();
+        let mut ready: Vec<PredialCandidate> = Vec::new();
+        for a in accs {
+            if snap_bg.group.require_oauth_only && !a.auth_type.is_codex_oauth_like() {
+                continue;
+            }
+            if !apicloud_scheduler::quota_pause::evaluate_account_runtime(
+                a,
+                &settings.quota_auto_pause,
+                now,
+            )
+            .schedulable_now
+            {
+                continue;
+            }
+            let Some(px) = resolve_active_proxy_fail_closed(a, &pool_snap.proxies) else {
+                continue;
+            };
+            if let Some(p) = px.primary.as_ref()
+                && state_bg.ewma.is_proxy_waf_cooled_down(p.id)
+            {
+                continue;
+            }
+            if check_codex_client_gate(client_kind, a, &settings.codex_client).is_err() {
+                continue;
+            }
+            ready.push(PredialCandidate {
+                acc: a.clone(),
+                primary: px.primary,
+                backup: px.backup,
+            });
+        }
+        if ready.is_empty() {
+            return;
+        }
+
+        let target = if let Some(sh) = sticky_bg.as_deref() {
+            let sticky_res = tokio::select! {
+                biased;
+                _ = cancel_bg.cancelled() => return,
+                r = tokio::time::timeout(
+                    WS_PREDIAL_STICKY_LOOKUP_TIMEOUT,
+                    get_sticky_session(&state_bg.redis, snap_bg.group.id, sh),
+                ) => r,
+            };
+            match sticky_res {
+                Ok(Ok(Some(sticky_aid))) => {
+                    ready.iter().find(|c| c.acc.id == sticky_aid).and_then(|cand| {
+                        let ewma = state_bg.ewma.get(sticky_aid);
+                        let sc = &settings.scheduler;
+                        let escape_likely = sc.sticky_escape_enabled
+                            && (ewma.overload_streak >= 2
+                                || (ewma.samples >= 3
+                                    && (ewma.ttft_ms > sc.sticky_escape_ttft_ms
+                                        || ewma.error_rate >= sc.sticky_escape_error_rate)));
+                        if escape_likely {
+                            None
+                        } else {
+                            Some(cand.clone())
+                        }
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+        .or_else(|| if ready.len() == 1 { ready.into_iter().next() } else { None });
+
+        let Some(PredialCandidate {
+            acc,
+            primary: primary_proxy,
+            backup: backup_proxy,
+        }) = target
+        else {
+            return;
+        };
+        let Ok(dial) = prepare_ws_dial_params(
+            &state_bg,
+            &acc,
+            snap_bg.api_key_id,
+            sticky_bg.as_deref(),
+            &hdrs_bg,
+            &settings.codex_client,
+        ) else {
+            return;
+        };
+
+        let my_key = PredialMatchKey::build(
+            acc.id,
+            primary_proxy.as_deref(),
+            backup_proxy.as_deref(),
+            dial.compat_key.clone(),
+            dial.turn_state_header.clone(),
+        );
+
+        // If the first turn already arrived while resolving sticky/metadata, abort early on mismatch.
+        let mut claimed_reply: Option<tokio::sync::oneshot::Sender<Option<WsDialOutcome>>> = None;
+        match claim_rx.try_recv() {
+            Ok((req_key, reply_tx)) => {
+                if req_key != my_key {
+                    let _ = reply_tx.send(None);
+                    return;
+                }
+                claimed_reply = Some(reply_tx);
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+        }
+
+        let pool_key =
+            UpstreamWsPool::make_key(acc.id, primary_proxy.as_deref(), dial.compat_key.clone());
+        let Some(_slot_guard) = state_bg.ws_pool.try_acquire_predial_slot(pool_key).await else {
+            if let Some(reply_tx) = claimed_reply {
+                let _ = reply_tx.send(None);
+            }
+            return;
+        };
+
+        let start_epoch = state_bg.ws_pool.eviction_epoch();
+        let dial_fut = tokio::time::timeout(
+            WS_PREDIAL_DIAL_TIMEOUT,
+            checkout_or_dial_ws_with_proxy_failover_inner(
+                &state_bg,
+                acc.id,
+                acc.auth_type.is_codex_oauth_like(),
+                primary_proxy.as_deref(),
+                backup_proxy.as_deref(),
+                &dial.compat_key,
+                &dial.ws_url,
+                &dial.bearer,
+                &dial.extra_hdrs,
+                true,  // force_fresh: never steal idle warm sockets from other sessions
+                false, // apply_h2_cooldowns: never pollute H2 downgrade counters before a real turn
+            ),
+        );
+        tokio::pin!(dial_fut);
+
+        let timed_outcome = loop {
+            tokio::select! {
+                biased;
+                _ = cancel_bg.cancelled(), if claimed_reply.is_none() => {
+                    return;
+                }
+                claim_res = &mut claim_rx, if claimed_reply.is_none() => {
+                    match claim_res {
+                        Ok((req_key, reply_tx)) => {
+                            if req_key != my_key {
+                                let _ = reply_tx.send(None);
+                                return;
+                            }
+                            claimed_reply = Some(reply_tx);
+                        }
+                        Err(_) => return,
+                    }
+                }
+                res = &mut dial_fut => {
+                    break res;
+                }
+            }
+        };
+
+        let Ok(outcome) = timed_outcome else {
+            if let Some(reply_tx) = claimed_reply {
+                let _ = reply_tx.send(None);
+            }
+            return;
+        };
+
+        // Dial completed: NEVER let `cancel_bg` interrupt `checkin` or graceful socket close.
+        match outcome {
+            Ok((mut conn, px_id)) => {
+                // Mark as reused so any transient first-write failure on a pre-dialed socket
+                // transparently redials fresh rather than penalizing a healthy account.
+                conn.reused = true;
+
+                if let Some(reply_tx) = claimed_reply {
+                    if !state_bg.shutdown_token.is_cancelled()
+                        && !conn.is_expired()
+                        && state_bg.ws_pool.eviction_epoch() == start_epoch
+                    {
+                        if let Err(Some(Ok((c, _)))) = reply_tx.send(Some(Ok((conn, px_id)))) {
+                            return_or_close_predial_conn(
+                                &state_bg.ws_pool,
+                                &state_bg.shutdown_token,
+                                c,
+                                start_epoch,
+                            )
+                            .await;
+                        }
+                    } else {
+                        let _ = reply_tx.send(None);
+                        ws_close_with_timeout(conn.ws);
+                    }
+                    return;
+                }
+
+                // Wait briefly for the first turn; otherwise check into UpstreamWsPool so it gets
+                // full Ping/Pong keepalive and pool eviction lifecycle immediately.
+                tokio::select! {
+                    biased;
+                    claim_res = &mut claim_rx => {
+                        match claim_res {
+                            Ok((req_key, reply_tx)) => {
+                                if req_key == my_key
+                                    && !state_bg.shutdown_token.is_cancelled()
+                                    && !conn.is_expired()
+                                    && state_bg.ws_pool.eviction_epoch() == start_epoch
+                                {
+                                    if let Err(Some(Ok((c, _)))) =
+                                        reply_tx.send(Some(Ok((conn, px_id))))
+                                    {
+                                        return_or_close_predial_conn(
+                                            &state_bg.ws_pool,
+                                            &state_bg.shutdown_token,
+                                            c,
+                                            start_epoch,
+                                        )
+                                        .await;
+                                    }
+                                } else {
+                                    let _ = reply_tx.send(None);
+                                    return_or_close_predial_conn(
+                                        &state_bg.ws_pool,
+                                        &state_bg.shutdown_token,
+                                        conn,
+                                        start_epoch,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Err(_) => {
+                                return_or_close_predial_conn(
+                                    &state_bg.ws_pool,
+                                    &state_bg.shutdown_token,
+                                    conn,
+                                    start_epoch,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(WS_PREDIAL_OK_HANDOFF_TTL) => {
+                        return_or_close_predial_conn(
+                            &state_bg.ws_pool,
+                            &state_bg.shutdown_token,
+                            conn,
+                            start_epoch,
+                        )
+                        .await;
+                    }
+                }
+            }
+            Err((fail, px_id)) => {
+                if let Some(reply_tx) = claimed_reply {
+                    if state_bg.ws_pool.eviction_epoch() == start_epoch {
+                        let _ = reply_tx.send(Some(Err((fail, px_id))));
+                    } else {
+                        let _ = reply_tx.send(None);
+                    }
+                    return;
+                }
+                // Only hand off a fresh handshake error if the first turn arrives within 2s;
+                // stale errors are discarded so they never replay later against a healthy account.
+                tokio::select! {
+                    biased;
+                    claim_res = &mut claim_rx => {
+                        if let Ok((req_key, reply_tx)) = claim_res {
+                            if req_key == my_key
+                                && state_bg.ws_pool.eviction_epoch() == start_epoch
+                            {
+                                let _ = reply_tx.send(Some(Err((fail, px_id))));
+                            } else {
+                                let _ = reply_tx.send(None);
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(WS_PREDIAL_ERR_HANDOFF_TTL) => {}
+                }
+            }
+        }
+    });
+
+    Some(PendingWsPredial { claim_tx: Some(claim_tx), cancel })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ws_session(
     state: AppState,
@@ -5753,6 +6392,13 @@ async fn run_ws_session(
     inbound_headers: HeaderMap,
     client_kind: InboundClientKind,
 ) {
+    let mut pending_predial = spawn_session_ws_predial(
+        &state,
+        &snap,
+        base_sticky_hash.as_deref(),
+        &inbound_headers,
+        client_kind,
+    );
     let mut lease_ticker = tokio::time::interval(std::time::Duration::from_secs(20));
     lease_ticker.tick().await;
     let mut last_completed_response_id: Option<String> = None;
@@ -5949,6 +6595,12 @@ async fn run_ws_session(
                         {
                             Ok(x) => x,
                             Err(e) => {
+                                pending_predial = None;
+                                record_ws_predial_admission_backoff(
+                                    &state.node_id,
+                                    snap.api_key_id,
+                                    Instant::now(),
+                                );
                                 record_local_429_if_needed(
                                     &state,
                                     &turn_req_id,
@@ -6098,151 +6750,72 @@ async fn run_ws_session(
                             }
 
                             let is_oauth = acc.auth_type.is_codex_oauth_like();
-                            let (ws_url, bearer) = if is_oauth {
-                                let tok = acc
-                                    .credentials
-                                    .get("access_token")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty());
-                                let Some(t) = tok else {
+                            let PreparedWsDialParams {
+                                ws_url,
+                                bearer,
+                                extra_hdrs,
+                                compat_key,
+                                turn_state_header,
+                                fp_ids,
+                            } = match prepare_ws_dial_params(
+                                &state,
+                                &acc,
+                                snap.api_key_id,
+                                turn_sticky_hash.as_deref(),
+                                &inbound_headers,
+                                &settings.codex_client,
+                            ) {
+                                Ok(p) => p,
+                                Err(opt_err) => {
                                     // R2-149: Never send empty `Authorization: Bearer `.
                                     ws_dispatched_hops = ws_dispatched_hops.saturating_add(1);
                                     ws_all_hops_capacity_shed = false;
                                     ws_excluded.insert(acc.id);
-                                    continue;
-                                };
-                                let ws_base = state
-                                    .test_upstream_overrides
-                                    .codex_ws_url
-                                    .as_deref()
-                                    .unwrap_or(CHATGPT_CODEX_WS_URL);
-                                (ws_base.to_string(), t.to_string())
-                            } else {
-                                let key = acc
-                                    .credentials
-                                    .get("api_key")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty());
-                                let Some(k) = key else {
-                                    ws_dispatched_hops = ws_dispatched_hops.saturating_add(1);
-                                    ws_all_hops_capacity_shed = false;
-                                    ws_excluded.insert(acc.id);
-                                    continue;
-                                };
-                                match build_apikey_ws_url(&acc.base_url()) {
-                                    Ok(u) => (u, k.to_string()),
-                                    Err(e) => {
-                                        ws_dispatched_hops = ws_dispatched_hops.saturating_add(1);
-                                        ws_all_hops_capacity_shed = false;
-                                        ws_excluded.insert(acc.id);
+                                    if let Some(e) = opt_err {
                                         last_ws_err = Some(e);
-                                        continue;
                                     }
+                                    continue;
                                 }
                             };
 
-                            let fp_mode = effective_fingerprint_mode(
-                                &acc,
-                                &settings.codex_client.default_fingerprint_mode,
-                            );
-                            let fp_ids = if is_oauth {
-                                resolve_codex_fingerprint_ids(
-                                    &acc,
-                                    &inbound_headers,
-                                    &settings.codex_client.default_fingerprint_mode,
-                                )
+                            let predial_outcome = if ws_attempt == 0 {
+                                if let Some(pd) = pending_predial.take() {
+                                    let match_key = PredialMatchKey::build(
+                                        acc.id,
+                                        scheduled.proxy.as_deref(),
+                                        scheduled.backup_proxy.as_deref(),
+                                        compat_key.clone(),
+                                        turn_state_header,
+                                    );
+                                    pd.claim(match_key).await
+                                } else {
+                                    None
+                                }
                             } else {
+                                pending_predial = None;
                                 None
                             };
 
-                            // R2-062 / R2-200: Attach Codex/ChatGPT private headers ONLY for OAuth accounts!
-                            let ws_beta = resolve_ws_openai_beta(&inbound_headers);
-                            let mut extra_hdrs: Vec<(String, String)> = Vec::new();
-                            if is_oauth {
-                                extra_hdrs.push(("OpenAI-Beta".into(), ws_beta));
-                                for (hk, hv) in build_codex_oauth_client_headers_for_profile(
-                                    Some(&settings.codex_client),
-                                    resolve_account_os_profile(&acc).as_deref(),
-                                ) {
-                                    extra_hdrs.push((hk.to_string(), hv));
+                            let ws_dial_result = match predial_outcome {
+                                Some(res) => res,
+                                None => {
+                                    checkout_or_dial_ws_with_proxy_failover(
+                                        &state,
+                                        acc.id,
+                                        is_oauth,
+                                        scheduled.proxy.as_deref(),
+                                        scheduled.backup_proxy.as_deref(),
+                                        &compat_key,
+                                        &ws_url,
+                                        &bearer,
+                                        &extra_hdrs,
+                                        false,
+                                    )
+                                    .await
                                 }
-                                if let Some(cid) = acc
-                                    .credentials
-                                    .get("chatgpt_account_id")
-                                    .and_then(|v| v.as_str())
-                                    && !cid.is_empty()
-                                {
-                                    extra_hdrs.push(("chatgpt-account-id".into(), cid.to_string()));
-                                }
-                                for hname in CODEX_WS_PASSTHROUGH_HEADERS {
-                                    if let Some(hv) =
-                                        inbound_headers.get(*hname).and_then(|v| v.to_str().ok())
-                                    {
-                                        extra_hdrs.push(((*hname).to_string(), hv.to_string()));
-                                    }
-                                }
-                                if let Some(fp) = fp_ids.as_ref() {
-                                    apply_fingerprint_headers(&mut extra_hdrs, fp);
-                                }
-                                if let Some(ts) = inbound_headers
-                                    .get("x-codex-turn-state")
-                                    .and_then(|v| v.to_str().ok())
-                                {
-                                    let same_acc = turn_sticky_hash
-                                        .as_deref()
-                                        .and_then(|sh| {
-                                            state
-                                                .caches
-                                                .turn_state_provenance
-                                                .get(&(snap.api_key_id, sh.to_string()))
-                                        })
-                                        .map(|m| m == acc.id)
-                                        .unwrap_or(false);
-                                    if same_acc {
-                                        extra_hdrs.push(("x-codex-turn-state".into(), ts.to_string()));
-                                    }
-                                }
-                            } else {
-                                extra_hdrs.push(("OpenAI-Beta".into(), ws_beta));
-                            }
-
-                            // Use converged outbound headers for OAuth accounts so heterogeneous inbound
-                            // telemetry headers never fragment the WS pool; keep inbound session isolation
-                            // for non-OAuth apikey accounts whose `extra_hdrs` omits `session-id`/`user-agent`.
-                            let compat_key = if is_oauth {
-                                compute_outbound_handshake_compat_key(
-                                    snap.api_key_id,
-                                    &extra_hdrs,
-                                    &ws_url,
-                                    fp_mode.as_str(),
-                                    &bearer,
-                                )
-                            } else {
-                                compute_handshake_compat_key(
-                                    snap.api_key_id,
-                                    &inbound_headers,
-                                    &ws_url,
-                                    fp_mode.as_str(),
-                                    &bearer,
-                                )
                             };
 
-                            let (mut up_conn, mut used_ws_proxy_id) = match checkout_or_dial_ws_with_proxy_failover(
-                                &state,
-                                acc.id,
-                                is_oauth,
-                                scheduled.proxy.as_deref(),
-                                scheduled.backup_proxy.as_deref(),
-                                &compat_key,
-                                &ws_url,
-                                &bearer,
-                                &extra_hdrs,
-                                false,
-                            )
-                            .await
-                            {
+                            let (mut up_conn, mut used_ws_proxy_id) = match ws_dial_result {
                                 Ok(pair) => pair,
                                 Err((fail, failed_ws_px_id)) => {
                                     last_ws_acc_id = Some(acc.id);
@@ -8100,29 +8673,15 @@ async fn run_ws_session(
                                         .await;
                                     }
                                 }
-                            } else if is_high_reasoning_effort(turn_reasoning_effort.as_deref()) {
-                                // BE-02: Decouple EWMA latency from high-reasoning thinking duration on WS turns too.
-                                if let Some(ff) = first_frame_ms {
-                                    state.ewma.record_success(acc.id, ff);
+                            } else {
+                                // Unify WS EWMA latency across ALL reasoning efforts (symmetric with SSE):
+                                // prefer first upstream event frame (`first_frame_ms`) so model thinking time
+                                // never pollutes account link EWMA; `usage_logs.first_token_ms` keeps true TTFT.
+                                if let Some(lat) = first_frame_ms.or(attempt_first_ms) {
+                                    state.ewma.record_success(acc.id, lat);
                                 } else {
                                     state.ewma.record_success_no_ttft(acc.id);
                                 }
-                                state
-                                    .ewma
-                                    .record_model_success(acc.id, &upstream_ws_model);
-                                if let Some(pid) = used_ws_proxy_id {
-                                    state.ewma.record_proxy_success(pid);
-                                }
-                            } else if let Some(ft) = attempt_first_ms {
-                                state.ewma.record_success(acc.id, ft);
-                                state
-                                    .ewma
-                                    .record_model_success(acc.id, &upstream_ws_model);
-                                if let Some(pid) = used_ws_proxy_id {
-                                    state.ewma.record_proxy_success(pid);
-                                }
-                            } else {
-                                state.ewma.record_success_no_ttft(acc.id);
                                 state
                                     .ewma
                                     .record_model_success(acc.id, &upstream_ws_model);
@@ -8542,6 +9101,89 @@ fn decode_models_cache_envelope(raw: &str) -> Option<ModelsCacheEnvelope> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn classify_sse_stage_timeout_exit(
+    use_slow_reasoning_commit: bool,
+    saw_safety_buffering: bool,
+    saw_progress_commit: bool,
+    progress_commit_deadline_capped: bool,
+    attempt: usize,
+    staged_event_count: u32,
+    first_output_timeout_switches: u32,
+) -> SseStageExit {
+    if !should_commit_sse_on_stage_timeout(
+        use_slow_reasoning_commit,
+        saw_safety_buffering,
+        saw_progress_commit,
+        attempt,
+        staged_event_count,
+        first_output_timeout_switches,
+    ) {
+        return SseStageExit::FirstOutputTimeout;
+    }
+    if saw_progress_commit && progress_commit_deadline_capped {
+        return SseStageExit::ProgressiveCommit;
+    }
+    let hop2_already_started =
+        attempt > 0 && staged_event_count > 0 && first_output_timeout_switches >= 1;
+    if use_slow_reasoning_commit || saw_safety_buffering || hop2_already_started {
+        SseStageExit::SlowReasoningCommit
+    } else {
+        SseStageExit::ProgressiveCommit
+    }
+}
+
+/// Derive an RFC 9110 §8.8.3.3 representation-specific strong `ETag` for the selected
+/// `Content-Encoding` while keeping `x-models-etag` as the raw catalog digest.
+fn representation_etag(raw_etag: &str, encoding: Option<&str>) -> String {
+    let Some(enc) = encoding else {
+        return raw_etag.to_string();
+    };
+    if raw_etag.len() >= 2 && raw_etag.starts_with('"') && raw_etag.ends_with('"') {
+        format!("\"{}-{enc}\"", &raw_etag[1..raw_etag.len() - 1])
+    } else {
+        format!("\"{raw_etag}-{enc}\"")
+    }
+}
+
+/// Sequentially prewarm `br` / `zstd` / `gzip` representations in `models_encoded_l1`
+/// via Moka singleflight `try_get_with` so post-refresh requests avoid concurrent 2-vCPU spikes
+/// without negatively caching transient `spawn_blocking` join errors.
+fn spawn_prewarm_models_encoded(state: &AppState, etag: String, body: String) {
+    if body.len() < PRECOMPRESS_MIN_BYTES || state.shutdown_token.is_cancelled() {
+        return;
+    }
+    let cache = state.models_encoded_l1.clone();
+    let shutdown = state.shutdown_token.clone();
+    let raw_bytes = Bytes::from(body.into_bytes());
+    state.bg_tasks.spawn(async move {
+        prewarm_models_encoded_into_cache(&cache, &shutdown, &etag, raw_bytes).await;
+    });
+}
+
+async fn prewarm_models_encoded_into_cache(
+    cache: &moka::future::Cache<(String, &'static str), Option<Bytes>>,
+    shutdown: &tokio_util::sync::CancellationToken,
+    etag: &str,
+    raw_bytes: Bytes,
+) {
+    for encoding in ["br", "zstd", "gzip"] {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        let key = (etag.to_string(), encoding);
+        let raw_for_worker = raw_bytes.clone();
+        let _ = cache
+            .try_get_with(key, async move {
+                tokio::task::spawn_blocking(move || {
+                    encode_models_body_sync(&raw_for_worker, encoding)
+                })
+                .await
+            })
+            .await;
+    }
+}
+
 async fn store_verified_models_manifest(
     state: &AppState,
     cache_key: &str,
@@ -8559,6 +9201,9 @@ async fn store_verified_models_manifest(
     state
         .models_l1
         .insert(cache_key.to_string(), (etag.clone(), encoded));
+    if !cache_key.starts_with("models:codex:raw:") {
+        spawn_prewarm_models_encoded(state, etag.clone(), body.to_string());
+    }
     etag
 }
 
@@ -9556,61 +10201,56 @@ fn encode_models_body_sync(raw: &[u8], encoding: &'static str) -> Option<Bytes> 
 }
 
 async fn build_cached_json_response_precompressed(
-    encoded_cache: &moka::sync::Cache<(String, &'static str), Bytes>,
+    encoded_cache: &moka::future::Cache<(String, &'static str), Option<Bytes>>,
     req_headers: &HeaderMap,
     etag: &str,
     body: String,
     cache_status: &str,
 ) -> ApiResult<Response> {
-    if let Some(inm) = req_headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        && etag_matches_if_none_match(inm, etag)
-    {
-        return Ok(Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, etag)
-            .header("x-models-etag", etag)
-            .header(header::CACHE_CONTROL, "private, no-store")
-            .header(header::VARY, "Authorization, x-api-key, Accept-Encoding")
-            .header("X-Cache-Status", cache_status)
-            .body(Body::empty())
-            .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
-    }
-
     if body.len() >= PRECOMPRESS_MIN_BYTES
         && let Some(encoding) = negotiate_precompressed_encoding(req_headers)
     {
         let key = (etag.to_string(), encoding);
-        if let Some(cached) = encoded_cache.get(&key) {
+        let raw_bytes = Bytes::from(body.into_bytes());
+        let raw_for_worker = raw_bytes.clone();
+        // Moka future::Cache::try_get_with provides lock-free per-(etag, encoding) singleflight
+        // coalescing while refusing to negatively cache transient `spawn_blocking` JoinErrors.
+        let compressed_opt = encoded_cache
+            .try_get_with(key, async move {
+                tokio::task::spawn_blocking(move || {
+                    encode_models_body_sync(&raw_for_worker, encoding)
+                })
+                .await
+            })
+            .await
+            .ok()
+            .flatten();
+
+        let actual_encoding = compressed_opt.as_ref().map(|_| encoding);
+        let rep_etag = representation_etag(etag, actual_encoding);
+
+        if let Some(inm) = req_headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            && etag_matches_if_none_match(inm, &rep_etag)
+        {
             return Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CONTENT_ENCODING, encoding)
-                .header(header::ETAG, etag)
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, &rep_etag)
                 .header("x-models-etag", etag)
                 .header(header::CACHE_CONTROL, "private, no-store")
                 .header(header::VARY, "Authorization, x-api-key, Accept-Encoding")
                 .header("X-Cache-Status", cache_status)
-                .body(Body::from(cached))
+                .body(Body::empty())
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
         }
-        // Zero-copy ownership transfer into Bytes; fallback reuses `raw_bytes` without re-copying.
-        let raw_bytes = Bytes::from(body.into_bytes());
-        let raw_for_worker = raw_bytes.clone();
-        let encoded = tokio::task::spawn_blocking(move || {
-            encode_models_body_sync(&raw_for_worker, encoding)
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(compressed) = encoded {
-            encoded_cache.insert(key, compressed.clone());
+
+        if let Some(compressed) = compressed_opt {
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::CONTENT_ENCODING, encoding)
-                .header(header::ETAG, etag)
+                .header(header::ETAG, &rep_etag)
                 .header("x-models-etag", etag)
                 .header(header::CACHE_CONTROL, "private, no-store")
                 .header(header::VARY, "Authorization, x-api-key, Accept-Encoding")
@@ -9618,10 +10258,11 @@ async fn build_cached_json_response_precompressed(
                 .body(Body::from(compressed))
                 .map_err(|e| AppError::Internal(anyhow::anyhow!(e)))?);
         }
+
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ETAG, etag)
+            .header(header::ETAG, &rep_etag)
             .header("x-models-etag", etag)
             .header(header::CACHE_CONTROL, "private, no-store")
             .header(header::VARY, "Authorization, x-api-key, Accept-Encoding")
@@ -12106,7 +12747,8 @@ mod unit_tests {
         assert_eq!(parse_rfc9110_qvalue("1.001"), None);
         assert_eq!(parse_rfc9110_qvalue("+0.5"), None);
 
-        // 2. Large manifest precompresses & caches across br / gzip / zstd and round-trips identically
+        // 2. Large manifest precompresses & caches across br / gzip / zstd with RFC 9110 §8.8.3.3
+        //    representation-scoped strong ETags and lossless round-trip parity.
         let cache = AppState::build_models_encoded_l1();
         let body = serde_json::to_string(&json!({
             "models": (0..64).map(|i| json!({
@@ -12117,7 +12759,9 @@ mod unit_tests {
         .unwrap();
         let etag = compute_etag(body.as_bytes());
 
+        let mut seen_etags = std::collections::HashSet::new();
         for enc in ["br", "gzip", "zstd"] {
+            let expected_rep_etag = representation_etag(&etag, Some(enc));
             let resp = build_cached_json_response_precompressed(
                 &cache,
                 &mk_hdr(enc),
@@ -12134,11 +12778,26 @@ mod unit_tests {
                     .and_then(|v| v.to_str().ok()),
                 Some(enc)
             );
+            assert_eq!(
+                resp.headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_rep_etag.as_str()),
+                "RFC 9110 §8.8.3.3: strong ETag must be unique per Content-Encoding"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("x-models-etag")
+                    .and_then(|v| v.to_str().ok()),
+                Some(etag.as_str()),
+                "x-models-etag must remain raw catalog digest for Codex CLI"
+            );
+            assert!(seen_etags.insert(expected_rep_etag.clone()));
             let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
                 .await
                 .unwrap();
             assert!(bytes.len() < body.len());
-            assert!(cache.get(&(etag.clone(), enc)).is_some());
+            assert!(cache.get(&(etag.clone(), enc)).await.flatten().is_some());
 
             // Verify lossless decompression parity
             let decoded = match enc {
@@ -12160,9 +12819,10 @@ mod unit_tests {
             assert_eq!(decoded, body.as_bytes(), "roundtrip mismatch for {enc}");
         }
 
-        // 3. 304 Not Modified bypasses compression cleanly
+        // 3a. Matching representation ETag returns 304 Not Modified with representation ETag & raw x-models-etag
+        let br_rep_etag = representation_etag(&etag, Some("br"));
         let mut h304 = mk_hdr("br, gzip");
-        h304.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        h304.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&br_rep_etag).unwrap());
         let r304 = build_cached_json_response_precompressed(
             &cache,
             &h304,
@@ -12174,8 +12834,56 @@ mod unit_tests {
         .unwrap_or_else(|e| panic!("304 response failed: {}", e.0));
         assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
         assert!(r304.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            r304.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(br_rep_etag.as_str())
+        );
+        assert_eq!(
+            r304.headers().get("x-models-etag").and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
 
-        // 4. Small payload (< 1024B) stays uncompressed
+        // 3b. Cross-encoding If-None-Match (e.g., gzip ETag sent with Accept-Encoding: br) MUST NOT return 304
+        let gzip_rep_etag = representation_etag(&etag, Some("gzip"));
+        let mut h_cross = mk_hdr("br");
+        h_cross.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&gzip_rep_etag).unwrap());
+        let r_cross = build_cached_json_response_precompressed(
+            &cache,
+            &h_cross,
+            &etag,
+            body.clone(),
+            "HIT-L1",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("cross-encoding response failed: {}", e.0));
+        assert_eq!(r_cross.status(), StatusCode::OK);
+        assert_eq!(
+            r_cross.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        assert_eq!(
+            r_cross.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(br_rep_etag.as_str())
+        );
+
+        // 3c. Concurrent cache miss coalesces cleanly via Moka future::Cache singleflight
+        let cold_cache = AppState::build_models_encoded_l1();
+        let h_br_conc = mk_hdr("br");
+        let (c1, c2, c3) = tokio::join!(
+            build_cached_json_response_precompressed(&cold_cache, &h_br_conc, &etag, body.clone(), "MISS"),
+            build_cached_json_response_precompressed(&cold_cache, &h_br_conc, &etag, body.clone(), "MISS"),
+            build_cached_json_response_precompressed(&cold_cache, &h_br_conc, &etag, body.clone(), "MISS"),
+        );
+        for r in [c1, c2, c3] {
+            let resp = r.unwrap_or_else(|e| panic!("concurrent br failed: {}", e.0));
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+                Some(br_rep_etag.as_str())
+            );
+        }
+
+        // 4. Small payload (< 1024B) stays uncompressed with raw identity ETag
         let small = r#"{"models":[]}"#.to_string();
         let small_etag = compute_etag(small.as_bytes());
         let r_small = build_cached_json_response_precompressed(
@@ -12190,9 +12898,165 @@ mod unit_tests {
         assert_eq!(r_small.status(), StatusCode::OK);
         assert!(r_small.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(
+            r_small.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(small_etag.as_str())
+        );
+        assert_eq!(
             r_small.headers().get(header::VARY).and_then(|v| v.to_str().ok()),
             Some("Authorization, x-api-key, Accept-Encoding")
         );
+    }
+
+    #[test]
+    fn test_classify_sse_stage_timeout_exit_distinguishes_progressive_and_slow_reasoning() {
+        // High-reasoning request that received progress lifecycle events and hit the 1.2s cap
+        // MUST report ProgressiveCommit (not SlowReasoningCommit).
+        assert!(matches!(
+            classify_sse_stage_timeout_exit(true, false, true, true, 0, 3, 0),
+            SseStageExit::ProgressiveCommit
+        ));
+        // High-reasoning request with zero progress events hitting the 15s cap still reports SlowReasoningCommit.
+        assert!(matches!(
+            classify_sse_stage_timeout_exit(true, false, false, false, 0, 0, 0),
+            SseStageExit::SlowReasoningCommit
+        ));
+        // Non-high-reasoning request hitting safety_buffering without progress commit reports SlowReasoningCommit.
+        assert!(matches!(
+            classify_sse_stage_timeout_exit(false, true, false, false, 0, 1, 0),
+            SseStageExit::SlowReasoningCommit
+        ));
+        // Normal request with zero progress events times out cleanly for failover.
+        assert!(matches!(
+            classify_sse_stage_timeout_exit(false, false, false, false, 0, 0, 0),
+            SseStageExit::FirstOutputTimeout
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_prewarm_models_encoded_and_predial_debounce_and_match_key() {
+        // 1. Prewarm populates br / zstd / gzip entries cleanly and respects cancellation
+        let cache = AppState::build_models_encoded_l1();
+        let body = serde_json::to_string(&json!({
+            "models": (0..64).map(|i| json!({
+                "slug": format!("gpt-5.{i}"),
+                "description": "Prewarmed model catalog entry for zero-copy singleflight verification"
+            })).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let etag = compute_etag(body.as_bytes());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        prewarm_models_encoded_into_cache(&cache, &shutdown, &etag, Bytes::from(body.into_bytes()))
+            .await;
+        for enc in ["br", "zstd", "gzip"] {
+            assert!(
+                cache.get(&(etag.clone(), enc)).await.flatten().is_some(),
+                "prewarm must populate {enc} entry"
+            );
+        }
+
+        // Cancelled shutdown token stops prewarm immediately
+        let cache2 = AppState::build_models_encoded_l1();
+        let shutdown_cancelled = tokio_util::sync::CancellationToken::new();
+        shutdown_cancelled.cancel();
+        prewarm_models_encoded_into_cache(
+            &cache2,
+            &shutdown_cancelled,
+            "\"cancelled\"",
+            Bytes::from(vec![b'a'; 4096]),
+        )
+        .await;
+        assert!(cache2.get(&("\"cancelled\"".into(), "br")).await.is_none());
+
+        // 2. Per-(node_id, api_key_id) debounce & 30s admission rejection backoff
+        let node = format!("node-predial-test-{}", Uuid::now_v7().simple());
+        let t0 = Instant::now();
+        assert!(allow_ws_predial_debounce(&node, 101, t0));
+        assert!(
+            !allow_ws_predial_debounce(&node, 101, t0 + std::time::Duration::from_secs(1)),
+            "within 3s debounce window must be suppressed"
+        );
+        assert!(
+            allow_ws_predial_debounce(&node, 101, t0 + std::time::Duration::from_secs(4)),
+            "after 3s debounce window must allow again"
+        );
+        record_ws_predial_admission_backoff(&node, 101, t0 + std::time::Duration::from_secs(4));
+        assert!(
+            !allow_ws_predial_debounce(&node, 101, t0 + std::time::Duration::from_secs(20)),
+            "within 30s admission backoff must suppress speculative pre-dial"
+        );
+        assert!(
+            allow_ws_predial_debounce(&node, 101, t0 + std::time::Duration::from_secs(35)),
+            "after 30s admission backoff must allow again"
+        );
+
+        // 3. PredialMatchKey strictly distinguishes proxy fingerprint, fallback_mode, and x-codex-turn-state
+        let mk_px = |host: &str, fb: &str| ProxySnapshot {
+            id: 9,
+            name: "px".into(),
+            protocol: "socks5".into(),
+            host: host.into(),
+            port: 1080,
+            username: None,
+            password_plain: None,
+            fallback_mode: fb.into(),
+            backup_proxy_id: None,
+            status: "active".into(),
+        };
+        let p1 = mk_px("1.1.1.1", "reject");
+        let p2 = mk_px("2.2.2.2", "reject");
+        let p3 = mk_px("1.1.1.1", "direct");
+        let k_base = PredialMatchKey::build(1, Some(&p1), None, "ck".into(), Some("ts1".into()));
+        let k_host_changed =
+            PredialMatchKey::build(1, Some(&p2), None, "ck".into(), Some("ts1".into()));
+        let k_fb_changed =
+            PredialMatchKey::build(1, Some(&p3), None, "ck".into(), Some("ts1".into()));
+        let k_ts_changed = PredialMatchKey::build(1, Some(&p1), None, "ck".into(), None);
+        assert_ne!(k_base, k_host_changed, "same proxy_id with changed host must not match");
+        assert_ne!(k_base, k_fb_changed, "changed fallback_mode must not match");
+        assert_ne!(k_base, k_ts_changed, "different x-codex-turn-state attachment must not match");
+
+        // 4. `return_or_close_predial_conn` skips checkin during graceful shutdown and checks in when active
+        let ws_app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut sock| async move {
+                    while let Some(Ok(_)) = sock.recv().await {}
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, ws_app).await;
+        });
+        let http_pool = apicloud_openai::pool::UpstreamClientPool::new();
+        let ws_pool = UpstreamWsPool::new();
+        let ws_url = format!("ws://{addr}/ws");
+        let k_shut = UpstreamWsPool::make_key(88, None, "shut".into());
+        let ep = ws_pool.eviction_epoch();
+        let c1 = ws_pool
+            .checkout_or_dial(&http_pool, k_shut.clone(), false, None, &ws_url, "tok", &[], true)
+            .await
+            .unwrap();
+        let shut_tok = tokio_util::sync::CancellationToken::new();
+        shut_tok.cancel();
+        return_or_close_predial_conn(&ws_pool, &shut_tok, c1, ep).await;
+        assert!(
+            !ws_pool.has_idle(&k_shut).await,
+            "cancelled shutdown_token must close predial socket instead of checking into ws_pool"
+        );
+        let c2 = ws_pool
+            .checkout_or_dial(&http_pool, k_shut.clone(), false, None, &ws_url, "tok", &[], true)
+            .await
+            .unwrap();
+        let active_tok = tokio_util::sync::CancellationToken::new();
+        return_or_close_predial_conn(&ws_pool, &active_tok, c2, ep).await;
+        assert!(
+            ws_pool.has_idle(&k_shut).await,
+            "active shutdown_token must check healthy predial socket into ws_pool"
+        );
+        ws_pool.evict_all();
+        srv.abort();
     }
 
     #[test]

@@ -330,6 +330,24 @@ pub async fn refresh_request_slots(
     Ok(())
 }
 
+/// Read-only lookup of a sticky session binding (used for speculative upstream WS pre-dial).
+pub async fn get_sticky_session(
+    redis: &RedisPool,
+    group_id: i64,
+    session_hash: &str,
+) -> AppResult<Option<i64>> {
+    if session_hash.is_empty() {
+        return Ok(None);
+    }
+    let mut conn = redis.manager();
+    let key = sticky_session_key(group_id, session_hash);
+    let raw: Option<String> = conn
+        .get(&key)
+        .await
+        .map_err(|e| AppError::Redis(format!("{:?}", e.kind())))?;
+    Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
 /// Actively clear a sticky session binding when the pinned account suffers a post-commit overload.
 pub async fn clear_sticky_session(
     redis: &RedisPool,
@@ -861,10 +879,13 @@ mod tests {
             .unwrap();
         assert_eq!(conn.zscore::<_, _, Option<f64>>(&u_conc, "nonexistent").await.unwrap(), None);
 
-        // Sticky session clear: empty hash no-op, CAS mismatch preserves, CAS match deletes, None deletes
+        // Sticky session get & clear: empty hash no-op, get reads binding, CAS mismatch preserves, CAS match deletes, None deletes
+        assert_eq!(get_sticky_session(&pool, gid, "").await.unwrap(), None);
+        assert_eq!(get_sticky_session(&pool, gid, "sess_hash").await.unwrap(), None);
         clear_sticky_session(&pool, gid, "", Some(aid)).await.unwrap();
         let sk = sticky_session_key(gid, "sess_hash");
         let _: () = conn.set_ex(&sk, aid.to_string(), 120).await.unwrap();
+        assert_eq!(get_sticky_session(&pool, gid, "sess_hash").await.unwrap(), Some(aid));
         clear_sticky_session(&pool, gid, "sess_hash", Some(aid + 1))
             .await
             .unwrap();

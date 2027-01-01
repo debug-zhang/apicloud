@@ -720,8 +720,28 @@ impl UpstreamClientPool {
         err: &(dyn std::error::Error + 'static),
         transport_cfg: Option<&TransportCooldownSettings>,
     ) -> (bool, String) {
-        let h2_recorded = self.record_proxy_h2_transport_error(proxy_id, err, transport_cfg);
-        self.evict_account_for_proxy(account_id, proxy_id);
+        self.handle_transport_error_with_options(account_id, proxy_id, err, transport_cfg, true)
+    }
+
+    /// Variant of `handle_transport_error` allowing speculative pre-dials (`record_h2 = false`) to
+    /// obtain a redacted error chain WITHOUT polluting proxy H2 downgrade counters or evicting
+    /// active sibling HTTP clients before a real turn is dispatched.
+    pub fn handle_transport_error_with_options(
+        &self,
+        account_id: i64,
+        proxy_id: Option<i64>,
+        err: &(dyn std::error::Error + 'static),
+        transport_cfg: Option<&TransportCooldownSettings>,
+        record_h2: bool,
+    ) -> (bool, String) {
+        let h2_recorded = if record_h2 {
+            self.record_proxy_h2_transport_error(proxy_id, err, transport_cfg)
+        } else {
+            false
+        };
+        if record_h2 {
+            self.evict_account_for_proxy(account_id, proxy_id);
+        }
         let safe_err = format_redacted_error_source_chain(err);
         (h2_recorded, safe_err)
     }

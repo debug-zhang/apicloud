@@ -515,6 +515,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
             &[],
             false,
             None,
+            true,
             Duration::from_millis(40),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -870,6 +871,7 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
             &[],
             false,
             None,
+            true,
             Duration::from_millis(50),
             Duration::from_millis(80),
             Duration::from_millis(80),
@@ -1191,5 +1193,104 @@ async fn test_ws_pool_preserves_max_message_bytes_across_reuse() {
 
     ws_close_with_timeout(conn2.ws);
     ws_pool.evict_all();
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+}
+
+#[tokio::test]
+async fn test_ws_pool_predial_slot_dedup_cap_idle_gate_and_eviction_epoch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).await.unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&req_buf[..n]);
+            let ws_key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = crate::test_support::ws_accept_key(&ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            while let Some(frame) = read_ws_frame(&mut stream).await {
+                if frame.opcode == 0x8 {
+                    let _ = write_ws_frame(&mut stream, &RawWsFrame::close(1000, "")).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let http_pool = UpstreamClientPool::new();
+    let ws_pool = UpstreamWsPool::new();
+    let key = UpstreamWsPool::make_key(77, None, "predial-slot-key".into());
+    let ws_url = format!("ws://{addr}/v1/responses");
+
+    // 1. Per-key dedup & RAII drop release
+    assert!(!ws_pool.has_idle(&key).await);
+    let slot1 = ws_pool.try_acquire_predial_slot(key.clone()).await;
+    assert!(slot1.is_some());
+    assert!(
+        ws_pool.try_acquire_predial_slot(key.clone()).await.is_none(),
+        "duplicate in-flight pre-dial for same WsPoolKey must be rejected"
+    );
+    drop(slot1);
+    assert!(
+        ws_pool.try_acquire_predial_slot(key.clone()).await.is_some(),
+        "dropping WsPredialSlotGuard must immediately release key"
+    );
+
+    // 2. Global WS_PREDIAL_MAX_INFLIGHT cap enforcement
+    let mut held = Vec::new();
+    for i in 0..WS_PREDIAL_MAX_INFLIGHT {
+        let k = UpstreamWsPool::make_key(1000 + i as i64, None, format!("cap-{i}"));
+        held.push(
+            ws_pool
+                .try_acquire_predial_slot(k)
+                .await
+                .expect("under cap must succeed"),
+        );
+    }
+    let overflow_key = UpstreamWsPool::make_key(9999, None, "overflow".into());
+    assert!(
+        ws_pool.try_acquire_predial_slot(overflow_key).await.is_none(),
+        "global WS_PREDIAL_MAX_INFLIGHT cap must reject excess pre-dials"
+    );
+    drop(held);
+
+    // 3. Once a live socket is checked in, has_idle is true and slot acquisition returns None
+    let conn = ws_pool
+        .checkout_or_dial(&http_pool, key.clone(), false, None, &ws_url, "tok", &[], true)
+        .await
+        .unwrap();
+    ws_pool.checkin(conn).await;
+    assert!(ws_pool.has_idle(&key).await);
+    assert!(ws_pool.try_acquire_predial_slot(key.clone()).await.is_none());
+
+    // 4. Eviction bumps monotonic eviction_epoch across all eviction APIs
+    let ep0 = ws_pool.eviction_epoch();
+    ws_pool.evict_account(77);
+    let ep1 = ws_pool.eviction_epoch();
+    assert!(ep1 > ep0);
+    ws_pool.evict_proxy(1);
+    let ep2 = ws_pool.eviction_epoch();
+    assert!(ep2 > ep1);
+    ws_pool.evict_all();
+    let ep3 = ws_pool.eviction_epoch();
+    assert!(ep3 > ep2);
+
     let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
 }

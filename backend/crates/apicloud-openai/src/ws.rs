@@ -1,11 +1,12 @@
 use apicloud_core::config::TransportCooldownSettings;
 use apicloud_core::domain::ProxySnapshot;
 use apicloud_core::error::{AppError, ErrorPhase};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, oneshot};
 use tracing::debug;
@@ -29,6 +30,7 @@ const WS_REJECTION_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const UPSTREAM_WS_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 pub const UPSTREAM_WS_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32 MiB
 pub const UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
+const WS_PREDIAL_MAX_INFLIGHT: usize = 64;
 const MAX_IDLE_WS_PER_BUCKET: usize = 8;
 const MIN_WS_MAX_MESSAGE_BYTES: usize = 4096;
 
@@ -171,6 +173,21 @@ impl CheckedOutWs {
 /// Upstream `ctx_pool` WebSocket manager sharing the EXACT SAME `wreq` BoringSSL Firefox client pool.
 pub struct UpstreamWsPool {
     idle: DashMap<WsPoolKey, Arc<Mutex<VecDeque<IdleWsEntry>>>>,
+    pre_dial_inflight: Arc<DashSet<WsPoolKey>>,
+    eviction_epoch: AtomicU64,
+}
+
+/// RAII permit holding a per-key speculative pre-dial slot in `UpstreamWsPool`.
+/// Automatically releases the key on drop (normal completion, error, cancellation, or panic).
+pub struct WsPredialSlotGuard {
+    set: Arc<DashSet<WsPoolKey>>,
+    key: WsPoolKey,
+}
+
+impl Drop for WsPredialSlotGuard {
+    fn drop(&mut self) {
+        self.set.remove(&self.key);
+    }
 }
 
 impl Default for UpstreamWsPool {
@@ -183,7 +200,49 @@ impl UpstreamWsPool {
     pub fn new() -> Self {
         Self {
             idle: DashMap::new(),
+            pre_dial_inflight: Arc::new(DashSet::new()),
+            eviction_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonic counter bumped on every `evict_account` / `evict_proxy` / `evict_all` call
+    /// so in-flight speculative pre-dials can detect concurrent pool invalidations and discard
+    /// stale connections instead of handing them out or checking them back in.
+    pub fn eviction_epoch(&self) -> u64 {
+        self.eviction_epoch.load(Ordering::Acquire)
+    }
+
+    /// Return true if at least one live, non-expired idle upstream WS connection exists for `key`.
+    pub async fn has_idle(&self, key: &WsPoolKey) -> bool {
+        let Some(bucket) = self.idle.get(key).map(|r| r.clone()) else {
+            return false;
+        };
+        let guard = bucket.lock().await;
+        guard
+            .iter()
+            .any(|e| e.created_at.elapsed() < MAX_WS_CONN_AGE && !e.checkout_tx.is_closed())
+    }
+
+    /// Try to acquire a bounded, per-key deduplicated speculative pre-dial permit.
+    /// Returns `None` if an idle socket already exists, another pre-dial for `key` is already
+    /// in flight, or the global `WS_PREDIAL_MAX_INFLIGHT` cap is reached.
+    pub async fn try_acquire_predial_slot(&self, key: WsPoolKey) -> Option<WsPredialSlotGuard> {
+        if self.has_idle(&key).await {
+            return None;
+        }
+        if self.pre_dial_inflight.len() >= WS_PREDIAL_MAX_INFLIGHT
+            || !self.pre_dial_inflight.insert(key.clone())
+        {
+            return None;
+        }
+        let guard = WsPredialSlotGuard {
+            set: self.pre_dial_inflight.clone(),
+            key: key.clone(),
+        };
+        if self.has_idle(&key).await {
+            return None;
+        }
+        Some(guard)
     }
 
     /// Checkout an exclusively-owned upstream WS connection (or dial a fresh one via `wreq`).
@@ -229,6 +288,38 @@ impl UpstreamWsPool {
         force_fresh: bool,
         cooldowns: Option<&TransportCooldownSettings>,
     ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
+        self.checkout_or_dial_with_options(
+            http_pool,
+            key,
+            is_oauth,
+            proxy,
+            ws_url,
+            bearer_token,
+            extra_headers,
+            force_fresh,
+            cooldowns,
+            true,
+        )
+        .await
+    }
+
+    /// Checkout or dial an upstream WS connection with explicit control over whether transport
+    /// dial/upgrade failures record proxy H2 downgrade cooldowns (`record_h2_cooldowns = false`
+    /// for speculative pre-dials before a real turn is submitted).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn checkout_or_dial_with_options(
+        &self,
+        http_pool: &UpstreamClientPool,
+        key: WsPoolKey,
+        is_oauth: bool,
+        proxy: Option<&ProxySnapshot>,
+        ws_url: &str,
+        bearer_token: &str,
+        extra_headers: &[(String, String)],
+        force_fresh: bool,
+        cooldowns: Option<&TransportCooldownSettings>,
+        record_h2_cooldowns: bool,
+    ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
         self.checkout_or_dial_with_timeouts(
             http_pool,
             key,
@@ -239,6 +330,7 @@ impl UpstreamWsPool {
             extra_headers,
             force_fresh,
             cooldowns,
+            record_h2_cooldowns,
             WS_CHECKOUT_HANDOFF_TIMEOUT,
             WS_DIAL_TIMEOUT,
             WS_UPGRADE_TIMEOUT,
@@ -258,6 +350,7 @@ impl UpstreamWsPool {
         extra_headers: &[(String, String)],
         force_fresh: bool,
         cooldowns: Option<&TransportCooldownSettings>,
+        record_h2_cooldowns: bool,
         handoff_timeout: Duration,
         dial_timeout: Duration,
         upgrade_timeout: Duration,
@@ -348,8 +441,17 @@ impl UpstreamWsPool {
                 let st = e.status().map(|s| s.as_u16());
                 let status_hint = st.map(|c| format!(" (HTTP {c})")).unwrap_or_default();
                 let proxy_id = proxy.map(|p| p.id);
-                let (h2_recorded, safe_err) =
-                    http_pool.handle_transport_error(key.account_id, proxy_id, &e, cooldowns);
+                let (h2_recorded, safe_err) = if record_h2_cooldowns {
+                    http_pool.handle_transport_error(key.account_id, proxy_id, &e, cooldowns)
+                } else {
+                    http_pool.handle_transport_error_with_options(
+                        key.account_id,
+                        proxy_id,
+                        &e,
+                        None,
+                        false,
+                    )
+                };
                 tracing::warn!(
                     account_id = key.account_id,
                     proxy_id = ?proxy_id,
@@ -427,8 +529,17 @@ impl UpstreamWsPool {
             })?
             .map_err(|e| {
                 let proxy_id = proxy.map(|p| p.id);
-                let (h2_recorded, safe_err) =
-                    http_pool.handle_transport_error(key.account_id, proxy_id, &e, cooldowns);
+                let (h2_recorded, safe_err) = if record_h2_cooldowns {
+                    http_pool.handle_transport_error(key.account_id, proxy_id, &e, cooldowns)
+                } else {
+                    http_pool.handle_transport_error_with_options(
+                        key.account_id,
+                        proxy_id,
+                        &e,
+                        None,
+                        false,
+                    )
+                };
                 tracing::warn!(
                     account_id = key.account_id,
                     proxy_id = ?proxy_id,
@@ -605,14 +716,17 @@ impl UpstreamWsPool {
     }
 
     pub fn evict_account(&self, account_id: i64) {
+        self.eviction_epoch.fetch_add(1, Ordering::Release);
         self.idle.retain(|k, _| k.account_id != account_id);
     }
 
     pub fn evict_proxy(&self, proxy_id: i64) {
+        self.eviction_epoch.fetch_add(1, Ordering::Release);
         self.idle.retain(|k, _| k.proxy_id != Some(proxy_id));
     }
 
     pub fn evict_all(&self) {
+        self.eviction_epoch.fetch_add(1, Ordering::Release);
         self.idle.clear();
     }
 

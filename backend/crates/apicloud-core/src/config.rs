@@ -357,7 +357,7 @@ impl Default for SchedulerSettings {
             weight_load: 2.0,
             weight_queue: 0.7,
             weight_error_rate: 0.8,
-            weight_ttft: 0.5,
+            weight_ttft: 2.5,
             weight_reset: 0.2,
             weight_quota_headroom: 0.3,
             weight_upstream_cost: 0.2,
@@ -366,7 +366,7 @@ impl Default for SchedulerSettings {
             sticky_session_max_waiting: 3,
             sticky_session_wait_timeout_seconds: 120,
             sticky_escape_enabled: true,
-            sticky_escape_ttft_ms: 25_000.0,
+            sticky_escape_ttft_ms: 8_000.0,
             sticky_escape_error_rate: 0.5,
             response_id_ttl_seconds: 3600,
             adaptive_concurrency_enabled: true,
@@ -493,7 +493,7 @@ impl RuntimeSettings {
         self.scheduler.sticky_escape_ttft_ms = if self.scheduler.sticky_escape_ttft_ms.is_finite() {
             self.scheduler.sticky_escape_ttft_ms.clamp(0.0, 300_000.0)
         } else {
-            25_000.0
+            8_000.0
         };
         self.scheduler.sticky_escape_error_rate =
             if self.scheduler.sticky_escape_error_rate.is_finite() {
