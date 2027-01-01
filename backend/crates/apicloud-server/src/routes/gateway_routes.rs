@@ -231,19 +231,23 @@ pub async fn gateway_pre_auth_middleware(
         return HttpError(e).into_response();
     }
 
-    if *req.method() == Method::POST
-        && let Some(cl) = req
+    if *req.method() == Method::POST {
+        if let Err(e) = parse_inbound_content_encoding(req.headers()) {
+            return HttpError(e).into_response();
+        }
+        if let Some(cl) = req
             .headers()
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<usize>().ok())
-        && cl > state.cfg.max_body_size_bytes
-    {
-        return HttpError(AppError::bad_request(
-            "PAYLOAD_TOO_LARGE",
-            "Request body exceeds maximum allowed size",
-        ))
-        .into_response();
+            && cl > state.cfg.max_body_size_bytes
+        {
+            return HttpError(AppError::bad_request(
+                "PAYLOAD_TOO_LARGE",
+                "Request body exceeds maximum allowed size",
+            ))
+            .into_response();
+        }
     }
 
     next.run(req).await
@@ -1663,6 +1667,222 @@ fn with_no_store_headers(mut resp: Response) -> Response {
     resp
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundContentEncoding {
+    Identity,
+    Zstd,
+    Gzip,
+}
+
+/// Parse RFC 9110 `Content-Encoding` across ALL header lines.
+/// Allows at most one non-identity coding (`zstd`, `gzip`, `x-gzip`) to prevent stacked
+/// compression amplification attacks.
+fn parse_inbound_content_encoding(headers: &HeaderMap) -> Result<InboundContentEncoding, AppError> {
+    let mut coding: Option<InboundContentEncoding> = None;
+    for raw_val in headers.get_all(header::CONTENT_ENCODING) {
+        let Ok(s) = raw_val.to_str() else {
+            return Err(AppError::bad_request(
+                "INVALID_CONTENT_ENCODING",
+                "Invalid Content-Encoding header",
+            ));
+        };
+        if s.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f) {
+            return Err(AppError::bad_request(
+                "INVALID_CONTENT_ENCODING",
+                "Invalid Content-Encoding header",
+            ));
+        }
+        for token in s.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let parsed = match lower.as_str() {
+                "identity" => continue,
+                "zstd" => InboundContentEncoding::Zstd,
+                "gzip" | "x-gzip" => InboundContentEncoding::Gzip,
+                _ => {
+                    return Err(AppError::unsupported_media_type(
+                        "UNSUPPORTED_CONTENT_ENCODING",
+                        "Unsupported Content-Encoding; supported values: zstd, gzip, identity",
+                    ));
+                }
+            };
+            if coding.is_some() {
+                return Err(AppError::unsupported_media_type(
+                    "UNSUPPORTED_CONTENT_ENCODING",
+                    "Stacked Content-Encoding is not supported",
+                ));
+            }
+            coding = Some(parsed);
+        }
+    }
+    Ok(coding.unwrap_or(InboundContentEncoding::Identity))
+}
+
+fn read_bounded_decompressed(
+    mut reader: impl std::io::Read,
+    initial_cap: usize,
+    max_decoded_bytes: usize,
+    budget: &apicloud_core::budget::BodyMemoryBudget,
+    invalid_msg: &'static str,
+) -> Result<(Bytes, apicloud_core::budget::BodyMemoryPermit), AppError> {
+    let mut permit = budget.try_acquire(1)?;
+    let init_cap = initial_cap.min(max_decoded_bytes).min(64 * 1024);
+    let mut out = Vec::new();
+    if init_cap > 0 && permit.try_grow(budget, init_cap).is_ok() {
+        let _ = out.try_reserve_exact(init_cap);
+    }
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let new_len = out.len().saturating_add(n);
+                if new_len > max_decoded_bytes {
+                    return Err(AppError::payload_too_large(
+                        "PAYLOAD_TOO_LARGE",
+                        "Decompressed request body exceeds maximum allowed size",
+                    ));
+                }
+                if new_len > out.capacity() {
+                    let doubled_cap = out
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(new_len)
+                        .min(max_decoded_bytes);
+                    let target_cap =
+                        if doubled_cap > new_len && permit.try_grow(budget, doubled_cap).is_ok() {
+                            doubled_cap
+                        } else {
+                            permit.try_grow(budget, new_len)?;
+                            new_len
+                        };
+                    out.try_reserve_exact(target_cap - out.len()).map_err(|_| {
+                        AppError::service_unavailable(
+                            ErrorPhase::Internal,
+                            "GATEWAY_MEMORY_BUDGET_EXHAUSTED",
+                            "Gateway is temporarily busy processing large payloads, please retry shortly",
+                            Some(2),
+                        )
+                    })?;
+                } else {
+                    permit.try_grow(budget, new_len)?;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(_) => {
+                return Err(AppError::bad_request(
+                    "INVALID_CONTENT_ENCODING",
+                    invalid_msg,
+                ));
+            }
+        }
+    }
+    Ok((Bytes::from(out), permit))
+}
+
+/// Strictly bounded streaming decompression defending against zip bombs, concurrent budget
+/// amplification, and malicious zstd `windowLog` OOM claims (window log capped to `23..=25`, i.e. 8..=32 MiB).
+fn decompress_inbound_bounded(
+    encoding: InboundContentEncoding,
+    compressed: Bytes,
+    max_decoded_bytes: usize,
+    budget: &apicloud_core::budget::BodyMemoryBudget,
+) -> Result<(Bytes, apicloud_core::budget::BodyMemoryPermit), AppError> {
+    if encoding == InboundContentEncoding::Identity {
+        if compressed.len() > max_decoded_bytes {
+            return Err(AppError::payload_too_large(
+                "PAYLOAD_TOO_LARGE",
+                "Request body exceeds maximum allowed size",
+            ));
+        }
+        let permit = budget.try_acquire(compressed.len())?;
+        return Ok((compressed, permit));
+    }
+    if compressed.is_empty() {
+        return Err(AppError::bad_request(
+            "INVALID_CONTENT_ENCODING",
+            "Empty compressed request body",
+        ));
+    }
+    let initial_cap = compressed.len().saturating_mul(3);
+    match encoding {
+        InboundContentEncoding::Identity => unreachable!(),
+        InboundContentEncoding::Zstd => {
+            let mut dec = zstd::stream::read::Decoder::with_buffer(compressed.as_ref()).map_err(
+                |_| {
+                    AppError::bad_request(
+                        "INVALID_CONTENT_ENCODING",
+                        "Failed to initialize zstd request decoder",
+                    )
+                },
+            )?;
+            let cap_bytes = max_decoded_bytes.clamp(8 * 1024 * 1024, 32 * 1024 * 1024);
+            let window_log_cap = (usize::BITS - cap_bytes.saturating_sub(1).leading_zeros())
+                .clamp(23, 25);
+            dec.window_log_max(window_log_cap).map_err(|_| {
+                AppError::bad_request("INVALID_CONTENT_ENCODING", "Invalid zstd request body")
+            })?;
+            read_bounded_decompressed(
+                dec,
+                initial_cap,
+                max_decoded_bytes,
+                budget,
+                "Failed to decompress zstd request body",
+            )
+        }
+        InboundContentEncoding::Gzip => {
+            let dec = flate2::read::MultiGzDecoder::new(std::io::Cursor::new(compressed.as_ref()));
+            read_bounded_decompressed(
+                dec,
+                initial_cap,
+                max_decoded_bytes,
+                budget,
+                "Failed to decompress gzip request body",
+            )
+        }
+    }
+}
+
+/// Decode optional inbound `Content-Encoding` (`zstd` / `gzip`) AFTER auth + client gate,
+/// enforcing `max_body_size_bytes` and charging `BodyMemoryBudget` incrementally during streaming
+/// decompression so concurrent small compressed payloads cannot spike heap usage beyond budget.
+async fn decode_inbound_request_body(
+    state: &AppState,
+    headers: &HeaderMap,
+    raw_body: Bytes,
+) -> Result<(Bytes, Option<apicloud_core::budget::BodyMemoryPermit>), AppError> {
+    let max_decoded = state.cfg.max_body_size_bytes;
+    let encoding = parse_inbound_content_encoding(headers)?;
+    if encoding == InboundContentEncoding::Identity {
+        if raw_body.len() > max_decoded {
+            return Err(AppError::payload_too_large(
+                "PAYLOAD_TOO_LARGE",
+                "Request body exceeds maximum allowed size",
+            ));
+        }
+        let permit = state.body_budget.try_acquire(raw_body.len())?;
+        return Ok((raw_body, Some(permit)));
+    }
+    if raw_body.is_empty() {
+        return Err(AppError::bad_request(
+            "INVALID_CONTENT_ENCODING",
+            "Empty compressed request body",
+        ));
+    }
+    let compressed_permit = state.body_budget.try_acquire(raw_body.len())?;
+    let budget = state.body_budget.clone();
+    let (decoded, decoded_permit) = tokio::task::spawn_blocking(move || {
+        decompress_inbound_bounded(encoding, raw_body, max_decoded, &budget)
+    })
+    .await
+    .map_err(|_| AppError::Internal(anyhow::anyhow!("Inbound decompression task failed")))??;
+    drop(compressed_permit);
+    Ok((decoded, Some(decoded_permit)))
+}
+
 // =============================================================================
 // 1. POST /v1/responses, /responses, /backend-api/codex/responses, /compact, /input_tokens
 // =============================================================================
@@ -1718,7 +1938,7 @@ pub async fn responses_input_tokens(
                 .into(),
         );
     }
-    let _body_permit = state.body_budget.try_acquire(body.len())?;
+    let (body, _body_permit) = decode_inbound_request_body(&state, &headers, body).await?;
     let val = parse_unique_json_object(&body)?;
     let approx = estimate_input_tokens_safe(&val);
     Ok(with_no_store_headers(
@@ -2184,7 +2404,8 @@ async fn handle_responses_inner(
     let client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
     let (snap, client_ip) = authenticate_gateway_key(&state, &headers, peer, true).await?;
 
-    let mut body_permit = Some(state.body_budget.try_acquire(raw_body.len())?);
+    let (raw_body, mut body_permit) =
+        decode_inbound_request_body(&state, &headers, raw_body).await?;
 
     // R2-004 / R2-059: For `/v1/chat/completions`, parse once with UniqueTopLevelObject AFTER auth+budget,
     // keep original Chat Completions body for native API Key passthrough, and convert to Responses for OAuth!
@@ -10396,7 +10617,8 @@ pub async fn alpha_search(
         )
         .into());
     }
-    let mut body_permit = Some(state.body_budget.try_acquire(raw_body.len())?);
+    let (raw_body, mut body_permit) =
+        decode_inbound_request_body(&state, &headers, raw_body).await?;
     // R2-240: Validate inbound JSON strictly before scheduling/dispatching.
     let parsed_search = parse_unique_json_object(&raw_body)?;
     let canonical_body = Bytes::from(
@@ -11340,7 +11562,8 @@ async fn proxy_apikey_json_endpoint(
         )
         .into());
     }
-    let mut body_permit = Some(state.body_budget.try_acquire(raw_body.len())?);
+    let (raw_body, mut body_permit) =
+        decode_inbound_request_body(&state, &headers, raw_body).await?;
 
     // R2-031 / R2-240 / R2-243: Strict JSON duplicate-key check & fail-closed multipart parsing.
     let (model, req_image_size, req_image_n, parsed_json_opt) = if require_image_gen {
@@ -14833,5 +15056,238 @@ mod unit_tests {
 
         // Cleanup synthetic entry
         MODELS_ETAG_HINT_STATE.remove(&(node, ver.to_string()));
+    }
+
+    #[test]
+    fn test_inbound_content_encoding_parse_and_bounded_decompression() {
+        use std::io::Write;
+
+        let mk_ce = |vals: &[&str]| {
+            let mut h = HeaderMap::new();
+            for v in vals {
+                h.append(header::CONTENT_ENCODING, HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+
+        // 1. Header parsing matrix (case-insensitive, identity stripping, multi-header, stacked rejection)
+        assert_eq!(
+            parse_inbound_content_encoding(&HeaderMap::new()).unwrap(),
+            InboundContentEncoding::Identity
+        );
+        assert_eq!(
+            parse_inbound_content_encoding(&mk_ce(&["identity", " , IDENTITY "])).unwrap(),
+            InboundContentEncoding::Identity
+        );
+        assert_eq!(
+            parse_inbound_content_encoding(&mk_ce(&["ZSTD"])).unwrap(),
+            InboundContentEncoding::Zstd
+        );
+        assert_eq!(
+            parse_inbound_content_encoding(&mk_ce(&["identity, zstd"])).unwrap(),
+            InboundContentEncoding::Zstd
+        );
+        assert_eq!(
+            parse_inbound_content_encoding(&mk_ce(&["identity", "X-GZIP"])).unwrap(),
+            InboundContentEncoding::Gzip
+        );
+
+        let err_stacked = parse_inbound_content_encoding(&mk_ce(&["zstd, gzip"])).unwrap_err();
+        assert_eq!(err_stacked.status_code(), 415);
+        assert!(matches!(
+            err_stacked,
+            AppError::Api { ref code, .. } if code == "UNSUPPORTED_CONTENT_ENCODING"
+        ));
+        let err_multi_stacked =
+            parse_inbound_content_encoding(&mk_ce(&["zstd", "gzip"])).unwrap_err();
+        assert_eq!(err_multi_stacked.status_code(), 415);
+
+        let err_br = parse_inbound_content_encoding(&mk_ce(&["br"])).unwrap_err();
+        assert_eq!(err_br.status_code(), 415);
+
+        let mut h_bad_bytes = HeaderMap::new();
+        h_bad_bytes.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_bytes(b"zstd\xff").unwrap(),
+        );
+        let err_bad = parse_inbound_content_encoding(&h_bad_bytes).unwrap_err();
+        assert_eq!(err_bad.status_code(), 400);
+        assert!(matches!(
+            err_bad,
+            AppError::Api { ref code, .. } if code == "INVALID_CONTENT_ENCODING"
+        ));
+
+        // 2. Roundtrip zstd & gzip decompression (including multi-member gzip & trailing-garbage guards)
+        let budget = apicloud_core::budget::BodyMemoryBudget::new(4); // 4 MiB
+        let payload = br#"{"model":"gpt-5.4","input":"hello world compressed payload"}"#;
+        let zstd_vec = zstd::stream::encode_all(&payload[..], 1).unwrap();
+        let (decoded_zstd, p_zstd) = decompress_inbound_bounded(
+            InboundContentEncoding::Zstd,
+            Bytes::from(zstd_vec.clone()),
+            4096,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(decoded_zstd, Bytes::from_static(payload));
+        drop(p_zstd);
+        assert_eq!(budget.available_kb(), 4096);
+
+        // Trailing non-zstd garbage after valid frame must fail closed with 400
+        let mut zstd_trailing = zstd_vec;
+        zstd_trailing.extend_from_slice(b"trailing-garbage");
+        let err_ztrail = decompress_inbound_bounded(
+            InboundContentEncoding::Zstd,
+            Bytes::from(zstd_trailing),
+            4096,
+            &budget,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err_ztrail.status_code(), 400);
+        assert!(matches!(
+            err_ztrail,
+            AppError::Api { ref code, .. } if code == "INVALID_CONTENT_ENCODING"
+        ));
+        assert_eq!(budget.available_kb(), 4096);
+
+        let mut gz_buf = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz_buf, flate2::Compression::fast());
+            enc.write_all(&payload[..20]).unwrap();
+            enc.finish().unwrap();
+        }
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz_buf, flate2::Compression::fast());
+            enc.write_all(&payload[20..]).unwrap();
+            enc.finish().unwrap();
+        }
+        let (decoded_gz, p_gz) = decompress_inbound_bounded(
+            InboundContentEncoding::Gzip,
+            Bytes::from(gz_buf.clone()),
+            4096,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(decoded_gz, Bytes::from_static(payload));
+        drop(p_gz);
+        assert_eq!(budget.available_kb(), 4096);
+
+        // Trailing non-gzip garbage after valid member must fail closed with 400
+        let mut gz_trailing = gz_buf;
+        gz_trailing.extend_from_slice(b"trailing-garbage");
+        let err_trail = decompress_inbound_bounded(
+            InboundContentEncoding::Gzip,
+            Bytes::from(gz_trailing),
+            4096,
+            &budget,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err_trail.status_code(), 400);
+        assert_eq!(budget.available_kb(), 4096);
+
+        // 3. Zip bomb defense: 256 KiB zeroes compressed to <200 B rejected at 64 KiB cap with 413
+        let bomb_raw = vec![0u8; 256 * 1024];
+        let zstd_bomb = Bytes::from(zstd::stream::encode_all(&bomb_raw[..], 3).unwrap());
+        assert!(zstd_bomb.len() < 1024);
+        let err_zbomb = decompress_inbound_bounded(
+            InboundContentEncoding::Zstd,
+            zstd_bomb,
+            64 * 1024,
+            &budget,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err_zbomb.status_code(), 413);
+        assert!(matches!(
+            err_zbomb,
+            AppError::Api { ref code, .. } if code == "PAYLOAD_TOO_LARGE"
+        ));
+        assert_eq!(budget.available_kb(), 4096);
+
+        let mut gz_bomb_vec = Vec::new();
+        {
+            let mut enc =
+                flate2::write::GzEncoder::new(&mut gz_bomb_vec, flate2::Compression::best());
+            enc.write_all(&bomb_raw).unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(gz_bomb_vec.len() < 1024);
+        let err_gbomb = decompress_inbound_bounded(
+            InboundContentEncoding::Gzip,
+            Bytes::from(gz_bomb_vec),
+            64 * 1024,
+            &budget,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err_gbomb.status_code(), 413);
+        assert_eq!(budget.available_kb(), 4096);
+
+        // 4. Streaming BodyMemoryBudget enforcement mid-decompression (1 MiB budget vs 2 MiB payload)
+        let tight_budget = apicloud_core::budget::BodyMemoryBudget::new(1); // 1024 KiB
+        let two_mb_raw = vec![0u8; 2 * 1024 * 1024];
+        let two_mb_zstd = Bytes::from(zstd::stream::encode_all(&two_mb_raw[..], 3).unwrap());
+        assert!(two_mb_zstd.len() < 1024);
+        let err_over_budget = decompress_inbound_bounded(
+            InboundContentEncoding::Zstd,
+            two_mb_zstd.clone(),
+            4 * 1024 * 1024,
+            &tight_budget,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err_over_budget.status_code(), 400);
+        assert!(matches!(
+            err_over_budget,
+            AppError::Api { ref code, .. } if code == "REQUEST_BODY_TOO_LARGE"
+        ));
+        assert_eq!(
+            tight_budget.available_kb(),
+            1024,
+            "streaming budget permits must be fully released on mid-stream abort"
+        );
+
+        // Concurrent pressure: 800 KiB already held -> 512 KiB compressed payload hits 503 mid-stream
+        let half_mb_raw = vec![0u8; 512 * 1024];
+        let half_mb_zstd = Bytes::from(zstd::stream::encode_all(&half_mb_raw[..], 3).unwrap());
+        let hold_permit = tight_budget.try_acquire(800 * 1024).unwrap();
+        let err_exhausted = decompress_inbound_bounded(
+            InboundContentEncoding::Zstd,
+            half_mb_zstd,
+            4 * 1024 * 1024,
+            &tight_budget,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err_exhausted.status_code(), 503);
+        assert!(matches!(
+            err_exhausted,
+            AppError::Api { ref code, .. } if code == "GATEWAY_MEMORY_BUDGET_EXHAUSTED"
+        ));
+        drop(hold_permit);
+        assert_eq!(tight_budget.available_kb(), 1024);
+
+        // 5. Empty / corrupted / plaintext masquerading as compressed -> 400 INVALID_CONTENT_ENCODING
+        for enc in [InboundContentEncoding::Zstd, InboundContentEncoding::Gzip] {
+            let e_empty = decompress_inbound_bounded(enc, Bytes::new(), 4096, &budget)
+                .err()
+                .unwrap();
+            assert_eq!(e_empty.status_code(), 400);
+            let e_plain = decompress_inbound_bounded(
+                enc,
+                Bytes::from_static(b"{\"plain\":true}"),
+                4096,
+                &budget,
+            )
+            .err()
+            .unwrap();
+            assert_eq!(e_plain.status_code(), 400);
+            assert!(matches!(
+                e_plain,
+                AppError::Api { ref code, .. } if code == "INVALID_CONTENT_ENCODING"
+            ));
+            assert_eq!(budget.available_kb(), 4096);
+        }
     }
 }

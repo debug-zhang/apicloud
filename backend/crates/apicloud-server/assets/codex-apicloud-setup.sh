@@ -5,6 +5,7 @@
 #
 # After launch, pick a menu item:
 #   1..7 = switch to an APICloud model   8 = remove APICloud config (preserves all other sections)
+#   9    = read-only network latency & config diagnostics
 #
 # Preserves existing mcp_servers, profiles, projects, multiline strings, and other sections in config.toml.
 # Compatible with macOS bash 3.2+, BSD awk, and Linux.
@@ -2689,6 +2690,7 @@ EOF
       printf 'name = "OpenAI"\n'
       printf 'requires_openai_auth = false\n'
       printf 'supports_websockets = true\n'
+      printf 'websocket_connect_timeout_ms = 5000\n'
       printf 'wire_api = "responses"\n'
       if [ -s "$tmp_sec" ]; then
         printf '\n'
@@ -3403,6 +3405,201 @@ PY
     ' "$CONFIG_FILE" 2>/dev/null || true
   }
 
+  probe_health_route() {
+    local label="$1"
+    local url="$2"
+    local force_noproxy="$3"
+    local hdr_file
+    hdr_file="$(mktemp -- "${TMPDIR:-/tmp}/apicloud-diag-hdr.XXXXXX")" || return 1
+    register_temp_file "$hdr_file"
+
+    local curl_args=(-q -sS -D "$hdr_file" -o /dev/null -w '%{http_code}|%{time_starttransfer}|%{http_version}' --connect-timeout 5 --max-time 8)
+    if [ "$force_noproxy" = "1" ]; then
+      curl_args=(-q --noproxy '*' -sS -D "$hdr_file" -o /dev/null -w '%{http_code}|%{time_starttransfer}|%{http_version}' --connect-timeout 5 --max-time 8)
+    fi
+
+    local meta=""
+    local rc=0
+    meta="$(LC_ALL=C curl "${curl_args[@]}" -- "$url" 2>/dev/null)" || rc=$?
+    local code="${meta%%|*}"
+    local rest="${meta#*|}"
+    local ttfb_s="${rest%%|*}"
+    local http_ver="${rest#*|}"
+    [ -z "$code" ] && code="000"
+
+    local ttfb_ms="N/A"
+    if [ -n "$ttfb_s" ]; then
+      ttfb_ms="$(LC_ALL=C awk -v t="$ttfb_s" 'BEGIN { if (t ~ /^[0-9]+(\.[0-9]+)?$/) printf "%.0fms", t * 1000; else print "N/A" }')"
+    fi
+
+    local cf_pop=""
+    cf_pop="$(LC_ALL=C tr -d '\r' < "$hdr_file" 2>/dev/null | LC_ALL=C awk '
+      {
+        low = tolower($0)
+        if (index(low, "cf-ray:") == 1) {
+          val = substr($0, 8)
+          gsub(/^[ \t]+|[ \t]+$/, "", val)
+          n = split(val, parts, "-")
+          if (n >= 2) {
+            pop = toupper(parts[n])
+            if (pop ~ /^[A-Z0-9]+$/ && length(pop) >= 2 && length(pop) <= 8) { print pop; exit }
+          }
+        }
+      }
+    ' || true)"
+
+    if [ "$code" = "200" ]; then
+      local extra=""
+      if [ -n "$cf_pop" ]; then
+        extra=" · CF PoP: ${cf_pop}"
+      fi
+      if [ -n "$http_ver" ] && [ "$http_ver" != "$meta" ] && [ "$http_ver" != "0" ]; then
+        extra="${extra} · HTTP/${http_ver}"
+      fi
+      ok "${label}: HTTP 200 · 首包耗时 ${ttfb_ms}${extra}"
+      if [ "$cf_pop" = "AMS" ] || [ "$cf_pop" = "FRA" ] || [ "$cf_pop" = "LHR" ] || [ "$cf_pop" = "CDG" ]; then
+        warn "  检测到 Cloudflare 绕道欧洲节点 (${cf_pop})，建议开启亚洲出口代理（如东京/新加坡/香港）以大幅降低延迟。"
+      fi
+    else
+      local hint=""
+      hint="$(transport_error_hint "$rc")"
+      if [ -n "$hint" ]; then
+        warn "${label}: HTTP ${code} (${hint})"
+      else
+        warn "${label}: HTTP ${code}"
+      fi
+    fi
+    return 0
+  }
+
+  diagnose_network_and_config() {
+    local clean_origin clean_base_url
+    clean_origin="$(trim_trailing_slashes "$APICLOUD_ORIGIN")"
+    clean_base_url="$(trim_trailing_slashes "$APICLOUD_BASE_URL")"
+
+    printf "\n%b==================================================%b\n" "$C_BLUE" "$C_RESET"
+    printf "%b  APICloud 网络延迟与配置诊断（只读）%b\n" "$C_BOLD" "$C_RESET"
+    printf "%b==================================================%b\n" "$C_BLUE" "$C_RESET"
+
+    # 1. Read-only audit of ~/.codex/config.toml (never prints secrets)
+    if [ ! -f "$CONFIG_FILE" ] || [ -d "$CONFIG_FILE" ]; then
+      warn "未找到 ${CONFIG_FILE}（尚未配置 APICloud；可运行菜单 1-7 完成一键配置）。"
+    elif has_nul_bytes "$CONFIG_FILE"; then
+      warn "${CONFIG_FILE} 包含非法 NUL 字节，跳过配置审计。"
+    else
+      local audit_res=""
+      audit_res="$(LC_ALL=C awk "${TOML_AWK_LIB}"'
+        BEGIN {
+          init_toml()
+          in_sec = 0; in_oai = 0; cur_provider = ""; ws_ok = 0; ws_to_digits = ""
+          st["in_dq"] = 0; st["in_sq"] = 0; st["bracket"] = 0; st["brace"] = 0
+        }
+        {
+          line = $0
+          if (NR == 1) sub(/^\357\273\277/, "", line)
+          sub(/\r$/, "", line)
+          in_ml = (st["in_dq"] || st["in_sq"])
+          if (!in_ml && st["bracket"] == 0 && st["brace"] == 0) {
+            delete hparts
+            hcnt = parse_table_header(line, hparts)
+            if (hcnt > 0) {
+              in_sec = 1
+              in_oai = (!hparts["is_arr"] && hcnt == 2 && hparts[1] == "model_providers" && hparts[2] == "OpenAI") ? 1 : 0
+            } else {
+              delete kparts
+              kcnt = parse_key_path(line, kparts)
+              if (kcnt == 1 && !in_sec && kparts[1] == "model_provider") {
+                delete pres
+                if (parse_toml_string_value(line, kparts["eq_pos"], pres)) cur_provider = pres["val"]
+                else cur_provider = ""
+              } else if (in_oai && kcnt == 1 && kparts[1] == "supports_websockets") {
+                v = substr(line, kparts["eq_pos"] + 1)
+                sub(/#.*$/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v)
+                ws_ok = (v == "true") ? 1 : 0
+              } else if (in_oai && kcnt == 1 && kparts[1] == "websocket_connect_timeout_ms") {
+                v = substr(line, kparts["eq_pos"] + 1)
+                sub(/#.*$/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v)
+                if (v ~ /^[0-9][0-9_]*$/ && v !~ /__|_$/ ) {
+                  gsub(/_/, "", v)
+                  if ((v + 0) > 0) ws_to_digits = v
+                  else ws_to_digits = ""
+                } else {
+                  ws_to_digits = ""
+                }
+              }
+            }
+          }
+          scan_toml_state(line, st)
+        }
+        END {
+          is_oai_prov = (cur_provider == "OpenAI") ? 1 : 0
+          printf "%d|%d|%s\n", is_oai_prov, (is_oai_prov && ws_ok) ? 1 : 0, is_oai_prov ? ws_to_digits : ""
+        }
+      ' "$CONFIG_FILE" 2>/dev/null || true)"
+
+      local a_is_oai="${audit_res%%|*}"
+      local a_r1="${audit_res#*|}"
+      local a_ws_ok="${a_r1%%|*}"
+      local a_ws_to="${a_r1#*|}"
+
+      if [ "$a_ws_ok" = "1" ]; then
+        ok "本地配置审计: supports_websockets = true 已启用。"
+      else
+        warn "本地配置审计: 未启用 supports_websockets = true（当前多轮将走 HTTP 全量重传；建议重跑菜单 1-7 升级配置）。"
+      fi
+      if [ "$a_is_oai" = "1" ] && [ -n "$a_ws_to" ]; then
+        ok "本地配置审计: websocket_connect_timeout_ms = ${a_ws_to}。"
+      else
+        info "本地配置审计: 未设置有效的 websocket_connect_timeout_ms（Codex 默认 15000ms；重跑菜单 1-7 将自动优化为 5000ms）。"
+      fi
+    fi
+
+    if ! command -v curl >/dev/null 2>&1; then
+      warn "未找到 curl，跳过在线网络诊断。"
+      return 0
+    fi
+
+    # 2. Dual-path /health latency probe (proxy vs direct when proxy env is active)
+    local has_proxy_env=0
+    if [ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
+      has_proxy_env=1
+    fi
+
+    if [ "${APICLOUD_NO_PROXY:-0}" = "1" ]; then
+      probe_health_route "直连路径 (APICLOUD_NO_PROXY=1)" "${clean_origin}/health" "1"
+    elif [ "$has_proxy_env" = "1" ]; then
+      probe_health_route "当前代理路径" "${clean_origin}/health" "0"
+      probe_health_route "无代理直连对比 (--noproxy '*')" "${clean_origin}/health" "1"
+    else
+      probe_health_route "当前直连路径（未检测到终端代理环境变量）" "${clean_origin}/health" "0"
+    fi
+
+    # 3. Read-only WebSocket upgrade reachability probe (no API key sent)
+    local ws_curl_args=(-q --http1.1 -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 8 -H 'User-Agent: codex_cli_rs/0.180.0' -H 'originator: codex_cli_rs' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+    if [ "${APICLOUD_NO_PROXY:-0}" = "1" ]; then
+      ws_curl_args=(-q --noproxy '*' --http1.1 -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 8 -H 'User-Agent: codex_cli_rs/0.180.0' -H 'originator: codex_cli_rs' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+    fi
+    local ws_code="000"
+    local ws_rc=0
+    ws_code="$(LC_ALL=C curl "${ws_curl_args[@]}" -- "${clean_base_url}/responses" 2>/dev/null)" || ws_rc=$?
+    [ -z "$ws_code" ] && ws_code="000"
+
+    if [ "$ws_code" = "401" ] || [ "$ws_code" = "101" ] || [ "$ws_code" = "426" ]; then
+      ok "WebSocket 握手路径可达 (${clean_base_url}/responses -> HTTP ${ws_code}，网关 WS 路由畅通)。"
+    elif [ "$ws_code" = "403" ]; then
+      warn "WebSocket 握手探测返回 HTTP 403：可能被企业代理/WAF 阻断 WebSocket Upgrade 或受客户端/IP 访问策略限制。"
+    else
+      local ws_hint=""
+      ws_hint="$(transport_error_hint "$ws_rc")"
+      if [ -n "$ws_hint" ]; then
+        warn "WebSocket 握手探测异常 (HTTP ${ws_code}，${ws_hint})；若企业代理阻断 WS，Codex 将在 5s 后自动回退 HTTP SSE。"
+      else
+        warn "WebSocket 握手探测返回 HTTP ${ws_code}；请检查反向代理是否放行 Upgrade/Connection 头。"
+      fi
+    fi
+    return 0
+  }
+
   print_menu() {
     local current_model=""
     current_model="$(detect_current_apicloud_model || true)"
@@ -3426,6 +3623,7 @@ PY
     printf "  %b6)%b gpt-5.4             %b(经典稳定)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %b7)%b gpt-5.3-codex-spark %b(极速补全)%b\n" "$C_GREEN" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %b8)%b 恢复默认配置        %b(仅移除 APICloud 配置，保留其余配置)%b\n" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf "  %b9)%b 网络延迟与配置诊断  %b(只读检测代理/直连延迟、WS 路径与当前配置)%b\n" "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
     printf "  %bq)%b 退出\n" "$C_DIM" "$C_RESET"
     printf "\n"
   }
@@ -3437,7 +3635,7 @@ PY
   # Loop menu prompt on invalid input with whitespace/CR trimming (R2-116)
   while true; do
     CHOICE=""
-    if ! read_tty "请选择菜单项 [1-8, 默认 1]: " CHOICE; then
+    if ! read_tty "请选择菜单项 [1-9, 默认 1]: " CHOICE; then
       exit 1
     fi
     CHOICE="$(trim_input "$CHOICE")"
@@ -3455,12 +3653,16 @@ PY
         restore_default_config
         exit $?
         ;;
+      9)
+        diagnose_network_and_config
+        exit $?
+        ;;
       q|Q|0)
         info "已取消。"
         exit 0
         ;;
       *)
-        warn "无效选项: ${CHOICE}（请输入 1-8 或 q）。"
+        warn "无效选项: ${CHOICE}（请输入 1-9 或 q）。"
         ;;
     esac
   done

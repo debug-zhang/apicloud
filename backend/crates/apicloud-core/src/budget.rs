@@ -16,6 +16,46 @@ pub struct BodyMemoryPermit {
     pub reserved_kb: u32,
 }
 
+impl BodyMemoryPermit {
+    /// Incrementally grow this permit to cover `new_total_bytes` against the same `BodyMemoryBudget`.
+    /// Used during bounded streaming decompression so concurrent small compressed payloads cannot
+    /// bypass the global memory budget before decompression finishes.
+    pub fn try_grow(&mut self, budget: &BodyMemoryBudget, new_total_bytes: usize) -> AppResult<()> {
+        let kb_usize = new_total_bytes.div_ceil(1024).max(1);
+        let target_kb = u32::try_from(kb_usize).map_err(|_| {
+            AppError::bad_request(
+                "REQUEST_BODY_TOO_LARGE",
+                "Request body exceeds gateway memory budget",
+            )
+        })?;
+        if target_kb > budget.max_kb {
+            return Err(AppError::bad_request(
+                "REQUEST_BODY_TOO_LARGE",
+                "Request body exceeds gateway memory budget",
+            ));
+        }
+        if target_kb <= self.reserved_kb {
+            return Ok(());
+        }
+        let delta = target_kb - self.reserved_kb;
+        let extra = budget
+            .sem
+            .clone()
+            .try_acquire_many_owned(delta)
+            .map_err(|_| {
+                AppError::service_unavailable(
+                    ErrorPhase::Internal,
+                    "GATEWAY_MEMORY_BUDGET_EXHAUSTED",
+                    "Gateway is temporarily busy processing large payloads, please retry shortly",
+                    Some(2),
+                )
+            })?;
+        self._permit.merge(extra);
+        self.reserved_kb = target_kb;
+        Ok(())
+    }
+}
+
 impl BodyMemoryBudget {
     pub fn new(budget_mb: usize) -> Self {
         let max_kb_usize = budget_mb
@@ -144,5 +184,37 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(shared.available_kb(), 2048);
+    }
+
+    #[test]
+    fn test_body_memory_permit_try_grow_enforces_bounds_and_releases() {
+        let budget = BodyMemoryBudget::new(1); // 1024 KiB
+        let mut p = budget.try_acquire(1024).unwrap();
+        assert_eq!(p.reserved_kb, 1);
+        assert_eq!(budget.available_kb(), 1023);
+
+        // No-op when new size stays within current reservation
+        p.try_grow(&budget, 512).unwrap();
+        assert_eq!(p.reserved_kb, 1);
+        assert_eq!(budget.available_kb(), 1023);
+
+        // Incremental growth acquires exact delta
+        p.try_grow(&budget, 300 * 1024).unwrap();
+        assert_eq!(p.reserved_kb, 300);
+        assert_eq!(budget.available_kb(), 724);
+
+        // Exhaustion against concurrent holder returns 503 and preserves existing reservation
+        let hold = budget.try_acquire(600 * 1024).unwrap();
+        let err_busy = p.try_grow(&budget, 500 * 1024).unwrap_err();
+        assert_eq!(err_busy.status_code(), 503);
+        assert_eq!(p.reserved_kb, 300);
+        assert_eq!(budget.available_kb(), 124);
+
+        // Exceeding total budget returns 400 REQUEST_BODY_TOO_LARGE
+        let err_too_large = p.try_grow(&budget, 1024 * 1024 + 1).unwrap_err();
+        assert_eq!(err_too_large.status_code(), 400);
+
+        drop((p, hold));
+        assert_eq!(budget.available_kb(), 1024);
     }
 }

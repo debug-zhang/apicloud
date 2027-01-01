@@ -165,10 +165,11 @@ model_catalog_url = "https://your-team-apicloud.example/backend-api/codex/models
 name = "OpenAI"
 requires_openai_auth = false
 supports_websockets = true
+websocket_connect_timeout_ms = 5000
 wire_api = "responses"
 ```
 
-或直接运行内置的一键配置脚本（macOS / Linux），无损合并写入 `~/.codex/config.toml`（保留已有 MCP、profiles 等其他配置，隐藏输入密钥不留命令历史，支持 1–7 切换模型与 8 一键还原）：
+或直接运行内置的一键配置脚本（macOS / Linux），无损合并写入 `~/.codex/config.toml`（保留已有 MCP、profiles 等其他配置，隐藏输入密钥不留命令历史，支持 1–7 切换模型、8 一键还原与 9 只读网络与配置诊断）：
 
 ```bash
 bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
@@ -207,7 +208,7 @@ APICloud 内置了面向高频编程会话的低延迟数据面优化，并可�
 | **Codex WebSocket 持久传输** | 完整 `GET /v1/responses` WSS 代理 + 每桶 8 条热连接 `UpstreamWsPool` + 握手后投机预拨号 | 配合 `supports_websockets = true` 消除每轮建连握手与数 MB 完整历史重传，并隐藏 400–800ms 冷代理+WSS 建连耗时 |
 | **SSE / WS 渐进式首帧提交** | 收到 `>= 2` 条暂存事件且包含进度生命周期帧（`response.in_progress` / `response.output_item.added`）后经 `1.2s` 故障观察窗提交（`response.output_item.done` 0ms 立即提交） | 消除高推理模式下 6–19s 的白屏静默等待，同时完整保留瞬时故障切换与精准首字超时语义 |
 | **预压缩零拷贝模型缓存** | 单飞防击穿 `models_encoded_l1`（严格 RFC 9110 `Accept-Encoding` 缓存 `br`/`gzip`/`zstd` + 编码隔离强 `ETag`/`304` + 后台预热） | 将 ~800 KB 模型目录压至 ~48 KB，`O(1)` 零拷贝直出并消除失效瞬间并发压缩抖动 |
-| **请求体自动 Zstd 压缩** | 对 `>= 16 KiB` 非 `/compact` 的 OAuth 请求体自动启用 zstd level 1 压缩（上游拒绝时自动无损回退明文） | 低 CPU 开销下将中大型 HTTP SSE 上行体积压缩 70–85%，显著降低上游代理传输耗时 |
+| **双向 Zstd/Gzip 请求压缩与解压** | 对 `>= 16 KiB` 非 `/compact` 的 OAuth 请求自动启用 zstd level 1 上行压缩（上游拒绝时无损回退），同时支持入站 `Content-Encoding: zstd` / `gzip` 安全有界解压（锁定 zstd 解压窗口 + 严格防 Zip Bomb 上限与内存预算） | 低 CPU 开销下将中大型 HTTP SSE 上行体积压缩 70–85%，打通客户端/加速层与上游双向压缩链路 |
 | **低延迟套接字与连接池** | Axum 入站 `backlog=4096` + 每连接 `TCP_NODELAY`；上游 `pool_idle_timeout=300s`、`pool_max_idle_per_host=32`、`TCP_NODELAY`、`30s` / `256` 条有界 SSRF-safe DNS 缓存 | 跨越思考间隙保持热 HTTP/2 与 SOCKS5 连接复用，避免重连时的阻塞 DNS 解析开销 |
 
 ### 生产级 Nginx 反向代理参考配置（推荐 Nginx 1.30+ 稳定版）

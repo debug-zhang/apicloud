@@ -165,10 +165,11 @@ model_catalog_url = "https://your-team-apicloud.example/backend-api/codex/models
 name = "OpenAI"
 requires_openai_auth = false
 supports_websockets = true
+websocket_connect_timeout_ms = 5000
 wire_api = "responses"
 ```
 
-Or run the built-in one-click setup script (macOS / Linux) to merge into `~/.codex/config.toml` non-destructively (preserves MCP servers & profiles, prompts for API key silently without saving to shell history, supports 1–7 model switch and 8 restore):
+Or run the built-in one-click setup script (macOS / Linux) to merge into `~/.codex/config.toml` non-destructively (preserves MCP servers & profiles, prompts for API key silently without saving to shell history, supports 1–7 model switch, 8 restore, and 9 read-only network & config diagnostics):
 
 ```bash
 bash <(curl -fsSL 'https://your-team-apicloud.example/codex-apicloud-setup.sh')
@@ -207,7 +208,7 @@ APICloud is engineered for low-latency coding sessions out of the box, and pairs
 | **Codex WebSocket Transport** | Full `GET /v1/responses` WSS proxy + 8-slot per-bucket idle `UpstreamWsPool` + speculative post-upgrade WSS pre-dial | Eliminates per-turn TLS/HTTP handshakes and multi-MB full-context re-uploads when `supports_websockets = true`, hiding 400–800ms cold proxy+WSS dial latency |
 | **Progressive SSE / WS Commit** | Commits staged frames after a `1.2s` fault-observation grace window once `>= 2` staged events arrive including a progress lifecycle frame (`response.in_progress` / `response.output_item.added`), and immediately on `response.output_item.done` | Removes 6–19s blank UI stalls during high-reasoning turns while preserving transparent pre-output failover and configured first-output timeouts |
 | **Pre-Compressed Models Cache** | Zero-copy singleflight `models_encoded_l1` (`br` / `gzip` / `zstd` via strict RFC 9110 `Accept-Encoding` + representation-scoped strong `ETag`/`304` + background prewarm) | Cuts ~800 KB Codex model catalog payloads to ~48 KB with `O(1)` memory serving and zero concurrent re-compression spikes |
-| **Auto-Zstd Request Compression** | Automatically compresses `>= 16 KiB` non-`/compact` OAuth request bodies with zstd level 1 (with automatic uncompressed retry fallback) | Shrinks mid/large HTTP SSE prompts by 70–85% across upstream proxy hops at minimal CPU cost |
+| **Auto-Zstd Request Compression & Inbound Decoding** | Compresses `>= 16 KiB` non-`/compact` OAuth requests with zstd level 1 (auto uncompressed fallback) and accepts bounded inbound `Content-Encoding: zstd` / `gzip` request bodies (capped zstd window log + strict post-decompression size & memory-budget guards) | Shrinks mid/large HTTP SSE prompts by 70–85% on both ingress (for compressed clients/accelerators) and upstream proxy hops at minimal CPU cost |
 | **Low-Latency Socket & Pool Tuning** | Axum `backlog=4096` + per-connection `TCP_NODELAY`; upstream `pool_idle_timeout=300s`, `pool_max_idle_per_host=32`, `TCP_NODELAY`, bounded `30s` / `256`-entry SSRF-safe DNS cache | Keeps hot HTTP/2 & SOCKS5 connections warm across coding think-time and avoids repeated blocking DNS lookups |
 
 ### Production Nginx Reverse Proxy (Nginx 1.30+ Stable)

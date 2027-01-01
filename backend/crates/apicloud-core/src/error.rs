@@ -169,6 +169,30 @@ impl AppError {
         }
     }
 
+    pub fn payload_too_large(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Api {
+            status: 413,
+            code: code.into(),
+            error_type: "invalid_request_error".into(),
+            message: message.into(),
+            phase: ErrorPhase::Client,
+            category: ErrorCategory::InvalidRequest,
+            retry_after: None,
+        }
+    }
+
+    pub fn unsupported_media_type(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Api {
+            status: 415,
+            code: code.into(),
+            error_type: "invalid_request_error".into(),
+            message: message.into(),
+            phase: ErrorPhase::Client,
+            category: ErrorCategory::InvalidRequest,
+            retry_after: None,
+        }
+    }
+
     pub fn quota_exceeded(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Api {
             status: 429,
@@ -411,6 +435,14 @@ mod tests {
         let e409 = AppError::conflict("CONF", "duplicate");
         assert_eq!(e409.status_code(), 409);
         assert_eq!(e409.user_safe_message(), "duplicate");
+
+        let e413 = AppError::payload_too_large("PAYLOAD_TOO_LARGE", "body too big");
+        assert_eq!(e413.status_code(), 413);
+        assert_eq!(e413.user_safe_message(), "body too big");
+
+        let e415 = AppError::unsupported_media_type("UNSUPPORTED_CONTENT_ENCODING", "bad encoding");
+        assert_eq!(e415.status_code(), 415);
+        assert_eq!(e415.user_safe_message(), "bad encoding");
 
         let e429q = AppError::quota_exceeded("QUOTA", "out of quota");
         assert_eq!(e429q.status_code(), 429);

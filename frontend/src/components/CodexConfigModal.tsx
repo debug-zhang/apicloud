@@ -97,6 +97,7 @@ model_catalog_url = "${escapeTomlBasicString(origin)}/backend-api/codex/models"
 name = "OpenAI"
 requires_openai_auth = false
 supports_websockets = true
+websocket_connect_timeout_ms = 5000
 wire_api = "responses"`;
 
   const setupScriptUrl = `${origin}/codex-apicloud-setup.sh`;
@@ -197,7 +198,7 @@ wire_api = "responses"`;
           {oneClickScriptCmd}
         </pre>
         <p className="text-[12px] text-[var(--text-tertiary)]">
-          支持无损合并现有 ~/.codex/config.toml（保留 MCP、profiles 等其他配置，并自动清理冲突的旧 model_catalog_json），交互隐藏输入密钥不留命令历史：1–7 切换模型，8 无损移除 APICloud 配置并保留其余用户配置。
+          支持无损合并现有 ~/.codex/config.toml（保留 MCP、profiles 等其他配置，并自动清理冲突的旧 model_catalog_json），交互隐藏输入密钥不留命令历史：1–7 切换模型，8 无损移除 APICloud 配置并保留其余用户配置，9 只读检测网络延迟与当前配置。
         </p>
       </div>
     </ModalDialog>

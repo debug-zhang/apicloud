@@ -13288,3 +13288,222 @@ event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response
     h_ws_hang.abort();
     env.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_inbound_zstd_gzip_decompression_and_zip_bomb_guard() {
+    use std::io::Write;
+
+    let _lock = TEST_MUTEX.lock().await;
+    let env = TestEnv::setup().await;
+
+    let (up_base, up_state) = spawn_mock_upstream(MockAction::Sse {
+        headers: vec![],
+        chunks: ok_sse_chunks("resp_zstd_ok", "decompressed-ok", 12, 4, 0),
+        abort_after_chunks: false,
+    })
+    .await;
+
+    let gid = env.create_group("zstd-ingress-grp", GroupOpts::default()).await;
+    let tid = env.create_team("ZstdTeam", "zstd-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "zstd-ingress@apicloud.test",
+            tid,
+            "active",
+            Some(Decimal::from(50)),
+            Some(Decimal::from(100)),
+            None,
+            5,
+            None,
+        )
+        .await;
+    let _aid = env
+        .create_account(
+            "zstd-ingress-acc",
+            "apikey",
+            json!({ "api_key": "sk-up-zstd-test", "base_url": up_base }),
+            json!({}),
+            1,
+            10,
+            None,
+            &[gid],
+        )
+        .await;
+    let raw_key = "sk-test-zstd-ingress-11111111111111";
+    let _kid = env
+        .create_api_key(uid, gid, raw_key, "active", None, None, json!([]), json!([]))
+        .await;
+    let auth = format!("Bearer {raw_key}");
+
+    // 1. Zstd-compressed POST /v1/responses/input_tokens succeeds
+    let tok_json = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "input": "hello zstd compressed input tokens payload"
+    }))
+    .unwrap();
+    let tok_zstd = Bytes::from(zstd::stream::encode_all(&tok_json[..], 1).unwrap());
+    let (st, _, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses/input_tokens",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("content-type", "application/json"),
+            ("content-encoding", "zstd"),
+        ],
+        tok_zstd,
+    )
+    .await;
+    let raw_str = String::from_utf8_lossy(&raw);
+    assert_eq!(st, StatusCode::OK, "zstd input_tokens failed: {raw_str}");
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(v["input_tokens"].as_i64().unwrap_or(0) > 0);
+
+    // 2. Zstd-compressed POST /v1/responses reaches upstream decompressed & streams response cleanly
+    let resp_json = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "instructions": "test",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi via zstd"}]}]
+    }))
+    .unwrap();
+    let resp_zstd = Bytes::from(zstd::stream::encode_all(&resp_json[..], 1).unwrap());
+    let (st, _, sse_body) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("content-type", "application/json"),
+            ("content-encoding", "identity, zstd"),
+        ],
+        resp_zstd,
+    )
+    .await;
+    let sse_str = String::from_utf8_lossy(&sse_body);
+    assert_eq!(st, StatusCode::OK, "zstd /v1/responses failed: {sse_str}");
+    assert!(sse_str.contains("decompressed-ok"), "{sse_str}");
+
+    let rec = up_state.recorded_requests().await;
+    assert_eq!(rec.len(), 1);
+    assert!(
+        !rec[0]
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")),
+        "upstream apikey request must NOT forward raw inbound Content-Encoding: {:?}",
+        rec[0].headers
+    );
+    let up_body: Value = serde_json::from_slice(&rec[0].body).unwrap();
+    assert_eq!(up_body["model"], "gpt-5.4");
+
+    // 3. Gzip (x-gzip alias) POST /v1/chat/completions succeeds
+    let chat_json = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi via x-gzip"}]
+    }))
+    .unwrap();
+    let mut chat_gz = Vec::new();
+    {
+        let mut enc = flate2::write::GzEncoder::new(&mut chat_gz, flate2::Compression::fast());
+        enc.write_all(&chat_json).unwrap();
+        enc.finish().unwrap();
+    }
+    let (st, _, chat_sse) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/chat/completions",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("content-type", "application/json"),
+            ("content-encoding", "x-gzip"),
+        ],
+        Bytes::from(chat_gz),
+    )
+    .await;
+    let chat_str = String::from_utf8_lossy(&chat_sse);
+    assert_eq!(st, StatusCode::OK, "x-gzip chat/completions failed: {chat_str}");
+    assert!(chat_str.contains("decompressed-ok"), "{chat_str}");
+
+    // 4. Zip bomb (3 MiB zeroes compressed to <1 KiB vs TestEnv max_body_size_bytes = 2 MiB) -> 413 PAYLOAD_TOO_LARGE
+    let bomb_raw = vec![0u8; 3 * 1024 * 1024];
+    let zstd_bomb = Bytes::from(zstd::stream::encode_all(&bomb_raw[..], 3).unwrap());
+    assert!(zstd_bomb.len() < 4096);
+    let (st, _, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("content-type", "application/json"),
+            ("content-encoding", "zstd"),
+        ],
+        zstd_bomb,
+    )
+    .await;
+    let raw_str = String::from_utf8_lossy(&raw);
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{raw_str}");
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(v["error"]["code"], "PAYLOAD_TOO_LARGE");
+
+    // 5. Unsupported / stacked Content-Encoding -> 415 UNSUPPORTED_CONTENT_ENCODING
+    for bad_ce in ["br", "zstd, gzip"] {
+        let (st, _, raw) = send_req(
+            &env.app,
+            Method::POST,
+            "/v1/responses",
+            &[
+                ("user-agent", CODEX_UA),
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+                ("content-encoding", bad_ce),
+            ],
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        let raw_str = String::from_utf8_lossy(&raw);
+        assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE, "ce={bad_ce}: {raw_str}");
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["error"]["code"], "UNSUPPORTED_CONTENT_ENCODING");
+    }
+
+    // 6. Corrupted zstd payload -> 400 INVALID_CONTENT_ENCODING; unauthenticated stays 401 before decompression
+    let (st, _, raw) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth),
+            ("content-type", "application/json"),
+            ("content-encoding", "zstd"),
+        ],
+        Bytes::from_static(b"not-a-valid-zstd-stream"),
+    )
+    .await;
+    let raw_str = String::from_utf8_lossy(&raw);
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{raw_str}");
+    let v: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(v["error"]["code"], "INVALID_CONTENT_ENCODING");
+
+    let (st_unauth, _, _) = send_req(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", CODEX_UA),
+            ("content-type", "application/json"),
+            ("content-encoding", "zstd"),
+        ],
+        Bytes::from_static(b"not-a-valid-zstd-stream"),
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    env.shutdown().await;
+}
