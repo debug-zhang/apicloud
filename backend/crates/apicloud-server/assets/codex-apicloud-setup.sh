@@ -3633,7 +3633,7 @@ PY
     local ws_saw_get=0
     local ws_proxy_err_code=""
     local ws_rc=0
-    local ws_cr ws_line ws_p1 ws_p2 ws_cand ws_rest ws_tail
+    local ws_cr ws_line ws_cand ws_tail
     ws_cr="$(printf '\r')"
     LC_ALL=C curl "${ws_curl_args[@]}" -- "$url" > /dev/null 2> "$ws_fifo" &
     local curl_pid=$!
@@ -3645,8 +3645,8 @@ PY
           ws_saw_get=1
           ;;
         '< HTTP/'*|'< http/'*)
-          ws_p1=""; ws_p2=""; ws_cand=""; ws_rest=""
-          IFS=' ' read -r ws_p1 ws_p2 ws_cand ws_rest <<< "$ws_line"
+          ws_cand=""
+          IFS=' ' read -r _ _ ws_cand _ <<< "$ws_line"
           case "$ws_cand" in
             [0-9][0-9][0-9])
               if [ "$ws_saw_get" = "1" ]; then
