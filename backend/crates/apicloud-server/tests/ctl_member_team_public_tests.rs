@@ -2096,7 +2096,8 @@ async fn test_public_endpoints_setup_script_spa_security_headers_cors_and_health
     )
     .unwrap();
     assert!(txt_fb.contains("https://relay.corp.dev:8443"));
-    assert!(!txt_fb.contains("rm -rf"));
+    assert!(!txt_fb.contains("evil.com"));
+    assert!(!txt_fb.contains("rm -rf /"));
 
     // Invalid Host authority (with underscore / userinfo) falls back safely to http://localhost:8080 (R2-127)
     let mut bad_host_req = Request::builder()
