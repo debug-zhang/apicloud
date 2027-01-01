@@ -127,7 +127,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-> **提示**：仓库已通过 GitHub Actions 自动构建并推送预编译 `linux/amd64` 镜像至 `ghcr.io/debug-zhang/apicloud:latest`。
+> **提示**：仓库已通过 GitHub Actions 自动构建并推送预编译 `linux/amd64` 镜像至 `ghcr.io/debug-zhang/apicloud:latest`（追踪 `main` 分支，包含 `v0.2.1` 标签之后新增的入站 `zstd`/`gzip` 有界解压与脚本菜单 `9` 诊断；`v0.2.1` 标签镜像不含上述 `main` 分支后续提交）。
 
 健康与就绪检查：
 
@@ -419,6 +419,6 @@ APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1 \
 
 ## 🙏 致谢与开源许可
 
-- 本 README 描述当前源码树的功能状态。
+- 本 README 描述当前 `main` 源码树的功能状态（包含 `v0.2.1` 标签之后新增的特性；具体标签边界请参考 `git log` 或 GitHub Releases）。
 - OpenAI 协议兼容实践参考了开源社区的相关经验（含 [sub2api](https://github.com/Wei-Shaw/sub2api) 与 [new-api](https://github.com/QuantumNous/new-api)）。
 - 本项目采用 **MIT + NO CLAUDE License（MITNC-1.0）**，详见 [LICENSE](LICENSE)、[CLAUDE.md](CLAUDE.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

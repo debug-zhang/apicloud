@@ -127,7 +127,7 @@ Edit `.env` to configure your secrets (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `J
 docker compose up -d
 ```
 
-> **Tip**: Pre-built `linux/amd64` images are published to GHCR at `ghcr.io/debug-zhang/apicloud:latest`.
+> **Tip**: Pre-built `linux/amd64` images are published to GHCR at `ghcr.io/debug-zhang/apicloud:latest` (tracking `main`, including post-`0.2.1` additions such as bounded inbound `zstd`/`gzip` request decoding and setup script option `9` diagnostics; the `v0.2.1` tag predates those `main`-branch commits).
 
 Verify service health and readiness:
 
@@ -419,6 +419,6 @@ APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1 \
 
 ## 🙏 Acknowledgments & License
 
-- This README describes the current source tree.
+- This README describes the current `main` source tree (including features added after the `v0.2.1` tag; check `git log` or GitHub Releases for exact tag boundaries).
 - Informed by real-world OpenAI gateway protocol practices from the open-source community (including [sub2api](https://github.com/Wei-Shaw/sub2api) and [new-api](https://github.com/QuantumNous/new-api)).
 - Licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** — see [LICENSE](LICENSE), [CLAUDE.md](CLAUDE.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

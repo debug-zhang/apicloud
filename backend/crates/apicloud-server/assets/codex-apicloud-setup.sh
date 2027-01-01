@@ -104,15 +104,25 @@ set -uo pipefail
     BACKUP_FILE="${CODEX_DIR}/config.toml.apicloud.bak"
   fi
 
-  # Track temporary files & TTY echo state for guaranteed cleanup on EXIT/HUP/INT/QUIT/TERM (R2-083, R2-087)
+  # Track temporary files, directories & TTY echo state for guaranteed cleanup on EXIT/HUP/INT/QUIT/TERM (R2-083, R2-087)
   CLEANUP_FILES=()
+  CLEANUP_DIRS=()
+  ACTIVE_BG_PID=""
   TTY_ECHO_MUTED=0
 
   register_temp_file() {
     CLEANUP_FILES+=("$1")
   }
 
+  register_temp_dir() {
+    CLEANUP_DIRS+=("$1")
+  }
+
   cleanup_on_exit() {
+    if [ -n "${ACTIVE_BG_PID:-}" ]; then
+      kill "$ACTIVE_BG_PID" 2>/dev/null || true
+      ACTIVE_BG_PID=""
+    fi
     if [ "${TTY_ECHO_MUTED:-0}" = "1" ]; then
       stty echo < /dev/tty 2>/dev/null || stty echo 2>/dev/null || true
       TTY_ECHO_MUTED=0
@@ -121,6 +131,12 @@ set -uo pipefail
     if [ "${#CLEANUP_FILES[@]}" -gt 0 ]; then
       for f in "${CLEANUP_FILES[@]}"; do
         [ -n "$f" ] && rm -f -- "$f" 2>/dev/null || true
+      done
+    fi
+    local d
+    if [ "${#CLEANUP_DIRS[@]}" -gt 0 ]; then
+      for d in "${CLEANUP_DIRS[@]}"; do
+        [ -n "$d" ] && rmdir -- "$d" 2>/dev/null || true
       done
     fi
   }
@@ -3405,6 +3421,112 @@ PY
     ' "$CONFIG_FILE" 2>/dev/null || true
   }
 
+  extract_url_host() {
+    local u="$1"
+    u="${u#*://}"
+    u="${u%%/*}"
+    u="${u%%\?*}"
+    u="${u%%#*}"
+    u="${u##*@}"
+    case "$u" in
+      \[*\]:*) u="${u%%]*}]"; ;;
+      \[*\]) ;;
+      *:*) u="${u%%:*}" ;;
+    esac
+    printf '%s' "$u" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+  }
+
+  extract_url_port() {
+    local u="$1"
+    local scheme="http"
+    case "$u" in
+      https://*|HTTPS://*) scheme="https" ;;
+      http://*|HTTP://*) scheme="http" ;;
+    esac
+    u="${u#*://}"
+    u="${u%%/*}"
+    u="${u%%\?*}"
+    u="${u%%#*}"
+    u="${u##*@}"
+    local port=""
+    case "$u" in
+      \[*\]:*) port="${u##*]:}" ;;
+      \[*\]) port="" ;;
+      *:*) port="${u##*:}" ;;
+    esac
+    case "$port" in
+      ''|*[!0-9]*)
+        if [ "$scheme" = "https" ]; then
+          printf '443'
+        else
+          printf '80'
+        fi
+        ;;
+      *)
+        printf '%s' "$port"
+        ;;
+    esac
+  }
+
+  host_matches_no_proxy() {
+    local host="$1"
+    local port="${2:-}"
+    local np=""
+    # Match curl's precedence: lowercase `no_proxy` (even when set to empty) overrides `NO_PROXY`
+    if [ "${no_proxy+x}" = "x" ]; then
+      np="$no_proxy"
+    else
+      np="${NO_PROXY:-}"
+    fi
+    [ -z "$np" ] && return 1
+    [ -z "$host" ] && return 1
+    LC_ALL=C awk -v h="$host" -v tport="$port" -v np="$np" '
+      BEGIN {
+        sub(/^\[/, "", h)
+        sub(/\]$/, "", h)
+        is_ip = (h ~ /^[0-9.]+$/ || index(h, ":") > 0) ? 1 : 0
+        n = split(np, items, ",")
+        for (i = 1; i <= n; i++) {
+          item = items[i]
+          gsub(/^[ \t]+|[ \t]+$/, "", item)
+          if (item == "") continue
+          if (item == "*") { exit 0 }
+          item_port = ""
+          if (substr(item, 1, 1) == "[") {
+            sub(/^\[/, "", item)
+            if (match(item, /\]:[0-9]+$/)) {
+              item_port = substr(item, RSTART + 2)
+              item = substr(item, 1, RSTART - 1)
+            } else {
+              sub(/\]$/, "", item)
+            }
+          } else if (!(item ~ /:.*:/) && match(item, /:[0-9]+$/)) {
+            item_port = substr(item, RSTART + 1)
+            item = substr(item, 1, RSTART - 1)
+          }
+          if (item_port != "" && tport != "" && item_port != tport) continue
+          item = tolower(item)
+          sub(/^\./, "", item)
+          if (item == "") continue
+          if (h == item) { exit 0 }
+          if (!is_ip && length(h) > length(item) && substr(h, length(h) - length(item)) == "." item) { exit 0 }
+        }
+        exit 1
+      }
+    '
+  }
+
+  is_europe_cf_pop() {
+    case "$1" in
+      AMS|FRA|LHR|CDG|WAW|ARN|MAD|MXP|ZRH|VIE|DUB|BRU|CPH|PRG|MAN|MRS|HAM|DUS|MUC|TXL|HEL|OSL|LIS|BCN|FCO|BUD|OTP|SOF|ATH|LUX)
+        return 0
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+  }
+
   probe_health_route() {
     local label="$1"
     local url="$2"
@@ -3432,19 +3554,25 @@ PY
       ttfb_ms="$(LC_ALL=C awk -v t="$ttfb_s" 'BEGIN { if (t ~ /^[0-9]+(\.[0-9]+)?$/) printf "%.0fms", t * 1000; else print "N/A" }')"
     fi
 
+    # Read CF-Ray from the FINAL response header block (skips proxy CONNECT / redirect headers)
     local cf_pop=""
     cf_pop="$(LC_ALL=C tr -d '\r' < "$hdr_file" 2>/dev/null | LC_ALL=C awk '
       {
         low = tolower($0)
-        if (index(low, "cf-ray:") == 1) {
+        if (index(low, "http/") == 1) {
+          cur_pop = ""
+        } else if (index(low, "cf-ray:") == 1) {
           val = substr($0, 8)
           gsub(/^[ \t]+|[ \t]+$/, "", val)
           n = split(val, parts, "-")
           if (n >= 2) {
             pop = toupper(parts[n])
-            if (pop ~ /^[A-Z0-9]+$/ && length(pop) >= 2 && length(pop) <= 8) { print pop; exit }
+            if (pop ~ /^[A-Z0-9]+$/ && length(pop) >= 2 && length(pop) <= 8) cur_pop = pop
           }
         }
+      }
+      END {
+        if (cur_pop != "") print cur_pop
       }
     ' || true)"
 
@@ -3457,7 +3585,7 @@ PY
         extra="${extra} · HTTP/${http_ver}"
       fi
       ok "${label}: HTTP 200 · 首包耗时 ${ttfb_ms}${extra}"
-      if [ "$cf_pop" = "AMS" ] || [ "$cf_pop" = "FRA" ] || [ "$cf_pop" = "LHR" ] || [ "$cf_pop" = "CDG" ]; then
+      if [ -n "$cf_pop" ] && is_europe_cf_pop "$cf_pop"; then
         warn "  检测到 Cloudflare 绕道欧洲节点 (${cf_pop})，建议开启亚洲出口代理（如东京/新加坡/香港）以大幅降低延迟。"
       fi
     else
@@ -3467,6 +3595,136 @@ PY
         warn "${label}: HTTP ${code} (${hint})"
       else
         warn "${label}: HTTP ${code}"
+      fi
+    fi
+    return 0
+  }
+
+  probe_ws_route() {
+    local label="$1"
+    local url="$2"
+    local force_noproxy="$3"
+
+    local ws_body
+    ws_body="$(mktemp -- "${TMPDIR:-/tmp}/apicloud-ws-body.XXXXXX")" || return 1
+    register_temp_file "$ws_body"
+
+    local ws_curl_args=(-q --http1.1 -v -sS -o "$ws_body" --connect-timeout 5 --max-time 8 --max-filesize 65536 -H 'User-Agent: codex_cli_rs/0.180.0' -H 'originator: codex_cli_rs' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+    if [ "$force_noproxy" = "1" ]; then
+      ws_curl_args=(-q --noproxy '*' --http1.1 -v -sS -o "$ws_body" --connect-timeout 5 --max-time 8 --max-filesize 65536 -H 'User-Agent: codex_cli_rs/0.180.0' -H 'originator: codex_cli_rs' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+    fi
+
+    # Stream unbuffered curl -v stderr (no auth secrets are sent on this probe) through a private
+    # 0600 FIFO into a native Bash line-by-line loop (avoiding Debian/Ubuntu mawk 4 KiB pipe block
+    # buffering) so an HTTP 101 Switching Protocols response exits immediately (~10ms) and kills
+    # the idle upgraded curl process instead of blocking for --max-time.
+    local ws_dir ws_fifo
+    ws_dir="$(mktemp -d -- "${TMPDIR:-/tmp}/apicloud-ws-diag.XXXXXX")" || return 1
+    chmod 700 "$ws_dir" 2>/dev/null || true
+    register_temp_dir "$ws_dir"
+    ws_fifo="${ws_dir}/pipe"
+    if ! mkfifo -m 600 "$ws_fifo"; then
+      return 1
+    fi
+    register_temp_file "$ws_fifo"
+
+    local ws_code="000"
+    local ws_early=0
+    local ws_saw_get=0
+    local ws_proxy_err_code=""
+    local ws_rc=0
+    local ws_cr ws_line ws_p1 ws_p2 ws_cand ws_rest ws_tail
+    ws_cr="$(printf '\r')"
+    LC_ALL=C curl "${ws_curl_args[@]}" -- "$url" > /dev/null 2> "$ws_fifo" &
+    local curl_pid=$!
+    ACTIVE_BG_PID="$curl_pid"
+    while IFS= read -r ws_line || [ -n "$ws_line" ]; do
+      ws_line="${ws_line%"$ws_cr"}"
+      case "$ws_line" in
+        '> GET '*|'> get '*)
+          ws_saw_get=1
+          ;;
+        '< HTTP/'*|'< http/'*)
+          ws_p1=""; ws_p2=""; ws_cand=""; ws_rest=""
+          IFS=' ' read -r ws_p1 ws_p2 ws_cand ws_rest <<< "$ws_line"
+          case "$ws_cand" in
+            [0-9][0-9][0-9])
+              if [ "$ws_saw_get" = "1" ]; then
+                ws_code="$ws_cand"
+                if [ "$ws_code" = "101" ]; then
+                  ws_early=1
+                  break
+                fi
+              else
+                # Ignore any proxy CONNECT 2xx banner regardless of reason phrase; record proxy error status
+                case "$ws_cand" in
+                  2[0-9][0-9]) ;;
+                  *) ws_proxy_err_code="$ws_cand" ;;
+                esac
+              fi
+              ;;
+          esac
+          ;;
+        *'CONNECT tunnel failed, response '[0-9][0-9][0-9]*|*'connect tunnel failed, response '[0-9][0-9][0-9]*)
+          ws_tail="${ws_line#*response }"
+          ws_cand="${ws_tail%%[^0-9]*}"
+          case "$ws_cand" in
+            [0-9][0-9][0-9])
+              if [ -z "$ws_proxy_err_code" ]; then
+                ws_proxy_err_code="$ws_cand"
+              fi
+              ;;
+          esac
+          ;;
+      esac
+    done < "$ws_fifo"
+
+    if [ "$ws_early" = "1" ] || [ "$ws_code" = "101" ]; then
+      kill "$curl_pid" 2>/dev/null || true
+    fi
+    wait "$curl_pid" 2>/dev/null || ws_rc=$?
+    ACTIVE_BG_PID=""
+    rm -f -- "$ws_fifo" 2>/dev/null || true
+    rmdir -- "$ws_dir" 2>/dev/null || true
+    if [ "$ws_code" = "000" ] && [ -n "$ws_proxy_err_code" ]; then
+      ws_code="$ws_proxy_err_code"
+    fi
+
+    local ws_gw_code=""
+    if [ "$ws_code" = "403" ] && [ -s "$ws_body" ]; then
+      ws_gw_code="$(LC_ALL=C dd if="$ws_body" bs=4096 count=1 2>/dev/null | LC_ALL=C awk '
+        { body = body $0 }
+        END {
+          if (body ~ /"error"[ \t]*:[ \t]*\{/) {
+            err_obj = body
+            sub(/^.*"error"[ \t]*:[ \t]*\{/, "", err_obj)
+            if (match(err_obj, /"code"[ \t]*:[ \t]*"[A-Z][A-Z0-9_]+"/)) {
+              seg = substr(err_obj, RSTART, RLENGTH)
+              sub(/^"code"[ \t]*:[ \t]*"/, "", seg)
+              sub(/"$/, "", seg)
+              if (seg ~ /^[A-Z][A-Z0-9_]+$/ && length(seg) <= 64) print seg
+            }
+          }
+        }
+      ' || true)"
+    fi
+    rm -f -- "$ws_body" 2>/dev/null || true
+
+    if [ "$ws_code" = "401" ] || [ "$ws_code" = "101" ] || [ "$ws_code" = "426" ]; then
+      ok "${label}: WebSocket 握手路径可达 (${url} -> HTTP ${ws_code}，网关 WS 路由畅通)。"
+    elif [ "$ws_code" = "403" ]; then
+      if [ -n "$ws_gw_code" ]; then
+        warn "${label}: WebSocket 探测收到网关策略拒绝 (HTTP 403, code=${ws_gw_code})；WS 路由本身已送达网关，请检查客户端版本/IP 白名单或路由池权限。"
+      else
+        warn "${label}: WebSocket 握手探测返回 HTTP 403（非网关响应）：可能被企业代理或 WAF 阻断 WebSocket Upgrade。"
+      fi
+    else
+      local ws_hint=""
+      ws_hint="$(transport_error_hint "$ws_rc")"
+      if [ -n "$ws_hint" ]; then
+        warn "${label}: WebSocket 握手探测异常 (HTTP ${ws_code}，${ws_hint})；若企业代理阻断 WS，Codex 将在 5s 后自动回退 HTTP SSE。"
+      else
+        warn "${label}: WebSocket 握手探测返回 HTTP ${ws_code}；请检查反向代理是否放行 Upgrade/Connection 头。"
       fi
     fi
     return 0
@@ -3488,43 +3746,264 @@ PY
       warn "${CONFIG_FILE} 包含非法 NUL 字节，跳过配置审计。"
     else
       local audit_res=""
-      audit_res="$(LC_ALL=C awk "${TOML_AWK_LIB}"'
+      audit_res="$(LC_ALL=C awk -v expected_base="$clean_base_url" "${TOML_AWK_LIB}"'
+        function trim_slashes(s) {
+          sub(/\/+$/, "", s)
+          return s
+        }
+        function parse_positive_toml_int(raw,    v) {
+          v = raw
+          sub(/^[ \t]+/, "", v)
+          sub(/[ \t]*(#.*)?$/, "", v)
+          sub(/^\+/, "", v)
+          if (v ~ /^(0|[1-9](_?[0-9])*)$/) {
+            gsub(/_/, "", v)
+            if ((v + 0) > 0) return v
+          }
+          return ""
+        }
+        function apply_oai_field(fname, raw_val,    sres, bval) {
+          if (fname == "base_url") {
+            delete sres
+            if (parse_toml_string_value(raw_val, 1, sres)) {
+              cur_base_url = trim_slashes(sres["val"])
+            } else {
+              cur_base_url = ""
+            }
+          } else if (fname == "supports_websockets") {
+            bval = raw_val
+            sub(/^[ \t]+/, "", bval)
+            sub(/[ \t]*(#.*)?$/, "", bval)
+            ws_ok = (bval == "true") ? 1 : 0
+          } else if (fname == "websocket_connect_timeout_ms") {
+            ws_to_digits = parse_positive_toml_int(raw_val)
+          }
+        }
+        function parse_inline_openai_table(raw_tbl,    n, i, ch, tri, idq, isq, idq1, isq1, esc, bd, cd, qrun, close_cnt, cur_seg, ep, ecnt, vraw, done_tbl) {
+          sub(/^[ \t]+/, "", raw_tbl)
+          if (substr(raw_tbl, 1, 1) != "{") return
+          n = length(raw_tbl)
+          idq = 0; isq = 0; idq1 = 0; isq1 = 0; esc = 0; bd = 0; cd = 0
+          cur_seg = ""; done_tbl = 0
+          for (i = 2; i <= n; i++) {
+            ch = substr(raw_tbl, i, 1)
+            if (idq) {
+              if (esc) { esc = 0; cur_seg = cur_seg ch; continue }
+              if (ch == BS) { esc = 1; cur_seg = cur_seg ch; continue }
+              if (substr(raw_tbl, i, 3) == TRI_DQ) {
+                qrun = 0
+                while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == DQ) qrun++
+                close_cnt = (qrun > 5) ? 5 : qrun
+                idq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+              }
+              cur_seg = cur_seg ch; continue
+            }
+            if (isq) {
+              if (substr(raw_tbl, i, 3) == TRI_SQ) {
+                qrun = 0
+                while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == SQ) qrun++
+                close_cnt = (qrun > 5) ? 5 : qrun
+                isq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+              }
+              cur_seg = cur_seg ch; continue
+            }
+            if (idq1) {
+              if (esc) { esc = 0 }
+              else if (ch == BS) { esc = 1 }
+              else if (ch == DQ) { idq1 = 0 }
+              cur_seg = cur_seg ch; continue
+            }
+            if (isq1) {
+              if (ch == SQ) { isq1 = 0 }
+              cur_seg = cur_seg ch; continue
+            }
+            if (ch == "#") {
+              while (i <= n && substr(raw_tbl, i, 1) != "\n") i++
+              cur_seg = cur_seg " "
+              continue
+            }
+            tri = substr(raw_tbl, i, 3)
+            if (tri == TRI_DQ) { idq = 1; cur_seg = cur_seg TRI_DQ; i += 2; continue }
+            if (tri == TRI_SQ) { isq = 1; cur_seg = cur_seg TRI_SQ; i += 2; continue }
+            if (ch == DQ) { idq1 = 1; cur_seg = cur_seg ch; continue }
+            if (ch == SQ) { isq1 = 1; cur_seg = cur_seg ch; continue }
+            if (ch == "[") { bd++; cur_seg = cur_seg ch; continue }
+            if (ch == "]") { if (bd > 0) bd--; cur_seg = cur_seg ch; continue }
+            if (ch == "{") { cd++; cur_seg = cur_seg ch; continue }
+            if (ch == "}") {
+              if (cd == 0) {
+                done_tbl = 1
+              } else {
+                cd--; cur_seg = cur_seg ch; continue
+              }
+            }
+            if ((done_tbl || ch == ",") && bd == 0 && cd == 0) {
+              gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", cur_seg)
+              if (cur_seg != "") {
+                delete ep
+                ecnt = parse_key_path(cur_seg, ep)
+                if (ecnt == 1) {
+                  vraw = substr(cur_seg, ep["eq_pos"])
+                  apply_oai_field(ep[1], vraw)
+                }
+              }
+              cur_seg = ""
+              if (done_tbl) break
+              continue
+            }
+            if (ch == "\n" || ch == "\r") {
+              cur_seg = cur_seg " "
+            } else {
+              cur_seg = cur_seg ch
+            }
+          }
+        }
+        function parse_inline_model_providers_table(raw_tbl,    n, i, ch, tri, idq, isq, idq1, isq1, esc, bd, cd, qrun, close_cnt, cur_seg, ep, ecnt, vraw, done_tbl) {
+          sub(/^[ \t]+/, "", raw_tbl)
+          if (substr(raw_tbl, 1, 1) != "{") return
+          n = length(raw_tbl)
+          idq = 0; isq = 0; idq1 = 0; isq1 = 0; esc = 0; bd = 0; cd = 0
+          cur_seg = ""; done_tbl = 0
+          for (i = 2; i <= n; i++) {
+            ch = substr(raw_tbl, i, 1)
+            if (idq) {
+              if (esc) { esc = 0; cur_seg = cur_seg ch; continue }
+              if (ch == BS) { esc = 1; cur_seg = cur_seg ch; continue }
+              if (substr(raw_tbl, i, 3) == TRI_DQ) {
+                qrun = 0
+                while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == DQ) qrun++
+                close_cnt = (qrun > 5) ? 5 : qrun
+                idq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+              }
+              cur_seg = cur_seg ch; continue
+            }
+            if (isq) {
+              if (substr(raw_tbl, i, 3) == TRI_SQ) {
+                qrun = 0
+                while (i + qrun <= n && substr(raw_tbl, i + qrun, 1) == SQ) qrun++
+                close_cnt = (qrun > 5) ? 5 : qrun
+                isq = 0; cur_seg = cur_seg substr(raw_tbl, i, close_cnt); i += close_cnt - 1; continue
+              }
+              cur_seg = cur_seg ch; continue
+            }
+            if (idq1) {
+              if (esc) { esc = 0 }
+              else if (ch == BS) { esc = 1 }
+              else if (ch == DQ) { idq1 = 0 }
+              cur_seg = cur_seg ch; continue
+            }
+            if (isq1) {
+              if (ch == SQ) { isq1 = 0 }
+              cur_seg = cur_seg ch; continue
+            }
+            if (ch == "#") {
+              while (i <= n && substr(raw_tbl, i, 1) != "\n") i++
+              cur_seg = cur_seg " "
+              continue
+            }
+            tri = substr(raw_tbl, i, 3)
+            if (tri == TRI_DQ) { idq = 1; cur_seg = cur_seg TRI_DQ; i += 2; continue }
+            if (tri == TRI_SQ) { isq = 1; cur_seg = cur_seg TRI_SQ; i += 2; continue }
+            if (ch == DQ) { idq1 = 1; cur_seg = cur_seg ch; continue }
+            if (ch == SQ) { isq1 = 1; cur_seg = cur_seg ch; continue }
+            if (ch == "[") { bd++; cur_seg = cur_seg ch; continue }
+            if (ch == "]") { if (bd > 0) bd--; cur_seg = cur_seg ch; continue }
+            if (ch == "{") { cd++; cur_seg = cur_seg ch; continue }
+            if (ch == "}") {
+              if (cd == 0) { done_tbl = 1 }
+              else { cd--; cur_seg = cur_seg ch; continue }
+            }
+            if ((done_tbl || ch == ",") && bd == 0 && cd == 0) {
+              gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", cur_seg)
+              if (cur_seg != "") {
+                delete ep
+                ecnt = parse_key_path(cur_seg, ep)
+                if (ecnt == 1 && ep[1] == "OpenAI") {
+                  vraw = substr(cur_seg, ep["eq_pos"])
+                  parse_inline_openai_table(vraw)
+                } else if (ecnt == 2 && ep[1] == "OpenAI") {
+                  vraw = substr(cur_seg, ep["eq_pos"])
+                  apply_oai_field(ep[2], vraw)
+                }
+              }
+              cur_seg = ""
+              if (done_tbl) break
+              continue
+            }
+            if (ch == "\n" || ch == "\r") { cur_seg = cur_seg " " }
+            else { cur_seg = cur_seg ch }
+          }
+        }
         BEGIN {
           init_toml()
-          in_sec = 0; in_oai = 0; cur_provider = ""; ws_ok = 0; ws_to_digits = ""
+          exp_base = trim_slashes(expected_base)
+          in_sec = 0; in_mp = 0; in_oai = 0; in_inline_kind = ""; inline_oai_buf = ""
+          cur_provider = ""; cur_base_url = ""; ws_ok = 0; ws_to_digits = ""
           st["in_dq"] = 0; st["in_sq"] = 0; st["bracket"] = 0; st["brace"] = 0
         }
         {
           line = $0
           if (NR == 1) sub(/^\357\273\277/, "", line)
           sub(/\r$/, "", line)
+          if (in_inline_kind != "") {
+            inline_oai_buf = inline_oai_buf "\n" line
+            scan_toml_state(line, st)
+            if (!st["in_dq"] && !st["in_sq"] && st["bracket"] == 0 && st["brace"] == 0) {
+              if (in_inline_kind == "mp") parse_inline_model_providers_table(inline_oai_buf)
+              else parse_inline_openai_table(inline_oai_buf)
+              in_inline_kind = ""; inline_oai_buf = ""
+            }
+            next
+          }
           in_ml = (st["in_dq"] || st["in_sq"])
           if (!in_ml && st["bracket"] == 0 && st["brace"] == 0) {
             delete hparts
             hcnt = parse_table_header(line, hparts)
             if (hcnt > 0) {
               in_sec = 1
+              in_mp = (!hparts["is_arr"] && hcnt == 1 && hparts[1] == "model_providers") ? 1 : 0
               in_oai = (!hparts["is_arr"] && hcnt == 2 && hparts[1] == "model_providers" && hparts[2] == "OpenAI") ? 1 : 0
             } else {
               delete kparts
               kcnt = parse_key_path(line, kparts)
-              if (kcnt == 1 && !in_sec && kparts[1] == "model_provider") {
-                delete pres
-                if (parse_toml_string_value(line, kparts["eq_pos"], pres)) cur_provider = pres["val"]
-                else cur_provider = ""
-              } else if (in_oai && kcnt == 1 && kparts[1] == "supports_websockets") {
-                v = substr(line, kparts["eq_pos"] + 1)
-                sub(/#.*$/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v)
-                ws_ok = (v == "true") ? 1 : 0
-              } else if (in_oai && kcnt == 1 && kparts[1] == "websocket_connect_timeout_ms") {
-                v = substr(line, kparts["eq_pos"] + 1)
-                sub(/#.*$/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v)
-                if (v ~ /^[0-9][0-9_]*$/ && v !~ /__|_$/ ) {
-                  gsub(/_/, "", v)
-                  if ((v + 0) > 0) ws_to_digits = v
-                  else ws_to_digits = ""
-                } else {
-                  ws_to_digits = ""
+              if (kcnt > 0) {
+                raw_v = substr(line, kparts["eq_pos"])
+                if (!in_sec && kcnt == 1 && kparts[1] == "model_provider") {
+                  delete pres
+                  if (parse_toml_string_value(line, kparts["eq_pos"], pres)) cur_provider = pres["val"]
+                  else cur_provider = ""
+                } else if (in_oai && kcnt == 1) {
+                  apply_oai_field(kparts[1], raw_v)
+                } else if (in_mp && kcnt == 2 && kparts[1] == "OpenAI") {
+                  apply_oai_field(kparts[2], raw_v)
+                } else if (!in_sec && kcnt == 3 && kparts[1] == "model_providers" && kparts[2] == "OpenAI") {
+                  apply_oai_field(kparts[3], raw_v)
+                } else if (!in_sec && kcnt == 1 && kparts[1] == "model_providers") {
+                  trim_v = raw_v
+                  sub(/^[ \t]+/, "", trim_v)
+                  if (substr(trim_v, 1, 1) == "{") {
+                    scan_toml_state(line, st)
+                    if (st["in_dq"] || st["in_sq"] || st["bracket"] > 0 || st["brace"] > 0) {
+                      in_inline_kind = "mp"
+                      inline_oai_buf = trim_v
+                    } else {
+                      parse_inline_model_providers_table(trim_v)
+                    }
+                    next
+                  }
+                } else if ((in_mp && kcnt == 1 && kparts[1] == "OpenAI") || (!in_sec && kcnt == 2 && kparts[1] == "model_providers" && kparts[2] == "OpenAI")) {
+                  trim_v = raw_v
+                  sub(/^[ \t]+/, "", trim_v)
+                  if (substr(trim_v, 1, 1) == "{") {
+                    scan_toml_state(line, st)
+                    if (st["in_dq"] || st["in_sq"] || st["bracket"] > 0 || st["brace"] > 0) {
+                      in_inline_kind = "oai"
+                      inline_oai_buf = trim_v
+                    } else {
+                      parse_inline_openai_table(trim_v)
+                    }
+                    next
+                  }
                 }
               }
             }
@@ -3533,24 +4012,35 @@ PY
         }
         END {
           is_oai_prov = (cur_provider == "OpenAI") ? 1 : 0
-          printf "%d|%d|%s\n", is_oai_prov, (is_oai_prov && ws_ok) ? 1 : 0, is_oai_prov ? ws_to_digits : ""
+          base_match = (is_oai_prov && cur_base_url != "" && cur_base_url == exp_base) ? 1 : 0
+          eff_ok = (is_oai_prov && base_match) ? 1 : 0
+          printf "%d|%d|%d|%s\n", is_oai_prov, base_match, (eff_ok && ws_ok) ? 1 : 0, eff_ok ? ws_to_digits : ""
         }
       ' "$CONFIG_FILE" 2>/dev/null || true)"
 
       local a_is_oai="${audit_res%%|*}"
       local a_r1="${audit_res#*|}"
-      local a_ws_ok="${a_r1%%|*}"
-      local a_ws_to="${a_r1#*|}"
+      local a_base_ok="${a_r1%%|*}"
+      local a_r2="${a_r1#*|}"
+      local a_ws_ok="${a_r2%%|*}"
+      local a_ws_to="${a_r2#*|}"
 
-      if [ "$a_ws_ok" = "1" ]; then
-        ok "本地配置审计: supports_websockets = true 已启用。"
+      if [ "$a_is_oai" != "1" ]; then
+        warn "本地配置审计: 当前 model_provider 未指向 APICloud (OpenAI)；建议运行菜单 1-7 完成一键配置。"
+      elif [ "$a_base_ok" != "1" ]; then
+        warn "本地配置审计: [model_providers.OpenAI].base_url 未指向当前网关 (${clean_base_url})；建议重跑菜单 1-7 同步配置。"
       else
-        warn "本地配置审计: 未启用 supports_websockets = true（当前多轮将走 HTTP 全量重传；建议重跑菜单 1-7 升级配置）。"
-      fi
-      if [ "$a_is_oai" = "1" ] && [ -n "$a_ws_to" ]; then
-        ok "本地配置审计: websocket_connect_timeout_ms = ${a_ws_to}。"
-      else
-        info "本地配置审计: 未设置有效的 websocket_connect_timeout_ms（Codex 默认 15000ms；重跑菜单 1-7 将自动优化为 5000ms）。"
+        ok "本地配置审计: base_url 已指向当前网关 (${clean_base_url})。"
+        if [ "$a_ws_ok" = "1" ]; then
+          ok "本地配置审计: supports_websockets = true 已启用。"
+        else
+          warn "本地配置审计: 未启用 supports_websockets = true（当前多轮将走 HTTP 全量重传；建议重跑菜单 1-7 升级配置）。"
+        fi
+        if [ -n "$a_ws_to" ]; then
+          ok "本地配置审计: websocket_connect_timeout_ms = ${a_ws_to}。"
+        else
+          info "本地配置审计: 未设置有效的 websocket_connect_timeout_ms（Codex 默认 15000ms；重跑菜单 1-7 将自动优化为 5000ms）。"
+        fi
       fi
     fi
 
@@ -3559,43 +4049,39 @@ PY
       return 0
     fi
 
-    # 2. Dual-path /health latency probe (proxy vs direct when proxy env is active)
+    # 2. Dual-path /health & WebSocket reachability probe (respecting NO_PROXY & macOS system proxy hint)
+    local target_host="" target_port=""
+    target_host="$(extract_url_host "$clean_origin")"
+    target_port="$(extract_url_port "$clean_origin")"
     local has_proxy_env=0
     if [ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
       has_proxy_env=1
     fi
+    local proxy_bypassed=0
+    if [ "$has_proxy_env" = "1" ] && host_matches_no_proxy "$target_host" "$target_port"; then
+      proxy_bypassed=1
+    fi
 
     if [ "${APICLOUD_NO_PROXY:-0}" = "1" ]; then
       probe_health_route "直连路径 (APICLOUD_NO_PROXY=1)" "${clean_origin}/health" "1"
-    elif [ "$has_proxy_env" = "1" ]; then
+      probe_ws_route "直连路径 (APICLOUD_NO_PROXY=1)" "${clean_base_url}/responses" "1"
+    elif [ "$has_proxy_env" = "1" ] && [ "$proxy_bypassed" = "0" ]; then
       probe_health_route "当前代理路径" "${clean_origin}/health" "0"
       probe_health_route "无代理直连对比 (--noproxy '*')" "${clean_origin}/health" "1"
+      probe_ws_route "当前代理路径" "${clean_base_url}/responses" "0"
+      probe_ws_route "无代理直连对比 (--noproxy '*')" "${clean_base_url}/responses" "1"
+    elif [ "$proxy_bypassed" = "1" ]; then
+      info "检测到终端代理环境变量，但目标域名 ${target_host} 命中了 NO_PROXY（当前实际直连）。"
+      probe_health_route "当前直连路径 (NO_PROXY 命中)" "${clean_origin}/health" "0"
+      probe_ws_route "当前直连路径 (NO_PROXY 命中)" "${clean_base_url}/responses" "0"
     else
-      probe_health_route "当前直连路径（未检测到终端代理环境变量）" "${clean_origin}/health" "0"
-    fi
-
-    # 3. Read-only WebSocket upgrade reachability probe (no API key sent)
-    local ws_curl_args=(-q --http1.1 -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 8 -H 'User-Agent: codex_cli_rs/0.180.0' -H 'originator: codex_cli_rs' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
-    if [ "${APICLOUD_NO_PROXY:-0}" = "1" ]; then
-      ws_curl_args=(-q --noproxy '*' --http1.1 -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 8 -H 'User-Agent: codex_cli_rs/0.180.0' -H 'originator: codex_cli_rs' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
-    fi
-    local ws_code="000"
-    local ws_rc=0
-    ws_code="$(LC_ALL=C curl "${ws_curl_args[@]}" -- "${clean_base_url}/responses" 2>/dev/null)" || ws_rc=$?
-    [ -z "$ws_code" ] && ws_code="000"
-
-    if [ "$ws_code" = "401" ] || [ "$ws_code" = "101" ] || [ "$ws_code" = "426" ]; then
-      ok "WebSocket 握手路径可达 (${clean_base_url}/responses -> HTTP ${ws_code}，网关 WS 路由畅通)。"
-    elif [ "$ws_code" = "403" ]; then
-      warn "WebSocket 握手探测返回 HTTP 403：可能被企业代理/WAF 阻断 WebSocket Upgrade 或受客户端/IP 访问策略限制。"
-    else
-      local ws_hint=""
-      ws_hint="$(transport_error_hint "$ws_rc")"
-      if [ -n "$ws_hint" ]; then
-        warn "WebSocket 握手探测异常 (HTTP ${ws_code}，${ws_hint})；若企业代理阻断 WS，Codex 将在 5s 后自动回退 HTTP SSE。"
-      else
-        warn "WebSocket 握手探测返回 HTTP ${ws_code}；请检查反向代理是否放行 Upgrade/Connection 头。"
+      if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && command -v scutil >/dev/null 2>&1; then
+        if scutil --proxy 2>/dev/null | LC_ALL=C grep -qE '(HTTPSEnable|HTTPEnable|SOCKSEnable)[[:space:]]*:[[:space:]]*1'; then
+          info "提示：检测到 macOS 系统代理已启用，但当前终端未导出 HTTPS_PROXY/HTTP_PROXY，命令行工具将默认直连。"
+        fi
       fi
+      probe_health_route "当前直连路径（未检测到终端代理环境变量）" "${clean_origin}/health" "0"
+      probe_ws_route "当前直连路径（未检测到终端代理环境变量）" "${clean_base_url}/responses" "0"
     fi
     return 0
   }

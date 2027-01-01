@@ -54,6 +54,19 @@ impl BodyMemoryPermit {
         self.reserved_kb = target_kb;
         Ok(())
     }
+
+    /// Shrink this permit down to `new_total_bytes`, immediately returning excess permits
+    /// back to the shared `BodyMemoryBudget` semaphore.
+    pub fn shrink_to(&mut self, new_total_bytes: usize) {
+        let keep_kb =
+            u32::try_from(new_total_bytes.div_ceil(1024).max(1)).unwrap_or(self.reserved_kb);
+        if keep_kb < self.reserved_kb
+            && let Some(kept) = self._permit.split(keep_kb as usize)
+        {
+            self._permit = kept;
+            self.reserved_kb = keep_kb;
+        }
+    }
 }
 
 impl BodyMemoryBudget {
@@ -100,6 +113,10 @@ impl BodyMemoryBudget {
 
     pub fn available_kb(&self) -> usize {
         self.sem.available_permits()
+    }
+
+    pub fn max_kb(&self) -> u32 {
+        self.max_kb
     }
 }
 
@@ -213,6 +230,14 @@ mod tests {
         // Exceeding total budget returns 400 REQUEST_BODY_TOO_LARGE
         let err_too_large = p.try_grow(&budget, 1024 * 1024 + 1).unwrap_err();
         assert_eq!(err_too_large.status_code(), 400);
+
+        // Shrinking immediately returns excess permits to the shared budget
+        p.shrink_to(64 * 1024);
+        assert_eq!(p.reserved_kb, 64);
+        assert_eq!(budget.available_kb(), 1024 - 600 - 64);
+        // Shrinking to a larger or equal size is a safe no-op
+        p.shrink_to(128 * 1024);
+        assert_eq!(p.reserved_kb, 64);
 
         drop((p, hold));
         assert_eq!(budget.available_kb(), 1024);

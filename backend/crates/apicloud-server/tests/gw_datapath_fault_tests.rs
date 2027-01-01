@@ -1191,7 +1191,7 @@ async fn test_client_and_endpoint_gate_and_auth_boundaries() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
     assert_eq!(v["error"]["code"], "PAYLOAD_TOO_LARGE");
 
     // 6. POST /v1/responses/input_tokens: valid, non-object rejected, duplicate key rejected (R2-120)
@@ -13504,6 +13504,35 @@ async fn test_inbound_zstd_gzip_decompression_and_zip_bomb_guard() {
     )
     .await;
     assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    // 7. Oversized streamed body without Content-Length hits GatewayBytes -> JSON 413 PAYLOAD_TOO_LARGE (never text/plain)
+    let big_chunks = futures_util::stream::iter(vec![
+        Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'a'; 1024 * 1024 + 512])),
+        Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'b'; 1024 * 1024 + 512])),
+    ]);
+    let streamed_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header("user-agent", CODEX_UA)
+        .header("authorization", &auth)
+        .header("content-type", "application/json")
+        .body(Body::from_stream(big_chunks))
+        .unwrap();
+    let streamed_resp = env.app.clone().oneshot(streamed_req).await.unwrap();
+    assert_eq!(streamed_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        streamed_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/json")),
+        "streamed 413 without Content-Length must return JSON envelope"
+    );
+    let streamed_bytes = axum::body::to_bytes(streamed_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let streamed_json: Value = serde_json::from_slice(&streamed_bytes).unwrap();
+    assert_eq!(streamed_json["error"]["code"], "PAYLOAD_TOO_LARGE");
 
     env.shutdown().await;
 }

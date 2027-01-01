@@ -6811,3 +6811,154 @@ fn g32_non_sla_log_separation_pre_header_499_models_etag_and_spend_codes() {
         ue_violations.join("\n")
     );
 }
+
+fn extract_g33_fn_sig_and_body<'a>(cleaned: &'a str, fn_name: &str) -> Option<(&'a str, &'a str)> {
+    let needle = format!("fn {fn_name}(");
+    let mut search_from = 0usize;
+    while let Some(rel) = cleaned[search_from..].find(&needle) {
+        let idx = search_from + rel;
+        let prev_ok = idx == 0
+            || !cleaned.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && cleaned.as_bytes()[idx - 1] != b'_';
+        if prev_ok {
+            let paren_open = idx + needle.len() - 1;
+            if let Some(paren_close) =
+                find_balanced_rust_delimiter(cleaned, paren_open, b'(', b')')
+                && let Some(brace_rel) = cleaned[paren_close + 1..].find('{')
+            {
+                let brace_open = paren_close + 1 + brace_rel;
+                if let Some(brace_close) =
+                    find_balanced_rust_delimiter(cleaned, brace_open, b'{', b'}')
+                {
+                    return Some((
+                        &cleaned[idx..brace_open],
+                        &cleaned[brace_open..=brace_close],
+                    ));
+                }
+            }
+        }
+        search_from = idx + needle.len();
+    }
+    None
+}
+
+fn check_g33_gateway_inbound_decompression_source(src: &str) -> (usize, Vec<String>) {
+    let cleaned = strip_rust_comments(&extract_non_test_source(src));
+    let mut checks = 0usize;
+    let mut violations = Vec::new();
+
+    // 1. Pre-auth middleware must validate Content-Encoding before buffering POST bodies
+    if let Some((_, body)) = extract_g33_fn_sig_and_body(&cleaned, "gateway_pre_auth_middleware") {
+        checks += 1;
+        if !body.contains("parse_inbound_content_encoding") {
+            violations.push(
+                "gateway_pre_auth_middleware must call parse_inbound_content_encoding before buffering POST bodies".into(),
+            );
+        }
+    } else {
+        violations.push("missing gateway_pre_auth_middleware".into());
+    }
+
+    // 2. All 8 data-plane POST handlers must use `GatewayBytes` extractor (never bare `Bytes`, which
+    //    produces plain-text 413 on chunked/streamed requests without Content-Length)
+    let required_handlers = [
+        "responses_http",
+        "responses_compact",
+        "responses_input_tokens",
+        "chat_completions",
+        "embeddings",
+        "images_generations",
+        "images_edits",
+        "alpha_search",
+    ];
+    for name in required_handlers {
+        if let Some((sig, _)) = extract_g33_fn_sig_and_body(&cleaned, name) {
+            checks += 1;
+            if !sig.contains("GatewayBytes(") {
+                violations.push(format!(
+                    "{name} must extract body via GatewayBytes(...) to guarantee JSON 413 envelopes on chunked uploads"
+                ));
+            }
+        } else {
+            violations.push(format!("missing gateway POST handler {name}"));
+        }
+    }
+
+    // 3. All 4 ingress decode entrypoints must call `decode_inbound_request_body`
+    for entry in [
+        "handle_responses_inner",
+        "responses_input_tokens",
+        "alpha_search",
+        "proxy_apikey_json_endpoint",
+    ] {
+        if let Some((_, body)) = extract_g33_fn_sig_and_body(&cleaned, entry) {
+            checks += 1;
+            if !body.contains("decode_inbound_request_body") {
+                violations.push(format!(
+                    "{entry} must decode inbound bodies via decode_inbound_request_body"
+                ));
+            }
+        } else {
+            violations.push(format!("missing ingress entrypoint {entry}"));
+        }
+    }
+
+    // 4. Forbid unbounded decompression helpers in production gateway_routes.rs
+    checks += 1;
+    if cleaned.contains("zstd::stream::decode_all") || cleaned.contains("read_to_end(") {
+        violations.push(
+            "production gateway_routes.rs must never call unbounded zstd::stream::decode_all or read_to_end()".into(),
+        );
+    }
+
+    // 5. `decompress_inbound_bounded` must enforce window accounting & post-decompression shrinking
+    if let Some((_, body)) = extract_g33_fn_sig_and_body(&cleaned, "decompress_inbound_bounded") {
+        checks += 1;
+        if !body.contains("inspect_zstd_first_frame_header")
+            || !body.contains("window_log_max(")
+            || !body.contains("shrink_to(")
+        {
+            violations.push(
+                "decompress_inbound_bounded must inspect zstd window header, cap window_log_max, and shrink_to decoded size".into(),
+            );
+        }
+    } else {
+        violations.push("missing decompress_inbound_bounded".into());
+    }
+
+    (checks, violations)
+}
+
+#[test]
+fn g33_gateway_inbound_decompression_and_json_body_envelope() {
+    // Negative self-checks
+    let bad_src = r#"
+        pub async fn gateway_pre_auth_middleware() {}
+        pub async fn responses_http(body: Bytes) {}
+        pub async fn responses_compact(body: Bytes) {}
+        pub async fn responses_input_tokens(body: Bytes) { let _ = zstd::stream::decode_all(&body[..]); }
+        pub async fn chat_completions(body: Bytes) {}
+        pub async fn embeddings(body: Bytes) {}
+        pub async fn images_generations(body: Bytes) {}
+        pub async fn images_edits(body: Bytes) {}
+        pub async fn alpha_search(body: Bytes) {}
+        async fn handle_responses_inner() {}
+        async fn proxy_apikey_json_endpoint() {}
+        fn decompress_inbound_bounded() {}
+    "#;
+    let (_, bad_hits) = check_g33_gateway_inbound_decompression_source(bad_src);
+    assert!(
+        bad_hits.len() >= 14,
+        "G33 negative self-check must flag bare Bytes, missing pre-auth/decode_inbound/window/shrink, and decode_all; got {bad_hits:?}"
+    );
+
+    let gw_path = repo_root().join("backend/crates/apicloud-server/src/routes/gateway_routes.rs");
+    let gw_src = std::fs::read_to_string(&gw_path).expect("read gateway_routes.rs");
+    let (checks, violations) = check_g33_gateway_inbound_decompression_source(&gw_src);
+    assert_eq!(checks, 15, "G33 non-vacuous check count");
+    assert!(
+        violations.is_empty(),
+        "G33 gateway_routes.rs violations:\n{}",
+        violations.join("\n")
+    );
+}

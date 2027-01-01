@@ -4221,8 +4221,9 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
                 Ok((mut stream, _)) => {
                     if let Some(req) = read_http_request(&mut stream) {
                         let resp = if req.request_line.contains(" /health") {
-                            // Use lowercase `ams` to verify case-insensitive normalization to `AMS`
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCF-Ray: 9abc1234567890ef-ams\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
+                            // Emit a 103 Early Hints block with `sin` before the final 200 block with lowercase `waw`
+                            // to verify final-header-block CF-Ray extraction, case normalization, and expanded EU list
+                            "HTTP/1.1 103 Early Hints\r\nCF-Ray: 0000000000000000-sin\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCF-Ray: 9abc1234567890ef-waw\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
                         } else if req.request_line.contains(" /v1/responses") {
                             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 38\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"API_KEY_REQUIRED\"}}"
                         } else if req.request_line.contains(" /v1/models") {
@@ -4246,47 +4247,159 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
     let base_url = format!("{origin}/v1");
     let script = materialize_script(tmp.path(), &origin, &base_url);
 
-    // 1. Modern config with supports_websockets=true & websocket_connect_timeout_ms=5000
-    let c_modern = tmp.path().join("c_modern");
-    fs::create_dir_all(&c_modern).unwrap();
-    let modern_seed = format!(
-        "# Managed by APICloud ({origin})\nmodel_provider = \"OpenAI\"\nmodel = \"gpt-6.3-astra\"\n\n[model_providers.OpenAI]\nbase_url = \"{base_url}\"\nexperimental_bearer_token = \"sk-secret-must-not-leak-diag\"\nname = \"OpenAI\"\nrequires_openai_auth = false\nsupports_websockets = true\nwebsocket_connect_timeout_ms = 5000\nwire_api = \"responses\"\n"
+    // 1. Modern config with NO spaces around `=` (regression for off-by-one eq_pos+1 bug!):
+    //    `supports_websockets=true` must pass AND `websocket_connect_timeout_ms=15000` must report 15000 (NOT 5000!).
+    let c_nospace = tmp.path().join("c_nospace");
+    fs::create_dir_all(&c_nospace).unwrap();
+    let nospace_seed = format!(
+        "# Managed by APICloud ({origin})\nmodel_provider=\"OpenAI\"\nmodel=\"gpt-6.3-astra\"\n\n[model_providers.OpenAI]\nbase_url=\"{base_url}/\"\nexperimental_bearer_token=\"sk-secret-must-not-leak-diag\"\nname=\"OpenAI\"\nrequires_openai_auth=false\nsupports_websockets=true\nwebsocket_connect_timeout_ms=15000\nwire_api=\"responses\"\n"
     );
-    fs::write(c_modern.join("config.toml"), &modern_seed).unwrap();
+    fs::write(c_nospace.join("config.toml"), &nospace_seed).unwrap();
 
     let (code, stdout, stderr) = run_script_headless_pipe(
         &script,
         &[
             ("HOME", tmp.path().to_str().unwrap()),
-            ("CODEX_HOME", c_modern.to_str().unwrap()),
+            ("CODEX_HOME", c_nospace.to_str().unwrap()),
             ("APICLOUD_NO_PROXY", "1"),
         ],
-        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
+        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"],
         "9\n",
     );
     let out = format!("{stdout}\n{stderr}");
     assert_eq!(code, 0, "option 9 diag failed:\n{out}");
+    assert!(out.contains("base_url 已指向当前网关"), "{out}");
     assert!(out.contains("supports_websockets = true 已启用"), "{out}");
-    assert!(out.contains("websocket_connect_timeout_ms = 5000"), "{out}");
+    assert!(out.contains("websocket_connect_timeout_ms = 15000"), "must not eat first digit:\n{out}");
     assert!(out.contains("HTTP 200"), "{out}");
-    assert!(out.contains("CF PoP: AMS"), "{out}");
-    assert!(out.contains("绕道欧洲节点 (AMS)"), "{out}");
+    assert!(out.contains("CF PoP: WAW"), "{out}");
+    assert!(out.contains("绕道欧洲节点 (WAW)"), "{out}");
     assert!(out.contains("WebSocket 握手路径可达"), "{out}");
     assert!(!out.contains("sk-secret-must-not-leak-diag"), "option 9 must never print API key:\n{out}");
     assert_eq!(
-        fs::read_to_string(c_modern.join("config.toml")).unwrap(),
-        modern_seed,
+        fs::read_to_string(c_nospace.join("config.toml")).unwrap(),
+        nospace_seed,
         "option 9 must be strictly read-only"
     );
-    let backup_files: Vec<_> = fs::read_dir(&c_modern)
+    let backup_files: Vec<_> = fs::read_dir(&c_nospace)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().contains(".bak"))
         .collect();
     assert!(backup_files.is_empty(), "option 9 must not create backups: {backup_files:?}");
 
-    // 2. Legacy / hostile configs: missing fields, array-table [[model_providers.OpenAI]], non-OpenAI provider with pipe,
-    //    and non-numeric/ANSI websocket_connect_timeout_ms must never false-pass or inject escape codes
+    // 1b. TOML 1.0 dotted keys, multiline inline table with 4-quote multiline string & comments,
+    //     `+5_000` positive int, plus NO_PROXY host:port exact match skipping broken HTTPS_PROXY.
+    let c_inline = tmp.path().join("c_inline");
+    fs::create_dir_all(&c_inline).unwrap();
+    fs::write(
+        c_inline.join("config.toml"),
+        format!(
+            "model_provider = \"OpenAI\"\n\n[model_providers]\nOpenAI = {{\n  note = \"\"\"quoted\"\"\"\",\n  base_url = \"{base_url}\", # inline comment with }}\n  supports_websockets = true,\n  websocket_connect_timeout_ms = +5_000,\n}}\n"
+        ),
+    )
+    .unwrap();
+    let (code_in, stdout_in, stderr_in) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_inline.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "0"),
+            ("HTTPS_PROXY", "http://127.0.0.1:1"),
+            ("HTTP_PROXY", "http://127.0.0.1:1"),
+            ("NO_PROXY", &format!("localhost,127.0.0.1:{}", addr.port())),
+        ],
+        &["ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"],
+        "9\n",
+    );
+    let out_in = format!("{stdout_in}\n{stderr_in}");
+    assert_eq!(code_in, 0, "inline table + NO_PROXY diag failed:\n{out_in}");
+    assert!(out_in.contains("base_url 已指向当前网关"), "{out_in}");
+    assert!(out_in.contains("supports_websockets = true 已启用"), "{out_in}");
+    assert!(out_in.contains("websocket_connect_timeout_ms = 5000"), "{out_in}");
+    assert!(out_in.contains("命中了 NO_PROXY"), "{out_in}");
+    assert!(!out_in.contains("无代理直连对比"), "NO_PROXY match should not probe proxy path:\n{out_in}");
+
+    // 1b-2. NO_PROXY negative regressions (curl parity):
+    //       (a) lowercase empty `no_proxy=""` overrides `NO_PROXY=127.0.0.1`
+    //       (b) IPv4 suffix `NO_PROXY=0.1` must NOT match `127.0.0.1`
+    //       (c) mismatched port `NO_PROXY=127.0.0.1:1` must NOT match `127.0.0.1:<port>`
+    for (desc, np_env) in [
+        ("lowercase empty no_proxy overrides NO_PROXY", vec![("NO_PROXY", "127.0.0.1"), ("no_proxy", "")]),
+        ("IPv4 suffix 0.1 must not match 127.0.0.1", vec![("NO_PROXY", "0.1")]),
+        ("mismatched port must not match", vec![("NO_PROXY", "127.0.0.1:1")]),
+    ] {
+        let mut env_pairs = vec![
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_inline.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "0"),
+            ("HTTP_PROXY", "http://127.0.0.1:1"),
+        ];
+        env_pairs.extend(np_env);
+        let (rc_np, out_np_s, err_np_s) = run_script_headless_pipe(
+            &script,
+            &env_pairs,
+            &["HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"],
+            "9\n",
+        );
+        let out_np = format!("{out_np_s}\n{err_np_s}");
+        assert_eq!(rc_np, 0, "{desc} failed:\n{out_np}");
+        assert!(
+            !out_np.contains("命中了 NO_PROXY") && out_np.contains("无代理直连对比"),
+            "{desc}: should NOT falsely bypass proxy:\n{out_np}"
+        );
+    }
+
+    // 1c. Top-level dotted keys + invalid leading-zero TOML integer `05000` rejected + mismatched base_url rejected
+    let c_dotted_bad = tmp.path().join("c_dotted_bad");
+    fs::create_dir_all(&c_dotted_bad).unwrap();
+    fs::write(
+        c_dotted_bad.join("config.toml"),
+        "model_provider = \"OpenAI\"\nmodel_providers.OpenAI.base_url = \"https://other-gateway.example/v1\"\nmodel_providers.OpenAI.supports_websockets = true\nmodel_providers.OpenAI.websocket_connect_timeout_ms = 5000\n",
+    )
+    .unwrap();
+    let (code_mismatch, stdout_m, stderr_m) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_dotted_bad.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "1"),
+        ],
+        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
+        "9\n",
+    );
+    let out_m = format!("{stdout_m}\n{stderr_m}");
+    assert_eq!(code_mismatch, 0, "mismatch diag failed:\n{out_m}");
+    assert!(out_m.contains("base_url 未指向当前网关"), "{out_m}");
+    assert!(!out_m.contains("supports_websockets = true 已启用"), "{out_m}");
+
+    // 1d. Matching base_url with invalid TOML leading-zero integer `05000` & missing supports_websockets
+    let c_leadzero = tmp.path().join("c_leadzero");
+    fs::create_dir_all(&c_leadzero).unwrap();
+    fs::write(
+        c_leadzero.join("config.toml"),
+        format!(
+            "model_provider = \"OpenAI\"\nmodel_providers.OpenAI.base_url = \"{base_url}\"\nmodel_providers.OpenAI.websocket_connect_timeout_ms = 05000\n"
+        ),
+    )
+    .unwrap();
+    let (code_lz, stdout_lz, stderr_lz) = run_script_headless_pipe(
+        &script,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_leadzero.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "1"),
+        ],
+        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
+        "9\n",
+    );
+    let out_lz = format!("{stdout_lz}\n{stderr_lz}");
+    assert_eq!(code_lz, 0, "leadzero diag failed:\n{out_lz}");
+    assert!(out_lz.contains("未启用 supports_websockets = true"), "{out_lz}");
+    assert!(out_lz.contains("未设置有效的 websocket_connect_timeout_ms"), "{out_lz}");
+
+    // 2. Hostile configs: non-OpenAI provider with pipe AND array-table [[model_providers.OpenAI]]
+    //    with ANSI escape timeout must never false-pass or inject escape codes
     let c_legacy = tmp.path().join("c_legacy");
     fs::create_dir_all(&c_legacy).unwrap();
     fs::write(
@@ -4308,8 +4421,7 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
     );
     let out2 = format!("{stdout2}\n{stderr2}");
     assert_eq!(code2, 0, "legacy option 9 diag failed:\n{out2}");
-    assert!(out2.contains("未启用 supports_websockets = true"), "{out2}");
-    assert!(out2.contains("未设置有效的 websocket_connect_timeout_ms"), "{out2}");
+    assert!(out2.contains("当前 model_provider 未指向 APICloud"), "{out2}");
     assert!(!out2.contains("9999"), "hostile websocket_connect_timeout_ms must not echo:\n{out2}");
 
     // 3. Option 1 -> Option 8 restore removes websocket_connect_timeout_ms cleanly while preserving user sections
@@ -4350,7 +4462,8 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
     let _ = TcpStream::connect(addr);
     let _ = handle.join();
 
-    // 4. Option 9 against HTTP 403 WS block (e.g. corporate WAF/proxy blocking Upgrade) must warn, NOT report ok
+    // 4. Option 9 against external plain-text HTTP 403 WS block (e.g. corporate WAF/proxy)
+    //    must warn as non-gateway 403, NOT report ok, and reject malformed CF-Ray
     let listener403 = TcpListener::bind("127.0.0.1:0").expect("bind 403 mock");
     let addr403 = listener403.local_addr().unwrap();
     listener403.set_nonblocking(true).unwrap();
@@ -4364,7 +4477,8 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
                         let resp = if req.request_line.contains(" /health") {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCF-Ray: bad-pop\x1b[31m\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
                         } else {
-                            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden"
+                            // External WAF JSON without OpenAI `{"error":{...}}` envelope must still be flagged as non-gateway 403
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"code\":\"WAF_DENIED\"}"
                         };
                         let _ = stream.write_all(resp.as_bytes());
                         let _ = stream.flush();
@@ -4383,7 +4497,7 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
         &script403,
         &[
             ("HOME", tmp.path().to_str().unwrap()),
-            ("CODEX_HOME", c_modern.to_str().unwrap()),
+            ("CODEX_HOME", c_nospace.to_str().unwrap()),
             ("APICLOUD_NO_PROXY", "1"),
         ],
         &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
@@ -4391,11 +4505,103 @@ fn test_phase1_websocket_timeout_and_option9_network_diagnostics() {
     );
     let out403 = format!("{stdout403}\n{stderr403}");
     assert_eq!(code403, 0, "option 9 403 diag failed:\n{out403}");
-    assert!(out403.contains("返回 HTTP 403"), "403 WS response must trigger warning:\n{out403}");
+    assert!(out403.contains("返回 HTTP 403（非网关响应）"), "403 WS response must trigger external block warning:\n{out403}");
     assert!(!out403.contains("网关 WS 路由畅通"), "403 WS response must NOT report ok:\n{out403}");
     assert!(!out403.contains("CF PoP:"), "malformed CF-Ray with ANSI escape must be rejected:\n{out403}");
 
     stop403.store(true, Ordering::Relaxed);
     let _ = TcpStream::connect(addr403);
     let _ = handle403.join();
+
+    // 5. Option 9 against gateway JSON 403 (`CLIENT_NOT_ALLOWED`) distinguishes gateway policy denial
+    //    AND HTTP 101 Switching Protocols holding TCP socket open exits immediately (< 3s, no 8s hang!).
+    let listener101 = TcpListener::bind("127.0.0.1:0").expect("bind 101 mock");
+    let addr101 = listener101.local_addr().unwrap();
+    listener101.set_nonblocking(true).unwrap();
+    let stop101 = Arc::new(AtomicBool::new(false));
+    let stop101_bg = stop101.clone();
+    let mode_gw403 = Arc::new(AtomicBool::new(false));
+    let mode_gw403_bg = mode_gw403.clone();
+    let handle101 = thread::spawn(move || {
+        let mut held_streams = Vec::new();
+        while !stop101_bg.load(Ordering::Relaxed) {
+            match listener101.accept() {
+                Ok((mut stream, _)) => {
+                    if let Some(req) = read_http_request(&mut stream) {
+                        if req.request_line.contains(" /health") {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCF-Ray: 1111-sin\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        } else if mode_gw403_bg.load(Ordering::Relaxed) {
+                            let body = r#"{"error":{"code":"CLIENT_NOT_ALLOWED","message":"blocked"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        } else {
+                            // Genuine HTTP 101 Switching Protocols that keeps TCP open until server stops!
+                            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            held_streams.push(stream);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held_streams);
+    });
+    let origin101 = format!("http://{addr101}");
+    let script101 = materialize_script(tmp.path(), &origin101, &format!("{origin101}/v1"));
+    let t0 = std::time::Instant::now();
+    let (code101, stdout101, stderr101) = run_script_headless_pipe(
+        &script101,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_nospace.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "1"),
+        ],
+        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
+        "9\n",
+    );
+    let elapsed_101 = t0.elapsed();
+    let out101 = format!("{stdout101}\n{stderr101}");
+    assert_eq!(code101, 0, "option 9 HTTP 101 diag failed:\n{out101}");
+    assert!(out101.contains("HTTP 101"), "{out101}");
+    assert!(out101.contains("网关 WS 路由畅通"), "{out101}");
+    assert!(out101.contains("CF PoP: SIN"), "{out101}");
+    assert!(!out101.contains("绕道欧洲节点"), "{out101}");
+    assert!(
+        elapsed_101 < Duration::from_secs(4),
+        "HTTP 101 probe must exit immediately upon headers instead of hanging 8s (elapsed={elapsed_101:?})"
+    );
+
+    mode_gw403.store(true, Ordering::Relaxed);
+    let (code_gw403, stdout_gw403, stderr_gw403) = run_script_headless_pipe(
+        &script101,
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CODEX_HOME", c_nospace.to_str().unwrap()),
+            ("APICLOUD_NO_PROXY", "1"),
+        ],
+        &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"],
+        "9\n",
+    );
+    let out_gw403 = format!("{stdout_gw403}\n{stderr_gw403}");
+    assert_eq!(code_gw403, 0, "option 9 gateway JSON 403 diag failed:\n{out_gw403}");
+    assert!(
+        out_gw403.contains("收到网关策略拒绝 (HTTP 403, code=CLIENT_NOT_ALLOWED)"),
+        "gateway JSON 403 must report error.code:\n{out_gw403}"
+    );
+
+    stop101.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr101);
+    let _ = handle101.join();
 }

@@ -1,5 +1,6 @@
 use apicloud_core::error::{AppError, ErrorPhase};
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use axum::http::request::Parts;
@@ -119,19 +120,50 @@ where
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(req, state).await {
             Ok(Json(val)) => Ok(Self(val)),
+            Err(rej) => match rej {
+                JsonRejection::MissingJsonContentType(_) => Err(HttpError(AppError::bad_request(
+                    "INVALID_CONTENT_TYPE",
+                    "Expected request header Content-Type: application/json",
+                ))),
+                JsonRejection::BytesRejection(_) => Err(HttpError(AppError::bad_request(
+                    "PAYLOAD_TOO_LARGE",
+                    "Request body could not be read or exceeded size limit",
+                ))),
+                _ => Err(HttpError(AppError::bad_request(
+                    "INVALID_JSON",
+                    "Malformed or invalid JSON request payload",
+                ))),
+            },
+        }
+    }
+}
+
+/// Unified gateway raw-body extractor returning sanitized OpenAI JSON error envelopes
+/// (`HTTP 413 PAYLOAD_TOO_LARGE`) instead of Axum's default plain-text `BytesRejection`
+/// when chunked / HTTP/2 requests without `Content-Length` exceed `DefaultBodyLimit`.
+pub struct GatewayBytes(pub Bytes);
+
+impl<S> FromRequest<S> for GatewayBytes
+where
+    S: Send + Sync,
+{
+    type Rejection = HttpError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Bytes::from_request(req, state).await {
+            Ok(bytes) => Ok(Self(bytes)),
             Err(rej) => {
-                let (code, msg) = match rej {
-                    JsonRejection::MissingJsonContentType(_) => (
-                        "INVALID_CONTENT_TYPE",
-                        "Expected request header Content-Type: application/json",
-                    ),
-                    JsonRejection::BytesRejection(_) => (
+                if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    Err(HttpError(AppError::payload_too_large(
                         "PAYLOAD_TOO_LARGE",
-                        "Request body could not be read or exceeded size limit",
-                    ),
-                    _ => ("INVALID_JSON", "Malformed or invalid JSON request payload"),
-                };
-                Err(HttpError(AppError::bad_request(code, msg)))
+                        "Request body exceeds maximum allowed size",
+                    )))
+                } else {
+                    Err(HttpError(AppError::bad_request(
+                        "INVALID_REQUEST",
+                        "Request body could not be read",
+                    )))
+                }
             }
         }
     }
@@ -429,6 +461,10 @@ mod unit_tests {
                 post(|AppJson(p): AppJson<SamplePayload>| async move { Json(json!({ "count": p.count })) }),
             )
             .route(
+                "/raw",
+                post(|GatewayBytes(b): GatewayBytes| async move { Json(json!({ "len": b.len() })) }),
+            )
+            .route(
                 "/query",
                 get(|AppQuery(q): AppQuery<SampleQuery>| async move { Json(json!({ "page": q.page })) }),
             )
@@ -509,6 +545,50 @@ mod unit_tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "PAYLOAD_TOO_LARGE");
+
+        // GatewayBytes: valid & chunked/streamed oversized payload returns JSON 413 PAYLOAD_TOO_LARGE (never text/plain)
+        let (st, _, body) = decode_response(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/raw")
+                        .body(Body::from("hello"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["len"], 5);
+
+        let stream_chunks = futures_util::stream::iter(vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'x'; 40])),
+            Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'y'; 40])),
+        ]);
+        let resp_big_raw = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/raw")
+                    .body(Body::from_stream(stream_chunks))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp_big_raw
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("application/json")),
+            "GatewayBytes 413 must return JSON envelope, not text/plain"
+        );
+        let (st, _, body) = decode_response(resp_big_raw).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(body["error"]["code"], "PAYLOAD_TOO_LARGE");
 
         // AppQuery: valid & invalid
