@@ -49,6 +49,8 @@ pub struct AccountEwma {
     pub ttft_ms: f64,
     pub error_rate: f64,
     pub samples: u64,
+    /// Successful completions only (never incremented by `record_error` or `record_overload`).
+    pub success_samples: u64,
     /// Consecutive 503/overload errors without a clean success (drives Sticky Escape & exponential backoff).
     pub overload_streak: u32,
     /// Total overload events observed since startup or last admin status reset.
@@ -65,6 +67,7 @@ impl Default for AccountEwma {
             ttft_ms: 2500.0,
             error_rate: 0.0,
             samples: 0,
+            success_samples: 0,
             overload_streak: 0,
             overload_count: 0,
             last_overload_at: None,
@@ -81,6 +84,7 @@ pub struct AccountHealthTelemetry {
     pub ttft_ms: f64,
     pub error_rate: f64,
     pub samples: u64,
+    pub success_samples: u64,
     pub overload_streak: u32,
     pub overload_count: u64,
     pub rpm_1m: usize,
@@ -182,6 +186,7 @@ impl EwmaTracker {
             entry.error_rate *= 1.0 - ALPHA;
         }
         entry.samples += 1;
+        entry.success_samples += 1;
         entry.overload_streak = 0;
         entry.recent_stream_timeouts.clear();
         prune_window(&mut entry.recent_forbidden_403s, now, FORBIDDEN_403_WINDOW);
@@ -202,6 +207,7 @@ impl EwmaTracker {
             entry.error_rate *= 1.0 - ALPHA;
         }
         entry.samples += 1;
+        entry.success_samples += 1;
         entry.overload_streak = 0;
         entry.recent_stream_timeouts.clear();
         prune_window(&mut entry.recent_forbidden_403s, now, FORBIDDEN_403_WINDOW);
@@ -549,6 +555,7 @@ impl EwmaTracker {
                 ttft_ms: r.ttft_ms,
                 error_rate: r.error_rate,
                 samples: r.samples,
+                success_samples: r.success_samples,
                 overload_streak: active_streak,
                 overload_count: r.overload_count,
                 rpm_1m,
@@ -560,6 +567,7 @@ impl EwmaTracker {
                 ttft_ms: 2500.0,
                 error_rate: 0.0,
                 samples: 0,
+                success_samples: 0,
                 overload_streak: 0,
                 overload_count: 0,
                 rpm_1m: 0,
@@ -825,12 +833,25 @@ mod tests {
             ttft_ms: 500.0,
             error_rate,
             samples,
+            success_samples: samples,
             overload_streak,
             overload_count: overload_streak as u64,
             rpm_1m: 0,
             stream_timeout_10m: 0,
             forbidden_403_3h: 0,
         };
+        // Verify `success_samples` ignores error/overload and only increments on clean successes
+        let s_tracker = EwmaTracker::new();
+        s_tracker.record_error_at(99, t0);
+        s_tracker.record_overload_at(99, t0);
+        let st_fail_only = s_tracker.get_at(99, t0);
+        assert_eq!(st_fail_only.samples, 2);
+        assert_eq!(st_fail_only.success_samples, 0);
+        s_tracker.record_success_at(99, 250.0, t0);
+        s_tracker.record_success_no_ttft_at(99, t0);
+        let st_after_ok = s_tracker.get_at(99, t0);
+        assert_eq!(st_after_ok.samples, 4);
+        assert_eq!(st_after_ok.success_samples, 2);
         assert_eq!(mk(10, 0.9, 5).effective_concurrency(8, false), 8);
         assert_eq!(mk(10, 0.9, 5).effective_concurrency(1, true), 1);
         assert_eq!(mk(10, 0.9, 5).effective_concurrency(0, true), 1);

@@ -780,7 +780,6 @@ const WS_PREDIAL_DEBOUNCE_MAX_ENTRIES: usize = 4096;
 const WS_PREDIAL_STICKY_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(80);
 const WS_PREDIAL_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const WS_PREDIAL_OK_HANDOFF_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-const WS_PREDIAL_ERR_HANDOFF_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn prune_ws_predial_debounce_if_full(key: &(String, i64), now_inst: Instant) {
     if !WS_PREDIAL_DEBOUNCE.contains_key(key)
@@ -5962,10 +5961,8 @@ fn prepare_ws_dial_params(
     })
 }
 
-type WsDialOutcome = Result<
-    (apicloud_openai::ws::CheckedOutWs, Option<i64>),
-    (Box<apicloud_openai::ws::WsDialFailure>, Option<i64>),
->;
+/// Ready-connection payload handed off by `PendingWsPredial` (compile-time Ok-only invariant).
+type PredialReadyConn = (apicloud_openai::ws::CheckedOutWs, Option<i64>);
 
 /// Full isolation match key for speculative WS pre-dial handoff.
 /// Covers account, primary/backup proxy IDs + full config fingerprints + primary fallback_mode,
@@ -6005,7 +6002,7 @@ impl PredialMatchKey {
 
 type PredialClaimReq = (
     PredialMatchKey,
-    tokio::sync::oneshot::Sender<Option<WsDialOutcome>>,
+    tokio::sync::oneshot::Sender<Option<PredialReadyConn>>,
 );
 
 /// Non-blocking session-owned speculative upstream WS pre-dial handle.
@@ -6017,7 +6014,7 @@ struct PendingWsPredial {
 }
 
 impl PendingWsPredial {
-    async fn claim(mut self, key: PredialMatchKey) -> Option<WsDialOutcome> {
+    async fn claim(mut self, key: PredialMatchKey) -> Option<PredialReadyConn> {
         let tx = self.claim_tx.take()?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         if tx.send((key, reply_tx)).is_err() {
@@ -6052,9 +6049,12 @@ async fn return_or_close_predial_conn(
 
 /// Immediately spawn (0ms non-blocking) a session-owned speculative upstream WSS pre-dial task
 /// tracked by `state.bg_tasks`. Guards against amplification via `(node_id, api_key_id)` debounce,
-/// zero-quota blocking, per-key `UpstreamWsPool::try_acquire_predial_slot` dedup & global cap,
-/// `force_fresh = true`, `apply_h2_cooldowns = false`, full `PredialMatchKey` + `eviction_epoch`
-/// verification, and bounded handoff TTLs (5s Ok -> `checkin` into keepalive pool, 2s Err -> drop).
+/// zero-quota blocking, verified-account health gate (`ewma.success_samples >= 1`, no active
+/// overload/high-error degradation), per-key `UpstreamWsPool::try_acquire_predial_slot` dedup &
+/// global cap, `force_fresh = true`, `apply_h2_cooldowns = false`, full `PredialMatchKey` +
+/// `eviction_epoch` verification, and Ok-only handoff (5s Ok -> `checkin` into keepalive pool;
+/// any speculative Err is dropped so real turns always run standard `apply_h2_cooldowns = true`
+/// dial & H2 fallback accounting).
 fn spawn_session_ws_predial(
     state: &AppState,
     snap: &Arc<ApiKeyAuthSnapshot>,
@@ -6130,6 +6130,8 @@ fn spawn_session_ws_predial(
             return;
         }
 
+        let eligible_accs: Vec<Arc<AccountSnapshot>> =
+            ready.iter().map(|c| c.acc.clone()).collect();
         let target = if let Some(sh) = sticky_bg.as_deref() {
             let sticky_res = tokio::select! {
                 biased;
@@ -6143,13 +6145,14 @@ fn spawn_session_ws_predial(
                 Ok(Ok(Some(sticky_aid))) => {
                     ready.iter().find(|c| c.acc.id == sticky_aid).and_then(|cand| {
                         let ewma = state_bg.ewma.get(sticky_aid);
-                        let sc = &settings.scheduler;
-                        let escape_likely = sc.sticky_escape_enabled
-                            && (ewma.overload_streak >= 2
-                                || (ewma.samples >= 3
-                                    && (ewma.ttft_ms > sc.sticky_escape_ttft_ms
-                                        || ewma.error_rate >= sc.sticky_escape_error_rate)));
-                        if escape_likely {
+                        // Reuse AccountScheduler::should_sticky_escape directly so pool-wide slow
+                        // conditions and overload/error thresholds match live routing 1:1.
+                        if state_bg.scheduler.should_sticky_escape(
+                            sticky_aid,
+                            &ewma,
+                            &eligible_accs,
+                            &settings.scheduler,
+                        ) {
                             None
                         } else {
                             Some(cand.clone())
@@ -6171,6 +6174,17 @@ fn spawn_session_ws_predial(
         else {
             return;
         };
+        // Only speculatively pre-dial accounts with at least one verified healthy success
+        // (`success_samples > 0`) and not currently degraded/overloaded (protects both sticky
+        // and single-account pools from pre-dialing cold, error-only, or overloaded accounts).
+        let acc_ewma = state_bg.ewma.get(acc.id);
+        if acc_ewma.success_samples == 0
+            || acc_ewma.overload_streak > 0
+            || (acc_ewma.samples >= 3
+                && acc_ewma.error_rate > settings.scheduler.sticky_escape_error_rate)
+        {
+            return;
+        }
         let Ok(dial) = prepare_ws_dial_params(
             &state_bg,
             &acc,
@@ -6191,7 +6205,8 @@ fn spawn_session_ws_predial(
         );
 
         // If the first turn already arrived while resolving sticky/metadata, abort early on mismatch.
-        let mut claimed_reply: Option<tokio::sync::oneshot::Sender<Option<WsDialOutcome>>> = None;
+        let mut claimed_reply: Option<tokio::sync::oneshot::Sender<Option<PredialReadyConn>>> =
+            None;
         match claim_rx.try_recv() {
             Ok((req_key, reply_tx)) => {
                 if req_key != my_key {
@@ -6204,6 +6219,14 @@ fn spawn_session_ws_predial(
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
         }
 
+        if (cancel_bg.is_cancelled() && claimed_reply.is_none())
+            || state_bg.shutdown_token.is_cancelled()
+        {
+            if let Some(reply_tx) = claimed_reply {
+                let _ = reply_tx.send(None);
+            }
+            return;
+        }
         let pool_key =
             UpstreamWsPool::make_key(acc.id, primary_proxy.as_deref(), dial.compat_key.clone());
         let Some(_slot_guard) = state_bg.ws_pool.try_acquire_predial_slot(pool_key).await else {
@@ -6275,7 +6298,7 @@ fn spawn_session_ws_predial(
                         && !conn.is_expired()
                         && state_bg.ws_pool.eviction_epoch() == start_epoch
                     {
-                        if let Err(Some(Ok((c, _)))) = reply_tx.send(Some(Ok((conn, px_id)))) {
+                        if let Err(Some((c, _))) = reply_tx.send(Some((conn, px_id))) {
                             return_or_close_predial_conn(
                                 &state_bg.ws_pool,
                                 &state_bg.shutdown_token,
@@ -6303,9 +6326,7 @@ fn spawn_session_ws_predial(
                                     && !conn.is_expired()
                                     && state_bg.ws_pool.eviction_epoch() == start_epoch
                                 {
-                                    if let Err(Some(Ok((c, _)))) =
-                                        reply_tx.send(Some(Ok((conn, px_id))))
-                                    {
+                                    if let Err(Some((c, _))) = reply_tx.send(Some((conn, px_id))) {
                                         return_or_close_predial_conn(
                                             &state_bg.ws_pool,
                                             &state_bg.shutdown_token,
@@ -6348,30 +6369,18 @@ fn spawn_session_ws_predial(
                 }
             }
             Err((fail, px_id)) => {
+                // Never hand off speculative dial failures (which ran with `apply_h2_cooldowns = false`):
+                // return `None` so the real first turn performs a standard `apply_h2_cooldowns = true`
+                // dial with accurate H2 fallback accounting and without penalizing healthy accounts on
+                // speculative transient blips.
+                debug!(
+                    account_id = acc.id,
+                    proxy_id = ?px_id,
+                    status = ?fail.status,
+                    "Discarding speculative WS pre-dial failure so real turn dials cleanly"
+                );
                 if let Some(reply_tx) = claimed_reply {
-                    if state_bg.ws_pool.eviction_epoch() == start_epoch {
-                        let _ = reply_tx.send(Some(Err((fail, px_id))));
-                    } else {
-                        let _ = reply_tx.send(None);
-                    }
-                    return;
-                }
-                // Only hand off a fresh handshake error if the first turn arrives within 2s;
-                // stale errors are discarded so they never replay later against a healthy account.
-                tokio::select! {
-                    biased;
-                    claim_res = &mut claim_rx => {
-                        if let Ok((req_key, reply_tx)) = claim_res {
-                            if req_key == my_key
-                                && state_bg.ws_pool.eviction_epoch() == start_epoch
-                            {
-                                let _ = reply_tx.send(Some(Err((fail, px_id))));
-                            } else {
-                                let _ = reply_tx.send(None);
-                            }
-                        }
-                    }
-                    _ = tokio::time::sleep(WS_PREDIAL_ERR_HANDOFF_TTL) => {}
+                    let _ = reply_tx.send(None);
                 }
             }
         }
@@ -6778,7 +6787,7 @@ async fn run_ws_session(
                                 }
                             };
 
-                            let predial_outcome = if ws_attempt == 0 {
+                            let predial_conn = if ws_attempt == 0 {
                                 if let Some(pd) = pending_predial.take() {
                                     let match_key = PredialMatchKey::build(
                                         acc.id,
@@ -6796,8 +6805,8 @@ async fn run_ws_session(
                                 None
                             };
 
-                            let ws_dial_result = match predial_outcome {
-                                Some(res) => res,
+                            let ws_dial_result = match predial_conn {
+                                Some(ready_pair) => Ok(ready_pair),
                                 None => {
                                     checkout_or_dial_ws_with_proxy_failover(
                                         &state,
@@ -9899,6 +9908,7 @@ pub async fn list_models(
                 state
                     .models_l1
                     .insert(cache_key.clone(), (env.etag.clone(), raw_l2));
+                spawn_prewarm_models_encoded(&state, env.etag.clone(), env.body.clone());
                 return build_cached_json_response_precompressed(
                     &state.models_encoded_l1,
                     &headers,
@@ -9912,6 +9922,7 @@ pub async fn list_models(
                 state
                     .models_l1
                     .insert(cache_key.clone(), (env.etag.clone(), raw_l2));
+                spawn_prewarm_models_encoded(&state, env.etag.clone(), env.body.clone());
                 spawn_models_swr_refresh(
                     state.clone(),
                     sf_guard,
@@ -9967,6 +9978,7 @@ pub async fn list_models(
                 state
                     .models_l1
                     .insert(cache_key.clone(), (etag.clone(), wrapped));
+                spawn_prewarm_models_encoded(&state, etag.clone(), raw_l2.clone());
                 return build_cached_json_response_precompressed(
                     &state.models_encoded_l1,
                     &headers,
@@ -10200,6 +10212,13 @@ fn encode_models_body_sync(raw: &[u8], encoding: &'static str) -> Option<Bytes> 
     }
 }
 
+fn headers_match_if_none_match(req_headers: &HeaderMap, current_etag: &str) -> bool {
+    req_headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .any(|v| v.to_str().is_ok_and(|inm| etag_matches_if_none_match(inm, current_etag)))
+}
+
 async fn build_cached_json_response_precompressed(
     encoded_cache: &moka::future::Cache<(String, &'static str), Option<Bytes>>,
     req_headers: &HeaderMap,
@@ -10229,11 +10248,7 @@ async fn build_cached_json_response_precompressed(
         let actual_encoding = compressed_opt.as_ref().map(|_| encoding);
         let rep_etag = representation_etag(etag, actual_encoding);
 
-        if let Some(inm) = req_headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            && etag_matches_if_none_match(inm, &rep_etag)
-        {
+        if headers_match_if_none_match(req_headers, &rep_etag) {
             return Ok(Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(header::ETAG, &rep_etag)
@@ -10280,12 +10295,8 @@ fn build_cached_json_response(
     body: String,
     cache_status: &str,
 ) -> ApiResult<Response> {
-    // R2-130 / R2-200: Weak/multi ETag matching + `Cache-Control: private, no-store` + consistent `Vary`.
-    if let Some(inm) = req_headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        && etag_matches_if_none_match(inm, etag)
-    {
+    // R2-130 / R2-200: Weak/multi ETag matching across all `If-None-Match` headers + consistent `Vary`.
+    if headers_match_if_none_match(req_headers, etag) {
         return Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(header::ETAG, etag)
@@ -12819,10 +12830,12 @@ mod unit_tests {
             assert_eq!(decoded, body.as_bytes(), "roundtrip mismatch for {enc}");
         }
 
-        // 3a. Matching representation ETag returns 304 Not Modified with representation ETag & raw x-models-etag
+        // 3a. Matching representation ETag (including across multiple `If-None-Match` headers per RFC 9110 §13.1.2)
+        //     returns 304 Not Modified with representation ETag & raw x-models-etag
         let br_rep_etag = representation_etag(&etag, Some("br"));
         let mut h304 = mk_hdr("br, gzip");
-        h304.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&br_rep_etag).unwrap());
+        h304.append(header::IF_NONE_MATCH, HeaderValue::from_static("\"other-etag\""));
+        h304.append(header::IF_NONE_MATCH, HeaderValue::from_str(&br_rep_etag).unwrap());
         let r304 = build_cached_json_response_precompressed(
             &cache,
             &h304,

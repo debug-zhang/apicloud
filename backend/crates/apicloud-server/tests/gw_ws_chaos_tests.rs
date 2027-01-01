@@ -5734,8 +5734,121 @@ async fn test_ws_speculative_predial_sticky_reuse_escape_and_eviction_invariants
         }
     };
 
-    // 1. Sticky hit pre-dials upstream BEFORE client sends first `response.create`, and first turn
-    //    claims the warm in-flight/ready socket with total upstream handshakes == 1 (zero duplicate dial).
+    // 0a. Cold account (`samples == 0, success_samples == 0`) MUST NOT trigger speculative pre-dial
+    //     on WS upgrade. Hold the cold WS open while a concurrent control WS pinned to healthy `aid2`
+    //     completes its full Redis-sticky + pre-dial path (zero-sleep deterministic barrier).
+    let key_cold0 = "sk-pd-c0-5555555555555555555555";
+    let key_cold_err = "sk-pd-ce-6666666666666666666666";
+    let key_ctrl0 = "sk-pd-b0-7777777777777777777777";
+    let key_ctrl1 = "sk-pd-b1-8888888888888888888888";
+    let kid_cold0 = env.create_api_key(uid, gid, key_cold0).await;
+    let kid_cold_err = env.create_api_key(uid, gid, key_cold_err).await;
+    let kid_ctrl0 = env.create_api_key(uid, gid, key_ctrl0).await;
+    let kid_ctrl1 = env.create_api_key(uid, gid, key_ctrl1).await;
+    env.state.ewma.record_success(aid2, 150.0);
+    pin_sticky(env.state.clone(), "pd-cold-zero", aid1).await;
+    pin_sticky(env.state.clone(), "pd-ctrl-0", aid2).await;
+    {
+        let ws_cold = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {key_cold0}"))
+            .header("session-id", "pd-cold-zero")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        let ws_ctrl = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {key_ctrl0}"))
+            .header("session-id", "pd-ctrl-0")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        let mut ctrl_done = false;
+        for _ in 0..100 {
+            if !up2.recorded_handshakes().await.is_empty() {
+                ctrl_done = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ctrl_done, "control pre-dial to healthy aid2 must complete as deterministic barrier");
+        assert_eq!(
+            up1.recorded_handshakes().await.len(),
+            0,
+            "cold account with zero verified successes must NOT trigger speculative pre-dial"
+        );
+        let _ = ws_cold.close(CloseCode::NORMAL, "").await;
+        let _ = ws_ctrl.close(CloseCode::NORMAL, "").await;
+    }
+    env.assert_ws_leases_zero(uid, &[kid_cold0, kid_ctrl0], &[aid1, aid2])
+        .await;
+
+    // 0b. Error-only cold account (`samples == 1, success_samples == 0`) MUST ALSO be blocked from
+    //     speculative pre-dial (even though `samples > 0`), verified under the same control barrier.
+    env.state.ws_pool.evict_all();
+    let up2_before_0b = up2.recorded_handshakes().await.len();
+    env.state.ewma.record_error(aid1);
+    assert_eq!(env.state.ewma.get(aid1).samples, 1);
+    assert_eq!(env.state.ewma.get(aid1).success_samples, 0);
+    pin_sticky(env.state.clone(), "pd-cold-err", aid1).await;
+    pin_sticky(env.state.clone(), "pd-ctrl-1", aid2).await;
+    {
+        let ws_cold = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {key_cold_err}"))
+            .header("session-id", "pd-cold-err")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        let ws_ctrl = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {key_ctrl1}"))
+            .header("session-id", "pd-ctrl-1")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+        let mut ctrl_done = false;
+        for _ in 0..100 {
+            if up2.recorded_handshakes().await.len() > up2_before_0b {
+                ctrl_done = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(ctrl_done, "control pre-dial to healthy aid2 must complete for 0b barrier");
+        assert_eq!(
+            up1.recorded_handshakes().await.len(),
+            0,
+            "error-only account (`success_samples == 0`) must NOT trigger speculative pre-dial"
+        );
+        let _ = ws_cold.close(CloseCode::NORMAL, "").await;
+        let _ = ws_ctrl.close(CloseCode::NORMAL, "").await;
+    }
+    env.assert_ws_leases_zero(uid, &[kid_cold_err, kid_ctrl1], &[aid1, aid2])
+        .await;
+    env.state.ewma.reset_account(aid1);
+    env.state.ws_pool.evict_all();
+
+    // 1. Sticky hit on a verified healthy account (`success_samples >= 1`) pre-dials upstream BEFORE
+    //    client sends first `response.create`, and first turn claims the warm socket with total
+    //    upstream handshakes == 1 (zero duplicate dial).
+    env.state.ewma.record_success(aid1, 150.0);
     pin_sticky(env.state.clone(), "pd-sticky-1", aid1).await;
     {
         let mut ws = ws_client()
@@ -5775,8 +5888,84 @@ async fn test_ws_speculative_predial_sticky_reuse_escape_and_eviction_invariants
         let _ = ws.close(CloseCode::NORMAL, "").await;
     }
 
+    // 1b. Speculative pre-dial handshake error MUST be discarded (never handed off to penalize a
+    //     healthy account or bypass apply_h2_cooldowns = true); real turn dials fresh and succeeds.
+    let key_err_drop = "sk-pd-ed-4444444444444444444444";
+    let kid_err_drop = env.create_api_key(uid, gid, key_err_drop).await;
+    env.state.ws_pool.evict_all();
+    let up1_before_err = up1.recorded_handshakes().await.len();
+    up1.push_handshake(MockWsHandshake::RejectHttp {
+        status: 503,
+        headers: vec![],
+        body: "transient predial 503".into(),
+    })
+    .await;
+    pin_sticky(env.state.clone(), "pd-err-discard", aid1).await;
+    {
+        let mut ws = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {key_err_drop}"))
+            .header("session-id", "pd-err-discard")
+            .send()
+            .await
+            .unwrap()
+            .into_websocket()
+            .await
+            .unwrap();
+
+        let mut saw_predial_reject = false;
+        for _ in 0..100 {
+            if up1.recorded_handshakes().await.len() == up1_before_err + 1 {
+                saw_predial_reject = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(saw_predial_reject, "expected speculative pre-dial attempt to hit mock 503");
+
+        ws.send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "real turn after predial err"})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        let frames = recv_ws_json_until_terminal(&mut ws).await;
+        assert_eq!(
+            frames.last().unwrap()["response"]["id"],
+            "resp_pd_up1",
+            "discarded speculative pre-dial error must let real turn dial aid1 fresh and succeed"
+        );
+        assert_eq!(
+            up1.recorded_handshakes().await.len(),
+            up1_before_err + 2,
+            "real turn must perform its own fresh dial after speculative pre-dial error is discarded"
+        );
+        let ov_after: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT overload_until FROM accounts WHERE id = $1")
+                .bind(aid1)
+                .fetch_one(&env.state.db)
+                .await
+                .unwrap();
+        assert!(
+            ov_after.is_none(),
+            "discarded speculative pre-dial error must NEVER put healthy account into overload cooldown"
+        );
+        let ewma_after = env.state.ewma.get(aid1);
+        assert_eq!(
+            ewma_after.overload_count, 0,
+            "discarded speculative pre-dial error must NOT pollute in-memory EWMA overload_count"
+        );
+        assert_eq!(
+            ewma_after.overload_streak, 0,
+            "discarded speculative pre-dial error must NOT pollute in-memory EWMA overload_streak"
+        );
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+    }
+
     // 2. Zero-quota blocked key MUST NOT trigger speculative pre-dial upstream handshakes.
     env.state.ws_pool.evict_all();
+    let up2_before_zero = up2.recorded_handshakes().await.len();
     pin_sticky(env.state.clone(), "pd-zero-q", aid2).await;
     {
         let mut ws = ws_client()
@@ -5799,7 +5988,7 @@ async fn test_ws_speculative_predial_sticky_reuse_escape_and_eviction_invariants
         assert_eq!(frames.last().unwrap()["error"]["code"], "ADMISSION_REJECTED");
         assert_eq!(
             up2.recorded_handshakes().await.len(),
-            0,
+            up2_before_zero,
             "zero-quota key must never trigger upstream speculative WS pre-dial"
         );
         let _ = ws.close(CloseCode::NORMAL, "").await;
@@ -5885,7 +6074,21 @@ async fn test_ws_speculative_predial_sticky_reuse_escape_and_eviction_invariants
         let _ = ws.close(CloseCode::NORMAL, "").await;
     }
 
-    env.assert_ws_leases_zero(uid, &[kid1, kid2, kid3, kid_zero], &[aid1, aid2])
-        .await;
+    env.assert_ws_leases_zero(
+        uid,
+        &[
+            kid1,
+            kid2,
+            kid3,
+            kid_zero,
+            kid_err_drop,
+            kid_cold0,
+            kid_cold_err,
+            kid_ctrl0,
+            kid_ctrl1,
+        ],
+        &[aid1, aid2],
+    )
+    .await;
     env.shutdown().await;
 }

@@ -325,7 +325,7 @@ server {
 ### Linux 宿主机、容器与边缘路由建议
 
 - **BBR + 低队列 `sysctl` 调优**：启用 `net.core.default_qdisc=fq`、`net.ipv4.tcp_congestion_control=bbr`、`net.ipv4.tcp_notsent_lowat=16384`（压低 H2/SSE 内核发送队列堆积）、`net.ipv4.tcp_slow_start_after_idle=0` 与 `net.core.somaxconn=16384`。注意多队列（`mq`）虚拟网卡不会自动替换已生效的 `fq_codel`，需通过 `tc qdisc show dev eth0` 核实并在开机服务中为各队列挂载 `fq pacing`。
-- **单机专属零 NAT 容器模式（可选）**：专属单机网关可将 `apicloud`、PostgreSQL 19 与 Redis 8 切至 `network_mode: host`，消除 `docker-proxy`/veth/SNAT 额外跳数并直接继承宿主机 TCP 调优——**前提是三者严格仅绑定 `127.0.0.1`（`8080`/`5432`/`6379`）且由宿主机/云防火墙兜底拦截外部访问**，并同步配置 `TRUST_PROXY_HEADERS=true`、`TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128` 与 `PROXY_IP_HEADER`。
+- **单机专属零 NAT 容器模式（可选）**：专属单机网关可将 `apicloud`、PostgreSQL 19 与 Redis 8 切至 `network_mode: host`，消除 `docker-proxy`/veth/SNAT 额外跳数并直接继承宿主机 TCP 调优——**前提是三者严格仅绑定 `127.0.0.1`（APICloud 须显式设 `SERVER_HOST=127.0.0.1`，切勿仅设 `BIND_HOST`；端口 `8080`/`5432`/`6379`）且由宿主机/云防火墙兜底拦截外部访问**，并同步配置 `TRUST_PROXY_HEADERS=true`、`TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128` 与 `PROXY_IP_HEADER`。
 - **CDN 代理与直连路由权衡**：主域名建议保持在 CDN/WAF 后（开启 HTTP/3、安全 `GET`/`HEAD` 边缘 0-RTT、H2 优先级、Brotli、WebSockets 与免费 **Smart Tiered Caching** 智能分层缓存，使远端边缘经近源上层节点复用 H2 回源）以隐藏源站 IP 并吸收扫描与 DDoS。注意部分免费 CDN 的 Anycast 可能将未挂代理的跨境直连绕道至远端节点；与其直接把源站 443 裸奔开放给 `0.0.0.0/0`，更推荐结合团队代理节点、办公网固定 IP 白名单入口或独立无状态中转机做权衡。
 - **上游出口代理与账号池卫生**：静态 SOCKS5/HTTPS 出口代理建议靠近网关宿主机部署以降低 TCP RTT；单代理建议绑定 `≤ 5` 个 OAuth 账号，并避免频繁更换活跃 OAuth 账号的 `proxy_id`。
 
@@ -337,7 +337,8 @@ server {
 
 | 环境变量 | 必填 | 默认值 | 说明 |
 | :--- | :---: | :--- | :--- |
-| `BIND_HOST` / `SERVER_PORT` | 否 | `127.0.0.1` / `8080` | 服务监听地址与端口 |
+| `SERVER_HOST` / `SERVER_PORT` | 否 | `127.0.0.1` / `8080` | 二进制进程实际读取的 HTTP 监听地址与端口（裸二进制默认 `127.0.0.1`；Docker 镜像与默认 bridge `docker-compose.yml` 均内置 `ENV SERVER_HOST=0.0.0.0`，因此使用容器 `network_mode: host` 时**必须显式设置 `SERVER_HOST=127.0.0.1`**） |
+| `BIND_HOST` | 否 | `127.0.0.1` | 仅用于默认 Docker Compose bridge `ports:` 宿主机端口映射绑定地址（二进制进程本身不读取） |
 | `TZ` | 否 | `Asia/Shanghai` | `1d` / `7d` 自然周期限额计算时区 |
 | `RUST_LOG` | 否 | `info` | 初始日志级别（支持后台免重启热切换） |
 | `BODY_MEMORY_BUDGET_MB` / `MAX_BODY_SIZE_BYTES` | 否 | `512` / `268435456` | 全局在途请求体内存预算上限与单请求体上限（`256 MiB`） |

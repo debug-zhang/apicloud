@@ -1466,6 +1466,69 @@ async fn test_models_cache_allowlist_and_single_model() {
         Some("HIT-L1")
     );
 
+    // Large manifest HIT-L2 refill MUST trigger background prewarm of br/zstd/gzip in `models_encoded_l1`
+    // even when the inbound L2-hit request did not send `Accept-Encoding`.
+    let big_manifest = json!({
+        "models": (0..40).map(|i| json!({
+            "slug": format!("gpt-5.{i}"),
+            "display_name": format!("GPT-5.{i}"),
+            "description": "Large prewarmable model catalog entry for L2 refill verification"
+        })).collect::<Vec<_>>()
+    })
+    .to_string();
+    let big_etag = apicloud_openai::catalog::compute_etag(big_manifest.as_bytes());
+    env.state.models_l1.invalidate_all();
+    env.state.models_encoded_l1.invalidate_all();
+    set_models_manifest_cache(&env.state.redis, &cache_key_codex, &big_manifest, 600)
+        .await
+        .unwrap();
+    let (st_big_l2, h_big_l2, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/models?client_version=0.180.0",
+        &[("user-agent", CODEX_UA), ("authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(st_big_l2, StatusCode::OK);
+    assert_eq!(
+        h_big_l2.get("x-cache-status").and_then(|v| v.to_str().ok()),
+        Some("HIT-L2")
+    );
+    let mut prewarmed_all = false;
+    for _ in 0..100 {
+        let has_br = env
+            .state
+            .models_encoded_l1
+            .get(&(big_etag.clone(), "br"))
+            .await
+            .flatten()
+            .is_some();
+        let has_zstd = env
+            .state
+            .models_encoded_l1
+            .get(&(big_etag.clone(), "zstd"))
+            .await
+            .flatten()
+            .is_some();
+        let has_gzip = env
+            .state
+            .models_encoded_l1
+            .get(&(big_etag.clone(), "gzip"))
+            .await
+            .flatten()
+            .is_some();
+        if has_br && has_zstd && has_gzip {
+            prewarmed_all = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        prewarmed_all,
+        "HIT-L2 refill must prewarm br/zstd/gzip in models_encoded_l1"
+    );
+
     // R2-035: `?client_version=0.180.0&format=standard` MUST return standard OpenAI list (`data[]`), not `models[]`!
     let (st, h_std, b_std) = send_json(
         &env.app,

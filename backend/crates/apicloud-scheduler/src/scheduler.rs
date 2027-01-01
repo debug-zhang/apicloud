@@ -308,7 +308,7 @@ impl AccountScheduler {
     /// - Pure TTFT escape (`overload_streak < 2 && error_rate <= threshold`) requires a meaningfully healthier
     ///   schedulable alternative in the same eligible pool (`alt.samples >= 3`, `alt.ttft_ms < target.ttft_ms * 0.7`,
     ///   `alt.ttft_ms <= sticky_escape_ttft_ms`, not overloaded/error-degraded) to prevent full-pool ping-pong escapes.
-    fn should_sticky_escape(
+    pub fn should_sticky_escape(
         &self,
         target_id: i64,
         ewma: &crate::ewma::AccountHealthTelemetry,

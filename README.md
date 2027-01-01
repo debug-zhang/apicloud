@@ -325,7 +325,7 @@ server {
 ### Linux Host, Container & Edge Routing Tips
 
 - **BBR + Low-Queue `sysctl` Tuning**: Enable `net.core.default_qdisc=fq`, `net.ipv4.tcp_congestion_control=bbr`, `net.ipv4.tcp_notsent_lowat=16384` (minimizes H2/SSE kernel send-buffer bloat), `net.ipv4.tcp_slow_start_after_idle=0`, and `net.core.somaxconn=16384`. On multi-queue (`mq`) virtual NICs, verify `tc qdisc show dev eth0` and attach `fq pacing` per queue if the interface still defaults to `fq_codel`.
-- **Zero-NAT Host Networking (Dedicated Gateway Hosts)**: On a dedicated single-purpose VPS, running `apicloud`, PostgreSQL 19, and Redis 8 with `network_mode: host` removes `docker-proxy` / veth / SNAT latency and inherits host TCP tuning directly — **provided all three services strictly bind to `127.0.0.1` (`8080`, `5432`, `6379`) and host/cloud firewalls block external access**. Remember to set `TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128`, and `PROXY_IP_HEADER` accordingly.
+- **Zero-NAT Host Networking (Dedicated Gateway Hosts)**: On a dedicated single-purpose VPS, running `apicloud`, PostgreSQL 19, and Redis 8 with `network_mode: host` removes `docker-proxy` / veth / SNAT latency and inherits host TCP tuning directly — **provided all three services strictly bind to `127.0.0.1` (`SERVER_HOST=127.0.0.1` for APICloud, NOT just `BIND_HOST`; ports `8080`, `5432`, `6379`) and host/cloud firewalls block external access**. Remember to set `TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128`, and `PROXY_IP_HEADER` accordingly.
 - **CDN Edge vs. Direct Trade-offs**: Keeping your primary domain behind a CDN/WAF (with HTTP/3, edge 0-RTT for safe `GET`/`HEAD`, H2 Prioritization, Brotli, WebSockets, and free **Smart Tiered Caching** enabled so distant PoPs funnel through a nearby upper-tier node over persistent H2 connections) hides the origin IP and absorbs scans/DDoS. Note that free-tier CDN Anycast may route unproxied cross-border traffic through distant PoPs; rather than exposing the primary origin to `0.0.0.0/0`, prefer either team proxy access, an allowlisted corporate-IP entry, or an isolated low-cost stateless relay hop.
 - **Upstream Proxy Hygiene**: Place static SOCKS5/HTTPS exit proxies geographically close to the APICloud host (low TCP RTT), keep `≤ 5` OAuth accounts per proxy, and avoid frequently changing `proxy_id` on active OAuth accounts.
 
@@ -337,7 +337,8 @@ All runtime environment variables are listed in [deploy/.env.example](deploy/.en
 
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `BIND_HOST` / `SERVER_PORT` | No | `127.0.0.1` / `8080` | HTTP listen address and port |
+| `SERVER_HOST` / `SERVER_PORT` | No | `127.0.0.1` / `8080` | HTTP listen address and port read by the binary (`127.0.0.1` bare-binary default; Docker images and bridge `docker-compose.yml` set `ENV SERVER_HOST=0.0.0.0`, so `network_mode: host` containers **must** explicitly set `SERVER_HOST=127.0.0.1`) |
+| `BIND_HOST` | No | `127.0.0.1` | Host interface binding for Docker Compose bridge `ports:` mapping only (not read by the binary) |
 | `TZ` | No | `Asia/Shanghai` | Business timezone for `1d` / `7d` calendar quota windows |
 | `RUST_LOG` | No | `info` | Initial log level (hot-reloadable in Admin Settings) |
 | `BODY_MEMORY_BUDGET_MB` / `MAX_BODY_SIZE_BYTES` | No | `512` / `268435456` | Global in-flight request body memory cap and single-request size cap (`256 MiB`) |
