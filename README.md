@@ -127,16 +127,16 @@ Edit `.env` to configure your secrets (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `J
 docker compose up -d
 ```
 
-> **Tip**: Pre-built `linux/amd64` images are published to GHCR at `ghcr.io/debug-zhang/apicloud:0.2.2` and `ghcr.io/debug-zhang/apicloud:latest`, and macOS Apple Silicon (`arm64`) `apicloud-edge` release assets (`manifest.json`, `SHA256SUMS.txt`, and an ad-hoc signed binary `.tar.gz` archive) are attached to GitHub Releases.
+> **Tip**: Pre-built `linux/amd64` images are published to GHCR at `ghcr.io/debug-zhang/apicloud:0.2.3` and `ghcr.io/debug-zhang/apicloud:latest`, and macOS Apple Silicon (`arm64`) `apicloud-edge` release assets (`manifest.json`, `SHA256SUMS.txt`, and an ad-hoc signed binary `.tar.gz` archive) are attached to GitHub Releases.
 
 Verify service health and readiness:
 
 ```bash
 curl -fsS http://127.0.0.1:8080/health
-# {"service":"apicloud","status":"ok","version":"0.2.2"}
+# {"service":"apicloud","status":"ok","version":"0.2.3"}
 
 curl -fsS http://127.0.0.1:8080/readyz
-# {"postgres":"ok","redis":"ok","status":"ready","version":"0.2.2"}
+# {"postgres":"ok","redis":"ok","status":"ready","version":"0.2.3"}
 ```
 
 ### Initial Team Setup Checklist
@@ -441,6 +441,6 @@ APICLOUD_ALLOW_DESTRUCTIVE_TESTS=1 \
 
 ## 🙏 Acknowledgments & License
 
-- This README describes the `v0.2.2` release (`main` source tree; check `git log` or GitHub Releases for version history).
+- This README describes the `v0.2.3` release (`main` source tree; check `git log` or GitHub Releases for version history).
 - Informed by real-world OpenAI gateway protocol practices from the open-source community (including [sub2api](https://github.com/Wei-Shaw/sub2api) and [new-api](https://github.com/QuantumNous/new-api)).
 - Licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** — see [LICENSE](LICENSE), [CLAUDE.md](CLAUDE.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
