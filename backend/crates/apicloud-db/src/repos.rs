@@ -662,6 +662,8 @@ pub async fn set_account_error(pool: &PgPool, account_id: i64, message: &str) ->
 }
 
 /// Update Codex 5h/7d snapshot in `accounts.extra` (and sync `expires_at` if subscription_expires_at present).
+/// Deep-merges `codex_extra_limits` (bounded to 8 deterministic C-collated keys) in PostgreSQL so
+/// stale in-memory snapshots or mixed HTTP/WS delta updates never clobber sibling model families.
 pub async fn update_account_codex_extra(
     pool: &PgPool,
     account_id: i64,
@@ -671,7 +673,39 @@ pub async fn update_account_codex_extra(
     sqlx::query(
         r#"
         UPDATE accounts
-        SET extra = COALESCE(extra, '{}'::jsonb) || $2::jsonb,
+        SET extra = CASE
+                WHEN ($2::jsonb ? 'codex_extra_limits')
+                     AND jsonb_typeof($2::jsonb -> 'codex_extra_limits') = 'object'
+                THEN (
+                    CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END
+                    || $2::jsonb
+                ) || jsonb_build_object(
+                    'codex_extra_limits',
+                    COALESCE(
+                        (
+                            SELECT jsonb_object_agg(k, v)
+                            FROM (
+                                SELECT k, v
+                                FROM jsonb_each(
+                                    CASE
+                                        WHEN jsonb_typeof(extra) = 'object'
+                                             AND jsonb_typeof(extra -> 'codex_extra_limits') = 'object'
+                                        THEN (extra -> 'codex_extra_limits') || ($2::jsonb -> 'codex_extra_limits')
+                                        ELSE ($2::jsonb -> 'codex_extra_limits')
+                                    END
+                                ) AS merged(k, v)
+                                ORDER BY k COLLATE "C" ASC
+                                LIMIT 8
+                            ) bounded
+                        ),
+                        '{}'::jsonb
+                    )
+                )
+                ELSE (
+                    CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END
+                    || $2::jsonb
+                )
+            END,
             expires_at = COALESCE($3, expires_at),
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
@@ -1265,6 +1299,132 @@ mod tests {
                 .unwrap();
         assert_eq!(extra_val.get("codex_5h_used").and_then(|v| v.as_i64()), Some(42));
         assert_eq!(extra_val.get("codex_7d_used").and_then(|v| v.as_i64()), Some(10));
+
+        // Second-level JSONB merge for `codex_extra_limits` preserves sibling families across
+        // stale snapshots / mixed HTTP+WS writes and caps deterministically at 8 families.
+        update_account_codex_extra(
+            &pool,
+            seed.account_id,
+            serde_json::json!({
+                "codex_extra_limits": {
+                    "codex-bengalfox": { "primary_used_percent": 35.0 }
+                }
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        update_account_codex_extra(
+            &pool,
+            seed.account_id,
+            serde_json::json!({
+                "codex_extra_limits": {
+                    "codex-spark": { "primary_used_percent": 15.0 }
+                }
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        let merged_extra: serde_json::Value =
+            sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            merged_extra.pointer("/codex_extra_limits/codex-bengalfox/primary_used_percent").and_then(|v| v.as_f64()),
+            Some(35.0)
+        );
+        assert_eq!(
+            merged_extra.pointer("/codex_extra_limits/codex-spark/primary_used_percent").and_then(|v| v.as_f64()),
+            Some(15.0)
+        );
+        let mut overflow_fams = serde_json::Map::new();
+        for i in 0..8 {
+            overflow_fams.insert(format!("fam-{i:02}"), serde_json::json!({ "primary_used_percent": i as f64 }));
+        }
+        update_account_codex_extra(
+            &pool,
+            seed.account_id,
+            serde_json::json!({ "codex_extra_limits": overflow_fams }),
+            None,
+        )
+        .await
+        .unwrap();
+        let capped_extra: serde_json::Value =
+            sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let capped_obj = capped_extra["codex_extra_limits"].as_object().unwrap();
+        assert_eq!(capped_obj.len(), 8, "codex_extra_limits must be bounded to 8 families in PG");
+        assert!(capped_obj.contains_key("codex-bengalfox"));
+        assert!(capped_obj.contains_key("codex-spark"));
+        assert!(capped_obj.contains_key("fam-00"));
+        assert!(!capped_obj.contains_key("fam-07"));
+
+        // Non-object historical dirty `extra` / `codex_extra_limits`, empty `{}`, and C-collated `-` vs `_` ordering:
+        sqlx::query("UPDATE accounts SET extra = '[]'::jsonb WHERE id = $1")
+            .bind(seed.account_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        update_account_codex_extra(
+            &pool,
+            seed.account_id,
+            serde_json::json!({ "codex_extra_limits": {} }),
+            None,
+        )
+        .await
+        .unwrap();
+        let empty_obj_extra: serde_json::Value =
+            sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(empty_obj_extra["codex_extra_limits"], serde_json::json!({}));
+
+        sqlx::query(
+            r#"UPDATE accounts SET extra = jsonb_build_object('codex_extra_limits', '"bad"'::jsonb) WHERE id = $1"#,
+        )
+            .bind(seed.account_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // ASCII C collation: '-' (0x2D) sorts strictly before '_' (0x5F), matching Rust BTreeMap.
+        update_account_codex_extra(
+            &pool,
+            seed.account_id,
+            serde_json::json!({
+                "codex_extra_limits": {
+                    "codex-z": { "primary_used_percent": 1.0 },
+                    "codex_a": { "primary_used_percent": 2.0 },
+                    "codex-0": { "primary_used_percent": 3.0 },
+                    "codex-1": { "primary_used_percent": 4.0 },
+                    "codex-2": { "primary_used_percent": 5.0 },
+                    "codex-3": { "primary_used_percent": 6.0 },
+                    "codex-4": { "primary_used_percent": 7.0 },
+                    "codex-5": { "primary_used_percent": 8.0 },
+                    "codex-6": { "primary_used_percent": 9.0 }
+                }
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        let c_order_extra: serde_json::Value =
+            sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+                .bind(seed.account_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let c_obj = c_order_extra["codex_extra_limits"].as_object().unwrap();
+        assert_eq!(c_obj.len(), 8);
+        assert!(c_obj.contains_key("codex-z"), "COLLATE C must keep '-' (0x2D) ahead of '_' (0x5F)");
+        assert!(!c_obj.contains_key("codex_a"), "COLLATE C must evict '_' (0x5F) after 8 '-' keys");
 
         // Expired account gets auto-paused
         let paused = auto_pause_expired_accounts(&pool).await.unwrap();

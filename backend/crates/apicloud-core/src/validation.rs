@@ -347,7 +347,7 @@ pub fn optional_limit_to_redis_micros(limit: Option<Decimal>) -> AppResult<i64> 
 /// Find the earliest valid local Unix timestamp for the start of `date` in `tz`.
 /// Handles spring-forward midnight DST gaps (e.g. `America/Havana`, `America/Santiago` where
 /// `00:00:00` does not exist) by advancing to the first valid local minute instead of falling back to UTC (R2-073, R2-262).
-fn local_day_start_epoch(date: NaiveDate, tz: Tz) -> Option<i64> {
+pub fn local_day_start_epoch(date: NaiveDate, tz: Tz) -> Option<i64> {
     for mins in 0..=240u32 {
         if let Some(t) = NaiveTime::from_hms_opt(mins / 60, mins % 60, 0)
             && let Some(dt) = tz.from_local_datetime(&date.and_time(t)).earliest()

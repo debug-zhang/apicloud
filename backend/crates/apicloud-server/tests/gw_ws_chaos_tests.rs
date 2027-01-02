@@ -6126,6 +6126,12 @@ async fn test_ws_ingress_multiplier_codex_metadata_and_rate_limits_e2e() {
                                 }
                             }),
                             json!({
+                                "type": "codex.response.metadata",
+                                "headers": {
+                                    "X-Model-Etag": "\"only-ws-per-model-v1\""
+                                }
+                            }),
+                            json!({
                                 "type": "responsesapi.websocket_timing",
                                 "timing_metrics": {"connect_ms": 12}
                             }),
@@ -6293,13 +6299,23 @@ async fn test_ws_ingress_multiplier_codex_metadata_and_rate_limits_e2e() {
     let frames = recv_ws_json_until_terminal(&mut conns[0]).await;
     assert_eq!(frames.last().unwrap()["type"], "response.completed");
 
-    let meta_frame = frames
+    let meta_frames: Vec<&Value> = frames
         .iter()
-        .find(|f| f["type"] == "codex.response.metadata")
-        .expect("codex.response.metadata frame forwarded");
-    assert_eq!(meta_frame["headers"]["x-models-etag"], json!("\"local-sha-gzip\""));
-    assert!(meta_frame["headers"].get("X-Model-Etag").is_none());
-    assert!(meta_frame["headers"].get("x-model-etag").is_none());
+        .filter(|f| f["type"] == "codex.response.metadata")
+        .collect();
+    assert_eq!(meta_frames.len(), 2, "both codex.response.metadata frames must be forwarded");
+    assert_eq!(meta_frames[0]["headers"]["x-models-etag"], json!("\"local-sha-gzip\""));
+    assert!(meta_frames[0]["headers"].get("X-Model-Etag").is_none());
+    assert!(meta_frames[0]["headers"].get("x-model-etag").is_none());
+    assert_eq!(
+        meta_frames[1]["headers"]["X-Model-Etag"],
+        json!("\"only-ws-per-model-v1\""),
+        "WS metadata frame with standalone per-model X-Model-Etag must pass through untouched"
+    );
+    assert!(
+        meta_frames[1]["headers"].get("x-models-etag").is_none(),
+        "WS metadata frame with only X-Model-Etag must not have catalog x-models-etag injected"
+    );
 
     // Wait for async `codex.rate_limits` persistence (primary + deep-merged sub-family)
     let mut persisted_rl = false;

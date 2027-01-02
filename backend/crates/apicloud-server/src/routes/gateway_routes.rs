@@ -10,7 +10,8 @@ use apicloud_core::domain::{
 use apicloud_core::error::{AppError, ErrorCategory, ErrorPhase};
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, decimal_usd_to_micros,
-    effective_calendar_usage, effective_rolling_5h_usage, reject_nul_bytes, safe_pagination,
+    effective_calendar_usage, effective_rolling_5h_usage, local_day_start_epoch, reject_nul_bytes,
+    safe_pagination,
 };
 use apicloud_db::repos::{
     set_account_error, set_account_overload, set_account_rate_limited,
@@ -70,7 +71,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use chrono::{Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{Datelike, Duration, NaiveDate, Utc};
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -183,7 +184,17 @@ fn resolve_downstream_codex_models_etag(
         &canonical_codex_client_version(codex_cfg),
     );
     let fallback_key = codex_manifest_cache_key(&snap.group, &req_ver, "codex");
-    let l1_entry = state.models_l1.get(&fallback_key)?;
+    // `codex-rs` queries `GET /models` with `client_version_to_whole()` (e.g. `0.181.0`) while
+    // sending full prerelease strings (`0.181.0-alpha.34`) on `/v1/responses`; fall back to the
+    // stripped whole version when the prerelease key is absent from `models_l1`.
+    let l1_entry = state.models_l1.get(&fallback_key).or_else(|| {
+        let (whole_ver, _) = req_ver.split_once('-')?;
+        if whole_ver.is_empty() {
+            return None;
+        }
+        let whole_key = codex_manifest_cache_key(&snap.group, whole_ver, "codex");
+        state.models_l1.get(&whole_key)
+    })?;
     let (l1_etag, body_len) = extract_l1_models_etag_and_len(&l1_entry);
     let enc = if body_len >= PRECOMPRESS_MIN_BYTES {
         negotiate_precompressed_encoding(inbound_headers)
@@ -199,9 +210,9 @@ fn align_downstream_codex_models_etag_headers(
     inbound_headers: &HeaderMap,
     dst: &mut HeaderMap,
 ) {
-    let has_plural = dst.contains_key("x-models-etag");
-    let has_singular = dst.contains_key("x-model-etag");
-    if !has_plural && !has_singular {
+    // Only rewrite catalog-level plural `x-models-etag` (`EtagHint::Catalog`); preserve standalone
+    // per-model singular `x-model-etag` (`EtagHint::Model`) untouched.
+    if !dst.contains_key("x-models-etag") {
         return;
     }
     let settings = state.settings.load();
@@ -248,15 +259,15 @@ fn parse_ws_rate_limit_reset_epoch(
     (epoch >= min_reset_at && epoch <= max_reset_at).then_some(epoch)
 }
 
-/// Extract an `accounts.extra` JSON patch from an upstream WS `"codex.rate_limits"` event
+/// Extract an `accounts.extra` JSON delta patch from an upstream WS `"codex.rate_limits"` event
 /// (matching `codex-rs/codex-api/src/rate_limits.rs` and HTTP `parse_codex_ratelimit_headers`:
 /// singular `reset_at` bounded to `[now - 1d, now + 365d]`, `metered_limit_name` -> `limit_name`
 /// -> `limit_id` validated against ASCII `[a-z0-9_-]{1,48}`, primary window routing by
-/// `window_minutes <= 360`, `credits.balance` string/number, and deep-merging `codex_extra_limits`
-/// with `i64` Unix epoch `primary_reset_at`/`secondary_reset_at` so HTTP and WS stay schema-aligned).
+/// `window_minutes <= 360`, `credits.balance` string/number, and delta-only `codex_extra_limits`
+/// with `i64` Unix epoch `primary_reset_at`/`secondary_reset_at` so stale in-memory snapshots
+/// never roll back sibling families persisted by PG second-level JSONB merge).
 fn extract_codex_quota_patch_from_ws_rate_limits(
     ev: &Value,
-    acc_extra: &Value,
     now_utc: chrono::DateTime<Utc>,
 ) -> Option<Value> {
     if ev.get("type").and_then(Value::as_str) != Some("codex.rate_limits") {
@@ -379,16 +390,6 @@ fn extract_codex_quota_patch_from_ws_rate_limits(
     } else if let Some(family) = validated_sub_family
         && (p_used.is_some() || s_used.is_some() || p_reset.is_some() || s_reset.is_some())
     {
-        let mut fam_map: std::collections::BTreeMap<String, Value> = acc_extra
-            .get("codex_extra_limits")
-            .and_then(Value::as_object)
-            .map(|obj| {
-                obj.iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let mut fam_obj = serde_json::Map::new();
         if let Some(u) = p_used {
             fam_obj.insert("primary_used_percent".into(), json!(u));
@@ -408,15 +409,8 @@ fn extract_codex_quota_patch_from_ws_rate_limits(
         if let Some(m) = s_mins {
             fam_obj.insert("secondary_window_minutes".into(), json!(m));
         }
-        fam_map.insert(family, Value::Object(fam_obj));
-        while fam_map.len() > 8 {
-            if let Some(last_key) = fam_map.keys().next_back().cloned() {
-                fam_map.remove(&last_key);
-            } else {
-                break;
-            }
-        }
-        let extra_obj: serde_json::Map<String, Value> = fam_map.into_iter().collect();
+        let mut extra_obj = serde_json::Map::new();
+        extra_obj.insert(family, Value::Object(fam_obj));
         patch.insert("codex_extra_limits".into(), Value::Object(extra_obj));
         patch.insert("codex_usage_updated_at".into(), json!(now_rfc));
     }
@@ -430,32 +424,40 @@ fn extract_codex_quota_patch_from_ws_rate_limits(
 
 fn merge_ws_rate_limits_patch(
     acc_patch: &mut Option<serde_json::Map<String, Value>>,
-    acc_extra: &Value,
     ev: &Value,
     now_utc: chrono::DateTime<Utc>,
 ) {
-    // Use already-accumulated `codex_extra_limits` in this turn as the merge base so multiple
-    // sub-family `codex.rate_limits` frames in the same turn never overwrite each other.
-    let working_extra = if let Some(existing_extra) = acc_patch
-        .as_ref()
-        .and_then(|m| m.get("codex_extra_limits"))
-    {
-        let mut obj = acc_extra.as_object().cloned().unwrap_or_default();
-        obj.insert("codex_extra_limits".into(), existing_extra.clone());
-        Value::Object(obj)
-    } else {
-        acc_extra.clone()
-    };
-
     let Some(Value::Object(next_patch)) =
-        extract_codex_quota_patch_from_ws_rate_limits(ev, &working_extra, now_utc)
+        extract_codex_quota_patch_from_ws_rate_limits(ev, now_utc)
     else {
         return;
     };
 
     let target = acc_patch.get_or_insert_with(serde_json::Map::new);
     for (k, v) in next_patch {
-        target.insert(k, v);
+        if k == "codex_extra_limits"
+            && let Value::Object(new_fams) = v
+        {
+            let mut fam_map: std::collections::BTreeMap<String, Value> = target
+                .get("codex_extra_limits")
+                .and_then(Value::as_object)
+                .map(|obj| obj.iter().map(|(fk, fv)| (fk.clone(), fv.clone())).collect())
+                .unwrap_or_default();
+            for (fk, fv) in new_fams {
+                fam_map.insert(fk, fv);
+            }
+            while fam_map.len() > 8 {
+                if let Some(last_key) = fam_map.keys().next_back().cloned() {
+                    fam_map.remove(&last_key);
+                } else {
+                    break;
+                }
+            }
+            let extra_obj: serde_json::Map<String, Value> = fam_map.into_iter().collect();
+            target.insert("codex_extra_limits".into(), Value::Object(extra_obj));
+        } else {
+            target.insert(k, v);
+        }
     }
 }
 
@@ -492,9 +494,10 @@ fn persist_codex_quota_patch_async_if_allowed(
 }
 
 /// Process a WS `"response.metadata"` / `"codex.response.metadata"` frame case-insensitively:
-/// records `x-codex-turn-state` provenance, feeds raw `x-models-etag`/`x-model-etag` into
+/// records `x-codex-turn-state` provenance, feeds catalog-level plural `x-models-etag` into
 /// passive refresh, and rewrites the downstream JSON `headers` with the gateway's exact
-/// served `ETag` when available. Returns `true` if `ev` was mutated and must be re-serialized.
+/// served `ETag` when available (preserving standalone per-model `x-model-etag` untouched).
+/// Returns `true` if `ev` was mutated and must be re-serialized.
 #[allow(clippy::too_many_arguments)]
 fn process_and_rewrite_ws_metadata_headers(
     state: &AppState,
@@ -516,14 +519,13 @@ fn process_and_rewrite_ws_metadata_headers(
         let val_str = v.as_str().map(str::trim).filter(|s| !s.is_empty());
         if k.eq_ignore_ascii_case("x-codex-turn-state") && val_str.is_some() {
             saw_turn_state = true;
-        } else if k.eq_ignore_ascii_case("x-models-etag") || k.eq_ignore_ascii_case("x-model-etag")
-        {
+        } else if k.eq_ignore_ascii_case("x-models-etag") {
             etag_keys.push(k.clone());
-            if let Some(s) = val_str
-                && (observed_models_etag.is_none() || k.eq_ignore_ascii_case("x-models-etag"))
-            {
+            if let Some(s) = val_str {
                 observed_models_etag = Some(s.to_string());
             }
+        } else if k.eq_ignore_ascii_case("x-model-etag") {
+            etag_keys.push(k.clone());
         }
     }
 
@@ -991,8 +993,7 @@ fn should_persist_codex_quota_patch(
             != acc_extra.get("codex_rate_limit_reached_type"))
         || (patch.get("codex_active_limit").is_some()
             && patch.get("codex_active_limit") != acc_extra.get("codex_active_limit"))
-        || (patch.get("codex_extra_limits").is_some()
-            && patch.get("codex_extra_limits") != acc_extra.get("codex_extra_limits"))
+        || extra_limits_patch_changed(acc_extra, patch, now)
         || (patch.get("plan_type").is_some()
             && patch.get("plan_type") != acc_extra.get("plan_type"));
 
@@ -1142,42 +1143,228 @@ static CODEX_QUOTA_PERSIST_DEBOUNCE: LazyLock<DashMap<(String, i64), Instant>> =
     LazyLock::new(DashMap::new);
 
 const CODEX_EXTRA_LIMITS_LAST_DIGEST_MAX_ENTRIES: usize = 2048;
-static CODEX_EXTRA_LIMITS_LAST_DIGEST: LazyLock<DashMap<(String, i64), [u8; 32]>> =
+
+#[derive(Default, Clone)]
+struct ExtraQuietPersistState {
+    /// Snapshot baseline timestamp (`codex_usage_updated_at` / `codex_quota_updated_at`) when this
+    /// entry was recorded; any scheduler snapshot reload invalidates stale quiet-persist entries.
+    snapshot_updated_at: Option<String>,
+    reached_type: Option<Value>,
+    active_limit: Option<Value>,
+    plan_type: Option<Value>,
+    extra_limits: std::collections::BTreeMap<String, Value>,
+}
+
+fn snapshot_extra_updated_marker(acc_extra: &Value) -> Option<String> {
+    acc_extra
+        .get("codex_usage_updated_at")
+        .or_else(|| acc_extra.get("codex_quota_updated_at"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+static CODEX_EXTRA_LIMITS_LAST_DIGEST: LazyLock<DashMap<(String, i64), ExtraQuietPersistState>> =
     LazyLock::new(DashMap::new);
 
-fn codex_extra_limits_digest(patch: &Value) -> Option<[u8; 32]> {
+/// Normalize a single `codex_extra_limits` model-family entry for change detection and dedup:
+/// - ignores relative countdown `*_reset_after_seconds` (which decrements every second),
+/// - suppresses idle `used <= 0` reset-timestamp drift near `now`, and
+/// - quantizes `primary_reset_at`/`secondary_reset_at` to 60s buckets so ±1-2s upstream jitter
+///   does not defeat quiet-persistence deduplication.
+fn normalize_extra_limit_family_for_dedup(val: &Value, now_utc: chrono::DateTime<Utc>) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    let mut out = serde_json::Map::new();
+    let now_ts = now_utc.timestamp();
+
+    let parse_reset_epoch = |v: Option<&Value>| -> Option<i64> {
+        let v = v?;
+        if let Some(ts) = v.as_i64() {
+            return Some(ts);
+        }
+        if let Some(f) = v.as_f64()
+            && f.is_finite()
+        {
+            return Some(f.round() as i64);
+        }
+        if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            return trimmed.parse::<i64>().ok().or_else(|| {
+                chrono::DateTime::parse_from_rfc3339(trimmed)
+                    .ok()
+                    .map(|dt| dt.timestamp())
+            });
+        }
+        None
+    };
+
+    for (used_k, win_k, reset_k) in [
+        (
+            "primary_used_percent",
+            "primary_window_minutes",
+            "primary_reset_at",
+        ),
+        (
+            "secondary_used_percent",
+            "secondary_window_minutes",
+            "secondary_reset_at",
+        ),
+    ] {
+        let used = parse_json_f64(obj.get(used_k));
+        if let Some(u) = used {
+            out.insert(used_k.into(), json!(u));
+        }
+        if let Some(m) = obj.get(win_k).and_then(Value::as_i64) {
+            out.insert(win_k.into(), json!(m));
+        }
+        if let Some(ts) = parse_reset_epoch(obj.get(reset_k)) {
+            let idle_drift = used.unwrap_or(0.0) <= 0.0 && ts <= now_ts.saturating_add(60);
+            if !idle_drift {
+                out.insert(reset_k.into(), json!(ts.div_euclid(60)));
+            }
+        }
+    }
+
+    Value::Object(out)
+}
+
+fn extra_limits_patch_changed(
+    acc_extra: &Value,
+    patch: &Value,
+    now_utc: chrono::DateTime<Utc>,
+) -> bool {
+    let Some(patch_fams) = patch.get("codex_extra_limits").and_then(Value::as_object) else {
+        return false;
+    };
+    let acc_fams = acc_extra
+        .get("codex_extra_limits")
+        .and_then(Value::as_object);
+    patch_fams.iter().any(|(fam, p_val)| {
+        let norm_p = normalize_extra_limit_family_for_dedup(p_val, now_utc);
+        let norm_a = acc_fams
+            .and_then(|m| m.get(fam))
+            .map(|a_val| normalize_extra_limit_family_for_dedup(a_val, now_utc));
+        norm_a.as_ref() != Some(&norm_p)
+    })
+}
+
+fn patch_has_extended_quiet_keys(patch: &Value) -> bool {
     const EXTRA_KEYS: [&str; 4] = [
         "codex_rate_limit_reached_type",
         "codex_active_limit",
         "codex_extra_limits",
         "plan_type",
     ];
-    if !EXTRA_KEYS.iter().any(|k| patch.get(*k).is_some()) {
-        return None;
-    }
-    let encode = |k: &str| match patch.get(k) {
-        Some(v) => json!([true, v]),
-        None => json!([false, Value::Null]),
-    };
-    let canonical = serde_json::to_string(&json!([
-        encode(EXTRA_KEYS[0]),
-        encode(EXTRA_KEYS[1]),
-        encode(EXTRA_KEYS[2]),
-        encode(EXTRA_KEYS[3]),
-    ]))
-    .ok()?;
-    // Reuse raw unsalted SHA-256 helper returning `[u8; 32]` without adding a direct `sha2` dep.
-    Some(apicloud_core::crypto::hash_api_key(&canonical))
+    EXTRA_KEYS.iter().any(|k| patch.get(*k).is_some())
 }
 
-fn store_codex_extra_limits_digest(node_id: &str, account_id: i64, digest: [u8; 32]) {
+fn patch_matches_cached_extra_state(
+    cached: &ExtraQuietPersistState,
+    acc_extra: &Value,
+    patch: &Value,
+    now_utc: chrono::DateTime<Utc>,
+) -> bool {
+    // If the in-memory scheduler snapshot has reloaded since this quiet entry was cached
+    // (e.g., another node or WHAM updated DB), treat the cached entry as stale.
+    if cached.snapshot_updated_at != snapshot_extra_updated_marker(acc_extra) {
+        return false;
+    }
+    if let Some(v) = patch.get("codex_rate_limit_reached_type") {
+        let eff = cached
+            .reached_type
+            .as_ref()
+            .or_else(|| acc_extra.get("codex_rate_limit_reached_type"));
+        if eff != Some(v) {
+            return false;
+        }
+    }
+    if let Some(v) = patch.get("codex_active_limit") {
+        let eff = cached
+            .active_limit
+            .as_ref()
+            .or_else(|| acc_extra.get("codex_active_limit"));
+        if eff != Some(v) {
+            return false;
+        }
+    }
+    if let Some(v) = patch.get("plan_type") {
+        let eff = cached
+            .plan_type
+            .as_ref()
+            .or_else(|| acc_extra.get("plan_type"));
+        if eff != Some(v) {
+            return false;
+        }
+    }
+    if let Some(patch_fams) = patch.get("codex_extra_limits").and_then(Value::as_object) {
+        let acc_fams = acc_extra
+            .get("codex_extra_limits")
+            .and_then(Value::as_object);
+        for (fam, p_val) in patch_fams {
+            let norm_p = normalize_extra_limit_family_for_dedup(p_val, now_utc);
+            let eff_matches = if let Some(c_val) = cached.extra_limits.get(fam) {
+                *c_val == norm_p
+            } else {
+                acc_fams
+                    .and_then(|m| m.get(fam))
+                    .is_some_and(|a_val| {
+                        normalize_extra_limit_family_for_dedup(a_val, now_utc) == norm_p
+                    })
+            };
+            if !eff_matches {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn merge_cached_extra_state(
+    node_id: &str,
+    account_id: i64,
+    acc_extra: &Value,
+    patch: &Value,
+    now_utc: chrono::DateTime<Utc>,
+) {
     let key = (node_id.to_string(), account_id);
     if !CODEX_EXTRA_LIMITS_LAST_DIGEST.contains_key(&key)
         && CODEX_EXTRA_LIMITS_LAST_DIGEST.len() >= CODEX_EXTRA_LIMITS_LAST_DIGEST_MAX_ENTRIES
     {
         CODEX_EXTRA_LIMITS_LAST_DIGEST.clear();
     }
-    CODEX_EXTRA_LIMITS_LAST_DIGEST.insert(key, digest);
+    let snap_marker = snapshot_extra_updated_marker(acc_extra);
+    let mut entry = CODEX_EXTRA_LIMITS_LAST_DIGEST.entry(key).or_default();
+    if entry.snapshot_updated_at != snap_marker {
+        *entry = ExtraQuietPersistState {
+            snapshot_updated_at: snap_marker,
+            ..Default::default()
+        };
+    }
+    if let Some(v) = patch.get("codex_rate_limit_reached_type") {
+        entry.reached_type = Some(v.clone());
+    }
+    if let Some(v) = patch.get("codex_active_limit") {
+        entry.active_limit = Some(v.clone());
+    }
+    if let Some(v) = patch.get("plan_type") {
+        entry.plan_type = Some(v.clone());
+    }
+    if let Some(patch_fams) = patch.get("codex_extra_limits").and_then(Value::as_object) {
+        for (fam, p_val) in patch_fams {
+            entry.extra_limits.insert(
+                fam.clone(),
+                normalize_extra_limit_family_for_dedup(p_val, now_utc),
+            );
+        }
+        while entry.extra_limits.len() > 8 {
+            if let Some(last_key) = entry.extra_limits.keys().next_back().cloned() {
+                entry.extra_limits.remove(&last_key);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 fn allow_codex_quota_persist_for_patch(
@@ -1192,24 +1379,25 @@ fn allow_codex_quota_persist_for_patch(
     if decision == QuotaPersistDecision::Skip {
         return false;
     }
-    let extra_digest = codex_extra_limits_digest(patch);
-    // When `PersistQuiet` is triggered solely by extended metadata headers (snapshot not yet
-    // reloaded and not due for the 300s stale refresh), skip repeat PG writes if this node already
-    // persisted the exact same extended-header digest for `(node_id, account_id)`.
+    let has_extended = patch_has_extended_quiet_keys(patch);
+    // When `PersistQuiet` is triggered solely by extended metadata headers/WS events (snapshot
+    // not yet reloaded and not due for the 300s stale refresh), skip repeat PG writes if every
+    // extended field in this patch already matches this node's persisted state (normalized for
+    // reset_at jitter and immune to mixed HTTP/WS partial key sets).
     if decision == QuotaPersistDecision::PersistQuiet
         && !is_codex_quota_stale_refresh_due(acc_extra, now_utc)
-        && let Some(digest) = extra_digest
+        && has_extended
         && CODEX_EXTRA_LIMITS_LAST_DIGEST
             .get(&(node_id.to_string(), account_id))
-            .is_some_and(|last| *last == digest)
+            .is_some_and(|cached| patch_matches_cached_extra_state(&cached, acc_extra, patch, now_utc))
     {
         return false;
     }
     if !allow_codex_quota_persist_debounce(node_id, account_id, decision, now_inst) {
         return false;
     }
-    if let Some(digest) = extra_digest {
-        store_codex_extra_limits_digest(node_id, account_id, digest);
+    if has_extended {
+        merge_cached_extra_state(node_id, account_id, acc_extra, patch, now_utc);
     }
     true
 }
@@ -7680,7 +7868,9 @@ async fn run_ws_session(
                                 apicloud_openai::ws::CheckedOutWs,
                                 Option<i64>,
                             )> = None;
-                            if let Some(rid) = prev_rid.as_deref() {
+                            if !ws_conn_limit_retried
+                                && let Some(rid) = prev_rid.as_deref()
+                            {
                                 let primary_px = scheduled.proxy.as_deref();
                                 let exact_key = UpstreamWsPool::make_key(
                                     acc.id,
@@ -7714,7 +7904,7 @@ async fn run_ws_session(
                                 // socket to `ws_pool` via background task without calling `.claim().await`.
                                 let _ = pending_predial.take();
                                 None
-                            } else if ws_attempt == 0 {
+                            } else if ws_attempt == 0 && !ws_conn_limit_retried {
                                 if let Some(pd) = pending_predial.take() {
                                     let match_key = PredialMatchKey::build(
                                         acc.id,
@@ -7745,7 +7935,7 @@ async fn run_ws_session(
                                         &ws_url,
                                         &bearer,
                                         &extra_hdrs,
-                                        false,
+                                        ws_conn_limit_retried,
                                         Some(&ws_cookie_scope),
                                         ws_affinity,
                                     )
@@ -8812,7 +9002,6 @@ async fn run_ws_session(
                                                             is_metadata_event = true;
                                                             merge_ws_rate_limits_patch(
                                                                 &mut turn_ws_rate_limits_patch,
-                                                                &acc.extra,
                                                                 &ev,
                                                                 Utc::now(),
                                                             );
@@ -10578,8 +10767,9 @@ async fn probe_raw_codex_models_manifest(
 }
 
 /// Passively refresh `models:codex:raw:{canonical_ver}` when an upstream `/v1/responses` HTTP or
-/// WS handshake header reports a changed `x-models-etag` / `x-model-etag` outside the 60s
-/// cooldown window. Never sends `If-None-Match` upstream.
+/// WS handshake header reports a changed catalog-level `x-models-etag` outside the 60s
+/// cooldown window. Never sends `If-None-Match` upstream, and skips global cache eviction when
+/// the fetched manifest byte hash is unchanged (preventing 60s A/B header churn across accounts).
 fn observe_codex_models_etag_hint(
     state: &AppState,
     group: &apicloud_core::domain::GroupSnapshot,
@@ -10587,9 +10777,10 @@ fn observe_codex_models_etag_hint(
     inbound_headers: &HeaderMap,
     up_headers: &HeaderMap,
 ) {
+    // Only plural `x-models-etag` represents catalog-level `EtagHint::Catalog`; singular
+    // `x-model-etag` is per-model (`EtagHint::Model`) and must not trigger catalog refreshes.
     let Some(observed_etag) = up_headers
         .get("x-models-etag")
-        .or_else(|| up_headers.get("x-model-etag"))
         .and_then(|v| v.to_str().ok())
     else {
         return;
@@ -10629,6 +10820,41 @@ fn observe_codex_models_etag_hint(
         )
         .await
         {
+            let new_raw_etag = compute_etag(refreshed_raw.as_bytes());
+            let mut existing_raw_etag = state_bg
+                .models_l1
+                .get(&raw_cache_key)
+                .map(|entry| extract_l1_models_etag_and_len(&entry).0);
+            if existing_raw_etag.is_none()
+                && let Ok(Some(l2_raw)) =
+                    get_models_manifest_cache(&state_bg.redis, &raw_cache_key).await
+            {
+                existing_raw_etag = decode_models_cache_envelope(&l2_raw)
+                    .map(|env| env.etag)
+                    .or_else(|| Some(compute_etag(l2_raw.as_bytes())));
+            }
+
+            let mc = state_bg.settings.load().models_cache.clone();
+            if existing_raw_etag.as_deref() == Some(new_raw_etag.as_str()) {
+                // Manifest body bytes are identical (upstream A/B header churn across accounts):
+                // refresh raw TTL without wiping rendered group caches or `last_served_models_etag`.
+                let _ = store_verified_models_manifest(
+                    &state_bg,
+                    &raw_cache_key,
+                    &refreshed_raw,
+                    mc.ttl_seconds,
+                    mc.stale_while_revalidate_seconds,
+                )
+                .await;
+                debug!(
+                    raw_cache_key = %raw_cache_key,
+                    etag = %etag_bg,
+                    raw_etag = %new_raw_etag,
+                    "Passive x-models-etag refresh found unchanged manifest bytes; preserved L1/L2 and last_served_models_etag"
+                );
+                return;
+            }
+
             // Evict stale rendered group entries in Redis L2 and local L1 BEFORE storing the
             // newly probed raw manifest so `GET /v1/models` never serves a stale `HIT-L2`
             // envelope and the freshly written `raw_cache_key` is not wiped.
@@ -10650,7 +10876,6 @@ fn observe_codex_models_etag_hint(
             }
             state_bg.models_encoded_l1.invalidate_all();
             state_bg.last_served_models_etag.invalidate_all();
-            let mc = state_bg.settings.load().models_cache.clone();
             let _ = store_verified_models_manifest(
                 &state_bg,
                 &raw_cache_key,
@@ -10659,10 +10884,14 @@ fn observe_codex_models_etag_hint(
                 mc.stale_while_revalidate_seconds,
             )
             .await;
+            state_bg
+                .publish_invalidation_cluster(&apicloud_redis::cache::InvalidationEvent::ModelsCache)
+                .await;
             debug!(
                 raw_cache_key = %raw_cache_key,
                 etag = %etag_bg,
-                "Completed passive x-models-etag refresh for Codex models manifest"
+                raw_etag = %new_raw_etag,
+                "Completed passive x-models-etag refresh for changed Codex models manifest"
             );
         }
     });
@@ -13157,17 +13386,6 @@ pub async fn v1_usage(
     Ok(with_no_store_headers(Json(payload).into_response()))
 }
 
-fn local_date_midnight_epoch_tz(date: NaiveDate, tz: chrono_tz::Tz) -> Option<i64> {
-    for mins in 0..=240u32 {
-        if let Some(t) = NaiveTime::from_hms_opt(mins / 60, mins % 60, 0)
-            && let Some(dt) = tz.from_local_datetime(&date.and_time(t)).earliest()
-        {
-            return Some(dt.timestamp());
-        }
-    }
-    None
-}
-
 fn business_month_bounds_epoch(now: chrono::DateTime<Utc>, tz: chrono_tz::Tz) -> (i64, i64) {
     let local_date = now.with_timezone(&tz).date_naive();
     let month_start_date =
@@ -13179,9 +13397,9 @@ fn business_month_bounds_epoch(now: chrono::DateTime<Utc>, tz: chrono_tz::Tz) ->
     };
     let next_month_date =
         NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap_or(month_start_date);
-    let start = local_date_midnight_epoch_tz(month_start_date, tz)
+    let start = local_day_start_epoch(month_start_date, tz)
         .unwrap_or_else(|| business_day_midnight_epoch(now, tz));
-    let end = local_date_midnight_epoch_tz(next_month_date, tz)
+    let end = local_day_start_epoch(next_month_date, tz)
         .unwrap_or_else(|| start.saturating_add(30 * 86_400))
         .max(start.saturating_add(1));
     (start, end)
@@ -13237,14 +13455,14 @@ fn build_codex_usage_me_response(
     let day_start = business_day_midnight_epoch(now, tz);
     let day_end = local_date
         .succ_opt()
-        .and_then(|d| local_date_midnight_epoch_tz(d, tz))
+        .and_then(|d| local_day_start_epoch(d, tz))
         .unwrap_or_else(|| day_start.saturating_add(86_400))
         .max(day_start.saturating_add(1));
 
     let week_start = business_week_monday_midnight_epoch(now, tz);
     let days_since_mon = i64::from(local_date.weekday().num_days_from_monday());
     let monday_date = local_date - chrono::Duration::days(days_since_mon);
-    let week_end = local_date_midnight_epoch_tz(monday_date + chrono::Duration::days(7), tz)
+    let week_end = local_day_start_epoch(monday_date + chrono::Duration::days(7), tz)
         .unwrap_or_else(|| week_start.saturating_add(7 * 86_400))
         .max(week_start.saturating_add(1));
 
@@ -16704,7 +16922,7 @@ mod unit_tests {
             },
             "credits": { "has_credits": true, "unlimited": false, "balance": "14.25" }
         });
-        let p1 = extract_codex_quota_patch_from_ws_rate_limits(&primary_ev, &json!({}), now)
+        let p1 = extract_codex_quota_patch_from_ws_rate_limits(&primary_ev, now)
             .expect("primary patch");
         assert_eq!(p1["codex_5h_used_percent"], json!(27.5));
         assert_eq!(p1["codex_7d_used_percent"], json!(61.0));
@@ -16721,7 +16939,7 @@ mod unit_tests {
             }
         });
         let p_7d =
-            extract_codex_quota_patch_from_ws_rate_limits(&seven_day_only_ev, &json!({}), now)
+            extract_codex_quota_patch_from_ws_rate_limits(&seven_day_only_ev, now)
                 .expect("7d-only patch");
         assert!(p_7d.get("codex_5h_used_percent").is_none());
         assert_eq!(p_7d["codex_7d_used_percent"], json!(42.0));
@@ -16734,14 +16952,10 @@ mod unit_tests {
             "metered_limit_name": "../bad\nfamily",
             "rate_limits": { "primary": { "used_percent": 50.0, "window_minutes": 300 } }
         });
-        assert!(extract_codex_quota_patch_from_ws_rate_limits(&bad_fam_ev, &json!({}), now).is_none());
+        assert!(extract_codex_quota_patch_from_ws_rate_limits(&bad_fam_ev, now).is_none());
 
-        // 2. Non-primary `metered_limit_name` preserves hyphenated HTTP-aligned key + `i64` epoch reset_at and deep-merges
-        let existing_extra = json!({
-            "codex_extra_limits": {
-                "codex-sibling": { "primary_used_percent": 12.0 }
-            }
-        });
+        // 2. Non-primary `metered_limit_name` emits delta-only hyphenated HTTP-aligned key + `i64` epoch reset_at
+        //    (never copying stale in-memory sibling entries, delegating cross-turn merging to PG JSONB merge).
         let sub_ev = json!({
             "type": "codex.rate_limits",
             "metered_limit_name": "codex-bengalfox",
@@ -16749,14 +16963,14 @@ mod unit_tests {
                 "primary": { "used_percent": 88.0, "window_minutes": 300, "reset_at": reset_5h }
             }
         });
-        let p2 = extract_codex_quota_patch_from_ws_rate_limits(&sub_ev, &existing_extra, now)
+        let p2 = extract_codex_quota_patch_from_ws_rate_limits(&sub_ev, now)
             .expect("sub-family patch");
         assert!(p2.get("codex_5h_used_percent").is_none(), "sub-family must never overwrite primary 5h bucket");
-        assert_eq!(p2["codex_extra_limits"]["codex-sibling"]["primary_used_percent"], json!(12.0));
+        assert_eq!(p2["codex_extra_limits"].as_object().unwrap().len(), 1);
         assert_eq!(p2["codex_extra_limits"]["codex-bengalfox"]["primary_used_percent"], json!(88.0));
         assert_eq!(p2["codex_extra_limits"]["codex-bengalfox"]["primary_reset_at"], json!(reset_5h));
 
-        // 3. Same-turn coalescing merges primary + multiple sub-families into one atomic patch
+        // 3. Same-turn coalescing merges primary + multiple sub-families into one atomic delta patch
         let sub_ev2 = json!({
             "type": "codex.rate_limits",
             "limit_id": "codex_spark",
@@ -16765,13 +16979,12 @@ mod unit_tests {
             }
         });
         let mut merged = None;
-        merge_ws_rate_limits_patch(&mut merged, &existing_extra, &primary_ev, now);
-        merge_ws_rate_limits_patch(&mut merged, &existing_extra, &sub_ev, now);
-        merge_ws_rate_limits_patch(&mut merged, &existing_extra, &sub_ev2, now);
+        merge_ws_rate_limits_patch(&mut merged, &primary_ev, now);
+        merge_ws_rate_limits_patch(&mut merged, &sub_ev, now);
+        merge_ws_rate_limits_patch(&mut merged, &sub_ev2, now);
         let merged = Value::Object(merged.expect("merged turn patch"));
         assert_eq!(merged["codex_5h_used_percent"], json!(27.5));
         assert_eq!(merged["plan_type"], json!("pro"));
-        assert_eq!(merged["codex_extra_limits"]["codex-sibling"]["primary_used_percent"], json!(12.0));
         assert_eq!(merged["codex_extra_limits"]["codex-bengalfox"]["primary_used_percent"], json!(88.0));
         assert_eq!(merged["codex_extra_limits"]["codex_spark"]["primary_used_percent"], json!(19.0));
 
@@ -16815,5 +17028,140 @@ mod unit_tests {
             now,
             t0 + std::time::Duration::from_secs(60),
         ));
+
+        // 5. Sub-family `reset_at` ±1s jitter, countdown `reset_after_seconds`, idle `used=0` drift,
+        //    and mixed HTTP/WS partial-key alternation never cause ping-pong PG writes.
+        let defaults = QuotaAutoPauseDefaults::default();
+        let base_reset_bucket = (now.timestamp() + 18_000) / 60 * 60 + 10;
+        let acc_with_sub = json!({
+            "codex_5h_used_percent": 27.5,
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_extra_limits": {
+                "codex-bengalfox": {
+                    "primary_used_percent": 42.0,
+                    "primary_window_minutes": 300,
+                    "primary_reset_at": base_reset_bucket,
+                    "primary_reset_after_seconds": 18000
+                },
+                "codex-idle": {
+                    "primary_used_percent": 0.0,
+                    "primary_reset_at": now.timestamp() + 5
+                }
+            }
+        });
+        let jittered_http_patch = json!({
+            "codex_5h_used_percent": 27.5,
+            "codex_extra_limits": {
+                "codex-bengalfox": {
+                    "primary_used_percent": 42.0,
+                    "primary_window_minutes": 300,
+                    "primary_reset_at": base_reset_bucket + 2,
+                    "primary_reset_after_seconds": 17998
+                },
+                "codex-idle": {
+                    "primary_used_percent": 0.0,
+                    "primary_reset_at": now.timestamp() + 20
+                }
+            }
+        });
+        assert_eq!(
+            should_persist_codex_quota_patch(&acc_with_sub, &jittered_http_patch, &defaults, now),
+            QuotaPersistDecision::Skip,
+            "sub-family ±2s reset jitter, countdown seconds, and idle used=0 drift must Skip"
+        );
+
+        // Mixed WS (plan_type only) + HTTP (codex-bengalfox only) alternation deduplicates cleanly
+        let node_mix = "test-mixed-http-ws-quiet-node";
+        let t_mix = Instant::now();
+        let stale_acc_no_plan = json!({
+            "codex_5h_used_percent": 27.5,
+            "codex_usage_updated_at": now.to_rfc3339()
+        });
+        let ws_plan_only = json!({ "plan_type": "pro" });
+        let http_sub_v1 = json!({
+            "codex_extra_limits": {
+                "codex-bengalfox": {
+                    "primary_used_percent": 42.0,
+                    "primary_reset_at": base_reset_bucket,
+                    "primary_reset_after_seconds": 18000
+                }
+            }
+        });
+        let http_sub_v1_jitter = json!({
+            "codex_extra_limits": {
+                "codex-bengalfox": {
+                    "primary_used_percent": 42.0,
+                    "primary_reset_at": base_reset_bucket + 1,
+                    "primary_reset_after_seconds": 17990
+                }
+            }
+        });
+        assert!(allow_codex_quota_persist_for_patch(
+            node_mix, 99002, &stale_acc_no_plan, &ws_plan_only, QuotaPersistDecision::PersistQuiet, now, t_mix
+        ));
+        assert!(allow_codex_quota_persist_for_patch(
+            node_mix, 99002, &stale_acc_no_plan, &http_sub_v1, QuotaPersistDecision::PersistQuiet, now, t_mix + std::time::Duration::from_secs(20)
+        ));
+        // Alternating back to WS plan_type or jittered HTTP sub-family must BOTH be suppressed
+        assert!(!allow_codex_quota_persist_for_patch(
+            node_mix, 99002, &stale_acc_no_plan, &ws_plan_only, QuotaPersistDecision::PersistQuiet, now, t_mix + std::time::Duration::from_secs(40)
+        ));
+        assert!(!allow_codex_quota_persist_for_patch(
+            node_mix, 99002, &stale_acc_no_plan, &http_sub_v1_jitter, QuotaPersistDecision::PersistQuiet, now, t_mix + std::time::Duration::from_secs(60)
+        ));
+        // Adding a new sibling sub-family via real `extract_codex_quota_patch_from_ws_rate_limits`
+        // must NOT carry stale `codex-bengalfox=10.0` from memory snapshot (no rollback / no ping-pong).
+        let stale_acc_with_old_bengalfox = json!({
+            "codex_5h_used_percent": 27.5,
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "codex_extra_limits": {
+                "codex-bengalfox": { "primary_used_percent": 10.0 }
+            }
+        });
+        let node_e2e = "test-http-ws-no-rollback-node";
+        let t_e2e = Instant::now();
+        // Turn 1: HTTP updates codex-bengalfox to 42.0 (stale memory snapshot still has 10.0)
+        assert!(allow_codex_quota_persist_for_patch(
+            node_e2e, 99003, &stale_acc_with_old_bengalfox, &http_sub_v1, QuotaPersistDecision::PersistQuiet, now, t_e2e
+        ));
+        // Turn 2: WS receives codex-spark=18.0 through real extractor -> delta patch only contains codex-spark
+        let ws_spark_ev = json!({
+            "type": "codex.rate_limits",
+            "metered_limit_name": "codex-spark",
+            "rate_limits": { "primary": { "used_percent": 18.0, "window_minutes": 300 } }
+        });
+        let ws_spark_patch = extract_codex_quota_patch_from_ws_rate_limits(&ws_spark_ev, now)
+            .expect("ws spark delta");
+        assert!(
+            ws_spark_patch["codex_extra_limits"].get("codex-bengalfox").is_none(),
+            "WS extractor must emit delta only and never copy stale sibling codex-bengalfox"
+        );
+        assert!(allow_codex_quota_persist_for_patch(
+            node_e2e, 99003, &stale_acc_with_old_bengalfox, &ws_spark_patch, QuotaPersistDecision::PersistQuiet, now, t_e2e + std::time::Duration::from_secs(20)
+        ));
+        // Turn 3: Next HTTP codex-bengalfox=42.0 (jittered) MUST still match cached 42.0 -> zero ping-pong!
+        assert!(!allow_codex_quota_persist_for_patch(
+            node_e2e, 99003, &stale_acc_with_old_bengalfox, &http_sub_v1_jitter, QuotaPersistDecision::PersistQuiet, now, t_e2e + std::time::Duration::from_secs(40)
+        ));
+
+        // 6. Snapshot reload (newer `codex_usage_updated_at` from peer node / WHAM) invalidates
+        //    stale quiet-persist cache so reverting back to an earlier value is never swallowed.
+        let reloaded_acc_extra = json!({
+            "codex_5h_used_percent": 27.5,
+            "codex_usage_updated_at": (now + Duration::seconds(10)).to_rfc3339(),
+            "plan_type": "team"
+        });
+        assert!(
+            allow_codex_quota_persist_for_patch(
+                node,
+                99001,
+                &reloaded_acc_extra,
+                &plan_pro_patch,
+                QuotaPersistDecision::PersistQuiet,
+                now + Duration::seconds(10),
+                t0 + std::time::Duration::from_secs(120),
+            ),
+            "reloaded snapshot with new updated_at must invalidate stale cached plan_type=pro"
+        );
     }
 }

@@ -13556,21 +13556,26 @@ async fn test_models_etag_aligned_with_responses_and_v1_usage_me_contract() {
                     "output": [],
                     "usage": {"input_tokens": 10, "output_tokens": 5}
                 });
-                (
-                    StatusCode::OK,
-                    [
-                        (header::CONTENT_TYPE, "application/json".to_string()),
-                        (
-                            header::HeaderName::from_static("x-models-etag"),
-                            format!("\"upstream-chatgpt-etag-v{v}\""),
-                        ),
-                        (
-                            header::HeaderName::from_static("x-model-etag"),
-                            format!("\"upstream-singular-v{v}\""),
-                        ),
-                    ],
-                    body.to_string(),
-                )
+                let mut hdrs = axum::http::HeaderMap::new();
+                hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                if v == 10 {
+                    // Per-model singular `x-model-etag` ONLY (no catalog `x-models-etag`):
+                    // must be preserved untouched and must never trigger catalog refresh.
+                    hdrs.insert(
+                        header::HeaderName::from_static("x-model-etag"),
+                        HeaderValue::from_static("\"only-per-model-etag-v10\""),
+                    );
+                } else {
+                    hdrs.insert(
+                        header::HeaderName::from_static("x-models-etag"),
+                        HeaderValue::from_str(&format!("\"upstream-chatgpt-etag-v{v}\"")).unwrap(),
+                    );
+                    hdrs.insert(
+                        header::HeaderName::from_static("x-model-etag"),
+                        HeaderValue::from_str(&format!("\"upstream-singular-v{v}\"")).unwrap(),
+                    );
+                }
+                (StatusCode::OK, hdrs, body.to_string())
             }
         }),
     );
@@ -13581,18 +13586,21 @@ async fn test_models_etag_aligned_with_responses_and_v1_usage_me_contract() {
     });
 
     let models_fetches = Arc::new(AtomicUsize::new(0));
+    let models_body_rev = Arc::new(AtomicUsize::new(1));
     let mf_srv = models_fetches.clone();
+    let mbr_srv = models_body_rev.clone();
     let models_router = Router::new().route(
         "/backend-api/codex/models",
         any(move || {
             let cnt = mf_srv.clone();
+            let rev = mbr_srv.load(Ordering::SeqCst);
             async move {
-                let n = cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = cnt.fetch_add(1, Ordering::SeqCst);
                 let mut models = Vec::new();
                 for i in 0..8 {
                     models.push(json!({
-                        "slug": format!("gpt-5.4-v{n}-{i}"),
-                        "display_name": format!("GPT-5.4 v{n} #{i} {}", "x".repeat(160)),
+                        "slug": format!("gpt-5.4-v{rev}-{i}"),
+                        "display_name": format!("GPT-5.4 v{rev} #{i} {}", "x".repeat(160)),
                         "visibility": "list",
                         "supported_in_api": true
                     }));
@@ -13764,27 +13772,185 @@ async fn test_models_etag_aligned_with_responses_and_v1_usage_me_contract() {
         "304 Not Modified must also populate last_served_models_etag"
     );
 
-    // 5. Upstream x-models-etag changes -> background passive refresh completes and invalidates L1 + last_served_models_etag
-    //    -> subsequent /v1/responses passes raw upstream v2 tag so client refetches new manifest once!
+    // 4b. Prerelease CLI fallback (`0.179.0-alpha.34` -> whole `0.179.0`) resolves exact representation ETag
+    //     when `last_served_models_etag` is absent and `Accept-Encoding: gzip` is sent.
+    env.state.last_served_models_etag.invalidate_all();
+    let (r_pre_st, r_pre_hdrs, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[
+            ("user-agent", "codex_cli_rs/0.179.0-alpha.34 (Mac OS 15.0; arm64)"),
+            ("authorization", &auth1),
+            ("accept-encoding", "gzip"),
+        ],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "prerelease fallback"})),
+    )
+    .await;
+    assert_eq!(r_pre_st, StatusCode::OK);
+    assert_eq!(
+        r_pre_hdrs.get("x-models-etag").and_then(|v| v.to_str().ok()),
+        Some(served_gzip_etag.as_str()),
+        "prerelease CLI version must fall back to stripped whole-version models_l1 key"
+    );
+
+    // Restore last_served_models_etag via 304 before testing standalone x-model-etag & unchanged-body churn
+    let (m304_st2, _, _) = send_req(
+        &env.app,
+        Method::GET,
+        "/backend-api/codex/models?client_version=0.179.0",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth1),
+            ("accept-encoding", "gzip"),
+            ("if-none-match", &served_gzip_etag),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(m304_st2, StatusCode::NOT_MODIFIED);
+
+    // 4c. Standalone per-model `x-model-etag` (no plural `x-models-etag`) must pass through untouched
+    //     without injecting catalog `x-models-etag` and without triggering background `/models` refresh.
+    models_ver.store(10, Ordering::SeqCst);
+    let fetches_before_singular = models_fetches.load(Ordering::SeqCst);
+    let (r_sing_st, r_sing_hdrs, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "singular only"})),
+    )
+    .await;
+    assert_eq!(r_sing_st, StatusCode::OK);
+    assert_eq!(
+        r_sing_hdrs.get("x-model-etag").and_then(|v| v.to_str().ok()),
+        Some("\"only-per-model-etag-v10\""),
+        "standalone x-model-etag must be preserved untouched"
+    );
+    assert!(
+        r_sing_hdrs.get("x-models-etag").is_none(),
+        "gateway must not inject catalog x-models-etag when upstream sent only per-model x-model-etag"
+    );
+    assert_eq!(
+        models_fetches.load(Ordering::SeqCst),
+        fetches_before_singular,
+        "standalone x-model-etag must not trigger passive catalog refresh"
+    );
+
+    // 4d. Upstream A/B header churn with UNCHANGED manifest bytes must preserve `last_served_models_etag`
+    //     and group L1/L2 caches instead of forcing a full-fleet refetch storm.
+    models_ver.store(11, Ordering::SeqCst);
+    // keep `models_body_rev == 1` (same bytes as initial fetch)
+    let (r_ab_st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "ab churn unchanged"})),
+    )
+    .await;
+    assert_eq!(r_ab_st, StatusCode::OK);
+    let mut ab_checked = false;
+    for _ in 0..150 {
+        if models_fetches.load(Ordering::SeqCst) == fetches_before_singular + 1
+            && env.state.bg_tasks.is_empty()
+        {
+            ab_checked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ab_checked, "passive probe for changed upstream header must complete");
+    let (r_after_ab_st, r_after_ab_hdrs, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "post ab churn"})),
+    )
+    .await;
+    assert_eq!(r_after_ab_st, StatusCode::OK);
+    assert_eq!(
+        r_after_ab_hdrs.get("x-models-etag").and_then(|v| v.to_str().ok()),
+        Some(served_gzip_etag.as_str()),
+        "unchanged manifest bytes during passive refresh must NOT wipe last_served_models_etag"
+    );
+
+    // 5. Real manifest content change (switch canonical version to bypass 60s hint cooldown cleanly):
+    //    first warm `models:codex:raw:0.180.98` with rev=1 so `existing_raw_etag` is `Some(v1_etag)`,
+    //    seed baseline `v2` for `0.180.98`, then observe changed `v3` with rev=2 body bytes
+    //    -> background passive refresh detects `Some(v1_etag) != Some(v2_etag)` and invalidates L1 + last_served_models_etag
+    //    -> subsequent /v1/responses passes raw upstream v3 tag so client refetches new manifest once!
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.codex_client.canonical_client_version = "0.180.98".into();
+        env.state.settings.store(Arc::new(s));
+    }
+    {
+        let mut rconn = env.state.redis.manager();
+        let _: Result<i64, _> = redis::cmd("DEL")
+            .arg("models:codex:raw:0.180.98")
+            .query_async(&mut rconn)
+            .await;
+    }
+    let (m_warm_st, m_warm_hdrs, _) = send_req(
+        &env.app,
+        Method::GET,
+        "/backend-api/codex/models?client_version=0.180.98",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth1),
+            ("accept-encoding", "gzip"),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(m_warm_st, StatusCode::OK);
+    let served_v98_etag = m_warm_hdrs
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("warm 0.180.98 GET /models must return ETag")
+        .to_string();
+    assert!(
+        env.state.models_l1.get("models:codex:raw:0.180.98").is_some(),
+        "raw 0.180.98 manifest must be present in L1 so passive refresh compares Some(old) != Some(new)"
+    );
+
     models_ver.store(2, Ordering::SeqCst);
+    let (r_base_st, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "seed baseline 0.180.98"})),
+    )
+    .await;
+    assert_eq!(r_base_st, StatusCode::OK);
+
+    models_body_rev.store(2, Ordering::SeqCst);
+    models_ver.store(3, Ordering::SeqCst);
+    let fetches_before_v2 = models_fetches.load(Ordering::SeqCst);
     let (r_st_v2_trig, _, _) = send_json(
         &env.app,
         Method::POST,
         "/v1/responses",
         &[("user-agent", CODEX_UA), ("authorization", &auth1)],
-        Some(json!({"model": "gpt-5.4", "stream": false, "input": "trigger v2"})),
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "trigger v3 content change"})),
     )
     .await;
     assert_eq!(r_st_v2_trig, StatusCode::OK);
     let mut refreshed = false;
     for _ in 0..150 {
-        if models_fetches.load(Ordering::SeqCst) == 2 && env.state.bg_tasks.is_empty() {
+        if models_fetches.load(Ordering::SeqCst) == fetches_before_v2 + 1
+            && env.state.bg_tasks.is_empty()
+        {
             refreshed = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(refreshed, "passive x-models-etag refresh must complete");
+    assert!(refreshed, "passive x-models-etag refresh must complete on content change");
     let (r_st_after_refresh, r_hdrs_after_refresh, _) = send_json(
         &env.app,
         Method::POST,
@@ -13798,8 +13964,8 @@ async fn test_models_etag_aligned_with_responses_and_v1_usage_me_contract() {
         r_hdrs_after_refresh
             .get("x-models-etag")
             .and_then(|v| v.to_str().ok()),
-        Some(served_gzip_etag.as_str()),
-        "after passive refresh invalidates L1, gateway must stop emitting stale v1 ETag"
+        Some(served_v98_etag.as_str()),
+        "after passive refresh detects real content change, gateway must stop emitting stale v1 ETag"
     );
 
     // 6. GET /v1/usage/me contract: R2-012 zero cross-key spend leakage, exact Codex UsageResponse schema, no-store header
@@ -13869,6 +14035,7 @@ async fn test_models_etag_aligned_with_responses_and_v1_usage_me_contract() {
         let mut rconn = env.state.redis.manager();
         let _: Result<i64, _> = redis::cmd("DEL")
             .arg("models:codex:raw:0.180.99")
+            .arg("models:codex:raw:0.180.98")
             .query_async(&mut rconn)
             .await;
     }
