@@ -988,3 +988,97 @@ fn test_infra_cookie_allowlist_url_trust_isolation_ttl_eviction_and_caps() {
     let total_cookies: usize = cap_pool.infra_cookies.iter().map(|r| r.value().len()).sum();
     assert!(total_cookies <= INFRA_COOKIE_MAX_TOTAL, "global cap exceeded: {total_cookies}");
 }
+
+#[test]
+fn test_routing_affinity_cookie_isolation_across_scopes_paths_and_evictions() {
+    let pool = UpstreamClientPool::new();
+    let resp_http = "https://chatgpt.com/backend-api/codex/responses";
+    let resp_ws = "wss://chatgpt.com/backend-api/codex/responses";
+    let models_url = "https://chatgpt.com/backend-api/codex/models?client_version=0.180.0";
+
+    // Path normalizer groups HTTP and WS `/responses` together while isolating `/models` and `/wham`
+    assert_eq!(
+        normalized_cookie_url_path("http://127.0.0.1:8080/backend-api/codex/responses/"),
+        "/responses"
+    );
+    assert_eq!(
+        normalized_cookie_url_path("ws://127.0.0.1:9999/backend-api/codex/responses?foo=1"),
+        "/responses"
+    );
+    assert_eq!(
+        normalized_cookie_url_path("https://chatgpt.com/backend-api/codex/models?client_version=0.180.0"),
+        "/models"
+    );
+    assert_eq!(
+        normalized_cookie_url_path("https://chatgpt.com/backend-api/wham/usage"),
+        "/wham"
+    );
+
+    // Scope A and Scope B share account 1 / proxy 10: WAF `__cf_bm` is shared while `__oailb`/`__cflb` are isolated
+    let mut h_a = http::HeaderMap::new();
+    h_a.append(http::header::SET_COOKIE, "__cf_bm=waf_shared; Max-Age=300".parse().unwrap());
+    h_a.append(http::header::SET_COOKIE, "__oailb=pod_a; Max-Age=300".parse().unwrap());
+    h_a.append(http::header::SET_COOKIE, "__cflb=edge_a; Max-Age=300".parse().unwrap());
+    pool.record_infra_cookies_from_response_with_affinity(1, Some(10), resp_http, &h_a, Some("k1:sA"));
+
+    let mut h_b = http::HeaderMap::new();
+    h_b.append(http::header::SET_COOKIE, "__oailb=pod_b; Max-Age=300".parse().unwrap());
+    pool.record_infra_cookies_from_response_with_affinity(1, Some(10), resp_http, &h_b, Some("k2:sB"));
+
+    // Scope A keeps pod_a + shared waf_shared across both HTTP and WS schemes on same path
+    assert_eq!(
+        pool.infra_cookie_header_for_request_with_affinity(1, Some(10), resp_ws, Some("k1:sA"))
+            .as_deref(),
+        Some("__cf_bm=waf_shared; __cflb=edge_a; __oailb=pod_a")
+    );
+    // Scope B sees pod_b + shared waf_shared (never sees pod_a or edge_a)
+    assert_eq!(
+        pool.infra_cookie_header_for_request_with_affinity(1, Some(10), resp_http, Some("k2:sB"))
+            .as_deref(),
+        Some("__cf_bm=waf_shared; __oailb=pod_b")
+    );
+    // `/models` path does NOT inherit `/responses` routing affinity cookie (only shared WAF cookie)
+    assert_eq!(
+        pool.infra_cookie_header_for_request_with_affinity(
+            1,
+            Some(10),
+            models_url,
+            Some("k1:sA")
+        )
+        .as_deref(),
+        Some("__cf_bm=waf_shared")
+    );
+
+    // All 3 eviction APIs clear routing_affinity_cookies cleanly
+    pool.record_infra_cookies_from_response_with_affinity(1, Some(20), resp_http, &h_a, Some("k1:sA"));
+    pool.record_infra_cookies_from_response_with_affinity(2, Some(10), resp_http, &h_b, Some("k2:sB"));
+    pool.record_infra_cookies_from_response_with_affinity(2, Some(30), resp_http, &h_b, Some("k2:sB"));
+
+    pool.evict_account_for_proxy(1, Some(10));
+    assert_eq!(
+        pool.infra_cookie_header_for_request_with_affinity(1, Some(10), resp_http, Some("k1:sA")),
+        None
+    );
+    assert!(
+        pool.infra_cookie_header_for_request_with_affinity(1, Some(20), resp_http, Some("k1:sA"))
+            .is_some()
+    );
+    pool.evict_proxy(10);
+    assert_eq!(
+        pool.infra_cookie_header_for_request_with_affinity(2, Some(10), resp_http, Some("k2:sB")),
+        None
+    );
+    assert!(
+        pool.infra_cookie_header_for_request_with_affinity(2, Some(30), resp_http, Some("k2:sB"))
+            .is_some()
+    );
+    pool.evict_account(1);
+    assert_eq!(
+        pool.infra_cookie_header_for_request_with_affinity(1, Some(20), resp_http, Some("k1:sA")),
+        None
+    );
+    assert!(
+        pool.infra_cookie_header_for_request_with_affinity(2, Some(30), resp_http, Some("k2:sB"))
+            .is_some()
+    );
+}

@@ -307,6 +307,8 @@ pub struct CodexClientPolicy {
     pub compact_fallback_model: String,
     pub first_output_timeout_seconds: u64,
     pub high_reasoning_first_output_timeout_seconds: u64,
+    #[serde(default = "default_ws_ingress_max_conns_multiplier")]
+    pub ws_ingress_max_conns_multiplier: u32,
 }
 
 fn default_true() -> bool {
@@ -315,6 +317,10 @@ fn default_true() -> bool {
 
 fn default_fingerprint_mode() -> String {
     "off".to_string()
+}
+
+fn default_ws_ingress_max_conns_multiplier() -> u32 {
+    4
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -396,6 +402,7 @@ impl Default for CodexClientPolicy {
             compact_fallback_model: "gpt-5.4".to_string(),
             first_output_timeout_seconds: 45,
             high_reasoning_first_output_timeout_seconds: 120,
+            ws_ingress_max_conns_multiplier: 4,
         }
     }
 }
@@ -579,6 +586,8 @@ impl RuntimeSettings {
             .codex_client
             .high_reasoning_first_output_timeout_seconds
             .clamp(10, 1800);
+        self.codex_client.ws_ingress_max_conns_multiplier =
+            self.codex_client.ws_ingress_max_conns_multiplier.clamp(1, 16);
 
         self.models_cache.ttl_seconds = self.models_cache.ttl_seconds.clamp(10, 86_400);
         self.models_cache.stale_while_revalidate_seconds = self
@@ -826,6 +835,7 @@ mod tests {
         lo.cooldowns.h2_fallback_ttl_seconds = 0;
         lo.codex_client.first_output_timeout_seconds = 0;
         lo.codex_client.high_reasoning_first_output_timeout_seconds = 0;
+        lo.codex_client.ws_ingress_max_conns_multiplier = 0;
         lo.models_cache.ttl_seconds = 0;
         lo.models_cache.stale_while_revalidate_seconds = 0;
         lo.models_cache.min_codex_models = 0;
@@ -869,6 +879,7 @@ mod tests {
         assert_eq!(lo.cooldowns.h2_fallback_ttl_seconds, 10);
         assert_eq!(lo.codex_client.first_output_timeout_seconds, 5);
         assert_eq!(lo.codex_client.high_reasoning_first_output_timeout_seconds, 10);
+        assert_eq!(lo.codex_client.ws_ingress_max_conns_multiplier, 1);
         assert_eq!(lo.models_cache.ttl_seconds, 10);
         assert_eq!(lo.models_cache.stale_while_revalidate_seconds, 0);
         assert_eq!(lo.models_cache.min_codex_models, 1);
@@ -904,6 +915,7 @@ mod tests {
         hi.cooldowns.h2_fallback_ttl_seconds = u64::MAX;
         hi.codex_client.first_output_timeout_seconds = u64::MAX;
         hi.codex_client.high_reasoning_first_output_timeout_seconds = u64::MAX;
+        hi.codex_client.ws_ingress_max_conns_multiplier = u32::MAX;
         hi.models_cache.ttl_seconds = u64::MAX;
         hi.models_cache.stale_while_revalidate_seconds = u64::MAX;
         hi.models_cache.min_codex_models = usize::MAX;
@@ -929,6 +941,7 @@ mod tests {
         assert_eq!(hi.cooldowns.h2_fallback_ttl_seconds, 86_400);
         assert_eq!(hi.codex_client.first_output_timeout_seconds, 900);
         assert_eq!(hi.codex_client.high_reasoning_first_output_timeout_seconds, 1800);
+        assert_eq!(hi.codex_client.ws_ingress_max_conns_multiplier, 16);
         assert_eq!(hi.models_cache.ttl_seconds, 86_400);
         assert_eq!(hi.models_cache.stale_while_revalidate_seconds, 604_800);
         assert_eq!(hi.models_cache.min_codex_models, 100);

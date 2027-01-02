@@ -87,6 +87,7 @@ export interface RuntimeSettingsResponse {
     compact_fallback_model?: string;
     first_output_timeout_seconds?: number;
     high_reasoning_first_output_timeout_seconds?: number;
+    ws_ingress_max_conns_multiplier?: number;
   };
   cooldowns?: {
     reachability_cooldown_seconds?: number;

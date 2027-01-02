@@ -76,6 +76,7 @@ C1_AUTH_401_403_REQUIRED = {
 C5_FE_PARSE_BOUNDED_INT_MAP = {
     "firstOutputTimeout": "first_output_timeout_seconds",
     "highReasoningFirstOutputTimeout": "high_reasoning_first_output_timeout_seconds",
+    "wsIngressMultiplier": "ws_ingress_max_conns_multiplier",
 }
 
 C5_FE_COOLDOWN_STATE_MAP = {
@@ -96,6 +97,7 @@ C5_FE_INPUT_BOUND_MAP = {
     "defaultPause7d": "default_threshold_7d",
     "firstOutputTimeout": "first_output_timeout_seconds",
     "highReasoningFirstOutputTimeout": "high_reasoning_first_output_timeout_seconds",
+    "wsIngressMultiplier": "ws_ingress_max_conns_multiplier",
     **C5_FE_COOLDOWN_STATE_MAP,
 }
 
@@ -3329,6 +3331,7 @@ def check_c5_runtime_settings_and_log_level() -> List[str]:
         ("canonicalClientVersion", "canonical_client_version"),
         ("firstOutputTimeout", "first_output_timeout_seconds"),
         ("highReasoningFirstOutputTimeout", "high_reasoning_first_output_timeout_seconds"),
+        ("wsIngressMultiplier", "ws_ingress_max_conns_multiplier"),
     ]
     cfg_prod = strip_rust_cfg_test((ROOT / cfg_rel).read_text(encoding="utf-8"))
     page_clean = strip_ts_comments_keep_newlines(page_src)

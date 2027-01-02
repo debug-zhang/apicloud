@@ -414,6 +414,7 @@ fn test_runtime_settings_sanitize_validate_fuzz_equivalence() {
         };
         s.codex_client.first_output_timeout_seconds = rng.next_u64_dirty();
         s.codex_client.high_reasoning_first_output_timeout_seconds = rng.next_u64_dirty();
+        s.codex_client.ws_ingress_max_conns_multiplier = (rng.next_u64() % 100) as u32;
 
         // Dirty cooldowns & models cache
         s.cooldowns.reachability_cooldown_seconds = rng.next_u64_dirty();
@@ -614,6 +615,7 @@ fn test_runtime_settings_sanitize_validate_fuzz_equivalence() {
         ("quota_auto_pause.stale_snapshot_seconds", 60, 86_400, |s, v| s.quota_auto_pause.stale_snapshot_seconds = v, |s| s.quota_auto_pause.stale_snapshot_seconds),
         ("codex_client.first_output_timeout_seconds", 5, 900, |s, v| s.codex_client.first_output_timeout_seconds = v, |s| s.codex_client.first_output_timeout_seconds),
         ("codex_client.high_reasoning_first_output_timeout_seconds", 10, 1800, |s, v| s.codex_client.high_reasoning_first_output_timeout_seconds = v, |s| s.codex_client.high_reasoning_first_output_timeout_seconds),
+        ("codex_client.ws_ingress_max_conns_multiplier", 1, 16, |s, v| s.codex_client.ws_ingress_max_conns_multiplier = v as u32, |s| s.codex_client.ws_ingress_max_conns_multiplier as u64),
         ("cooldowns.reachability_cooldown_seconds", 1, 3600, |s, v| s.cooldowns.reachability_cooldown_seconds = v, |s| s.cooldowns.reachability_cooldown_seconds),
         ("cooldowns.proxy_auth_cooldown_seconds", 5, 86_400, |s, v| s.cooldowns.proxy_auth_cooldown_seconds = v, |s| s.cooldowns.proxy_auth_cooldown_seconds),
         ("cooldowns.rate_limit_429_default_seconds", 1, 86_400, |s, v| s.cooldowns.rate_limit_429_default_seconds = v, |s| s.cooldowns.rate_limit_429_default_seconds),

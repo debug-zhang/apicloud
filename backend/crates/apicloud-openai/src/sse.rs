@@ -409,7 +409,16 @@ impl SseFrameInspector {
         // pre-commit so in-stream rate-limit / overload failover stays intact.
         if let Some(ev_type) = extract_json_string_field_fast(payload, b"\"type\"") {
             Self::record_event_type_into(telemetry, ev_type);
-            telemetry.staged_event_count = telemetry.staged_event_count.saturating_add(1);
+            let is_non_semantic_meta = matches!(
+                ev_type,
+                "response.metadata"
+                    | "codex.response.metadata"
+                    | "codex.rate_limits"
+                    | "responsesapi.websocket_timing"
+            );
+            if !is_non_semantic_meta {
+                telemetry.staged_event_count = telemetry.staged_event_count.saturating_add(1);
+            }
             frame_counted = true;
             let is_delta_type = is_semantic_delta_event_type(ev_type);
             if is_delta_type {
@@ -440,8 +449,9 @@ impl SseFrameInspector {
                 {
                     return;
                 }
-            } else if (ev_type == "response.metadata"
-                && !contains_subslice(payload, b"safety_buffering"))
+            } else if matches!(ev_type, "codex.rate_limits" | "responsesapi.websocket_timing")
+                || (matches!(ev_type, "response.metadata" | "codex.response.metadata")
+                    && !contains_subslice(payload, b"safety_buffering"))
                 || (!matches!(
                     ev_type,
                     "response.created"
@@ -453,6 +463,7 @@ impl SseFrameInspector {
                         | "response.failed"
                         | "error"
                         | "response.metadata"
+                        | "codex.response.metadata"
                 ) && !contains_subslice(payload, b"\"usage\"")
                     && !contains_subslice(payload, b"\"error\""))
             {
@@ -486,7 +497,7 @@ impl SseFrameInspector {
 
         let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
         match ev_type {
-            "response.metadata" => {
+            "response.metadata" | "codex.response.metadata" => {
                 if is_safety_buffering_metadata_event(&val) {
                     telemetry.saw_safety_buffering = true;
                 }

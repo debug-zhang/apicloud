@@ -1734,7 +1734,28 @@ fn test_sse_inspector_response_metadata_safety_buffering() {
             !insp.saw_semantic_output,
             "response.metadata must NOT mark saw_semantic_output for {payload}"
         );
+        assert_eq!(
+            insp.telemetry.staged_event_count, 0,
+            "response.metadata must NOT inflate staged_event_count for {payload}"
+        );
     }
+
+    // 3. New Codex events: `codex.response.metadata`, `codex.rate_limits`, `responsesapi.websocket_timing`
+    let mut insp_new = SseFrameInspector::new();
+    insp_new.feed(
+        concat!(
+            "data: {\"type\":\"codex.response.metadata\",\"safety_buffering\":true}\n\n",
+            "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"primary\":{\"used_percent\":12.0}}}\n\n",
+            "data: {\"type\":\"responsesapi.websocket_timing\",\"timing_metrics\":{}}\n\n"
+        )
+        .as_bytes(),
+    );
+    assert!(insp_new.telemetry.saw_safety_buffering);
+    assert!(!insp_new.saw_semantic_output);
+    assert_eq!(
+        insp_new.telemetry.staged_event_count, 0,
+        "codex metadata/rate_limits/timing events must not inflate staged_event_count"
+    );
 }
 
 #[test]

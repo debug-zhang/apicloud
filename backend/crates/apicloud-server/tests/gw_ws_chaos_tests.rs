@@ -2179,6 +2179,14 @@ async fn test_ws_lease_param_order_concurrency_cap_and_high_concurrency_chaos() 
         )
         .await;
 
+    // Pin ws_ingress_max_conns_multiplier = 1 for this legacy dual-layer cap test so
+    // user_concurrency_limit = 2 enforces exact 2-connection ingress cap across keys.
+    {
+        let mut next = (**env.state.settings.load()).clone();
+        next.codex_client.ws_ingress_max_conns_multiplier = 1;
+        env.state.settings.store(Arc::new(next));
+    }
+
     // --- 5a. Parameter-order regression: verify (user_id, api_key_id) are NOT swapped in Redis! ---
     let ws1 = ws_client()
         .websocket(&env.ws_url)
@@ -6090,5 +6098,247 @@ async fn test_ws_speculative_predial_sticky_reuse_escape_and_eviction_invariants
         &[aid1, aid2],
     )
     .await;
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ws_ingress_multiplier_codex_metadata_and_rate_limits_e2e() {
+    use sqlx::Row;
+    let _lock = WS_TEST_MUTEX.lock().await;
+
+    // Mock upstream WS emits `codex.response.metadata` (mixed-case headers), `codex.rate_limits`
+    // (singular reset_at + sub-family), and `responsesapi.websocket_timing` before completing.
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_router = Router::new().route(
+        "/backend-api/codex/responses",
+        get(move |ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(move |mut sock: AxumWebSocket| async move {
+                while let Some(Ok(msg)) = sock.recv().await {
+                    if let AxumWsMsg::Text(_) = msg {
+                        let frames = vec![
+                            json!({
+                                "type": "codex.response.metadata",
+                                "headers": {
+                                    "X-Codex-Turn-State": "ts_codex_meta_1",
+                                    "X-Models-Etag": "\"up-raw-ws-v1\"",
+                                    "X-Model-Etag": "\"up-singular-ws-v1\""
+                                }
+                            }),
+                            json!({
+                                "type": "responsesapi.websocket_timing",
+                                "timing_metrics": {"connect_ms": 12}
+                            }),
+                            json!({
+                                "type": "codex.rate_limits",
+                                "plan_type": "Pro",
+                                "rate_limits": {
+                                    "primary": {"used_percent": 33.0, "window_minutes": 300, "reset_at": (Utc::now() + chrono::Duration::hours(5)).timestamp()},
+                                    "secondary": {"used_percent": 44.0, "window_minutes": 10080, "reset_at": (Utc::now() + chrono::Duration::days(7)).timestamp()}
+                                }
+                            }),
+                            json!({
+                                "type": "codex.rate_limits",
+                                "metered_limit_name": "codex-bengalfox",
+                                "rate_limits": {
+                                    "primary": {"used_percent": 55.0, "window_minutes": 300, "reset_at": (Utc::now() + chrono::Duration::hours(5)).timestamp()}
+                                }
+                            }),
+                            json!({
+                                "type": "response.created",
+                                "response": {"id": "resp_codex_meta_1", "model": "gpt-5.4"}
+                            }),
+                            json!({
+                                "type": "response.output_text.delta",
+                                "delta": "ok"
+                            }),
+                            json!({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": "resp_codex_meta_1",
+                                    "model": "gpt-5.4",
+                                    "status": "completed",
+                                    "usage": {"input_tokens": 12, "output_tokens": 4}
+                                }
+                            }),
+                        ];
+                        for f in frames {
+                            if sock.send(AxumWsMsg::Text(f.to_string().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+        }),
+    );
+    let _up_srv = tokio::spawn(async move {
+        let _ = axum::serve(up_listener, up_router).await;
+    });
+
+    let env = WsTestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_ws_url: Some(format!("ws://{up_addr}/backend-api/codex/responses")),
+        ..Default::default()
+    })
+    .await;
+
+    let gid = env
+        .create_group("ws-mult-meta-pool", ModelAllowlist::default(), false, false)
+        .await;
+    let tid = env
+        .create_team("WsMultMetaTeam", "ws-mult-meta-team", &[gid])
+        .await;
+    // concurrency_limit = 1 with default ws_ingress_max_conns_multiplier = 4 -> allows 4 idle WS sockets, 5th gets 429 + non-SLA audit
+    let uid = env.create_user("wsmult@corp.test", tid, 1).await;
+    let raw_key = "sk-wsmult-111111111111111111111111";
+    let kid = env.create_api_key(uid, gid, raw_key).await;
+    let aid = env
+        .create_account(
+            "ws-mult-oauth",
+            "oauth",
+            json!({
+                "access_token": "tok-ws-mult",
+                "refresh_token": "rt-ws-mult",
+                "expires_at": (Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
+                "chatgpt_account_id": "acct_ws_mult"
+            }),
+            json!({
+                "codex_extra_limits": {
+                    "codex_existing": {"primary_used_percent": 9.0}
+                }
+            }),
+            1,
+            10,
+            &[gid],
+        )
+        .await;
+
+    // 1. Default multiplier = 4 allows 4 idle WS connections even though concurrency_limit = 1
+    let mut conns = Vec::new();
+    for _ in 0..4 {
+        let resp = ws_client()
+            .websocket(&env.ws_url)
+            .header("User-Agent", CODEX_UA)
+            .header("Authorization", format!("Bearer {raw_key}"))
+            .header("session-id", "sess-ws-meta-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        conns.push(resp.into_websocket().await.unwrap());
+    }
+    // 5th connection exceeds 1 * 4 = 4 -> 429 WS_INGRESS_LIMIT + debounced non-SLA ops_error_logs row
+    let rej5 = ws_client()
+        .websocket(&env.ws_url)
+        .header("User-Agent", CODEX_UA)
+        .header("Authorization", format!("Bearer {raw_key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rej5.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let mut found_429_log = false;
+    for _ in 0..100 {
+        let row = sqlx::query(
+            "SELECT status_code, count_in_sla FROM ops_error_logs WHERE api_key_id = $1 AND status_code = 429 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(kid)
+        .fetch_optional(&env.state.db)
+        .await
+        .unwrap();
+        if let Some(r) = row {
+            assert_eq!(r.get::<i32, _>("status_code"), 429);
+            assert!(!r.get::<bool, _>("count_in_sla"), "WS_INGRESS_LIMIT 429 must be non-SLA");
+            found_429_log = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(found_429_log, "WS_INGRESS_LIMIT 429 must be recorded in ops_error_logs");
+
+    // 2. Seed `last_served_models_etag` + `models_l1` for this key, run a turn on conn[0], and verify:
+    //    - `codex.response.metadata` rewrites `x-models-etag` to `"\"local-sha-gzip\""` and strips `X-Model-Etag`
+    //    - `X-Codex-Turn-State` populates `turn_state_provenance`
+    //    - `codex.rate_limits` persists primary 5h/7d + deep-merges `codex_bengalfox` while preserving `codex_existing`
+    let key_hash = apicloud_core::crypto::hash_api_key(raw_key);
+    let grp = env
+        .state
+        .caches
+        .auth_l1
+        .get(&key_hash)
+        .map(|s| s.group.clone())
+        .expect("auth_l1 must contain group snapshot after WS handshakes");
+    let ckey = apicloud_openai::catalog::codex_manifest_cache_key(&grp, "0.180.0", "codex");
+    let raw_etag = "\"local-sha\"".to_string();
+    let rep_etag = "\"local-sha-gzip\"".to_string();
+    env.state
+        .models_l1
+        .insert(ckey.clone(), (raw_etag.clone(), "{}".to_string()));
+    env.state.last_served_models_etag.insert(
+        (kid, apicloud_openai::catalog::group_policy_cache_hash(&grp)),
+        apicloud_server::state::LastServedModelsEtag {
+            cache_key: ckey,
+            raw_etag,
+            served_rep_etag: rep_etag.clone(),
+        },
+    );
+
+    conns[0]
+        .send(WreqWsMsg::text(
+            json!({"type": "response.create", "model": "gpt-5.4", "input": "hello codex meta"})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+    let frames = recv_ws_json_until_terminal(&mut conns[0]).await;
+    assert_eq!(frames.last().unwrap()["type"], "response.completed");
+
+    let meta_frame = frames
+        .iter()
+        .find(|f| f["type"] == "codex.response.metadata")
+        .expect("codex.response.metadata frame forwarded");
+    assert_eq!(meta_frame["headers"]["x-models-etag"], json!("\"local-sha-gzip\""));
+    assert!(meta_frame["headers"].get("X-Model-Etag").is_none());
+    assert!(meta_frame["headers"].get("x-model-etag").is_none());
+
+    // Wait for async `codex.rate_limits` persistence (primary + deep-merged sub-family)
+    let mut persisted_rl = false;
+    for _ in 0..100 {
+        let extra: Value = sqlx::query_scalar("SELECT extra FROM accounts WHERE id = $1")
+            .bind(aid)
+            .fetch_one(&env.state.db)
+            .await
+            .unwrap();
+        if extra.get("codex_5h_used_percent").and_then(Value::as_f64) == Some(33.0)
+            && extra.get("codex_7d_used_percent").and_then(Value::as_f64) == Some(44.0)
+            && extra.get("codex_7d_window_minutes").and_then(Value::as_i64) == Some(10080)
+            && extra.get("plan_type").and_then(Value::as_str) == Some("pro")
+            && extra
+                .pointer("/codex_extra_limits/codex_existing/primary_used_percent")
+                .and_then(Value::as_f64)
+                == Some(9.0)
+            && extra
+                .pointer("/codex_extra_limits/codex-bengalfox/primary_used_percent")
+                .and_then(Value::as_f64)
+                == Some(55.0)
+            && extra
+                .pointer("/codex_extra_limits/codex-bengalfox/primary_reset_at")
+                .and_then(Value::as_i64)
+                .is_some()
+        {
+            persisted_rl = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        persisted_rl,
+        "WS codex.rate_limits must persist primary quota, plan_type, and deep-merged codex_extra_limits"
+    );
+
+    for ws in conns {
+        let _ = ws.close(CloseCode::NORMAL, "").await;
+    }
+    env.assert_ws_leases_zero(uid, &[kid], &[aid]).await;
     env.shutdown().await;
 }

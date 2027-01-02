@@ -262,6 +262,7 @@ pub async fn init_app_state(
         scheduler_reload_pending: Arc::new(AtomicBool::new(false)),
         models_l1: AppState::build_models_l1(),
         models_encoded_l1: AppState::build_models_encoded_l1(),
+        last_served_models_etag: AppState::build_last_served_models_etag(),
         models_sf: Arc::new(DashMap::new()),
         channel_monitor_l1: AppState::build_channel_monitor_l1(),
         channel_monitor_sf: AppState::build_channel_monitor_sf(),
@@ -301,6 +302,10 @@ pub async fn init_app_state(
                         InvalidationEvent::ModelsCache => {
                             st.models_l1.invalidate_all();
                             st.models_encoded_l1.invalidate_all();
+                            st.last_served_models_etag.invalidate_all();
+                        }
+                        InvalidationEvent::AuthAll | InvalidationEvent::AuthKey { .. } => {
+                            st.last_served_models_etag.invalidate_all();
                         }
                         InvalidationEvent::EwmaReset { account_id } => {
                             st.ewma.reset_account(account_id);
@@ -313,7 +318,6 @@ pub async fn init_app_state(
                             st.ewma.reset_proxy(proxy_id);
                         }
                         InvalidationEvent::PricingOverrides => st.reload_pricing_overrides().await,
-                        _ => {}
                     }
                 });
             },
@@ -329,6 +333,7 @@ pub async fn init_app_state(
                     st.reload_pricing_overrides().await;
                     st.models_l1.invalidate_all();
                     st.models_encoded_l1.invalidate_all();
+                    st.last_served_models_etag.invalidate_all();
                 });
             },
         ));
@@ -799,6 +804,7 @@ pub fn build_router(state: AppState) -> Router {
             post(gateway_routes::anthropic_count_tokens),
         )
         .route("/v1/usage", get(gateway_routes::v1_usage))
+        .route("/v1/usage/me", get(gateway_routes::v1_usage_me))
         .route("/v1/usage/errors", get(gateway_routes::v1_usage_errors))
         .route(
             "/v1/sub2api/billing",
@@ -1393,6 +1399,7 @@ fn is_gateway_client_gate_endpoint(method: &Method, path: &str) -> bool {
                     | "/models"
                     | "/backend-api/codex/models"
                     | "/v1/usage"
+                    | "/v1/usage/me"
                     | "/v1/usage/errors"
                     | "/v1/sub2api/billing"
             ) || path

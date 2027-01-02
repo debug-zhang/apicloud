@@ -4447,6 +4447,10 @@ fn test_phase1_websocket_timeout_and_option7_network_diagnostics() {
     assert_eq!(rc_inst, 0, "install failed: {err_inst}");
     let installed = fs::read_to_string(c_roundtrip.join("config.toml")).unwrap();
     assert!(installed.contains("websocket_connect_timeout_ms = 5000"), "{installed}");
+    assert!(
+        installed.contains("supports_standalone_web_search = true"),
+        "install must write supports_standalone_web_search = true:\n{installed}"
+    );
     let (rc_rest, _, err_rest) = run_script_headless_pipe(
         &script,
         &[
@@ -4460,6 +4464,10 @@ fn test_phase1_websocket_timeout_and_option7_network_diagnostics() {
     let restored = fs::read_to_string(c_roundtrip.join("config.toml")).unwrap();
     assert!(!restored.contains("websocket_connect_timeout_ms"), "option 6 must remove websocket_connect_timeout_ms:\n{restored}");
     assert!(!restored.contains("supports_websockets"), "option 6 must remove supports_websockets:\n{restored}");
+    assert!(
+        !restored.contains("supports_standalone_web_search"),
+        "option 6 must remove supports_standalone_web_search:\n{restored}"
+    );
     assert_eq!(restored, user_seed);
 
     stop.store(true, Ordering::Relaxed);

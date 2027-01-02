@@ -853,26 +853,20 @@ impl AccountScheduler {
 
         let scored =
             compute_pool_scores_with_waits(candidates, conc_map, wait_map, &self.ewma, cfg, quota_cfg, now);
-        // R2-191: Attach random tie-breaker so identical base_score / zero-weight candidates rotate fairly into Top-K
-        let mut by_score: Vec<(usize, f64, u64)> = scored
+        // Full-pool Efraimidis-Spirakis weighted random permutation without replacement:
+        // every healthy candidate receives strictly positive shifted-linear weight so accounts
+        // ranked beyond `lb_top_k` never suffer a 0% starvation cliff; `select_account` still
+        // probes Redis Lua in `chunks(lb_top_k)` batches to keep each Lua call O(K).
+        let min_score = scored
             .iter()
-            .enumerate()
-            .map(|(i, s)| (i, s.base_score, rng.random::<u64>()))
-            .collect();
-        by_score.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-
-        let k = cfg.lb_top_k.max(1).min(by_score.len());
-        let top_indices: Vec<usize> = by_score[..k].iter().map(|(i, _, _)| *i).collect();
-        let rest_indices: Vec<usize> = by_score[k..].iter().map(|(i, _, _)| *i).collect();
-        let min_score = top_indices
-            .iter()
-            .map(|&i| scored[i].base_score)
+            .map(|s| s.base_score)
             .fold(f64::INFINITY, f64::min);
 
-        let mut keyed: Vec<(usize, f64)> = top_indices
-            .into_iter()
-            .map(|i| {
-                let w = ((scored[i].base_score - min_score) + 1.0).max(0.01);
+        let mut keyed: Vec<(usize, f64)> = scored
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let w = ((s.base_score - min_score) + 1.0).max(0.01);
                 let u: f64 = rng.random_range(1e-12f64..1.0f64);
                 let key = u.powf(1.0 / w);
                 (i, key)
@@ -880,16 +874,11 @@ impl AccountScheduler {
             .collect();
         keyed.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let mut out: Vec<Arc<AccountSnapshot>> =
-            keyed.into_iter().map(|(i, _)| candidates[i].clone()).collect();
-        for i in rest_indices {
-            out.push(candidates[i].clone());
-        }
-        out
+        keyed.into_iter().map(|(i, _)| candidates[i].clone()).collect()
     }
 
     /// Preview accurate selection probabilities aligned with live scheduling:
-    /// respects `weighted_enabled`, saturated filtering, `lb_top_k` truncation, and real wait queues (R2-070, BE-19).
+    /// respects `weighted_enabled`, saturated filtering, full-pool positive weights, and real wait queues (R2-070, BE-19).
     pub fn preview_group_probabilities(
         &self,
         group_id: i64,
@@ -987,23 +976,17 @@ impl AccountScheduler {
             now,
         );
         scored.sort_by(|a, b| b.base_score.total_cmp(&a.base_score));
-        let k = cfg.lb_top_k.clamp(1, 8).min(scored.len());
-        let min_top_score = scored[..k]
+        let min_score = scored
             .iter()
             .map(|i| i.base_score)
             .fold(f64::INFINITY, f64::min);
         let mut total_w = 0.0;
-        for (idx, item) in scored.iter_mut().enumerate() {
-            if idx < k {
-                item.weight = ((item.base_score - min_top_score) + 1.0).max(0.01);
-                total_w += item.weight;
-            } else {
-                item.weight = 0.0;
-                item.probability = 0.0;
-            }
+        for item in &mut scored {
+            item.weight = ((item.base_score - min_score) + 1.0).max(0.01);
+            total_w += item.weight;
         }
         if total_w > 0.0 && total_w.is_finite() {
-            for item in scored.iter_mut().take(k) {
+            for item in &mut scored {
                 item.probability = item.weight / total_w;
             }
         }
@@ -1830,15 +1813,41 @@ mod tests {
         raw_accs.extend((4..=10).map(|i| (*mk_acc(i, 2)).clone()));
         store.swap(SchedulerPoolSnapshot::build(raw_accs, HashMap::new()));
 
-        // Weighted preview with lb_top_k=4 truncates probabilities to top 4
+        // Full-pool weighted preview: even with lb_top_k=4, all 10 healthy candidates get positive
+        // shifted-linear probability summing to 1.0 (priority=1 dominates priority=2, zero starvation cliff).
         let top4_cfg = SchedulerSettings { lb_top_k: 4, ..cfg.clone() };
         let prev_w = sched.preview_group_probabilities(1, &HashMap::new(), &empty_waits, &top4_cfg, &quota_cfg);
         assert_eq!(prev_w.len(), 10);
-        let top_sum: f64 = prev_w.iter().take(4).map(|p| p.probability).sum();
-        assert!((top_sum - 1.0).abs() < 1e-9);
-        for tail in prev_w.iter().skip(4) {
-            assert_eq!(tail.weight, 0.0);
-            assert_eq!(tail.probability, 0.0);
+        let total_sum: f64 = prev_w.iter().map(|p| p.probability).sum();
+        assert!((total_sum - 1.0).abs() < 1e-9);
+        assert!(prev_w[0].probability > prev_w[9].probability);
+        for item in &prev_w {
+            assert!(item.weight > 0.0, "account {} must not starve", item.account_id);
+            assert!(item.probability > 0.0, "account {} must have positive prob", item.account_id);
+        }
+
+        // 11 equal-priority accounts where accounts 8..=11 had slower TTFT still enter slot 0
+        // under full-pool Efraimidis-Spirakis sampling (eliminating the K+1..N 0% starvation cliff).
+        let eleven: Vec<Arc<AccountSnapshot>> = (1..=11).map(|i| mk_acc(i, 1)).collect();
+        for i in 1..=7 {
+            ewma.record_success(i, 2000.0);
+        }
+        for i in 8..=11 {
+            ewma.record_success(i, 8000.0);
+        }
+        let mut slow_tail_hits = 0usize;
+        for _ in 0..500 {
+            let ranked = sched.score_and_shuffle(&eleven, &HashMap::new(), &cfg, &quota_cfg, now);
+            if ranked[0].id >= 8 {
+                slow_tail_hits += 1;
+            }
+        }
+        assert!(
+            slow_tail_hits > 0,
+            "slower tail accounts beyond lb_top_k=7 must still receive non-zero traffic"
+        );
+        for i in 1..=11 {
+            ewma.reset_account(i);
         }
 
         // BE-19: Non-zero wait_map lowers base_score and probability of queued account

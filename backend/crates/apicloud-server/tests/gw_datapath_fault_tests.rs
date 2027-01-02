@@ -13536,3 +13536,341 @@ async fn test_inbound_zstd_gzip_decompression_and_zip_bomb_guard() {
 
     env.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_models_etag_aligned_with_responses_and_v1_usage_me_contract() {
+    use axum::routing::any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let models_ver = Arc::new(AtomicUsize::new(1));
+    let mv_resp = models_ver.clone();
+    let resp_router = Router::new().route(
+        "/backend-api/codex/responses",
+        any(move || {
+            let v = mv_resp.load(Ordering::SeqCst);
+            async move {
+                let body = json!({
+                    "id": format!("resp_etag_{v}"),
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "output": [],
+                    "usage": {"input_tokens": 10, "output_tokens": 5}
+                });
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/json".to_string()),
+                        (
+                            header::HeaderName::from_static("x-models-etag"),
+                            format!("\"upstream-chatgpt-etag-v{v}\""),
+                        ),
+                        (
+                            header::HeaderName::from_static("x-model-etag"),
+                            format!("\"upstream-singular-v{v}\""),
+                        ),
+                    ],
+                    body.to_string(),
+                )
+            }
+        }),
+    );
+    let resp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let resp_addr = resp_listener.local_addr().unwrap();
+    let _resp_srv = tokio::spawn(async move {
+        let _ = axum::serve(resp_listener, resp_router).await;
+    });
+
+    let models_fetches = Arc::new(AtomicUsize::new(0));
+    let mf_srv = models_fetches.clone();
+    let models_router = Router::new().route(
+        "/backend-api/codex/models",
+        any(move || {
+            let cnt = mf_srv.clone();
+            async move {
+                let n = cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut models = Vec::new();
+                for i in 0..8 {
+                    models.push(json!({
+                        "slug": format!("gpt-5.4-v{n}-{i}"),
+                        "display_name": format!("GPT-5.4 v{n} #{i} {}", "x".repeat(160)),
+                        "visibility": "list",
+                        "supported_in_api": true
+                    }));
+                }
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    json!({"models": models}).to_string(),
+                )
+            }
+        }),
+    );
+    let models_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let models_addr = models_listener.local_addr().unwrap();
+    let _models_srv = tokio::spawn(async move {
+        let _ = axum::serve(models_listener, models_router).await;
+    });
+
+    let env = TestEnv::setup_with_overrides(TestUpstreamOverrides {
+        codex_responses_url: Some(format!("http://{resp_addr}/backend-api/codex/responses")),
+        codex_models_url: Some(format!("http://{models_addr}/backend-api/codex/models")),
+        ..Default::default()
+    })
+    .await;
+    {
+        let mut s = (**env.state.settings.load()).clone();
+        s.scheduler.weighted_enabled = false;
+        s.models_cache.min_codex_models = 1;
+        s.models_cache.min_visible_codex_models = 1;
+        // Isolate shared Redis raw manifest key (`models:codex:raw:*`) from parallel tests using default `0.180.0`.
+        s.codex_client.canonical_client_version = "0.180.99".into();
+        env.state.settings.store(Arc::new(s));
+    }
+    {
+        let mut rconn = env.state.redis.manager();
+        let _: Result<i64, _> = redis::cmd("DEL")
+            .arg("models:codex:raw:0.180.99")
+            .query_async(&mut rconn)
+            .await;
+    }
+
+    let gid = env.create_group("etag-me-pool", GroupOpts::default()).await;
+    let tid = env.create_team("EtagMeTeam", "etag-me-team", &[gid]).await;
+    let uid = env
+        .create_user(
+            "etagme@corp.test",
+            tid,
+            "active",
+            None,
+            Some(Decimal::from(500)),
+            None,
+            10,
+            None,
+        )
+        .await;
+    let key1 = "sk-etagme-k1-111111111111111111111";
+    let key2 = "sk-etagme-k2-222222222222222222222";
+    let auth1 = format!("Bearer {key1}");
+    let kid1 = env
+        .create_api_key(uid, gid, key1, "active", None, None, json!([]), json!([]))
+        .await;
+    let _kid2 = env
+        .create_api_key(uid, gid, key2, "active", None, None, json!([]), json!([]))
+        .await;
+    let _aid = env
+        .create_account(
+            "etag-oauth-1",
+            "oauth",
+            json!({
+                "access_token": "tok-etag-1",
+                "refresh_token": "rt-etag-1",
+                "expires_at": (Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
+                "chatgpt_account_id": "acct_etag_1"
+            }),
+            json!({}),
+            1,
+            10,
+            None,
+            &[gid],
+        )
+        .await;
+
+    // 1. Client fetches Codex models with non-canonical client_version & Accept-Encoding: gzip (200 OK -> rep_etag)
+    let (m_st, m_hdrs, _) = send_req(
+        &env.app,
+        Method::GET,
+        "/backend-api/codex/models?client_version=0.179.0",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth1),
+            ("accept-encoding", "gzip"),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(m_st, StatusCode::OK);
+    let served_gzip_etag = m_hdrs
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("GET /models must return ETag")
+        .to_string();
+    assert!(
+        served_gzip_etag.contains("-gzip"),
+        "expected gzip representation ETag, got {served_gzip_etag}"
+    );
+
+    // 2. Standard SDK GET /v1/models must NOT clobber Codex ETag record for key1
+    let (std_st, _, _) = send_req(
+        &env.app,
+        Method::GET,
+        "/v1/models",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(std_st, StatusCode::OK);
+
+    // 3. POST /v1/responses returns downstream `x-models-etag == served_gzip_etag` (exact byte-for-byte match)
+    //    and removes singular `x-model-etag` even when POST carries no Accept-Encoding!
+    let (r_st, r_hdrs, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "align check"})),
+    )
+    .await;
+    assert_eq!(r_st, StatusCode::OK);
+    assert_eq!(
+        r_hdrs.get("x-models-etag").and_then(|v| v.to_str().ok()),
+        Some(served_gzip_etag.as_str()),
+        "downstream x-models-etag must exactly match client's last served /models ETag"
+    );
+    assert!(
+        r_hdrs.get("x-model-etag").is_none(),
+        "singular x-model-etag must be stripped to prevent fallback mismatch"
+    );
+
+    // 4. 304 Not Modified path also refreshes last_served_models_etag after cache clear
+    env.state.last_served_models_etag.invalidate_all();
+    let (m304_st, _, _) = send_req(
+        &env.app,
+        Method::GET,
+        "/backend-api/codex/models?client_version=0.179.0",
+        &[
+            ("user-agent", CODEX_UA),
+            ("authorization", &auth1),
+            ("accept-encoding", "gzip"),
+            ("if-none-match", &served_gzip_etag),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(m304_st, StatusCode::NOT_MODIFIED);
+    let (r_st_after_304, r_hdrs_after_304, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "after 304"})),
+    )
+    .await;
+    assert_eq!(r_st_after_304, StatusCode::OK);
+    assert_eq!(
+        r_hdrs_after_304
+            .get("x-models-etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(served_gzip_etag.as_str()),
+        "304 Not Modified must also populate last_served_models_etag"
+    );
+
+    // 5. Upstream x-models-etag changes -> background passive refresh completes and invalidates L1 + last_served_models_etag
+    //    -> subsequent /v1/responses passes raw upstream v2 tag so client refetches new manifest once!
+    models_ver.store(2, Ordering::SeqCst);
+    let (r_st_v2_trig, _, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "trigger v2"})),
+    )
+    .await;
+    assert_eq!(r_st_v2_trig, StatusCode::OK);
+    let mut refreshed = false;
+    for _ in 0..150 {
+        if models_fetches.load(Ordering::SeqCst) == 2 && env.state.bg_tasks.is_empty() {
+            refreshed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(refreshed, "passive x-models-etag refresh must complete");
+    let (r_st_after_refresh, r_hdrs_after_refresh, _) = send_json(
+        &env.app,
+        Method::POST,
+        "/v1/responses",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        Some(json!({"model": "gpt-5.4", "stream": false, "input": "post refresh"})),
+    )
+    .await;
+    assert_eq!(r_st_after_refresh, StatusCode::OK);
+    assert_ne!(
+        r_hdrs_after_refresh
+            .get("x-models-etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(served_gzip_etag.as_str()),
+        "after passive refresh invalidates L1, gateway must stop emitting stale v1 ETag"
+    );
+
+    // 6. GET /v1/usage/me contract: R2-012 zero cross-key spend leakage, exact Codex UsageResponse schema, no-store header
+    let now_ts = Utc::now();
+    sqlx::query(
+        "UPDATE users SET usage_7d = 460.0, window_7d_start = $2 WHERE id = $1",
+    )
+    .bind(uid)
+    .bind(now_ts)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE api_keys SET usage_7d = 10.0, window_7d_start = $2 WHERE id = $1",
+    )
+    .bind(kid1)
+    .bind(now_ts)
+    .execute(&env.state.db)
+    .await
+    .unwrap();
+
+    let (u_st, u_hdrs, u_body) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/usage/me",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        None,
+    )
+    .await;
+    assert_eq!(u_st, StatusCode::OK, "{u_body}");
+    assert!(
+        u_hdrs
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("no-store")),
+        "GET /v1/usage/me must include private, no-store"
+    );
+    assert_eq!(u_body["reached"], json!(false));
+    let periods = u_body["usage_periods"].as_array().expect("usage_periods array");
+    assert_eq!(periods.len(), 1);
+    assert_eq!(periods[0]["period"], json!("month"));
+    assert!(periods[0]["period_end"].as_i64().unwrap() > periods[0]["period_start"].as_i64().unwrap());
+    // Key1 spent $10, sibling key spent $450 out of $500 user 7d cap -> current = $10, effective limit = $50
+    assert_eq!(periods[0]["current_usage_amount"]["amount"], json!("10.000000"));
+    assert_eq!(periods[0]["current_usage_amount"]["unit"], json!("usd"));
+    assert_eq!(periods[0]["effective_usage_limit"]["amount"], json!("50.000000"));
+    assert_eq!(periods[0]["effective_usage_limit"]["unit"], json!("usd"));
+
+    // Disabled key is rejected on GET /v1/usage/me
+    sqlx::query("UPDATE api_keys SET status = 'disabled' WHERE id = $1")
+        .bind(kid1)
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    env.state.caches.auth_l1.invalidate_all();
+    let (u_dis_st, _, _) = send_json(
+        &env.app,
+        Method::GET,
+        "/v1/usage/me",
+        &[("user-agent", CODEX_UA), ("authorization", &auth1)],
+        None,
+    )
+    .await;
+    assert_eq!(u_dis_st, StatusCode::FORBIDDEN);
+
+    {
+        let mut rconn = env.state.redis.manager();
+        let _: Result<i64, _> = redis::cmd("DEL")
+            .arg("models:codex:raw:0.180.99")
+            .query_async(&mut rconn)
+            .await;
+    }
+    env.shutdown().await;
+}

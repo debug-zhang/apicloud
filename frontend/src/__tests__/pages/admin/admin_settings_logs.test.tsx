@@ -33,6 +33,7 @@ function createSettingsPayload(overrides: Record<string, unknown> = {}) {
       compact_fallback_model: 'gpt-5.4',
       first_output_timeout_seconds: 45,
       high_reasoning_first_output_timeout_seconds: 120,
+      ws_ingress_max_conns_multiplier: 4,
     },
     cooldowns: {
       reachability_cooldown_seconds: 30,
@@ -219,6 +220,7 @@ describe('AdminSettingsLogsPage (settings mode)', () => {
         compact_fallback_model: 'gpt-5.4',
         first_output_timeout_seconds: 45,
         high_reasoning_first_output_timeout_seconds: 120,
+        ws_ingress_max_conns_multiplier: 4,
       },
       cooldowns: {
         reachability_cooldown_seconds: 30,
@@ -553,6 +555,12 @@ describe('AdminSettingsLogsPage (settings mode)', () => {
     expect(await screen.findByText('「高思考首字超时」需为 10–1800 之间的整数')).toBeInTheDocument();
     fireEvent.change(highFirstOutEl, { target: { value: '300' } });
 
+    const wsMultEl = screen.getByLabelText('WS 入站连接乘数（倍，1–16）') as HTMLInputElement;
+    fireEvent.change(wsMultEl, { target: { value: '20' } });
+    await user.click(screen.getByRole('button', { name: '保存并热生效' }));
+    expect(await screen.findByText('「WS 入站连接乘数」需为 1–16 之间的整数')).toBeInTheDocument();
+    fireEvent.change(wsMultEl, { target: { value: '6' } });
+
     // Validation: invalid cooldown / H2 param reports exact field & range and auto-expands when collapsed
     fireEvent.change(h2ThreshEl, { target: { value: '' } });
     await user.click(toggleBtn);
@@ -587,6 +595,7 @@ describe('AdminSettingsLogsPage (settings mode)', () => {
         compact_fallback_model: 'gpt-5.4',
         first_output_timeout_seconds: 60,
         high_reasoning_first_output_timeout_seconds: 300,
+        ws_ingress_max_conns_multiplier: 6,
       },
       cooldowns: {
         rate_limit_429_default_seconds: 90,

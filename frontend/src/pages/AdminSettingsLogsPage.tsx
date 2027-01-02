@@ -123,6 +123,7 @@ function AdminSettingsView() {
   const [canonicalClientVersion, setCanonicalClientVersion] = useState('0.180.0');
   const [firstOutputTimeout, setFirstOutputTimeout] = useState('45');
   const [highReasoningFirstOutputTimeout, setHighReasoningFirstOutputTimeout] = useState('120');
+  const [wsIngressMultiplier, setWsIngressMultiplier] = useState('4');
   const [cdRateLimit429, setCdRateLimit429] = useState('60');
   const [cdOverload529, setCdOverload529] = useState('180');
   const [cdRetryAfterMax, setCdRetryAfterMax] = useState('300');
@@ -212,6 +213,9 @@ function AdminSettingsView() {
       }
       if (codex.high_reasoning_first_output_timeout_seconds != null) {
         setHighReasoningFirstOutputTimeout(String(codex.high_reasoning_first_output_timeout_seconds));
+      }
+      if (codex.ws_ingress_max_conns_multiplier != null) {
+        setWsIngressMultiplier(String(codex.ws_ingress_max_conns_multiplier));
       }
       if (cd.rate_limit_429_default_seconds != null) {
         setCdRateLimit429(String(cd.rate_limit_429_default_seconds));
@@ -315,6 +319,12 @@ function AdminSettingsView() {
       toast.error(new Error('「高思考首字超时」需为 10–1800 之间的整数'));
       return;
     }
+    const wsIngressMult = parseBoundedInt(wsIngressMultiplier, 1, 16);
+    if (wsIngressMult === null) {
+      setShowAdvancedTransport(true);
+      toast.error(new Error('「WS 入站连接乘数」需为 1–16 之间的整数'));
+      return;
+    }
     const cooldownFields = [
       { key: 'rate_limit_429_default_seconds', label: '429 默认冷却', raw: cdRateLimit429, min: 1, max: 86_400 },
       { key: 'overload_529_default_seconds', label: '529 / 过载冷却', raw: cdOverload529, min: 1, max: 86_400 },
@@ -356,6 +366,7 @@ function AdminSettingsView() {
           canonical_client_version: trimmedVer,
           first_output_timeout_seconds: firstOutSec,
           high_reasoning_first_output_timeout_seconds: highFirstOutSec,
+          ws_ingress_max_conns_multiplier: wsIngressMult,
         },
         cooldowns: {
           ...settings.cooldowns,
@@ -755,7 +766,7 @@ function AdminSettingsView() {
 
             {showAdvancedTransport && (
               <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface-alt)]/40 p-4 flex flex-col gap-4">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
                     Codex 规范客户端版本号
                     <input
@@ -791,6 +802,20 @@ function AdminSettingsView() {
                       value={highReasoningFirstOutputTimeout}
                       onChange={(e) => {
                         setHighReasoningFirstOutputTimeout(e.target.value);
+                        markRuntimeDirty();
+                      }}
+                      className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    WS 入站连接乘数（倍，1–16）
+                    <input
+                      type="number"
+                      min="1"
+                      max="16"
+                      value={wsIngressMultiplier}
+                      onChange={(e) => {
+                        setWsIngressMultiplier(e.target.value);
                         markRuntimeDirty();
                       }}
                       className="g-input font-mono-num text-[13px] bg-[var(--bg-surface)]"

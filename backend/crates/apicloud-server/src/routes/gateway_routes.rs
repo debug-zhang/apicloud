@@ -10,7 +10,7 @@ use apicloud_core::domain::{
 use apicloud_core::error::{AppError, ErrorCategory, ErrorPhase};
 use apicloud_core::validation::{
     business_day_midnight_epoch, business_week_monday_midnight_epoch, decimal_usd_to_micros,
-    reject_nul_bytes, safe_pagination,
+    effective_calendar_usage, effective_rolling_5h_usage, reject_nul_bytes, safe_pagination,
 };
 use apicloud_db::repos::{
     set_account_error, set_account_overload, set_account_rate_limited,
@@ -19,7 +19,7 @@ use apicloud_db::repos::{
 use apicloud_openai::catalog::{
     build_local_codex_fallback_manifest, build_standard_models_list, codex_manifest_cache_key,
     codex_manifest_to_standard_list, compute_etag, etag_matches_if_none_match,
-    find_standard_model, validate_codex_manifest_health,
+    find_standard_model, group_policy_cache_hash, validate_codex_manifest_health,
 };
 use apicloud_openai::fingerprint::{
     CodexFingerprintIds, apply_fingerprint_body, apply_fingerprint_headers,
@@ -46,8 +46,8 @@ use apicloud_openai::upstream_error::{
 };
 use apicloud_openai::ws::{
     UPSTREAM_WS_MAX_FRAME_SIZE, UPSTREAM_WS_MAX_MESSAGE_SIZE, UPSTREAM_WS_MAX_WRITE_BUFFER_SIZE,
-    UpstreamWsPool, compute_handshake_compat_key, compute_outbound_handshake_compat_key,
-    rewrite_capacity_shed_ws_frame, ws_close_with_timeout,
+    UpstreamWsPool, WsCheckoutAffinity, compute_handshake_compat_key,
+    compute_outbound_handshake_compat_key, rewrite_capacity_shed_ws_frame, ws_close_with_timeout,
 };
 use apicloud_redis::cache::QuotaEntityKey;
 use apicloud_redis::lua::{
@@ -70,7 +70,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use chrono::{Duration, Utc};
+use chrono::{Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -118,6 +118,448 @@ const SAFE_CODEX_RESPONSE_HEADERS: &[&str] = &[
     "openai-model",
     "x-openai-model",
 ];
+
+fn build_session_cookie_affinity_scope(api_key_id: i64, sticky_hash: Option<&str>) -> String {
+    if let Some(sh) = sticky_hash.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("k{api_key_id}:s{sh}")
+    } else {
+        format!("k{api_key_id}")
+    }
+}
+
+fn infer_client_version_from_headers(headers: &HeaderMap, canonical_fallback: &str) -> String {
+    if let Some(raw_ver) = headers
+        .get("version")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return sanitize_codex_client_version(Some(raw_ver), canonical_fallback);
+    }
+    if let Some(ua) = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok())
+        && let Some(first_tok) = ua.split_whitespace().next()
+        && let Some((_, ver)) = first_tok.split_once('/')
+    {
+        return sanitize_codex_client_version(Some(ver), canonical_fallback);
+    }
+    sanitize_codex_client_version(None, canonical_fallback)
+}
+
+fn extract_l1_models_etag_and_len(raw_entry: &(String, String)) -> (String, usize) {
+    if let Some(env) = decode_models_cache_envelope(&raw_entry.1) {
+        (env.etag, env.body.len())
+    } else {
+        (raw_entry.0.clone(), raw_entry.1.len())
+    }
+}
+
+/// Resolve the exact `ETag` string that this gateway served (or would serve) on `GET /models`
+/// for this `(api_key_id, group_policy_hash)` so downstream `x-models-etag` matches `cached == etag`
+/// without triggering 1:1 full `/models` refetches on every turn.
+fn resolve_downstream_codex_models_etag(
+    state: &AppState,
+    snap: &ApiKeyAuthSnapshot,
+    inbound_headers: &HeaderMap,
+    codex_cfg: &CodexClientPolicy,
+) -> Option<String> {
+    let policy_hash = group_policy_cache_hash(&snap.group);
+    if let Some(served) = state
+        .last_served_models_etag
+        .get(&(snap.api_key_id, policy_hash))
+        && let Some(l1_entry) = state.models_l1.get(&served.cache_key)
+        && extract_l1_models_etag_and_len(&l1_entry).0 == served.raw_etag
+    {
+        return Some(served.served_rep_etag);
+    }
+
+    // Fallback when this node hasn't recorded a prior `/models` response for this key:
+    // only rewrite when `models_l1` has a matching manifest AND the inbound request carries
+    // an explicit `Accept-Encoding` header so representation encoding is unambiguous.
+    if !inbound_headers.contains_key(header::ACCEPT_ENCODING) {
+        return None;
+    }
+    let req_ver = infer_client_version_from_headers(
+        inbound_headers,
+        &canonical_codex_client_version(codex_cfg),
+    );
+    let fallback_key = codex_manifest_cache_key(&snap.group, &req_ver, "codex");
+    let l1_entry = state.models_l1.get(&fallback_key)?;
+    let (l1_etag, body_len) = extract_l1_models_etag_and_len(&l1_entry);
+    let enc = if body_len >= PRECOMPRESS_MIN_BYTES {
+        negotiate_precompressed_encoding(inbound_headers)
+    } else {
+        None
+    };
+    Some(representation_etag(&l1_etag, enc))
+}
+
+fn align_downstream_codex_models_etag_headers(
+    state: &AppState,
+    snap: &ApiKeyAuthSnapshot,
+    inbound_headers: &HeaderMap,
+    dst: &mut HeaderMap,
+) {
+    let has_plural = dst.contains_key("x-models-etag");
+    let has_singular = dst.contains_key("x-model-etag");
+    if !has_plural && !has_singular {
+        return;
+    }
+    let settings = state.settings.load();
+    if let Some(aligned) =
+        resolve_downstream_codex_models_etag(state, snap, inbound_headers, &settings.codex_client)
+        && let Ok(hv) = HeaderValue::from_str(&aligned)
+    {
+        dst.insert(header::HeaderName::from_static("x-models-etag"), hv);
+        dst.remove("x-model-etag");
+    }
+}
+
+const MAX_WS_LIMIT_FAMILY_NAME_LEN: usize = 48;
+
+fn is_valid_ws_limit_token(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_ws_rate_limit_reset_epoch(
+    val: Option<&Value>,
+    min_reset_at: i64,
+    max_reset_at: i64,
+) -> Option<i64> {
+    let v = val?;
+    let epoch = if let Some(ts) = v.as_i64() {
+        Some(ts)
+    } else if let Some(f) = v.as_f64()
+        && f.is_finite()
+    {
+        Some(f.round() as i64)
+    } else if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        trimmed.parse::<i64>().ok().or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(trimmed)
+                .ok()
+                .map(|dt| dt.timestamp())
+        })
+    } else {
+        None
+    }?;
+    (epoch >= min_reset_at && epoch <= max_reset_at).then_some(epoch)
+}
+
+/// Extract an `accounts.extra` JSON patch from an upstream WS `"codex.rate_limits"` event
+/// (matching `codex-rs/codex-api/src/rate_limits.rs` and HTTP `parse_codex_ratelimit_headers`:
+/// singular `reset_at` bounded to `[now - 1d, now + 365d]`, `metered_limit_name` -> `limit_name`
+/// -> `limit_id` validated against ASCII `[a-z0-9_-]{1,48}`, primary window routing by
+/// `window_minutes <= 360`, `credits.balance` string/number, and deep-merging `codex_extra_limits`
+/// with `i64` Unix epoch `primary_reset_at`/`secondary_reset_at` so HTTP and WS stay schema-aligned).
+fn extract_codex_quota_patch_from_ws_rate_limits(
+    ev: &Value,
+    acc_extra: &Value,
+    now_utc: chrono::DateTime<Utc>,
+) -> Option<Value> {
+    if ev.get("type").and_then(Value::as_str) != Some("codex.rate_limits") {
+        return None;
+    }
+    let explicit_family = ev
+        .get("metered_limit_name")
+        .or_else(|| ev.get("limit_name"))
+        .or_else(|| ev.get("limit_id"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let (is_primary_family, validated_sub_family) = match explicit_family {
+        None => (true, None),
+        Some(f) if f == "codex" => (true, None),
+        Some(f) => {
+            if !is_valid_ws_limit_token(&f, MAX_WS_LIMIT_FAMILY_NAME_LEN) {
+                return None;
+            }
+            (false, Some(f))
+        }
+    };
+
+    let now_ts = now_utc.timestamp();
+    let min_reset_at = now_ts.saturating_sub(86_400);
+    let max_reset_at = now_ts.saturating_add(86_400 * 365);
+
+    let parse_window = |w: Option<&Value>| -> (Option<f64>, Option<i64>, Option<i64>) {
+        let Some(obj) = w.and_then(Value::as_object) else {
+            return (None, None, None);
+        };
+        let used = obj
+            .get("used_percent")
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .filter(|f| f.is_finite())
+            .map(|f| f.clamp(0.0, 100.0));
+        let reset = parse_ws_rate_limit_reset_epoch(
+            obj.get("reset_at").or_else(|| obj.get("resets_at")),
+            min_reset_at,
+            max_reset_at,
+        );
+        let mins = obj
+            .get("window_minutes")
+            .and_then(Value::as_i64)
+            .map(|m| m.clamp(1, 60 * 24 * 365));
+        (used, reset, mins)
+    };
+
+    let rl = ev.get("rate_limits");
+    let (p_used, p_reset, p_mins) = parse_window(rl.and_then(|r| r.get("primary")));
+    let (s_used, s_reset, s_mins) = parse_window(rl.and_then(|r| r.get("secondary")));
+
+    let mut patch = serde_json::Map::new();
+    let now_rfc = now_utc.to_rfc3339();
+
+    if is_primary_family {
+        for (idx, (used, reset_epoch, win_min)) in [
+            (p_used, p_reset, p_mins),
+            (s_used, s_reset, s_mins),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if used.is_none() && reset_epoch.is_none() {
+                continue;
+            }
+            let default_mins = if idx == 0 { 300 } else { 10_080 };
+            let mins = win_min.unwrap_or(default_mins);
+            let reset_rfc = reset_epoch
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|dt| dt.to_rfc3339());
+            if mins <= 360 {
+                if let Some(u) = used {
+                    patch.insert("codex_5h_used_percent".into(), json!(u));
+                }
+                if let Some(r) = reset_rfc {
+                    patch.insert("codex_5h_reset_at".into(), json!(r));
+                }
+            } else {
+                if let Some(u) = used {
+                    patch.insert("codex_7d_used_percent".into(), json!(u));
+                }
+                patch.insert("codex_7d_window_minutes".into(), json!(mins));
+                if let Some(r) = reset_rfc {
+                    patch.insert("codex_7d_reset_at".into(), json!(r));
+                }
+            }
+        }
+        if let Some(credits) = ev.get("credits").and_then(Value::as_object) {
+            if let Some(has_c) = credits.get("has_credits").and_then(Value::as_bool) {
+                patch.insert("codex_credits_has_credits".into(), json!(has_c));
+            }
+            if let Some(unlim) = credits.get("unlimited").and_then(Value::as_bool) {
+                patch.insert("codex_credits_unlimited".into(), json!(unlim));
+            }
+            if let Some(bal_val) = credits.get("balance")
+                && let Some(bal) = bal_val
+                    .as_f64()
+                    .or_else(|| bal_val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                && bal.is_finite()
+            {
+                patch.insert("codex_credits_balance".into(), json!(bal));
+            }
+        }
+        if let Some(plan) = ev
+            .get("plan_type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s.len() <= 32)
+        {
+            patch.insert("plan_type".into(), json!(plan));
+        }
+        if !patch.is_empty() {
+            patch.insert("codex_usage_updated_at".into(), json!(now_rfc));
+        }
+    } else if let Some(family) = validated_sub_family
+        && (p_used.is_some() || s_used.is_some() || p_reset.is_some() || s_reset.is_some())
+    {
+        let mut fam_map: std::collections::BTreeMap<String, Value> = acc_extra
+            .get("codex_extra_limits")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut fam_obj = serde_json::Map::new();
+        if let Some(u) = p_used {
+            fam_obj.insert("primary_used_percent".into(), json!(u));
+        }
+        if let Some(r) = p_reset {
+            fam_obj.insert("primary_reset_at".into(), json!(r));
+        }
+        if let Some(m) = p_mins {
+            fam_obj.insert("primary_window_minutes".into(), json!(m));
+        }
+        if let Some(u) = s_used {
+            fam_obj.insert("secondary_used_percent".into(), json!(u));
+        }
+        if let Some(r) = s_reset {
+            fam_obj.insert("secondary_reset_at".into(), json!(r));
+        }
+        if let Some(m) = s_mins {
+            fam_obj.insert("secondary_window_minutes".into(), json!(m));
+        }
+        fam_map.insert(family, Value::Object(fam_obj));
+        while fam_map.len() > 8 {
+            if let Some(last_key) = fam_map.keys().next_back().cloned() {
+                fam_map.remove(&last_key);
+            } else {
+                break;
+            }
+        }
+        let extra_obj: serde_json::Map<String, Value> = fam_map.into_iter().collect();
+        patch.insert("codex_extra_limits".into(), Value::Object(extra_obj));
+        patch.insert("codex_usage_updated_at".into(), json!(now_rfc));
+    }
+
+    if patch.is_empty() {
+        None
+    } else {
+        Some(Value::Object(patch))
+    }
+}
+
+fn merge_ws_rate_limits_patch(
+    acc_patch: &mut Option<serde_json::Map<String, Value>>,
+    acc_extra: &Value,
+    ev: &Value,
+    now_utc: chrono::DateTime<Utc>,
+) {
+    // Use already-accumulated `codex_extra_limits` in this turn as the merge base so multiple
+    // sub-family `codex.rate_limits` frames in the same turn never overwrite each other.
+    let working_extra = if let Some(existing_extra) = acc_patch
+        .as_ref()
+        .and_then(|m| m.get("codex_extra_limits"))
+    {
+        let mut obj = acc_extra.as_object().cloned().unwrap_or_default();
+        obj.insert("codex_extra_limits".into(), existing_extra.clone());
+        Value::Object(obj)
+    } else {
+        acc_extra.clone()
+    };
+
+    let Some(Value::Object(next_patch)) =
+        extract_codex_quota_patch_from_ws_rate_limits(ev, &working_extra, now_utc)
+    else {
+        return;
+    };
+
+    let target = acc_patch.get_or_insert_with(serde_json::Map::new);
+    for (k, v) in next_patch {
+        target.insert(k, v);
+    }
+}
+
+fn persist_codex_quota_patch_async_if_allowed(
+    state: &AppState,
+    acc: &AccountSnapshot,
+    quota_cfg: &QuotaAutoPauseDefaults,
+    patch: Value,
+) {
+    let now_utc = Utc::now();
+    let decision = should_persist_codex_quota_patch(&acc.extra, &patch, quota_cfg, now_utc);
+    let should_broadcast = decision != QuotaPersistDecision::PersistQuiet;
+    if allow_codex_quota_persist_for_patch(
+        &state.node_id,
+        acc.id,
+        &acc.extra,
+        &patch,
+        decision,
+        now_utc,
+        Instant::now(),
+    ) {
+        let st_patch = state.clone();
+        let aid = acc.id;
+        tokio::spawn(async move {
+            if update_account_codex_extra(&st_patch.db, aid, patch, None)
+                .await
+                .is_ok()
+                && should_broadcast
+            {
+                st_patch.trigger_scheduler_reload_and_broadcast();
+            }
+        });
+    }
+}
+
+/// Process a WS `"response.metadata"` / `"codex.response.metadata"` frame case-insensitively:
+/// records `x-codex-turn-state` provenance, feeds raw `x-models-etag`/`x-model-etag` into
+/// passive refresh, and rewrites the downstream JSON `headers` with the gateway's exact
+/// served `ETag` when available. Returns `true` if `ev` was mutated and must be re-serialized.
+#[allow(clippy::too_many_arguments)]
+fn process_and_rewrite_ws_metadata_headers(
+    state: &AppState,
+    snap: &ApiKeyAuthSnapshot,
+    acc_id: i64,
+    client_kind: InboundClientKind,
+    inbound_headers: &HeaderMap,
+    turn_sticky_hash: Option<&str>,
+    ev: &mut Value,
+) -> bool {
+    let Some(hdr_obj) = ev.get_mut("headers").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut saw_turn_state = false;
+    let mut observed_models_etag: Option<String> = None;
+    let mut etag_keys: Vec<String> = Vec::new();
+
+    for (k, v) in hdr_obj.iter() {
+        let val_str = v.as_str().map(str::trim).filter(|s| !s.is_empty());
+        if k.eq_ignore_ascii_case("x-codex-turn-state") && val_str.is_some() {
+            saw_turn_state = true;
+        } else if k.eq_ignore_ascii_case("x-models-etag") || k.eq_ignore_ascii_case("x-model-etag")
+        {
+            etag_keys.push(k.clone());
+            if let Some(s) = val_str
+                && (observed_models_etag.is_none() || k.eq_ignore_ascii_case("x-models-etag"))
+            {
+                observed_models_etag = Some(s.to_string());
+            }
+        }
+    }
+
+    if saw_turn_state {
+        record_turn_state_provenance(state, snap.api_key_id, turn_sticky_hash, acc_id);
+    }
+
+    let mut mutated = false;
+    if let Some(raw_etag) = observed_models_etag {
+        let mut synthetic_up = HeaderMap::new();
+        if let Ok(hv) = HeaderValue::from_str(&raw_etag) {
+            synthetic_up.insert(header::HeaderName::from_static("x-models-etag"), hv);
+            observe_codex_models_etag_hint(
+                state,
+                &snap.group,
+                client_kind,
+                inbound_headers,
+                &synthetic_up,
+            );
+        }
+        let settings = state.settings.load();
+        if let Some(aligned) = resolve_downstream_codex_models_etag(
+            state,
+            snap,
+            inbound_headers,
+            &settings.codex_client,
+        ) {
+            for k in &etag_keys {
+                hdr_obj.remove(k);
+            }
+            hdr_obj.insert("x-models-etag".into(), Value::String(aligned));
+            mutated = true;
+        }
+    }
+    mutated
+}
 
 fn forward_safe_codex_response_headers(src: &HeaderMap, dst: &mut HeaderMap) {
     for &name in SAFE_CODEX_RESPONSE_HEADERS {
@@ -550,7 +992,9 @@ fn should_persist_codex_quota_patch(
         || (patch.get("codex_active_limit").is_some()
             && patch.get("codex_active_limit") != acc_extra.get("codex_active_limit"))
         || (patch.get("codex_extra_limits").is_some()
-            && patch.get("codex_extra_limits") != acc_extra.get("codex_extra_limits"));
+            && patch.get("codex_extra_limits") != acc_extra.get("codex_extra_limits"))
+        || (patch.get("plan_type").is_some()
+            && patch.get("plan_type") != acc_extra.get("plan_type"));
 
     if first_sample || delta_5h || delta_7d || reset_changed || near_threshold {
         QuotaPersistDecision::PersistDebounced
@@ -702,10 +1146,11 @@ static CODEX_EXTRA_LIMITS_LAST_DIGEST: LazyLock<DashMap<(String, i64), [u8; 32]>
     LazyLock::new(DashMap::new);
 
 fn codex_extra_limits_digest(patch: &Value) -> Option<[u8; 32]> {
-    const EXTRA_KEYS: [&str; 3] = [
+    const EXTRA_KEYS: [&str; 4] = [
         "codex_rate_limit_reached_type",
         "codex_active_limit",
         "codex_extra_limits",
+        "plan_type",
     ];
     if !EXTRA_KEYS.iter().any(|k| patch.get(*k).is_some()) {
         return None;
@@ -718,6 +1163,7 @@ fn codex_extra_limits_digest(patch: &Value) -> Option<[u8; 32]> {
         encode(EXTRA_KEYS[0]),
         encode(EXTRA_KEYS[1]),
         encode(EXTRA_KEYS[2]),
+        encode(EXTRA_KEYS[3]),
     ]))
     .ok()?;
     // Reuse raw unsalted SHA-256 helper returning `[u8; 32]` without adding a direct `sha2` dep.
@@ -2158,6 +2604,7 @@ async fn send_upstream_with_ct_and_proxy_failover(
     send_bytes: Bytes,
     compressed_zstd: bool,
     timeout: std::time::Duration,
+    affinity_scope: Option<&str>,
 ) -> Result<(wreq::Response, Option<i64>), (String, bool, Option<i64>)> {
     let mut proxies_to_try: Vec<(Option<&ProxySnapshot>, Option<i64>)> =
         vec![(primary_proxy, primary_proxy.map(|p| p.id))];
@@ -2211,7 +2658,12 @@ async fn send_upstream_with_ct_and_proxy_failover(
             && !has_explicit_cookie
             && let Some(cookie_hdr) = state
                 .http_pool
-                .infra_cookie_header_for_request(acc.id, *px_id, upstream_url)
+                .infra_cookie_header_for_request_with_affinity(
+                    acc.id,
+                    *px_id,
+                    upstream_url,
+                    affinity_scope,
+                )
         {
             rb = rb.header("Cookie", cookie_hdr);
         }
@@ -2222,12 +2674,15 @@ async fn send_upstream_with_ct_and_proxy_failover(
         match tokio::time::timeout(timeout, rb.body(body_for_try).send()).await {
             Ok(Ok(r)) => {
                 if is_oauth {
-                    state.http_pool.record_infra_cookies_from_response(
-                        acc.id,
-                        *px_id,
-                        upstream_url,
-                        r.headers(),
-                    );
+                    state
+                        .http_pool
+                        .record_infra_cookies_from_response_with_affinity(
+                            acc.id,
+                            *px_id,
+                            upstream_url,
+                            r.headers(),
+                            affinity_scope,
+                        );
                 }
                 return Ok((r, *px_id));
             }
@@ -2278,6 +2733,7 @@ async fn send_upstream_with_proxy_failover(
     send_bytes: Bytes,
     compressed_zstd: bool,
     timeout: std::time::Duration,
+    affinity_scope: Option<&str>,
 ) -> Result<(wreq::Response, Option<i64>), (String, bool, Option<i64>)> {
     send_upstream_with_ct_and_proxy_failover(
         state,
@@ -2292,6 +2748,7 @@ async fn send_upstream_with_proxy_failover(
         send_bytes,
         compressed_zstd,
         timeout,
+        affinity_scope,
     )
     .await
 }
@@ -2964,6 +3421,8 @@ async fn handle_responses_inner(
             "Dispatching upstream HTTP request"
         );
 
+        let session_cookie_scope =
+            build_session_cookie_affinity_scope(snap.api_key_id, sticky_hash.as_deref());
         let (upstream_resp, used_proxy_id) = match send_upstream_with_proxy_failover(
             &state,
             acc,
@@ -2976,6 +3435,7 @@ async fn handle_responses_inner(
             send_bytes,
             use_zstd,
             hop_first_output_timeout,
+            Some(&session_cookie_scope),
         )
         .await
         {
@@ -5044,6 +5504,7 @@ async fn handle_responses_inner(
                 }
             };
             forward_safe_codex_response_headers(&up_headers, resp.headers_mut());
+            align_downstream_codex_models_etag_headers(&state, &snap, &headers, resp.headers_mut());
             cancel_audit.disarm();
             return Ok(resp);
         }
@@ -5422,6 +5883,12 @@ async fn handle_responses_inner(
             };
             let mut resp = with_no_store_headers(Json(out_val).into_response());
             forward_safe_codex_response_headers(&up_hdrs_ns, resp.headers_mut());
+            align_downstream_codex_models_etag_headers(
+                &state_ns,
+                &snap_ns,
+                &hdrs_ns,
+                resp.headers_mut(),
+            );
             NonStreamResult::Success(resp)
         });
 
@@ -5855,30 +6322,7 @@ fn record_ws_handshake_headers(
         record_turn_state_provenance(state, api_key_id, turn_sticky_hash, acc.id);
     }
     if let Some(patch) = parse_codex_ratelimit_headers(up_headers) {
-        let now_utc = Utc::now();
-        let decision = should_persist_codex_quota_patch(&acc.extra, &patch, quota_cfg, now_utc);
-        let should_broadcast = decision != QuotaPersistDecision::PersistQuiet;
-        if allow_codex_quota_persist_for_patch(
-            &state.node_id,
-            acc.id,
-            &acc.extra,
-            &patch,
-            decision,
-            now_utc,
-            Instant::now(),
-        ) {
-            let st_patch = state.clone();
-            let aid = acc.id;
-            tokio::spawn(async move {
-                if update_account_codex_extra(&st_patch.db, aid, patch, None)
-                    .await
-                    .is_ok()
-                    && should_broadcast
-                {
-                    st_patch.trigger_scheduler_reload_and_broadcast();
-                }
-            });
-        }
+        persist_codex_quota_patch_async_if_allowed(state, acc, quota_cfg, patch);
     }
 }
 
@@ -5959,6 +6403,8 @@ async fn checkout_or_dial_ws_with_proxy_failover(
     bearer: &str,
     extra_headers: &[(String, String)],
     force_fresh: bool,
+    cookie_affinity_scope: Option<&str>,
+    ws_affinity: WsCheckoutAffinity<'_>,
 ) -> Result<(apicloud_openai::ws::CheckedOutWs, Option<i64>), (Box<apicloud_openai::ws::WsDialFailure>, Option<i64>)>
 {
     checkout_or_dial_ws_with_proxy_failover_inner(
@@ -5973,6 +6419,8 @@ async fn checkout_or_dial_ws_with_proxy_failover(
         extra_headers,
         force_fresh,
         true,
+        cookie_affinity_scope,
+        ws_affinity,
     )
     .await
 }
@@ -5990,6 +6438,8 @@ async fn checkout_or_dial_ws_with_proxy_failover_inner(
     extra_headers: &[(String, String)],
     force_fresh: bool,
     apply_h2_cooldowns: bool,
+    cookie_affinity_scope: Option<&str>,
+    ws_affinity: WsCheckoutAffinity<'_>,
 ) -> Result<(apicloud_openai::ws::CheckedOutWs, Option<i64>), (Box<apicloud_openai::ws::WsDialFailure>, Option<i64>)>
 {
     let mut proxies_to_try: Vec<(Option<&ProxySnapshot>, Option<i64>)> =
@@ -6019,7 +6469,12 @@ async fn checkout_or_dial_ws_with_proxy_failover_inner(
             && !has_explicit_cookie
             && let Some(cookie_hdr) = state
                 .http_pool
-                .infra_cookie_header_for_request(acc_id, *px_id, ws_url)
+                .infra_cookie_header_for_request_with_affinity(
+                    acc_id,
+                    *px_id,
+                    ws_url,
+                    cookie_affinity_scope,
+                )
         {
             let mut h = extra_headers.to_vec();
             h.push(("Cookie".into(), cookie_hdr));
@@ -6029,7 +6484,7 @@ async fn checkout_or_dial_ws_with_proxy_failover_inner(
         let ws_key = UpstreamWsPool::make_key(acc_id, *px, compat_key.to_string());
         match state
             .ws_pool
-            .checkout_or_dial_with_options(
+            .checkout_or_dial_with_affinity(
                 &state.http_pool,
                 ws_key,
                 is_oauth,
@@ -6040,28 +6495,35 @@ async fn checkout_or_dial_ws_with_proxy_failover_inner(
                 force_fresh,
                 cooldowns.as_ref(),
                 apply_h2_cooldowns,
+                ws_affinity,
             )
             .await
         {
             Ok(conn) => {
                 if is_oauth {
-                    state.http_pool.record_infra_cookies_from_response(
-                        acc_id,
-                        *px_id,
-                        ws_url,
-                        &conn.response_headers,
-                    );
+                    state
+                        .http_pool
+                        .record_infra_cookies_from_response_with_affinity(
+                            acc_id,
+                            *px_id,
+                            ws_url,
+                            &conn.response_headers,
+                            cookie_affinity_scope,
+                        );
                 }
                 return Ok((conn, *px_id));
             }
             Err(fail) => {
                 if is_oauth && !fail.headers.is_empty() {
-                    state.http_pool.record_infra_cookies_from_response(
-                        acc_id,
-                        *px_id,
-                        ws_url,
-                        &fail.headers,
-                    );
+                    state
+                        .http_pool
+                        .record_infra_cookies_from_response_with_affinity(
+                            acc_id,
+                            *px_id,
+                            ws_url,
+                            &fail.headers,
+                            cookie_affinity_scope,
+                        );
                 }
                 // Only fail over to backup proxy/direct when transport/dial failed or proxy returned 407.
                 let is_proxy_transport_err = fail.status.is_none() || fail.status == Some(407);
@@ -6154,7 +6616,13 @@ pub async fn responses_ws(
 
     let conn_id = format!("ws_{}", Uuid::now_v7().simple());
     let now_sec = Utc::now().timestamp();
-    let max_conns = snap.user_concurrency_limit.max(1) as usize;
+    let ws_mult = settings
+        .codex_client
+        .ws_ingress_max_conns_multiplier
+        .clamp(1, 16) as usize;
+    let max_conns = (snap.user_concurrency_limit.max(1) as usize)
+        .saturating_mul(ws_mult)
+        .min(128);
 
     // R2-005: Dual-layer WS ingress lease (per User + per API Key).
     let leased = acquire_ws_ingress_lease(
@@ -6169,12 +6637,23 @@ pub async fn responses_ws(
     )
     .await?;
     if !leased {
-        return Err(AppError::rate_limited(
+        let ws_limit_err = AppError::rate_limited(
             "WS_INGRESS_LIMIT",
             "Too many concurrent WebSocket connections for this account or API key",
             Some(5),
-        )
-        .into());
+        );
+        record_local_429_if_needed(
+            &state,
+            &conn_id,
+            &snap,
+            None,
+            "/v1/responses",
+            &ws_limit_err,
+            Instant::now(),
+            &client_ip,
+            &headers,
+        );
+        return Err(ws_limit_err.into());
     }
 
     // R2-204: RAII guard ensures lease is released even if upgrade future is dropped before callback runs.
@@ -6631,6 +7110,8 @@ fn spawn_session_ws_predial(
         };
 
         let start_epoch = state_bg.ws_pool.eviction_epoch();
+        let predial_cookie_scope =
+            build_session_cookie_affinity_scope(snap_bg.api_key_id, sticky_bg.as_deref());
         let dial_fut = tokio::time::timeout(
             WS_PREDIAL_DIAL_TIMEOUT,
             checkout_or_dial_ws_with_proxy_failover_inner(
@@ -6645,6 +7126,8 @@ fn spawn_session_ws_predial(
                 &dial.extra_hdrs,
                 true,  // force_fresh: never steal idle warm sockets from other sessions
                 false, // apply_h2_cooldowns: never pollute H2 downgrade counters before a real turn
+                Some(&predial_cookie_scope),
+                WsCheckoutAffinity::default(),
             ),
         );
         tokio::pin!(dial_fut);
@@ -6992,7 +7475,7 @@ async fn run_ws_session(
                             &turn_req_id,
                             est_cost_micros,
                             turn_sticky_hash.clone(),
-                            prev_rid,
+                            prev_rid.clone(),
                         )
                         .await
                         {
@@ -7181,7 +7664,57 @@ async fn run_ws_session(
                                 }
                             };
 
-                            let predial_conn = if ws_attempt == 0 {
+                            let ws_cookie_scope = build_session_cookie_affinity_scope(
+                                snap.api_key_id,
+                                turn_sticky_hash.as_deref(),
+                            );
+                            let ws_affinity = WsCheckoutAffinity {
+                                expected_prev_resp_id: prev_rid.as_deref(),
+                                downstream_conn_id: Some(lease_guard.conn_id.as_str()),
+                            };
+
+                            // If this turn continues a `previous_response_id`, check the idle pool
+                            // for an exact-affinity socket FIRST so a fresh stateless `pending_predial`
+                            // never hijacks a reconnect turn that can still resume its upstream state.
+                            let mut exact_affinity_conn: Option<(
+                                apicloud_openai::ws::CheckedOutWs,
+                                Option<i64>,
+                            )> = None;
+                            if let Some(rid) = prev_rid.as_deref() {
+                                let primary_px = scheduled.proxy.as_deref();
+                                let exact_key = UpstreamWsPool::make_key(
+                                    acc.id,
+                                    primary_px,
+                                    compat_key.clone(),
+                                );
+                                if let Some(conn) = state
+                                    .ws_pool
+                                    .checkout_idle_exact_response_id(&exact_key, rid)
+                                    .await
+                                {
+                                    exact_affinity_conn = Some((conn, primary_px.map(|p| p.id)));
+                                } else if let Some(bp) = scheduled.backup_proxy.as_deref() {
+                                    let bp_key = UpstreamWsPool::make_key(
+                                        acc.id,
+                                        Some(bp),
+                                        compat_key.clone(),
+                                    );
+                                    if let Some(conn) = state
+                                        .ws_pool
+                                        .checkout_idle_exact_response_id(&bp_key, rid)
+                                        .await
+                                    {
+                                        exact_affinity_conn = Some((conn, Some(bp.id)));
+                                    }
+                                }
+                            }
+
+                            let predial_conn = if exact_affinity_conn.is_some() {
+                                // Zero-blocking drop: cancels in-flight predial or returns ready
+                                // socket to `ws_pool` via background task without calling `.claim().await`.
+                                let _ = pending_predial.take();
+                                None
+                            } else if ws_attempt == 0 {
                                 if let Some(pd) = pending_predial.take() {
                                     let match_key = PredialMatchKey::build(
                                         acc.id,
@@ -7199,7 +7732,7 @@ async fn run_ws_session(
                                 None
                             };
 
-                            let ws_dial_result = match predial_conn {
+                            let ws_dial_result = match exact_affinity_conn.or(predial_conn) {
                                 Some(ready_pair) => Ok(ready_pair),
                                 None => {
                                     checkout_or_dial_ws_with_proxy_failover(
@@ -7213,6 +7746,8 @@ async fn run_ws_session(
                                         &bearer,
                                         &extra_hdrs,
                                         false,
+                                        Some(&ws_cookie_scope),
+                                        ws_affinity,
                                     )
                                     .await
                                 }
@@ -7603,6 +8138,8 @@ async fn run_ws_session(
                                     &bearer,
                                     &extra_hdrs,
                                     true,
+                                    Some(&ws_cookie_scope),
+                                    ws_affinity,
                                 )
                                 .await
                                 {
@@ -8032,6 +8569,8 @@ async fn run_ws_session(
                             let mut ws_keepalive_ticker =
                                 tokio::time::interval(std::time::Duration::from_secs(15));
                             ws_keepalive_ticker.tick().await;
+                            let mut turn_ws_rate_limits_patch: Option<serde_json::Map<String, Value>> =
+                                None;
 
                             loop {
                                 let read_budget = if let Some(dl) = client_drain_deadline {
@@ -8217,7 +8756,7 @@ async fn run_ws_session(
                                         match up_frame {
                                             Ok(WreqWsMsg::Text(t)) => {
                                                 ws_last_activity = Instant::now();
-                                                let t_str = t.to_string();
+                                                let mut t_str = t.to_string();
                                                 let mut is_capacity_shed_err = false;
                                                 let mut is_conn_limit_err = false;
                                                 let mut is_prev_resp_not_found = false;
@@ -8228,22 +8767,28 @@ async fn run_ws_session(
                                                 let mut is_semantic_frame = false;
                                                 let mut is_metadata_event = false;
 
-                                                if let Ok(ev) = serde_json::from_str::<Value>(&t_str) {
-                                                    let ev_t = ev.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                                                    match ev_t {
-                                                        "response.metadata" => {
+                                                if let Ok(mut ev) = serde_json::from_str::<Value>(&t_str) {
+                                                    let ev_t = ev
+                                                        .get("type")
+                                                        .and_then(|x| x.as_str())
+                                                        .unwrap_or("")
+                                                        .to_string();
+                                                    match ev_t.as_str() {
+                                                        "response.metadata"
+                                                        | "codex.response.metadata" => {
                                                             is_metadata_event = true;
-                                                            if ev
-                                                                .pointer("/headers/x-codex-turn-state")
-                                                                .and_then(Value::as_str)
-                                                                .is_some_and(|s| !s.trim().is_empty())
+                                                            if process_and_rewrite_ws_metadata_headers(
+                                                                &state,
+                                                                &snap,
+                                                                acc.id,
+                                                                client_kind,
+                                                                &inbound_headers,
+                                                                turn_sticky_hash.as_deref(),
+                                                                &mut ev,
+                                                            ) && let Ok(rewritten) =
+                                                                serde_json::to_string(&ev)
                                                             {
-                                                                record_turn_state_provenance(
-                                                                    &state,
-                                                                    snap.api_key_id,
-                                                                    turn_sticky_hash.as_deref(),
-                                                                    acc.id,
-                                                                );
+                                                                t_str = rewritten;
                                                             }
                                                             if is_safety_buffering_metadata_event(&ev)
                                                                 && !ws_saw_safety_buffering
@@ -8262,6 +8807,18 @@ async fn run_ws_session(
                                                                     "Observed safety_buffering metadata event on WS turn; extending first-output deadline"
                                                                 );
                                                             }
+                                                        }
+                                                        "codex.rate_limits" => {
+                                                            is_metadata_event = true;
+                                                            merge_ws_rate_limits_patch(
+                                                                &mut turn_ws_rate_limits_patch,
+                                                                &acc.extra,
+                                                                &ev,
+                                                                Utc::now(),
+                                                            );
+                                                        }
+                                                        "responsesapi.websocket_timing" => {
+                                                            is_metadata_event = true;
                                                         }
                                                         "response.created" => {
                                                             turn_resp_id = ev
@@ -8286,7 +8843,7 @@ async fn run_ws_session(
                                                                 .pointer("/response/id")
                                                                 .and_then(|x| x.as_str());
                                                             if matches!(
-                                                                ev_t,
+                                                                ev_t.as_str(),
                                                                 "response.completed"
                                                                     | "response.done"
                                                                     | "response.incomplete"
@@ -8302,7 +8859,7 @@ async fn run_ws_session(
                                                                 debug!(
                                                                     req_id = %turn_req_id,
                                                                     account_id = acc.id,
-                                                                    ev_type = ev_t,
+                                                                    ev_type = %ev_t,
                                                                     response_id = ?ev_resp_id,
                                                                     "Ignoring stale residual terminal WS frame from previous turn"
                                                                 );
@@ -8311,7 +8868,7 @@ async fn run_ws_session(
                                                             is_semantic_frame = true;
                                                             is_terminal = true;
                                                             turn_terminal_non_error = true;
-                                                            if matches!(ev_t, "response.completed" | "response.done") {
+                                                            if matches!(ev_t.as_str(), "response.completed" | "response.done") {
                                                                 turn_completed = true;
                                                             }
                                                             if turn_resp_id.is_none() {
@@ -8613,6 +9170,17 @@ async fn run_ws_session(
                                         }
                                     }
                                 }
+                            }
+
+                            if let Some(merged_patch) = turn_ws_rate_limits_patch.take()
+                                && !merged_patch.is_empty()
+                            {
+                                persist_codex_quota_patch_async_if_allowed(
+                                    &state,
+                                    &acc,
+                                    &settings.quota_auto_pause,
+                                    Value::Object(merged_patch),
+                                );
                             }
 
                             // R2-034: Fallback both output AND input token billing if WS terminated before terminal usage!
@@ -8943,6 +9511,20 @@ async fn run_ws_session(
                             }
 
                             if turn_healthy {
+                                if !turn_failed
+                                    && (turn_completed || turn_terminal_non_error)
+                                    && turn_resp_id.is_some()
+                                {
+                                    up_conn.set_affinity(
+                                        turn_resp_id.clone(),
+                                        Some(lease_guard.conn_id.clone()),
+                                    );
+                                } else if turn_failed {
+                                    up_conn.clear_last_response_id();
+                                } else {
+                                    up_conn.clear_last_response_id();
+                                    up_conn.owner_conn_id = Some(lease_guard.conn_id.clone());
+                                }
                                 state.ws_pool.checkin(up_conn).await;
                             } else {
                                 ws_close_with_timeout(up_conn.ws);
@@ -9880,7 +10462,12 @@ async fn probe_raw_codex_models_manifest(
             }
             if let Some(cookie_hdr) = state
                 .http_pool
-                .infra_cookie_header_for_request(acc.id, *px_id, &url)
+                .infra_cookie_header_for_request_with_affinity(
+                    acc.id,
+                    *px_id,
+                    &url,
+                    Some("__models__"),
+                )
             {
                 req = req.header("Cookie", cookie_hdr);
             }
@@ -9890,12 +10477,15 @@ async fn probe_raw_codex_models_manifest(
 
             match tokio::time::timeout(std::time::Duration::from_secs(15), req.send()).await {
                 Ok(Ok(r)) => {
-                    state.http_pool.record_infra_cookies_from_response(
-                        acc.id,
-                        *px_id,
-                        &url,
-                        r.headers(),
-                    );
+                    state
+                        .http_pool
+                        .record_infra_cookies_from_response_with_affinity(
+                            acc.id,
+                            *px_id,
+                            &url,
+                            r.headers(),
+                            Some("__models__"),
+                        );
                     resp_opt = Some((r, *px_id));
                     break;
                 }
@@ -10059,6 +10649,7 @@ fn observe_codex_models_etag_hint(
                 state_bg.models_l1.invalidate(&k);
             }
             state_bg.models_encoded_l1.invalidate_all();
+            state_bg.last_served_models_etag.invalidate_all();
             let mc = state_bg.settings.load().models_cache.clone();
             let _ = store_verified_models_manifest(
                 &state_bg,
@@ -10125,6 +10716,47 @@ fn spawn_models_swr_refresh(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn serve_codex_models_cached_response(
+    state: &AppState,
+    snap: &ApiKeyAuthSnapshot,
+    req_headers: &HeaderMap,
+    cache_key: &str,
+    etag: &str,
+    body: String,
+    cache_status: &str,
+    record_for_codex: bool,
+) -> ApiResult<Response> {
+    let resp = build_cached_json_response_precompressed(
+        &state.models_encoded_l1,
+        req_headers,
+        etag,
+        body,
+        cache_status,
+    )
+    .await?;
+    if record_for_codex
+        && cache_status != "FALLBACK"
+        && let Some(served_etag) = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let policy_hash = group_policy_cache_hash(&snap.group);
+        state.last_served_models_etag.insert(
+            (snap.api_key_id, policy_hash),
+            crate::state::LastServedModelsEtag {
+                cache_key: cache_key.to_string(),
+                raw_etag: etag.to_string(),
+                served_rep_etag: served_etag.to_string(),
+            },
+        );
+    }
+    Ok(resp)
+}
+
 pub async fn list_models(
     State(state): State<AppState>,
     OptionalPeerAddr(peer): OptionalPeerAddr,
@@ -10185,16 +10817,20 @@ pub async fn list_models(
     let fmt = if want_standard { "standard" } else { "codex" };
     let cache_key = codex_manifest_cache_key(&snap.group, &client_ver, fmt);
 
+    let record_for_codex = !want_standard;
     let now_epoch = Utc::now().timestamp();
     if let Some((etag, raw_l1)) = state.models_l1.get(&cache_key) {
         if let Some(env) = decode_models_cache_envelope(&raw_l1) {
             if env.verified && now_epoch < env.fresh_until_epoch {
-                return build_cached_json_response_precompressed(
-                    &state.models_encoded_l1,
+                return serve_codex_models_cached_response(
+                    &state,
+                    &snap,
                     &headers,
+                    &cache_key,
                     &env.etag,
                     env.body,
                     "HIT-L1",
+                    record_for_codex,
                 )
                 .await;
             }
@@ -10218,22 +10854,28 @@ pub async fn list_models(
                         want_standard,
                     );
                 }
-                return build_cached_json_response_precompressed(
-                    &state.models_encoded_l1,
+                return serve_codex_models_cached_response(
+                    &state,
+                    &snap,
                     &headers,
+                    &cache_key,
                     &env.etag,
                     env.body,
                     "STALE",
+                    record_for_codex,
                 )
                 .await;
             }
         } else {
-            return build_cached_json_response_precompressed(
-                &state.models_encoded_l1,
+            return serve_codex_models_cached_response(
+                &state,
+                &snap,
                 &headers,
+                &cache_key,
                 &etag,
                 raw_l1,
                 "HIT-L1",
+                record_for_codex,
             )
             .await;
         }
@@ -10254,12 +10896,15 @@ pub async fn list_models(
     if let Some((etag, raw_l1)) = state.models_l1.get(&cache_key) {
         if let Some(env) = decode_models_cache_envelope(&raw_l1) {
             if env.verified && now_epoch < env.fresh_until_epoch {
-                return build_cached_json_response_precompressed(
-                    &state.models_encoded_l1,
+                return serve_codex_models_cached_response(
+                    &state,
+                    &snap,
                     &headers,
+                    &cache_key,
                     &env.etag,
                     env.body,
                     "HIT-L1",
+                    record_for_codex,
                 )
                 .await;
             }
@@ -10273,22 +10918,28 @@ pub async fn list_models(
                     headers.clone(),
                     want_standard,
                 );
-                return build_cached_json_response_precompressed(
-                    &state.models_encoded_l1,
+                return serve_codex_models_cached_response(
+                    &state,
+                    &snap,
                     &headers,
+                    &cache_key,
                     &env.etag,
                     env.body,
                     "STALE",
+                    record_for_codex,
                 )
                 .await;
             }
         } else {
-            return build_cached_json_response_precompressed(
-                &state.models_encoded_l1,
+            return serve_codex_models_cached_response(
+                &state,
+                &snap,
                 &headers,
+                &cache_key,
                 &etag,
                 raw_l1,
                 "HIT-L1",
+                record_for_codex,
             )
             .await;
         }
@@ -10303,12 +10954,15 @@ pub async fn list_models(
                     .models_l1
                     .insert(cache_key.clone(), (env.etag.clone(), raw_l2));
                 spawn_prewarm_models_encoded(&state, env.etag.clone(), env.body.clone());
-                return build_cached_json_response_precompressed(
-                    &state.models_encoded_l1,
+                return serve_codex_models_cached_response(
+                    &state,
+                    &snap,
                     &headers,
+                    &cache_key,
                     &env.etag,
                     env.body,
                     "HIT-L2",
+                    record_for_codex,
                 )
                 .await;
             }
@@ -10326,12 +10980,15 @@ pub async fn list_models(
                     headers.clone(),
                     want_standard,
                 );
-                return build_cached_json_response_precompressed(
-                    &state.models_encoded_l1,
+                return serve_codex_models_cached_response(
+                    &state,
+                    &snap,
                     &headers,
+                    &cache_key,
                     &env.etag,
                     env.body,
                     "STALE",
+                    record_for_codex,
                 )
                 .await;
             }
@@ -10373,12 +11030,15 @@ pub async fn list_models(
                     .models_l1
                     .insert(cache_key.clone(), (etag.clone(), wrapped));
                 spawn_prewarm_models_encoded(&state, etag.clone(), raw_l2.clone());
-                return build_cached_json_response_precompressed(
-                    &state.models_encoded_l1,
+                return serve_codex_models_cached_response(
+                    &state,
+                    &snap,
                     &headers,
+                    &cache_key,
                     &etag,
                     raw_l2,
                     "HIT-L2",
+                    record_for_codex,
                 )
                 .await;
             }
@@ -10421,12 +11081,15 @@ pub async fn list_models(
     };
 
     drop(sf_guard);
-    build_cached_json_response_precompressed(
-        &state.models_encoded_l1,
+    serve_codex_models_cached_response(
+        &state,
+        &snap,
         &headers,
+        &cache_key,
         &etag,
         body,
         cache_status,
+        record_for_codex,
     )
     .await
 }
@@ -10951,6 +11614,7 @@ pub async fn alpha_search(
             .unwrap_or(CHATGPT_ALPHA_SEARCH_URL)
             .to_string();
 
+        let alpha_cookie_scope = build_session_cookie_affinity_scope(snap.api_key_id, None);
         let (resp, used_px_id) = match send_upstream_with_proxy_failover(
             &state,
             acc,
@@ -10963,6 +11627,7 @@ pub async fn alpha_search(
             canonical_body.clone(),
             false,
             std::time::Duration::from_secs(60),
+            Some(&alpha_cookie_scope),
         )
         .await
         {
@@ -11926,6 +12591,7 @@ async fn proxy_apikey_json_endpoint(
             outbound_body,
             false,
             req_timeout,
+            None,
         )
         .await
         {
@@ -12488,6 +13154,344 @@ pub async fn v1_usage(
     if let Some(obj) = payload.as_object_mut() {
         obj.remove("user_quota");
     }
+    Ok(with_no_store_headers(Json(payload).into_response()))
+}
+
+fn local_date_midnight_epoch_tz(date: NaiveDate, tz: chrono_tz::Tz) -> Option<i64> {
+    for mins in 0..=240u32 {
+        if let Some(t) = NaiveTime::from_hms_opt(mins / 60, mins % 60, 0)
+            && let Some(dt) = tz.from_local_datetime(&date.and_time(t)).earliest()
+        {
+            return Some(dt.timestamp());
+        }
+    }
+    None
+}
+
+fn business_month_bounds_epoch(now: chrono::DateTime<Utc>, tz: chrono_tz::Tz) -> (i64, i64) {
+    let local_date = now.with_timezone(&tz).date_naive();
+    let month_start_date =
+        NaiveDate::from_ymd_opt(local_date.year(), local_date.month(), 1).unwrap_or(local_date);
+    let (next_year, next_month) = if local_date.month() == 12 {
+        (local_date.year() + 1, 1)
+    } else {
+        (local_date.year(), local_date.month() + 1)
+    };
+    let next_month_date =
+        NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap_or(month_start_date);
+    let start = local_date_midnight_epoch_tz(month_start_date, tz)
+        .unwrap_or_else(|| business_day_midnight_epoch(now, tz));
+    let end = local_date_midnight_epoch_tz(next_month_date, tz)
+        .unwrap_or_else(|| start.saturating_add(30 * 86_400))
+        .max(start.saturating_add(1));
+    (start, end)
+}
+
+fn format_usd_6dp(val: rust_decimal::Decimal) -> String {
+    let clamped = val
+        .max(rust_decimal::Decimal::ZERO)
+        .round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
+    format!("{clamped:.6}")
+}
+
+#[derive(Debug, Clone)]
+struct UsageMeQuotaInputs {
+    key_quota_limit: Option<rust_decimal::Decimal>,
+    key_quota_used: rust_decimal::Decimal,
+    key_limit_5h: Option<rust_decimal::Decimal>,
+    key_limit_1d: Option<rust_decimal::Decimal>,
+    key_limit_7d: Option<rust_decimal::Decimal>,
+    key_usage_5h: rust_decimal::Decimal,
+    key_usage_1d: rust_decimal::Decimal,
+    key_usage_7d: rust_decimal::Decimal,
+    key_w5h_start: Option<chrono::DateTime<Utc>>,
+    key_w1d_start: Option<chrono::DateTime<Utc>>,
+    key_w7d_start: Option<chrono::DateTime<Utc>>,
+    user_limit_5h: Option<rust_decimal::Decimal>,
+    user_limit_1d: Option<rust_decimal::Decimal>,
+    user_limit_7d: Option<rust_decimal::Decimal>,
+    user_limit_total: Option<rust_decimal::Decimal>,
+    user_usage_5h: rust_decimal::Decimal,
+    user_usage_1d: rust_decimal::Decimal,
+    user_usage_7d: rust_decimal::Decimal,
+    user_usage_total: rust_decimal::Decimal,
+    user_w5h_start: Option<chrono::DateTime<Utc>>,
+    user_w1d_start: Option<chrono::DateTime<Utc>>,
+    user_w7d_start: Option<chrono::DateTime<Utc>>,
+}
+
+/// Build an `openai/codex` `GET /v1/usage/me` `UsageResponse` payload (matching
+/// `codex-rs/codex-api/src/endpoint/usage.rs`: fixed single-element `usage_periods`,
+/// `period: "month"`, Unix `i64` seconds with `period_end > period_start`, 6-decimal USD strings,
+/// explicit `effective_usage_limit: null` when uncapped, and R2-012 zero cross-key spend leakage).
+fn build_codex_usage_me_response(
+    q: &UsageMeQuotaInputs,
+    now: chrono::DateTime<Utc>,
+    tz: chrono_tz::Tz,
+) -> Value {
+    use rust_decimal::Decimal;
+
+    let now_sec = now.timestamp();
+    let local_date = now.with_timezone(&tz).date_naive();
+
+    let day_start = business_day_midnight_epoch(now, tz);
+    let day_end = local_date
+        .succ_opt()
+        .and_then(|d| local_date_midnight_epoch_tz(d, tz))
+        .unwrap_or_else(|| day_start.saturating_add(86_400))
+        .max(day_start.saturating_add(1));
+
+    let week_start = business_week_monday_midnight_epoch(now, tz);
+    let days_since_mon = i64::from(local_date.weekday().num_days_from_monday());
+    let monday_date = local_date - chrono::Duration::days(days_since_mon);
+    let week_end = local_date_midnight_epoch_tz(monday_date + chrono::Duration::days(7), tz)
+        .unwrap_or_else(|| week_start.saturating_add(7 * 86_400))
+        .max(week_start.saturating_add(1));
+
+    let (month_start, month_end) = business_month_bounds_epoch(now, tz);
+
+    let rolling_5h_bounds = |ws: Option<chrono::DateTime<Utc>>| -> (i64, i64) {
+        match ws {
+            Some(dt) if dt.timestamp().saturating_add(18_000) > now_sec => {
+                let s = dt.timestamp();
+                (s, s.saturating_add(18_000).max(s.saturating_add(1)))
+            }
+            _ => (now_sec, now_sec.saturating_add(18_000)),
+        }
+    };
+
+    let k_u5h = effective_rolling_5h_usage(q.key_usage_5h, q.key_w5h_start, now).max(Decimal::ZERO);
+    let k_u1d = effective_calendar_usage(q.key_usage_1d, q.key_w1d_start, day_start).max(Decimal::ZERO);
+    let k_u7d = effective_calendar_usage(q.key_usage_7d, q.key_w7d_start, week_start).max(Decimal::ZERO);
+    let k_utot = q.key_quota_used.max(Decimal::ZERO);
+
+    let u_u5h = effective_rolling_5h_usage(q.user_usage_5h, q.user_w5h_start, now).max(Decimal::ZERO);
+    let u_u1d = effective_calendar_usage(q.user_usage_1d, q.user_w1d_start, day_start).max(Decimal::ZERO);
+    let u_u7d = effective_calendar_usage(q.user_usage_7d, q.user_w7d_start, week_start).max(Decimal::ZERO);
+    let u_utot = q.user_usage_total.max(Decimal::ZERO);
+
+    #[derive(Clone, Copy)]
+    struct CappedWindow {
+        rank: u8, // total=4 > 7d=3 > 1d=2 > 5h=1
+        key_used: Decimal,
+        eff_limit: Decimal,
+        remaining: Decimal,
+        reached: bool,
+        period_start: i64,
+        period_end: i64,
+    }
+
+    let resolve_window = |rank: u8,
+                          key_used: Decimal,
+                          key_lim: Option<Decimal>,
+                          user_used: Decimal,
+                          user_lim: Option<Decimal>,
+                          key_bounds: (i64, i64),
+                          user_bounds: (i64, i64)|
+     -> Option<CappedWindow> {
+        let key_cap = key_lim.map(|l| l.max(Decimal::ZERO));
+        // Project user's remaining headroom onto this key without ever exposing sibling keys' spend (R2-012).
+        let user_eff_cap = user_lim.map(|ul| {
+            let user_rem = (ul.max(Decimal::ZERO) - user_used).max(Decimal::ZERO);
+            key_used + user_rem
+        });
+        let (eff_limit, (period_start, period_end)) = match (key_cap, user_eff_cap) {
+            (Some(kl), Some(ul_eff)) => {
+                if ul_eff < kl {
+                    (ul_eff, user_bounds)
+                } else if kl < ul_eff {
+                    (kl, key_bounds)
+                } else if user_bounds.1 >= key_bounds.1 {
+                    (ul_eff, user_bounds)
+                } else {
+                    (kl, key_bounds)
+                }
+            }
+            (Some(kl), None) => (kl, key_bounds),
+            (None, Some(ul_eff)) => (ul_eff, user_bounds),
+            (None, None) => return None,
+        };
+        let remaining = (eff_limit - key_used).max(Decimal::ZERO);
+        let reached = key_used >= eff_limit;
+        Some(CappedWindow {
+            rank,
+            key_used,
+            eff_limit,
+            remaining,
+            reached,
+            period_start,
+            period_end: period_end.max(period_start.saturating_add(1)),
+        })
+    };
+
+    let candidates: Vec<CappedWindow> = [
+        resolve_window(
+            1,
+            k_u5h,
+            q.key_limit_5h,
+            u_u5h,
+            q.user_limit_5h,
+            rolling_5h_bounds(q.key_w5h_start),
+            rolling_5h_bounds(q.user_w5h_start),
+        ),
+        resolve_window(
+            2,
+            k_u1d,
+            q.key_limit_1d,
+            u_u1d,
+            q.user_limit_1d,
+            (day_start, day_end),
+            (day_start, day_end),
+        ),
+        resolve_window(
+            3,
+            k_u7d,
+            q.key_limit_7d,
+            u_u7d,
+            q.user_limit_7d,
+            (week_start, week_end),
+            (week_start, week_end),
+        ),
+        resolve_window(
+            4,
+            k_utot,
+            q.key_quota_limit,
+            u_utot,
+            q.user_limit_total,
+            (month_start, month_end),
+            (month_start, month_end),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    if candidates.is_empty() {
+        return json!({
+            "reached": false,
+            "usage_periods": [
+                {
+                    "period": "month",
+                    "period_start": month_start,
+                    "period_end": month_end,
+                    "current_usage_amount": {
+                        "amount": format_usd_6dp(k_utot),
+                        "unit": "usd"
+                    },
+                    "effective_usage_limit": Value::Null
+                }
+            ]
+        });
+    }
+
+    let any_reached = candidates.iter().any(|c| c.reached);
+    let chosen = if any_reached {
+        // Among reached windows, pick the latest recovery time (`period_end` DESC), then total > 7d > 1d > 5h.
+        candidates
+            .into_iter()
+            .filter(|c| c.reached)
+            .max_by(|a, b| a.period_end.cmp(&b.period_end).then_with(|| a.rank.cmp(&b.rank)))
+            .expect("at least one reached window")
+    } else {
+        // Among active non-reached windows, pick smallest remaining USD headroom; tie-break by latest `period_end`, then rank.
+        candidates
+            .into_iter()
+            .min_by(|a, b| {
+                a.remaining
+                    .cmp(&b.remaining)
+                    .then_with(|| b.period_end.cmp(&a.period_end))
+                    .then_with(|| b.rank.cmp(&a.rank))
+            })
+            .expect("at least one capped window")
+    };
+
+    json!({
+        "reached": chosen.reached,
+        "usage_periods": [
+            {
+                "period": "month",
+                "period_start": chosen.period_start,
+                "period_end": chosen.period_end,
+                "current_usage_amount": {
+                    "amount": format_usd_6dp(chosen.key_used),
+                    "unit": "usd"
+                },
+                "effective_usage_limit": {
+                    "amount": format_usd_6dp(chosen.eff_limit),
+                    "unit": "usd"
+                }
+            }
+        ]
+    })
+}
+
+/// `GET /v1/usage/me`: Standard `openai/codex` custom gateway monthly spend endpoint.
+pub async fn v1_usage_me(
+    State(state): State<AppState>,
+    OptionalPeerAddr(peer): OptionalPeerAddr,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let settings = state.settings.load();
+    let _client_kind = check_inbound_client_gate(&headers, &settings.codex_client)?;
+    let client_ip = extract_real_ip_with_peer(&headers, state.cfg.trust_proxy_headers, peer);
+    if !check_ip_rate_limit(&state.redis, "v1_usage_me", &client_ip, 30, 60).await? {
+        return Err(
+            AppError::rate_limited("USAGE_RATE_LIMITED", "Too many requests", Some(30)).into(),
+        );
+    }
+    let (snap, _) = authenticate_gateway_key(&state, &headers, peer, true).await?;
+
+    use rust_decimal::Decimal;
+    use sqlx::Row;
+
+    let row = sqlx::query(
+        r#"
+        SELECT u.quota_limit_5h, u.quota_limit_1d, u.quota_limit_7d, u.quota_limit_total,
+               u.usage_5h AS u_usage_5h, u.usage_1d AS u_usage_1d, u.usage_7d AS u_usage_7d,
+               u.usage_total, u.window_5h_start AS u_window_5h_start,
+               u.window_1d_start AS u_window_1d_start, u.window_7d_start AS u_window_7d_start,
+               k.quota_limit, k.quota_used, k.rate_limit_5h, k.rate_limit_1d, k.rate_limit_7d,
+               k.usage_5h AS k_usage_5h, k.usage_1d AS k_usage_1d, k.usage_7d AS k_usage_7d,
+               k.window_5h_start AS k_window_5h_start, k.window_1d_start AS k_window_1d_start,
+               k.window_7d_start AS k_window_7d_start
+        FROM api_keys k
+        JOIN users u ON u.id = k.user_id
+        WHERE k.id = $1 AND u.id = $2 AND k.deleted_at IS NULL AND u.deleted_at IS NULL
+        "#,
+    )
+    .bind(snap.api_key_id)
+    .bind(snap.user_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::unauthorized("INVALID_API_KEY", "API key not found"))?;
+
+    let inputs = UsageMeQuotaInputs {
+        key_quota_limit: row.get::<Option<Decimal>, _>("quota_limit"),
+        key_quota_used: row.get::<Decimal, _>("quota_used"),
+        key_limit_5h: row.get::<Option<Decimal>, _>("rate_limit_5h"),
+        key_limit_1d: row.get::<Option<Decimal>, _>("rate_limit_1d"),
+        key_limit_7d: row.get::<Option<Decimal>, _>("rate_limit_7d"),
+        key_usage_5h: row.get::<Decimal, _>("k_usage_5h"),
+        key_usage_1d: row.get::<Decimal, _>("k_usage_1d"),
+        key_usage_7d: row.get::<Decimal, _>("k_usage_7d"),
+        key_w5h_start: row.get::<Option<chrono::DateTime<Utc>>, _>("k_window_5h_start"),
+        key_w1d_start: row.get::<Option<chrono::DateTime<Utc>>, _>("k_window_1d_start"),
+        key_w7d_start: row.get::<Option<chrono::DateTime<Utc>>, _>("k_window_7d_start"),
+        user_limit_5h: row.get::<Option<Decimal>, _>("quota_limit_5h"),
+        user_limit_1d: row.get::<Option<Decimal>, _>("quota_limit_1d"),
+        user_limit_7d: row.get::<Option<Decimal>, _>("quota_limit_7d"),
+        user_limit_total: row.get::<Option<Decimal>, _>("quota_limit_total"),
+        user_usage_5h: row.get::<Decimal, _>("u_usage_5h"),
+        user_usage_1d: row.get::<Decimal, _>("u_usage_1d"),
+        user_usage_7d: row.get::<Decimal, _>("u_usage_7d"),
+        user_usage_total: row.get::<Decimal, _>("usage_total"),
+        user_w5h_start: row.get::<Option<chrono::DateTime<Utc>>, _>("u_window_5h_start"),
+        user_w1d_start: row.get::<Option<chrono::DateTime<Utc>>, _>("u_window_1d_start"),
+        user_w7d_start: row.get::<Option<chrono::DateTime<Utc>>, _>("u_window_7d_start"),
+    };
+
+    let payload = build_codex_usage_me_response(&inputs, Utc::now(), state.cfg.timezone);
     Ok(with_no_store_headers(Json(payload).into_response()))
 }
 
@@ -15580,5 +16584,236 @@ mod unit_tests {
             ));
             assert_eq!(budget.available_kb(), 4096);
         }
+    }
+
+    #[test]
+    fn test_codex_usage_me_response_windows_option_conjunction_and_privacy() {
+        use rust_decimal::Decimal;
+        use std::str::FromStr;
+
+        let tz: chrono_tz::Tz = "Asia/Shanghai".parse().unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-02T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let d = |s: &str| Decimal::from_str(s).unwrap();
+
+        // 1. Uncapped across all 4 windows -> explicit `effective_usage_limit: null`, reached: false, valid month bounds
+        let uncapped = UsageMeQuotaInputs {
+            key_quota_limit: None,
+            key_quota_used: d("12.3456789"),
+            key_limit_5h: None,
+            key_limit_1d: None,
+            key_limit_7d: None,
+            key_usage_5h: Decimal::ZERO,
+            key_usage_1d: Decimal::ZERO,
+            key_usage_7d: Decimal::ZERO,
+            key_w5h_start: None,
+            key_w1d_start: None,
+            key_w7d_start: None,
+            user_limit_5h: None,
+            user_limit_1d: None,
+            user_limit_7d: None,
+            user_limit_total: None,
+            user_usage_5h: Decimal::ZERO,
+            user_usage_1d: Decimal::ZERO,
+            user_usage_7d: Decimal::ZERO,
+            user_usage_total: d("99.99"),
+            user_w5h_start: None,
+            user_w1d_start: None,
+            user_w7d_start: None,
+        };
+        let r_uncapped = build_codex_usage_me_response(&uncapped, now, tz);
+        assert_eq!(r_uncapped["reached"], json!(false));
+        let p0 = &r_uncapped["usage_periods"][0];
+        assert_eq!(r_uncapped["usage_periods"].as_array().unwrap().len(), 1);
+        assert_eq!(p0["period"], json!("month"));
+        assert!(p0["period_end"].as_i64().unwrap() > p0["period_start"].as_i64().unwrap());
+        assert_eq!(p0["current_usage_amount"]["amount"], json!("12.345679"));
+        assert_eq!(p0["current_usage_amount"]["unit"], json!("usd"));
+        assert!(p0.as_object().unwrap().contains_key("effective_usage_limit"));
+        assert!(p0["effective_usage_limit"].is_null());
+
+        // 2. Single-sided User 7d cap ($500) where sibling key spent $450 and this key spent $10:
+        //    R2-012 privacy -> current_usage_amount MUST be $10 (never $460), effective_usage_limit = $10 + ($500-$460) = $50!
+        let mut user_7d_only = uncapped.clone();
+        user_7d_only.key_usage_7d = d("10");
+        user_7d_only.key_w7d_start = Some(now);
+        user_7d_only.user_limit_7d = Some(d("500"));
+        user_7d_only.user_usage_7d = d("460");
+        user_7d_only.user_w7d_start = Some(now);
+        let r_u7 = build_codex_usage_me_response(&user_7d_only, now, tz);
+        assert_eq!(r_u7["reached"], json!(false));
+        assert_eq!(r_u7["usage_periods"][0]["current_usage_amount"]["amount"], json!("10.000000"));
+        assert_eq!(r_u7["usage_periods"][0]["effective_usage_limit"]["amount"], json!("50.000000"));
+
+        // 3. Expired 5h window falls back to fresh [now, now + 18000) with effective usage 0
+        let mut expired_5h = uncapped.clone();
+        expired_5h.key_limit_5h = Some(d("25"));
+        expired_5h.key_usage_5h = d("25");
+        expired_5h.key_w5h_start = Some(now - Duration::hours(6));
+        let r_5h = build_codex_usage_me_response(&expired_5h, now, tz);
+        assert_eq!(r_5h["reached"], json!(false));
+        assert_eq!(r_5h["usage_periods"][0]["current_usage_amount"]["amount"], json!("0.000000"));
+        assert_eq!(r_5h["usage_periods"][0]["effective_usage_limit"]["amount"], json!("25.000000"));
+        assert_eq!(r_5h["usage_periods"][0]["period_start"].as_i64(), Some(now.timestamp()));
+        assert_eq!(r_5h["usage_periods"][0]["period_end"].as_i64(), Some(now.timestamp() + 18_000));
+
+        // 4. Multiple reached windows tie-break: latest recovery time (`period_end` DESC) wins (total > 7d > 1d > 5h)
+        let mut multi_reached = user_7d_only.clone();
+        multi_reached.key_limit_1d = Some(d("5"));
+        multi_reached.key_usage_1d = d("5");
+        multi_reached.key_w1d_start = Some(now);
+        multi_reached.user_usage_7d = d("500"); // 7d also reached
+        let r_tie = build_codex_usage_me_response(&multi_reached, now, tz);
+        assert_eq!(r_tie["reached"], json!(true));
+        // 7d recovers later than 1d, so 7d window (`key_used = 10.000000`, `eff_limit = 10.000000`) wins
+        assert_eq!(r_tie["usage_periods"][0]["current_usage_amount"]["amount"], json!("10.000000"));
+        assert_eq!(r_tie["usage_periods"][0]["effective_usage_limit"]["amount"], json!("10.000000"));
+
+        // 5. Same-window tie (`ul_eff == kl`) selects the later `period_end` (key 5h ends later than user 5h)
+        let mut same_cap_5h = uncapped.clone();
+        same_cap_5h.key_limit_5h = Some(d("20"));
+        same_cap_5h.key_usage_5h = d("20");
+        same_cap_5h.key_w5h_start = Some(now - Duration::hours(1)); // ends at now + 4h
+        same_cap_5h.user_limit_5h = Some(d("20"));
+        same_cap_5h.user_usage_5h = d("20");
+        same_cap_5h.user_w5h_start = Some(now - Duration::hours(3)); // ends at now + 2h
+        let r_same = build_codex_usage_me_response(&same_cap_5h, now, tz);
+        assert_eq!(r_same["reached"], json!(true));
+        assert_eq!(
+            r_same["usage_periods"][0]["period_end"].as_i64(),
+            Some((now + Duration::hours(4)).timestamp())
+        );
+    }
+
+    #[test]
+    fn test_extract_codex_quota_patch_from_ws_rate_limits_and_extra_deep_merge() {
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-02T08:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_5h = (now + Duration::hours(5)).timestamp();
+        let reset_7d = (now + Duration::days(7)).timestamp();
+
+        // 1. Primary `codex` family with singular `reset_at`, string `credits.balance`, and `plan_type`
+        let primary_ev = json!({
+            "type": "codex.rate_limits",
+            "plan_type": "Pro",
+            "rate_limits": {
+                "primary": { "used_percent": 27.5, "window_minutes": 300, "reset_at": reset_5h },
+                "secondary": { "used_percent": 61.0, "window_minutes": 10080, "reset_at": reset_7d }
+            },
+            "credits": { "has_credits": true, "unlimited": false, "balance": "14.25" }
+        });
+        let p1 = extract_codex_quota_patch_from_ws_rate_limits(&primary_ev, &json!({}), now)
+            .expect("primary patch");
+        assert_eq!(p1["codex_5h_used_percent"], json!(27.5));
+        assert_eq!(p1["codex_7d_used_percent"], json!(61.0));
+        assert_eq!(p1["codex_7d_window_minutes"], json!(10080));
+        assert_eq!(p1["codex_credits_balance"], json!(14.25));
+        assert_eq!(p1["plan_type"], json!("pro"));
+        assert!(p1["codex_5h_reset_at"].as_str().unwrap().contains("2027-"));
+
+        // 1b. 7d-only primary window (`window_minutes = 10080`) routes to 7d bucket + rejects epoch 0 reset_at
+        let seven_day_only_ev = json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {
+                "primary": { "used_percent": 42.0, "window_minutes": 10080, "reset_at": 0 }
+            }
+        });
+        let p_7d =
+            extract_codex_quota_patch_from_ws_rate_limits(&seven_day_only_ev, &json!({}), now)
+                .expect("7d-only patch");
+        assert!(p_7d.get("codex_5h_used_percent").is_none());
+        assert_eq!(p_7d["codex_7d_used_percent"], json!(42.0));
+        assert_eq!(p_7d["codex_7d_window_minutes"], json!(10080));
+        assert!(p_7d.get("codex_7d_reset_at").is_none(), "reset_at=0 must be discarded");
+
+        // 1c. Invalid sub-family name (control chars / invalid chars / >48B) is rejected rather than falling back to primary
+        let bad_fam_ev = json!({
+            "type": "codex.rate_limits",
+            "metered_limit_name": "../bad\nfamily",
+            "rate_limits": { "primary": { "used_percent": 50.0, "window_minutes": 300 } }
+        });
+        assert!(extract_codex_quota_patch_from_ws_rate_limits(&bad_fam_ev, &json!({}), now).is_none());
+
+        // 2. Non-primary `metered_limit_name` preserves hyphenated HTTP-aligned key + `i64` epoch reset_at and deep-merges
+        let existing_extra = json!({
+            "codex_extra_limits": {
+                "codex-sibling": { "primary_used_percent": 12.0 }
+            }
+        });
+        let sub_ev = json!({
+            "type": "codex.rate_limits",
+            "metered_limit_name": "codex-bengalfox",
+            "rate_limits": {
+                "primary": { "used_percent": 88.0, "window_minutes": 300, "reset_at": reset_5h }
+            }
+        });
+        let p2 = extract_codex_quota_patch_from_ws_rate_limits(&sub_ev, &existing_extra, now)
+            .expect("sub-family patch");
+        assert!(p2.get("codex_5h_used_percent").is_none(), "sub-family must never overwrite primary 5h bucket");
+        assert_eq!(p2["codex_extra_limits"]["codex-sibling"]["primary_used_percent"], json!(12.0));
+        assert_eq!(p2["codex_extra_limits"]["codex-bengalfox"]["primary_used_percent"], json!(88.0));
+        assert_eq!(p2["codex_extra_limits"]["codex-bengalfox"]["primary_reset_at"], json!(reset_5h));
+
+        // 3. Same-turn coalescing merges primary + multiple sub-families into one atomic patch
+        let sub_ev2 = json!({
+            "type": "codex.rate_limits",
+            "limit_id": "codex_spark",
+            "rate_limits": {
+                "primary": { "used_percent": 19.0, "window_minutes": 300, "reset_at": reset_5h }
+            }
+        });
+        let mut merged = None;
+        merge_ws_rate_limits_patch(&mut merged, &existing_extra, &primary_ev, now);
+        merge_ws_rate_limits_patch(&mut merged, &existing_extra, &sub_ev, now);
+        merge_ws_rate_limits_patch(&mut merged, &existing_extra, &sub_ev2, now);
+        let merged = Value::Object(merged.expect("merged turn patch"));
+        assert_eq!(merged["codex_5h_used_percent"], json!(27.5));
+        assert_eq!(merged["plan_type"], json!("pro"));
+        assert_eq!(merged["codex_extra_limits"]["codex-sibling"]["primary_used_percent"], json!(12.0));
+        assert_eq!(merged["codex_extra_limits"]["codex-bengalfox"]["primary_used_percent"], json!(88.0));
+        assert_eq!(merged["codex_extra_limits"]["codex_spark"]["primary_used_percent"], json!(19.0));
+
+        // 4. `codex_extra_limits_digest` includes `plan_type` so repeated PersistQuiet with same plan_type
+        //    is deduplicated and a changed plan_type is admitted again.
+        let fresh_acc_extra = json!({
+            "codex_5h_used_percent": 27.5,
+            "codex_usage_updated_at": now.to_rfc3339(),
+            "plan_type": "plus"
+        });
+        let plan_pro_patch = json!({ "plan_type": "pro", "codex_usage_updated_at": now.to_rfc3339() });
+        let plan_team_patch = json!({ "plan_type": "team", "codex_usage_updated_at": now.to_rfc3339() });
+        let t0 = Instant::now();
+        let node = "test-plan-type-digest-node";
+        assert!(allow_codex_quota_persist_for_patch(
+            node,
+            99001,
+            &fresh_acc_extra,
+            &plan_pro_patch,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t0,
+        ));
+        // Even after debounce window passes, identical `plan_type` digest is suppressed
+        assert!(!allow_codex_quota_persist_for_patch(
+            node,
+            99001,
+            &fresh_acc_extra,
+            &plan_pro_patch,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t0 + std::time::Duration::from_secs(60),
+        ));
+        // Different `plan_type` produces a new digest and is allowed
+        assert!(allow_codex_quota_persist_for_patch(
+            node,
+            99001,
+            &fresh_acc_extra,
+            &plan_team_patch,
+            QuotaPersistDecision::PersistQuiet,
+            now,
+            t0 + std::time::Duration::from_secs(60),
+        ));
     }
 }

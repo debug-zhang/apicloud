@@ -235,6 +235,7 @@ def _c5_base_files() -> Dict[str, str]:
                 pub canonical_client_version: String,
                 pub first_output_timeout_seconds: u64,
                 pub high_reasoning_first_output_timeout_seconds: u64,
+                pub ws_ingress_max_conns_multiplier: u32,
             }
             impl Default for CodexClientPolicy {
                 fn default() -> Self {
@@ -242,6 +243,7 @@ def _c5_base_files() -> Dict[str, str]:
                         canonical_client_version: "0.180.0".into(),
                         first_output_timeout_seconds: 45,
                         high_reasoning_first_output_timeout_seconds: 120,
+                        ws_ingress_max_conns_multiplier: 4,
                     }
                 }
             }
@@ -271,6 +273,8 @@ def _c5_base_files() -> Dict[str, str]:
                         self.codex_client.first_output_timeout_seconds.clamp(5, 900);
                     self.codex_client.high_reasoning_first_output_timeout_seconds =
                         self.codex_client.high_reasoning_first_output_timeout_seconds.clamp(10, 1800);
+                    self.codex_client.ws_ingress_max_conns_multiplier =
+                        self.codex_client.ws_ingress_max_conns_multiplier.clamp(1, 16);
                     self.cooldowns.rate_limit_429_default_seconds =
                         self.cooldowns.rate_limit_429_default_seconds.clamp(1, 86_400);
                     self.cooldowns.reachability_cooldown_seconds =
@@ -306,6 +310,8 @@ def _c5_base_files() -> Dict[str, str]:
                     s.codex_client.first_output_timeout_seconds.clamp(5, 900);
                 s.codex_client.high_reasoning_first_output_timeout_seconds =
                     s.codex_client.high_reasoning_first_output_timeout_seconds.clamp(10, 1800);
+                s.codex_client.ws_ingress_max_conns_multiplier =
+                    s.codex_client.ws_ingress_max_conns_multiplier.clamp(1, 16);
                 s.cooldowns.rate_limit_429_default_seconds =
                     s.cooldowns.rate_limit_429_default_seconds.clamp(1, 86_400);
                 s.cooldowns.reachability_cooldown_seconds =
@@ -327,6 +333,7 @@ def _c5_base_files() -> Dict[str, str]:
                 canonical_client_version?: string;
                 first_output_timeout_seconds?: number;
                 high_reasoning_first_output_timeout_seconds?: number;
+                ws_ingress_max_conns_multiplier?: number;
               };
               cooldowns?: {
                 rate_limit_429_default_seconds?: number;
@@ -346,8 +353,10 @@ def _c5_base_files() -> Dict[str, str]:
               const [canonicalClientVersion, setCanonicalClientVersion] = useState('0.180.0');
               const [firstOutputTimeout, setFirstOutputTimeout] = useState('45');
               const [highReasoningFirstOutputTimeout, setHighReasoningFirstOutputTimeout] = useState('120');
+              const [wsIngressMultiplier, setWsIngressMultiplier] = useState('4');
               const firstOutSec = parseBoundedInt(firstOutputTimeout, 5, 900);
               const highFirstOutSec = parseBoundedInt(highReasoningFirstOutputTimeout, 10, 1800);
+              const wsIngressMult = parseBoundedInt(wsIngressMultiplier, 1, 16);
               const cooldownFields = [
                 { key: 'rate_limit_429_default_seconds', label: '429', raw: cdRateLimit429, min: 1, max: 86_400 },
                 { key: 'reachability_cooldown_seconds', label: 'reach', raw: cdReachability, min: 1, max: 3600 },
@@ -358,6 +367,7 @@ def _c5_base_files() -> Dict[str, str]:
                   <input type="number" min="0" max="100" value={weightLoad} onChange={(e) => setWeightLoad(e.target.value)} />
                   <input type="number" min="5" max="900" value={firstOutputTimeout} onChange={(e) => setFirstOutputTimeout(e.target.value)} />
                   <input type="number" min="10" max="1800" value={highReasoningFirstOutputTimeout} onChange={(e) => setHighReasoningFirstOutputTimeout(e.target.value)} />
+                  <input type="number" min="1" max="16" value={wsIngressMultiplier} onChange={(e) => setWsIngressMultiplier(e.target.value)} />
                   <input type="number" min="1" max="86400" value={cdRateLimit429} onChange={(e) => setCdRateLimit429(e.target.value)} />
                   <input type="number" min="1" max="3600" value={cdReachability} onChange={(e) => setCdReachability(e.target.value)} />
                   <select value={logLevel}>
@@ -1107,6 +1117,7 @@ class TestC5RuntimeSettingsAndTsParser(_TempRepoMixin):
                 canonical_client_version?: string;
                 first_output_timeout_seconds?: number;
                 high_reasoning_first_output_timeout_seconds?: number;
+                ws_ingress_max_conns_multiplier?: number;
               };
             }
             interface ExtraSettings {
@@ -1146,6 +1157,7 @@ class TestC5RuntimeSettingsAndTsParser(_TempRepoMixin):
                 canonical_client_version?: string;
                 first_output_timeout_seconds?: number;
                 high_reasoning_first_output_timeout_seconds?: number;
+                ws_ingress_max_conns_multiplier?: number;
               };
             };
             export type RuntimeSettingsResponse = CorePart & {

@@ -3901,6 +3901,7 @@ PY
       printf 'model_catalog_url = "%s/backend-api/codex/models"\n' "$escaped_catalog_origin"
       printf 'name = "OpenAI"\n'
       printf 'requires_openai_auth = false\n'
+      printf 'supports_standalone_web_search = true\n'
       printf 'supports_websockets = true\n'
       printf 'websocket_connect_timeout_ms = 5000\n'
       printf 'wire_api = "responses"\n'
@@ -4989,6 +4990,11 @@ PY
             sub(/^[ \t]+/, "", bval)
             sub(/[ \t]*(#.*)?$/, "", bval)
             ws_ok = (bval == "true") ? 1 : 0
+          } else if (fname == "supports_standalone_web_search") {
+            bval = raw_val
+            sub(/^[ \t]+/, "", bval)
+            sub(/[ \t]*(#.*)?$/, "", bval)
+            sws_ok = (bval == "true") ? 1 : 0
           } else if (fname == "websocket_connect_timeout_ms") {
             ws_to_digits = parse_positive_toml_int(raw_val)
           }
@@ -5152,7 +5158,7 @@ PY
           init_toml()
           exp_base = trim_slashes(expected_base)
           in_sec = 0; in_mp = 0; in_oai = 0; in_inline_kind = ""; inline_oai_buf = ""
-          cur_provider = ""; cur_base_url = ""; cur_catalog_url = ""; ws_ok = 0; ws_to_digits = ""
+          cur_provider = ""; cur_base_url = ""; cur_catalog_url = ""; ws_ok = 0; sws_ok = 0; ws_to_digits = ""
           st["in_dq"] = 0; st["in_sq"] = 0; st["bracket"] = 0; st["brace"] = 0
         }
         {
@@ -5234,7 +5240,7 @@ PY
           gsub(/[^]A-Za-z0-9._:\/[-]/, "", safe_base)
           safe_cat = cur_catalog_url
           gsub(/[^]A-Za-z0-9._:\/[-]/, "", safe_cat)
-          printf "%d|%d|%d|%d|%s|%s|%s\n", is_oai_prov, base_match, is_lb, (eff_ok && ws_ok) ? 1 : 0, eff_ok ? ws_to_digits : "", is_lb ? safe_base : "", is_lb ? safe_cat : ""
+          printf "%d|%d|%d|%d|%s|%s|%s|%d\n", is_oai_prov, base_match, is_lb, (eff_ok && ws_ok) ? 1 : 0, eff_ok ? ws_to_digits : "", is_lb ? safe_base : "", is_lb ? safe_cat : "", (eff_ok && sws_ok) ? 1 : 0
         }
       ' "$CONFIG_FILE" 2>/dev/null || true)"
 
@@ -5249,7 +5255,9 @@ PY
       local a_ws_to="${a_r4%%|*}"
       local a_r5="${a_r4#*|}"
       local a_lb_base="${a_r5%%|*}"
-      local a_lb_cat="${a_r5#*|}"
+      local a_r6="${a_r5#*|}"
+      local a_lb_cat="${a_r6%%|*}"
+      local a_sws_ok="${a_r6#*|}"
 
       if [ "$a_is_oai" != "1" ]; then
         warn "本地配置审计: 当前 model_provider 未指向 APICloud (OpenAI)；建议运行菜单 1-5 完成一键配置。"
@@ -5314,6 +5322,11 @@ PY
         else
           warn "本地配置审计: 未启用 supports_websockets = true（当前多轮将走 HTTP 全量重传；建议重跑菜单 1-5 升级配置）。"
         fi
+        if [ "$a_sws_ok" = "1" ]; then
+          ok "本地配置审计: supports_standalone_web_search = true 已启用。"
+        else
+          info "本地配置审计: 未启用 supports_standalone_web_search = true（Codex 0.180+ 可通过菜单 1-5 升级启用独立联网搜索）。"
+        fi
         if [ -n "$a_ws_to" ]; then
           ok "本地配置审计: websocket_connect_timeout_ms = ${a_ws_to}。"
         else
@@ -5327,6 +5340,11 @@ PY
           ok "本地配置审计: supports_websockets = true 已启用。"
         else
           warn "本地配置审计: 未启用 supports_websockets = true（当前多轮将走 HTTP 全量重传；建议重跑菜单 1-5 升级配置）。"
+        fi
+        if [ "$a_sws_ok" = "1" ]; then
+          ok "本地配置审计: supports_standalone_web_search = true 已启用。"
+        else
+          info "本地配置审计: 未启用 supports_standalone_web_search = true（Codex 0.180+ 可通过菜单 1-5 升级启用独立联网搜索）。"
         fi
         if [ -n "$a_ws_to" ]; then
           ok "本地配置审计: websocket_connect_timeout_ms = ${a_ws_to}。"

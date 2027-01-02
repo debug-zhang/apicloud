@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const ALPHA: f64 = 0.2;
+const TTFT_PRIOR_MS: f64 = 2500.0;
+const TTFT_IDLE_DECAY_GRACE_SECS: f64 = 60.0;
+const TTFT_IDLE_HALF_LIFE_SECS: f64 = 900.0;
 const RPM_WINDOW: Duration = Duration::from_secs(60);
 const OVERLOAD_RELAX_WINDOW: Duration = Duration::from_secs(600);
 const STREAM_TIMEOUT_WINDOW: Duration = Duration::from_secs(600);
@@ -44,9 +47,28 @@ fn normalize_model_key(model: &str) -> String {
     model.trim().to_ascii_lowercase()
 }
 
+/// Continuously regress stale TTFT samples toward `TTFT_PRIOR_MS` after a 60s idle grace window
+/// with a 15-minute half-life so a single slow long-context outlier never permanently starves an account.
+pub fn decayed_ttft_ms(raw_ttft_ms: f64, last_ttft_at: Option<Instant>, now: Instant) -> f64 {
+    if !raw_ttft_ms.is_finite() || raw_ttft_ms < 0.0 {
+        return TTFT_PRIOR_MS;
+    }
+    let Some(last) = last_ttft_at else {
+        return raw_ttft_ms;
+    };
+    let elapsed_secs = now.saturating_duration_since(last).as_secs_f64();
+    let effective_idle = (elapsed_secs - TTFT_IDLE_DECAY_GRACE_SECS).max(0.0);
+    if effective_idle <= 0.0 {
+        return raw_ttft_ms;
+    }
+    let decay = 0.5_f64.powf(effective_idle / TTFT_IDLE_HALF_LIFE_SECS);
+    TTFT_PRIOR_MS + (raw_ttft_ms - TTFT_PRIOR_MS) * decay
+}
+
 #[derive(Debug, Clone)]
 pub struct AccountEwma {
     pub ttft_ms: f64,
+    pub last_ttft_at: Option<Instant>,
     pub error_rate: f64,
     pub samples: u64,
     /// Successful completions only (never incremented by `record_error` or `record_overload`).
@@ -64,7 +86,8 @@ pub struct AccountEwma {
 impl Default for AccountEwma {
     fn default() -> Self {
         Self {
-            ttft_ms: 2500.0,
+            ttft_ms: TTFT_PRIOR_MS,
+            last_ttft_at: None,
             error_rate: 0.0,
             samples: 0,
             success_samples: 0,
@@ -175,16 +198,18 @@ impl EwmaTracker {
         let safe_ttft = if ttft_ms.is_finite() && ttft_ms >= 0.0 {
             ttft_ms
         } else {
-            2500.0
+            TTFT_PRIOR_MS
         };
         let mut entry = self.map.entry(account_id).or_default();
         if entry.samples == 0 {
             entry.ttft_ms = safe_ttft;
             entry.error_rate = 0.0;
         } else {
-            entry.ttft_ms = ALPHA * safe_ttft + (1.0 - ALPHA) * entry.ttft_ms;
+            let current_ttft = decayed_ttft_ms(entry.ttft_ms, entry.last_ttft_at, now);
+            entry.ttft_ms = ALPHA * safe_ttft + (1.0 - ALPHA) * current_ttft;
             entry.error_rate *= 1.0 - ALPHA;
         }
+        entry.last_ttft_at = Some(now);
         entry.samples += 1;
         entry.success_samples += 1;
         entry.overload_streak = 0;
@@ -552,7 +577,7 @@ impl EwmaTracker {
                 .filter(|&&ts| now.duration_since(ts) <= FORBIDDEN_403_WINDOW)
                 .count() as u32;
             AccountHealthTelemetry {
-                ttft_ms: r.ttft_ms,
+                ttft_ms: decayed_ttft_ms(r.ttft_ms, r.last_ttft_at, now),
                 error_rate: r.error_rate,
                 samples: r.samples,
                 success_samples: r.success_samples,
@@ -564,7 +589,7 @@ impl EwmaTracker {
             }
         } else {
             AccountHealthTelemetry {
-                ttft_ms: 2500.0,
+                ttft_ms: TTFT_PRIOR_MS,
                 error_rate: 0.0,
                 samples: 0,
                 success_samples: 0,
@@ -603,6 +628,40 @@ mod tests {
         tracker.record_success(1, 800.0);
         assert_eq!(tracker.get(1).overload_streak, 0);
         assert!(tracker.get(1).ttft_ms_opt().is_some());
+    }
+
+    #[test]
+    fn test_ttft_idle_decay_grace_continuity_and_half_life() {
+        let tracker = EwmaTracker::new();
+        let t0 = Instant::now();
+        // Record an extreme long-context outlier TTFT (12,500ms = prior 2500 + 10000)
+        tracker.record_success_at(42, 12_500.0, t0);
+
+        // Within 60s grace window: zero decay & strictly continuous at exact 60s boundary
+        assert!((tracker.get_at(42, t0 + Duration::from_secs(30)).ttft_ms - 12_500.0).abs() < 1e-6);
+        assert!((tracker.get_at(42, t0 + Duration::from_secs(60)).ttft_ms - 12_500.0).abs() < 1e-6);
+
+        // Non-streaming / error updates must NOT refresh `last_ttft_at`
+        tracker.record_success_no_ttft_at(42, t0 + Duration::from_secs(300));
+        tracker.record_error_at(42, t0 + Duration::from_secs(600));
+
+        // At 60s + 900s (one half-life past grace): excess 10,000ms regresses halfway to 5,000ms -> 7,500ms
+        let after_one_half_life = tracker.get_at(42, t0 + Duration::from_secs(960)).ttft_ms;
+        assert!(
+            (after_one_half_life - 7_500.0).abs() < 1e-4,
+            "expected ~7500ms after one half-life, got {after_one_half_life}"
+        );
+
+        // At 60s + 1800s (two half-lives): excess regresses to 2,500ms -> 5,000ms
+        let after_two_half_lives = tracker.get_at(42, t0 + Duration::from_secs(1860)).ttft_ms;
+        assert!(
+            (after_two_half_lives - 5_000.0).abs() < 1e-4,
+            "expected ~5000ms after two half-lives, got {after_two_half_lives}"
+        );
+
+        // Clock jitter / out-of-order `now < last_ttft_at` saturates cleanly without panicking
+        let earlier = t0.checked_sub(Duration::from_secs(5)).unwrap_or(t0);
+        assert!((tracker.get_at(42, earlier).ttft_ms - 12_500.0).abs() < 1e-6);
     }
 
     #[test]

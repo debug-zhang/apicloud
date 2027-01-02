@@ -17,7 +17,7 @@ use wreq::ws::{
 
 use crate::pool::{UpstreamClientPool, proxy_config_fingerprint};
 
-const MAX_WS_CONN_AGE: Duration = Duration::from_secs(60 * 60); // 60m max_age retirement
+pub const MAX_WS_CONN_REUSE_AGE: Duration = Duration::from_secs(45 * 60); // 45m safe reuse retirement (15m margin before upstream 60m cap)
 const WS_IDLE_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_IDLE_PONG_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -149,10 +149,19 @@ pub fn compute_outbound_handshake_compat_key(
     })
 }
 
+/// Optional session/response affinity hints for `UpstreamWsPool::checkout_or_dial_with_affinity`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WsCheckoutAffinity<'a> {
+    pub expected_prev_resp_id: Option<&'a str>,
+    pub downstream_conn_id: Option<&'a str>,
+}
+
 struct IdleWsEntry {
     created_at: Instant,
     checkout_tx: oneshot::Sender<oneshot::Sender<Option<WreqWebSocket>>>,
     pub max_message_bytes: Option<usize>,
+    last_response_id: Option<String>,
+    owner_conn_id: Option<String>,
 }
 
 pub struct CheckedOutWs {
@@ -162,11 +171,26 @@ pub struct CheckedOutWs {
     pub reused: bool,
     pub response_headers: http::HeaderMap,
     pub max_message_bytes: Option<usize>,
+    pub last_response_id: Option<String>,
+    pub owner_conn_id: Option<String>,
 }
 
 impl CheckedOutWs {
     pub fn is_expired(&self) -> bool {
-        self.created_at.elapsed() >= MAX_WS_CONN_AGE
+        self.created_at.elapsed() >= MAX_WS_CONN_REUSE_AGE
+    }
+
+    pub fn set_affinity(
+        &mut self,
+        last_response_id: Option<String>,
+        owner_conn_id: Option<String>,
+    ) {
+        self.last_response_id = last_response_id;
+        self.owner_conn_id = owner_conn_id;
+    }
+
+    pub fn clear_last_response_id(&mut self) {
+        self.last_response_id = None;
     }
 }
 
@@ -220,7 +244,7 @@ impl UpstreamWsPool {
         let guard = bucket.lock().await;
         guard
             .iter()
-            .any(|e| e.created_at.elapsed() < MAX_WS_CONN_AGE && !e.checkout_tx.is_closed())
+            .any(|e| e.created_at.elapsed() < MAX_WS_CONN_REUSE_AGE && !e.checkout_tx.is_closed())
     }
 
     /// Try to acquire a bounded, per-key deduplicated speculative pre-dial permit.
@@ -303,6 +327,56 @@ impl UpstreamWsPool {
         .await
     }
 
+    /// Try to check out an idle upstream WS connection that specifically owns `expected_resp_id`
+    /// without dialing a new connection or disturbing unrelated stateful idle connections.
+    pub async fn checkout_idle_exact_response_id(
+        &self,
+        key: &WsPoolKey,
+        expected_resp_id: &str,
+    ) -> Option<CheckedOutWs> {
+        let trimmed = expected_resp_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let bucket = self.idle.get(key).map(|r| r.clone())?;
+        loop {
+            let maybe_entry = {
+                let mut guard = bucket.lock().await;
+                guard.retain(|e| {
+                    e.created_at.elapsed() < MAX_WS_CONN_REUSE_AGE && !e.checkout_tx.is_closed()
+                });
+                let idx = guard
+                    .iter()
+                    .rposition(|e| e.last_response_id.as_deref() == Some(trimmed));
+                idx.and_then(|i| guard.remove(i))
+            };
+            let Some(entry) = maybe_entry else {
+                self.idle.remove_if(key, |_, v| {
+                    Arc::ptr_eq(v, &bucket)
+                        && v.try_lock().map(|g| g.is_empty()).unwrap_or(false)
+                });
+                return None;
+            };
+            let (ret_tx, ret_rx) = oneshot::channel();
+            if entry.checkout_tx.send(ret_tx).is_ok()
+                && let Ok(Ok(Some(ws))) =
+                    tokio::time::timeout(WS_CHECKOUT_HANDOFF_TIMEOUT, ret_rx).await
+            {
+                debug!(?key, expected_resp_id = %trimmed, "Reused exact-affinity upstream WS connection");
+                return Some(CheckedOutWs {
+                    ws,
+                    created_at: entry.created_at,
+                    key: key.clone(),
+                    reused: true,
+                    response_headers: http::HeaderMap::new(),
+                    max_message_bytes: entry.max_message_bytes,
+                    last_response_id: entry.last_response_id,
+                    owner_conn_id: entry.owner_conn_id,
+                });
+            }
+        }
+    }
+
     /// Checkout or dial an upstream WS connection with explicit control over whether transport
     /// dial/upgrade failures record proxy H2 downgrade cooldowns (`record_h2_cooldowns = false`
     /// for speculative pre-dials before a real turn is submitted).
@@ -320,6 +394,39 @@ impl UpstreamWsPool {
         cooldowns: Option<&TransportCooldownSettings>,
         record_h2_cooldowns: bool,
     ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
+        self.checkout_or_dial_with_affinity(
+            http_pool,
+            key,
+            is_oauth,
+            proxy,
+            ws_url,
+            bearer_token,
+            extra_headers,
+            force_fresh,
+            cooldowns,
+            record_h2_cooldowns,
+            WsCheckoutAffinity::default(),
+        )
+        .await
+    }
+
+    /// Checkout or dial an upstream WS connection with response/session affinity matching so
+    /// concurrent sessions sharing an account never steal each other's `previous_response_id` state.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn checkout_or_dial_with_affinity(
+        &self,
+        http_pool: &UpstreamClientPool,
+        key: WsPoolKey,
+        is_oauth: bool,
+        proxy: Option<&ProxySnapshot>,
+        ws_url: &str,
+        bearer_token: &str,
+        extra_headers: &[(String, String)],
+        force_fresh: bool,
+        cooldowns: Option<&TransportCooldownSettings>,
+        record_h2_cooldowns: bool,
+        affinity: WsCheckoutAffinity<'_>,
+    ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
         self.checkout_or_dial_with_timeouts(
             http_pool,
             key,
@@ -331,6 +438,7 @@ impl UpstreamWsPool {
             force_fresh,
             cooldowns,
             record_h2_cooldowns,
+            affinity,
             WS_CHECKOUT_HANDOFF_TIMEOUT,
             WS_DIAL_TIMEOUT,
             WS_UPGRADE_TIMEOUT,
@@ -351,25 +459,50 @@ impl UpstreamWsPool {
         force_fresh: bool,
         cooldowns: Option<&TransportCooldownSettings>,
         record_h2_cooldowns: bool,
+        affinity: WsCheckoutAffinity<'_>,
         handoff_timeout: Duration,
         dial_timeout: Duration,
         upgrade_timeout: Duration,
     ) -> Result<CheckedOutWs, Box<WsDialFailure>> {
         // 1. Try reusing a healthy idle connection (unless caller requested a fresh dial after stale write)
         if !force_fresh && let Some(bucket) = self.idle.get(&key).map(|r| r.clone()) {
+            let expected_rid = affinity
+                .expected_prev_resp_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let owner_cid = affinity
+                .downstream_conn_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             loop {
                 let maybe_entry = {
                     let mut guard = bucket.lock().await;
-                    let mut chosen = None;
-                    while let Some(entry) = guard.pop_front() {
-                        if entry.created_at.elapsed() < MAX_WS_CONN_AGE
-                            && !entry.checkout_tx.is_closed()
-                        {
-                            chosen = Some(entry);
-                            break;
-                        }
-                    }
-                    chosen
+                    guard.retain(|e| {
+                        e.created_at.elapsed() < MAX_WS_CONN_REUSE_AGE && !e.checkout_tx.is_closed()
+                    });
+                    let chosen_idx = if let Some(rid) = expected_rid {
+                        // Prefer exact `last_response_id == rid`; otherwise only take a stateless
+                        // connection (`last_response_id.is_none()`, LIFO) and never steal another
+                        // session's stateful connection.
+                        guard
+                            .iter()
+                            .rposition(|e| e.last_response_id.as_deref() == Some(rid))
+                            .or_else(|| guard.iter().rposition(|e| e.last_response_id.is_none()))
+                    } else if let Some(cid) = owner_cid {
+                        // New turn without `previous_response_id`: prefer LIFO same downstream owner
+                        // or stateless connection; avoid stealing another owner's stateful connection.
+                        guard
+                            .iter()
+                            .rposition(|e| e.owner_conn_id.as_deref() == Some(cid))
+                            .or_else(|| guard.iter().rposition(|e| e.last_response_id.is_none()))
+                    } else {
+                        // Legacy/unscoped caller: prefer LIFO stateless, else LIFO any live connection.
+                        guard
+                            .iter()
+                            .rposition(|e| e.last_response_id.is_none())
+                            .or_else(|| guard.len().checked_sub(1))
+                    };
+                    chosen_idx.and_then(|idx| guard.remove(idx))
                 };
                 // Bucket lock is released BEFORE awaiting handoff (R2-221).
                 let Some(entry) = maybe_entry else {
@@ -393,6 +526,8 @@ impl UpstreamWsPool {
                         reused: true,
                         response_headers: http::HeaderMap::new(),
                         max_message_bytes: entry.max_message_bytes,
+                        last_response_id: entry.last_response_id,
+                        owner_conn_id: entry.owner_conn_id,
                     });
                 }
             }
@@ -572,6 +707,12 @@ impl UpstreamWsPool {
             reused: false,
             response_headers: up_headers,
             max_message_bytes,
+            last_response_id: None,
+            owner_conn_id: affinity
+                .downstream_conn_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
         })
     }
 
@@ -604,6 +745,8 @@ impl UpstreamWsPool {
         let created_at = conn.created_at;
         let key = conn.key;
         let max_message_bytes = conn.max_message_bytes;
+        let last_response_id = conn.last_response_id;
+        let owner_conn_id = conn.owner_conn_id;
         let mut ws = conn.ws;
 
         let (checkout_tx, mut checkout_rx) =
@@ -615,7 +758,7 @@ impl UpstreamWsPool {
             let mut awaiting_pong_since: Option<Instant> = None;
 
             loop {
-                if created_at.elapsed() >= MAX_WS_CONN_AGE {
+                if created_at.elapsed() >= MAX_WS_CONN_REUSE_AGE {
                     let _ = tokio::time::timeout(close_timeout, ws.close(CloseCode::NORMAL, ""))
                         .await;
                     return;
@@ -691,7 +834,8 @@ impl UpstreamWsPool {
                 v.try_lock()
                     .map(|mut g| {
                         g.retain(|e| {
-                            e.created_at.elapsed() < MAX_WS_CONN_AGE && !e.checkout_tx.is_closed()
+                            e.created_at.elapsed() < MAX_WS_CONN_REUSE_AGE
+                                && !e.checkout_tx.is_closed()
                         });
                         !g.is_empty()
                     })
@@ -704,14 +848,24 @@ impl UpstreamWsPool {
             .or_insert_with(|| Arc::new(Mutex::new(VecDeque::with_capacity(MAX_IDLE_WS_PER_BUCKET))))
             .clone();
         let mut guard = bucket.lock().await;
-        guard.retain(|e| e.created_at.elapsed() < MAX_WS_CONN_AGE && !e.checkout_tx.is_closed());
+        guard.retain(|e| {
+            e.created_at.elapsed() < MAX_WS_CONN_REUSE_AGE && !e.checkout_tx.is_closed()
+        });
         if guard.len() >= MAX_IDLE_WS_PER_BUCKET {
-            guard.pop_front();
+            // Prefer evicting the oldest stateless idle socket before evicting a stateful socket
+            // holding an active `last_response_id` context.
+            if let Some(evict_idx) = guard.iter().position(|e| e.last_response_id.is_none()) {
+                guard.remove(evict_idx);
+            } else {
+                guard.pop_front();
+            }
         }
         guard.push_back(IdleWsEntry {
             created_at,
             checkout_tx,
             max_message_bytes,
+            last_response_id,
+            owner_conn_id,
         });
     }
 

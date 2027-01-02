@@ -176,6 +176,16 @@ pub struct QuotaPlannerUsageAggregate {
         std::collections::HashMap<i64, std::collections::HashMap<i64, rust_decimal::Decimal>>,
 }
 
+/// Last Codex models manifest ETag served to a specific `(api_key_id, group_policy_hash)` pair.
+/// Used to align downstream `x-models-etag` on `/v1/responses` with the exact encoded `ETag`
+/// returned by `GET /models` (covering `200` and `304`, all encodings, and all client versions).
+#[derive(Debug, Clone)]
+pub struct LastServedModelsEtag {
+    pub cache_key: String,
+    pub raw_etag: String,
+    pub served_rep_etag: String,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub node_id: String,
@@ -204,6 +214,8 @@ pub struct AppState {
     pub models_l1: Cache<String, (String, String)>,
     /// Pre-compressed L1 response payload cache keyed by (etag, content_encoding) for zero-copy singleflight serving
     pub models_encoded_l1: moka::future::Cache<(String, &'static str), Option<bytes::Bytes>>,
+    /// Per-(api_key_id, group_policy_hash) last served Codex models `ETag` for exact `x-models-etag` alignment
+    pub last_served_models_etag: Cache<(i64, String), LastServedModelsEtag>,
     /// Singleflight locks for upstream Codex manifest fetches
     pub models_sf: Arc<DashMap<String, Arc<Mutex<()>>>>,
     /// Short-TTL cache for `/api/v1/public/channel-monitor`
@@ -890,6 +902,13 @@ impl AppState {
     pub fn build_models_encoded_l1() -> moka::future::Cache<(String, &'static str), Option<bytes::Bytes>> {
         moka::future::Cache::builder()
             .max_capacity(128)
+            .time_to_live(Duration::from_secs(3600))
+            .build()
+    }
+
+    pub fn build_last_served_models_etag() -> Cache<(i64, String), LastServedModelsEtag> {
+        Cache::builder()
+            .max_capacity(4096)
             .time_to_live(Duration::from_secs(3600))
             .build()
     }

@@ -325,11 +325,50 @@ const INFRA_COOKIE_MAX_TTL_SECS: i64 = 1800;
 const INFRA_COOKIE_MAX_VALUE_BYTES: usize = 8192;
 const INFRA_COOKIE_MAX_PER_KEY: usize = 16;
 const INFRA_COOKIE_MAX_TOTAL: usize = 4096;
+const ROUTING_AFFINITY_DEFAULT_TTL: Duration = Duration::from_secs(900);
+const ROUTING_AFFINITY_MAX_TTL_SECS: i64 = 900;
+const ROUTING_AFFINITY_MAX_PER_KEY: usize = 4;
+const ROUTING_AFFINITY_MAX_TOTAL: usize = 4096;
 
 #[derive(Debug, Clone)]
 struct StoredInfraCookie {
     value: String,
     expires_at: Instant,
+}
+
+/// Load-balancer routing affinity cookies that must be isolated per `(account, proxy, path, scope)`
+/// when an affinity scope is supplied (aligning with `codex-rs` `ChatGptRoutingAffinity`).
+pub fn is_routing_affinity_cookie_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "__oailb" | "__cflb")
+}
+
+/// Normalize a trusted URL into its routing-affinity path bucket (stripping scheme, host, port,
+/// query, fragment, and trailing `/`) so HTTP and WS calls to `/responses` share routing affinity,
+/// `/models` stays isolated from `/responses`, and WHAM control-plane endpoints stay grouped
+/// within their own `"__wham__"` scope.
+pub fn normalized_cookie_url_path(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return "/".to_string();
+    };
+    let lower = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+    if lower.is_empty() {
+        "/".to_string()
+    } else if lower.contains("/responses") {
+        "/responses".to_string()
+    } else if lower.contains("/models") {
+        "/models".to_string()
+    } else if lower.contains("/wham") || lower.contains("/subscriptions") {
+        "/wham".to_string()
+    } else {
+        lower
+    }
+}
+
+fn hash_affinity_scope(scope: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    scope.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Strictly allow only Cloudflare / ChatGPT load-balancer infrastructure cookies (ASCII case-insensitive).
@@ -394,11 +433,14 @@ fn parse_cookie_expires_datetime(raw: &str) -> Option<chrono::DateTime<chrono::U
     None
 }
 
+type RoutingAffinityKey = (i64, Option<i64>, String, u64);
+
 /// Strictly account+proxy+mode isolated HTTP/2 + WebSocket connection pool.
 pub struct UpstreamClientPool {
     clients: DashMap<PoolKey, Arc<PooledClient>>,
     h2_fallbacks: DashMap<i64, H2FallbackState>,
     infra_cookies: DashMap<(i64, Option<i64>), HashMap<String, StoredInfraCookie>>,
+    routing_affinity_cookies: DashMap<RoutingAffinityKey, HashMap<String, StoredInfraCookie>>,
     dns_resolver: Arc<SsrfSafeDnsResolver>,
 }
 
@@ -414,6 +456,7 @@ impl UpstreamClientPool {
             clients: DashMap::new(),
             h2_fallbacks: DashMap::new(),
             infra_cookies: DashMap::new(),
+            routing_affinity_cookies: DashMap::new(),
             dns_resolver: Arc::new(SsrfSafeDnsResolver::default()),
         }
     }
@@ -449,6 +492,53 @@ impl UpstreamClientPool {
             bucket.retain(|_, c| c.expires_at > now);
             !bucket.is_empty()
         });
+        self.routing_affinity_cookies.retain(|_, bucket| {
+            bucket.retain(|_, c| c.expires_at > now);
+            !bucket.is_empty()
+        });
+    }
+
+    fn enforce_global_routing_affinity_cap(&self, now: Instant) {
+        let mut total: usize = self
+            .routing_affinity_cookies
+            .iter()
+            .map(|r| r.value().len())
+            .sum();
+        if total <= ROUTING_AFFINITY_MAX_TOTAL {
+            return;
+        }
+        self.routing_affinity_cookies.retain(|_, bucket| {
+            bucket.retain(|_, c| c.expires_at > now);
+            !bucket.is_empty()
+        });
+        total = self
+            .routing_affinity_cookies
+            .iter()
+            .map(|r| r.value().len())
+            .sum();
+        if total <= ROUTING_AFFINITY_MAX_TOTAL {
+            return;
+        }
+        let excess = total - ROUTING_AFFINITY_MAX_TOTAL;
+        let mut candidates: Vec<(RoutingAffinityKey, String, Instant)> = Vec::with_capacity(total);
+        for entry in self.routing_affinity_cookies.iter() {
+            let key = entry.key().clone();
+            for (name, c) in entry.value() {
+                candidates.push((key.clone(), name.clone(), c.expires_at));
+            }
+        }
+        candidates.sort_unstable_by_key(|(_, _, exp)| *exp);
+        for (key, name, _) in candidates.into_iter().take(excess) {
+            let mut remove_bucket = false;
+            if let Some(mut bucket) = self.routing_affinity_cookies.get_mut(&key) {
+                bucket.remove(&name);
+                remove_bucket = bucket.is_empty();
+            }
+            if remove_bucket {
+                self.routing_affinity_cookies
+                    .remove_if(&key, |_, m| m.is_empty());
+            }
+        }
     }
 
     fn enforce_global_infra_cookie_cap(&self, now: Instant) {
@@ -490,13 +580,41 @@ impl UpstreamClientPool {
         url: &str,
         headers: &http::HeaderMap,
     ) {
+        self.record_infra_cookies_from_response_with_affinity(
+            account_id, proxy_id, url, headers, None,
+        );
+    }
+
+    /// Store allowlisted Cloudflare/ChatGPT infra cookies, isolating LB routing cookies (`__oailb` /
+    /// `__cflb`) into `(account_id, proxy_id, normalized_url_path, scope_hash)` when `affinity_scope`
+    /// is provided so sibling users sharing an account never overwrite each other's routing affinity.
+    pub fn record_infra_cookies_from_response_with_affinity(
+        &self,
+        account_id: i64,
+        proxy_id: Option<i64>,
+        url: &str,
+        headers: &http::HeaderMap,
+        affinity_scope: Option<&str>,
+    ) {
         if !is_trusted_chatgpt_cookie_url(url) {
             return;
         }
         let now = Instant::now();
         let now_utc = chrono::Utc::now();
         let bucket_key = (account_id, proxy_id);
-        let mut inserted_any = false;
+        let scoped_key = affinity_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|scope| {
+                (
+                    account_id,
+                    proxy_id,
+                    normalized_cookie_url_path(url),
+                    hash_affinity_scope(scope),
+                )
+            });
+        let mut inserted_infra = false;
+        let mut inserted_affinity = false;
 
         for val in headers.get_all(http::header::SET_COOKIE) {
             let Ok(raw) = val.to_str() else {
@@ -541,26 +659,73 @@ impl UpstreamClientPool {
                 }
             }
 
+            let cookie_name = name_trimmed.to_ascii_lowercase();
+            let is_routing_cookie = is_routing_affinity_cookie_name(&cookie_name);
+            let (default_ttl, max_ttl_secs) = if is_routing_cookie && scoped_key.is_some() {
+                (ROUTING_AFFINITY_DEFAULT_TTL, ROUTING_AFFINITY_MAX_TTL_SECS)
+            } else {
+                (INFRA_COOKIE_DEFAULT_TTL, INFRA_COOKIE_MAX_TTL_SECS)
+            };
+
             let ttl_opt: Option<Duration> = if value.is_empty() {
                 None
             } else if let Some(ma) = max_age {
                 if ma <= 0 {
                     None
                 } else {
-                    Some(Duration::from_secs(ma.min(INFRA_COOKIE_MAX_TTL_SECS) as u64))
+                    Some(Duration::from_secs(ma.min(max_ttl_secs) as u64))
                 }
             } else if let Some(exp_dt) = expires {
                 let delta = exp_dt.signed_duration_since(now_utc).num_seconds();
                 if delta <= 0 {
                     None
                 } else {
-                    Some(Duration::from_secs(delta.min(INFRA_COOKIE_MAX_TTL_SECS) as u64))
+                    Some(Duration::from_secs(delta.min(max_ttl_secs) as u64))
                 }
             } else {
-                Some(INFRA_COOKIE_DEFAULT_TTL)
+                Some(default_ttl)
             };
 
-            let cookie_name = name_trimmed.to_ascii_lowercase();
+            if is_routing_cookie && let Some(ref skey) = scoped_key {
+                let Some(ttl) = ttl_opt else {
+                    let mut remove_bucket = false;
+                    if let Some(mut bucket) = self.routing_affinity_cookies.get_mut(skey) {
+                        bucket.remove(&cookie_name);
+                        remove_bucket = bucket.is_empty();
+                    }
+                    if remove_bucket {
+                        self.routing_affinity_cookies
+                            .remove_if(skey, |_, m| m.is_empty());
+                    }
+                    continue;
+                };
+                {
+                    let mut bucket = self
+                        .routing_affinity_cookies
+                        .entry(skey.clone())
+                        .or_default();
+                    bucket.retain(|_, c| c.expires_at > now);
+                    if !bucket.contains_key(&cookie_name)
+                        && bucket.len() >= ROUTING_AFFINITY_MAX_PER_KEY
+                        && let Some(oldest_key) = bucket
+                            .iter()
+                            .min_by_key(|(_, c)| c.expires_at)
+                            .map(|(k, _)| k.clone())
+                    {
+                        bucket.remove(&oldest_key);
+                    }
+                    bucket.insert(
+                        cookie_name,
+                        StoredInfraCookie {
+                            value: value.to_string(),
+                            expires_at: now + ttl,
+                        },
+                    );
+                }
+                inserted_affinity = true;
+                continue;
+            }
+
             let Some(ttl) = ttl_opt else {
                 let mut remove_bucket = false;
                 if let Some(mut bucket) = self.infra_cookies.get_mut(&bucket_key) {
@@ -592,11 +757,14 @@ impl UpstreamClientPool {
                     },
                 );
             }
-            inserted_any = true;
+            inserted_infra = true;
         }
 
-        if inserted_any {
+        if inserted_infra {
             self.enforce_global_infra_cookie_cap(now);
+        }
+        if inserted_affinity {
+            self.enforce_global_routing_affinity_cap(now);
         }
     }
 
@@ -608,44 +776,90 @@ impl UpstreamClientPool {
         proxy_id: Option<i64>,
         url: &str,
     ) -> Option<String> {
+        self.infra_cookie_header_for_request_with_affinity(account_id, proxy_id, url, None)
+    }
+
+    /// Build a deterministic `Cookie` header combining account-scoped WAF cookies with
+    /// `(account_id, proxy_id, normalized_url_path, scope_hash)`-scoped routing affinity cookies.
+    pub fn infra_cookie_header_for_request_with_affinity(
+        &self,
+        account_id: i64,
+        proxy_id: Option<i64>,
+        url: &str,
+        affinity_scope: Option<&str>,
+    ) -> Option<String> {
         if !is_trusted_chatgpt_cookie_url(url) {
             return None;
         }
         let now = Instant::now();
         let bucket_key = (account_id, proxy_id);
-        let result = {
-            let mut bucket = self.infra_cookies.get_mut(&bucket_key)?;
+        let mut merged: HashMap<String, String> = HashMap::new();
+
+        let mut infra_empty = false;
+        if let Some(mut bucket) = self.infra_cookies.get_mut(&bucket_key) {
             bucket.retain(|_, c| c.expires_at > now);
             if bucket.is_empty() {
-                None
+                infra_empty = true;
             } else {
-                let mut pairs: Vec<(&str, &str)> = bucket
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.value.as_str()))
-                    .collect();
-                pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                let mut out = String::new();
-                for (idx, (k, v)) in pairs.into_iter().enumerate() {
-                    if idx > 0 {
-                        out.push_str("; ");
-                    }
-                    out.push_str(k);
-                    out.push('=');
-                    out.push_str(v);
+                for (k, v) in bucket.iter() {
+                    merged.insert(k.clone(), v.value.clone());
                 }
-                Some(out)
             }
-        };
-        if result.is_none() {
+        }
+        if infra_empty {
             self.infra_cookies.remove_if(&bucket_key, |_, m| m.is_empty());
         }
-        result
+
+        if let Some(scope) = affinity_scope.map(str::trim).filter(|s| !s.is_empty()) {
+            let skey = (
+                account_id,
+                proxy_id,
+                normalized_cookie_url_path(url),
+                hash_affinity_scope(scope),
+            );
+            let mut scoped_empty = false;
+            if let Some(mut bucket) = self.routing_affinity_cookies.get_mut(&skey) {
+                bucket.retain(|_, c| c.expires_at > now);
+                if bucket.is_empty() {
+                    scoped_empty = true;
+                } else {
+                    for (k, v) in bucket.iter() {
+                        merged.insert(k.clone(), v.value.clone());
+                    }
+                }
+            }
+            if scoped_empty {
+                self.routing_affinity_cookies
+                    .remove_if(&skey, |_, m| m.is_empty());
+            }
+        }
+
+        if merged.is_empty() {
+            return None;
+        }
+        let mut pairs: Vec<(&str, &str)> = merged
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut out = String::new();
+        for (idx, (k, v)) in pairs.into_iter().enumerate() {
+            if idx > 0 {
+                out.push_str("; ");
+            }
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+        }
+        Some(out)
     }
 
     /// Evict all pooled clients and infra cookies for an account (e.g., immediately after `proxy_id` changes).
     pub fn evict_account(&self, account_id: i64) {
         self.clients.retain(|k, _| k.account_id != account_id);
         self.infra_cookies.retain(|(aid, _), _| *aid != account_id);
+        self.routing_affinity_cookies
+            .retain(|(aid, _, _, _), _| *aid != account_id);
     }
 
     /// Evict pooled clients and infra cookies matching both `account_id` and `proxy_id`, leaving other
@@ -654,12 +868,16 @@ impl UpstreamClientPool {
         self.clients
             .retain(|k, _| !(k.account_id == account_id && k.proxy_id == proxy_id));
         self.infra_cookies.remove(&(account_id, proxy_id));
+        self.routing_affinity_cookies
+            .retain(|(aid, pid, _, _), _| !(*aid == account_id && *pid == proxy_id));
     }
 
     /// Evict all pooled clients and infra cookies using a specific proxy (e.g., immediately after proxy config/password changes).
     pub fn evict_proxy(&self, proxy_id: i64) {
         self.clients.retain(|k, _| k.proxy_id != Some(proxy_id));
         self.infra_cookies.retain(|(_, pid), _| *pid != Some(proxy_id));
+        self.routing_affinity_cookies
+            .retain(|(_, pid, _, _), _| *pid != Some(proxy_id));
         self.h2_fallbacks.remove(&proxy_id);
     }
 

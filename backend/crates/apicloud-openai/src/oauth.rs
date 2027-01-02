@@ -853,7 +853,12 @@ pub async fn fetch_wham_usage_at_with_profile(
 ) -> AppResult<CodexQuotaSnapshot> {
     validate_oauth_endpoint_url(wham_url, CHATGPT_WHAM_USAGE_URL)?;
     let proxy_id = proxy.map(|p| p.id);
-    let cookie_hdr = pool.infra_cookie_header_for_request(account_id, proxy_id, wham_url);
+    let cookie_hdr = pool.infra_cookie_header_for_request_with_affinity(
+        account_id,
+        proxy_id,
+        wham_url,
+        Some("__wham__"),
+    );
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let req = with_codex_wham_headers_for_profile(
         guard.client().get(wham_url),
@@ -879,7 +884,13 @@ pub async fn fetch_wham_usage_at_with_profile(
                 Some(30),
             )
         })?;
-    pool.record_infra_cookies_from_response(account_id, proxy_id, wham_url, resp.headers());
+    pool.record_infra_cookies_from_response_with_affinity(
+        account_id,
+        proxy_id,
+        wham_url,
+        resp.headers(),
+        Some("__wham__"),
+    );
     let status = resp.status();
     let text = read_response_text_bounded(resp, 1024 * 1024, timeout).await?;
     if !status.is_success() {
@@ -1138,7 +1149,12 @@ pub async fn fetch_wham_reset_credits_at_with_profile(
 ) -> AppResult<ResetCreditsSnapshot> {
     validate_oauth_endpoint_url(reset_credits_url, CHATGPT_WHAM_RESET_CREDITS_URL)?;
     let proxy_id = proxy.map(|p| p.id);
-    let cookie_hdr = pool.infra_cookie_header_for_request(account_id, proxy_id, reset_credits_url);
+    let cookie_hdr = pool.infra_cookie_header_for_request_with_affinity(
+        account_id,
+        proxy_id,
+        reset_credits_url,
+        Some("__wham__"),
+    );
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let req = with_codex_wham_headers_for_profile(
         guard.client().get(reset_credits_url),
@@ -1167,11 +1183,12 @@ pub async fn fetch_wham_reset_credits_at_with_profile(
                 Some(30),
             )
         })?;
-    pool.record_infra_cookies_from_response(
+    pool.record_infra_cookies_from_response_with_affinity(
         account_id,
         proxy_id,
         reset_credits_url,
         resp.headers(),
+        Some("__wham__"),
     );
     let status = resp.status();
     let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout).await?;
@@ -1446,7 +1463,12 @@ pub async fn consume_wham_reset_credit_at_with_profile(
 ) -> AppResult<ResetCreditConsumeResult> {
     validate_oauth_endpoint_url(consume_url, CHATGPT_WHAM_RESET_CREDITS_CONSUME_URL)?;
     let proxy_id = proxy.map(|p| p.id);
-    let cookie_hdr = pool.infra_cookie_header_for_request(account_id, proxy_id, consume_url);
+    let cookie_hdr = pool.infra_cookie_header_for_request_with_affinity(
+        account_id,
+        proxy_id,
+        consume_url,
+        Some("__wham__"),
+    );
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let mut payload = serde_json::Map::new();
     let trimmed_cid = credit_id.map(str::trim).filter(|s| !s.is_empty());
@@ -1489,7 +1511,13 @@ pub async fn consume_wham_reset_credit_at_with_profile(
                 Some(30),
             )
         })?;
-    pool.record_infra_cookies_from_response(account_id, proxy_id, consume_url, resp.headers());
+    pool.record_infra_cookies_from_response_with_affinity(
+        account_id,
+        proxy_id,
+        consume_url,
+        resp.headers(),
+        Some("__wham__"),
+    );
     let status = resp.status();
     let text = read_response_text_bounded(resp, OAUTH_MAX_BODY_BYTES, timeout).await?;
     if !status.is_success() {
@@ -1651,7 +1679,12 @@ pub async fn fetch_subscription_expiry_at_with_profile(
 ) -> AppResult<(Option<String>, Option<DateTime<Utc>>)> {
     validate_oauth_endpoint_url(subscriptions_url, CHATGPT_SUBSCRIPTIONS_URL)?;
     let proxy_id = proxy.map(|p| p.id);
-    let cookie_hdr = pool.infra_cookie_header_for_request(account_id, proxy_id, subscriptions_url);
+    let cookie_hdr = pool.infra_cookie_header_for_request_with_affinity(
+        account_id,
+        proxy_id,
+        subscriptions_url,
+        Some("__wham__"),
+    );
     let guard = pool.acquire_oauth_client(account_id, proxy)?;
     let mut url = url::Url::parse(subscriptions_url).expect("valid subscriptions URL");
     // R2-124: Properly percent-encode account_id query parameter.
@@ -1684,7 +1717,13 @@ pub async fn fetch_subscription_expiry_at_with_profile(
                 Some(30),
             )
         })?;
-    pool.record_infra_cookies_from_response(account_id, proxy_id, url.as_str(), resp.headers());
+    pool.record_infra_cookies_from_response_with_affinity(
+        account_id,
+        proxy_id,
+        url.as_str(),
+        resp.headers(),
+        Some("__wham__"),
+    );
     if !resp.status().is_success() {
         return Ok((None, None));
     }

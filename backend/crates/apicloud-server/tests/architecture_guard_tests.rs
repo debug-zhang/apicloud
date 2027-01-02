@@ -2073,7 +2073,6 @@ fn g8_test_hygiene_no_conditional_skips_or_bare_sleeps() {
     let legacy_sleep_allowlist: &[(&str, usize, &str)] = &[
         ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 319, "mock WS handler latency"),
         ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 331, "mock WS handler latency"),
-        ("backend/crates/apicloud-openai/src/tests/ws_tests.rs", 497, "mock WS handler latency"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 693, "MockAction::JsonOk delay_ms"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 713, "MockAction::Raw delay_ms"),
         ("backend/crates/apicloud-server/tests/gw_datapath_fault_tests.rs", 738, "MockAction::Sse abort delay"),
@@ -6960,5 +6959,174 @@ fn g33_gateway_inbound_decompression_and_json_body_envelope() {
         violations.is_empty(),
         "G33 gateway_routes.rs violations:\n{}",
         violations.join("\n")
+    );
+}
+
+// =============================================================================
+// G34: Upstream WS affinity/reuse cap (<= 50m), Codex metadata parity & routing cookie isolation
+// =============================================================================
+
+fn check_g34_ws_source(src: &str) -> (usize, Vec<String>) {
+    let non_test = extract_non_test_source(src);
+    let cleaned = strip_rust_comments(&non_test);
+    let mut checks = 0usize;
+    let mut violations = Vec::new();
+
+    // 1. MAX_WS_CONN_REUSE_AGE must be declared <= 50m and referenced >= 5 times in non-test code
+    checks += 1;
+    let reuse_age_uses = cleaned.matches("MAX_WS_CONN_REUSE_AGE").count();
+    if reuse_age_uses < 6 {
+        // 1 definition + >= 5 usages across is_expired, has_idle, checkout, keepalive, checkin
+        violations.push(format!(
+            "ws.rs must define and reference MAX_WS_CONN_REUSE_AGE >= 5 times in non-test code (found {reuse_age_uses} total occurrences)"
+        ));
+    }
+
+    checks += 1;
+    let has_safe_age = cleaned.contains("MAX_WS_CONN_REUSE_AGE: Duration = Duration::from_secs(45 * 60)")
+        || cleaned.contains("MAX_WS_CONN_REUSE_AGE: Duration = Duration::from_secs(2700)");
+    if !has_safe_age || cleaned.contains("Duration::from_secs(60 * 60)") {
+        violations.push(
+            "ws.rs must cap MAX_WS_CONN_REUSE_AGE at <= 50m (45m) and never regress to 60 * 60".into(),
+        );
+    }
+
+    // 2. Affinity checkout entrypoints must exist
+    checks += 1;
+    if !cleaned.contains("fn checkout_idle_exact_response_id")
+        || !cleaned.contains("fn checkout_or_dial_with_affinity")
+        || !cleaned.contains("last_response_id")
+    {
+        violations.push(
+            "ws.rs must expose checkout_idle_exact_response_id, checkout_or_dial_with_affinity, and last_response_id tracking".into(),
+        );
+    }
+
+    (checks, violations)
+}
+
+fn check_g34_pool_source(src: &str) -> (usize, Vec<String>) {
+    let non_test = extract_non_test_source(src);
+    let cleaned = strip_rust_comments(&non_test);
+    let mut checks = 0usize;
+    let mut violations = Vec::new();
+
+    checks += 1;
+    if !cleaned.contains("routing_affinity_cookies")
+        || !cleaned.contains("fn record_infra_cookies_from_response_with_affinity")
+        || !cleaned.contains("fn infra_cookie_header_for_request_with_affinity")
+    {
+        violations.push(
+            "pool.rs must isolate LB routing cookies in routing_affinity_cookies via *_with_affinity APIs".into(),
+        );
+    }
+
+    for fn_name in ["evict_account", "evict_account_for_proxy", "evict_proxy"] {
+        if let Some((_, body)) = extract_g33_fn_sig_and_body(&cleaned, fn_name) {
+            checks += 1;
+            if !body.contains("routing_affinity_cookies") {
+                violations.push(format!(
+                    "pool.rs::{fn_name} must evict routing_affinity_cookies alongside infra_cookies"
+                ));
+            }
+        } else {
+            violations.push(format!("pool.rs missing {fn_name}"));
+        }
+    }
+
+    (checks, violations)
+}
+
+fn check_g34_metadata_parity_source(sse_src: &str, gw_src: &str) -> (usize, Vec<String>) {
+    let sse_cleaned = strip_rust_comments(&extract_non_test_source(sse_src));
+    let gw_cleaned = strip_rust_comments(&extract_non_test_source(gw_src));
+    let mut checks = 0usize;
+    let mut violations = Vec::new();
+
+    checks += 1;
+    if !sse_cleaned.contains("\"response.metadata\"")
+        || !sse_cleaned.contains("\"codex.response.metadata\"")
+        || !sse_cleaned.contains("\"codex.rate_limits\"")
+        || !sse_cleaned.contains("\"responsesapi.websocket_timing\"")
+    {
+        violations.push(
+            "sse.rs must handle response.metadata, codex.response.metadata, codex.rate_limits, and responsesapi.websocket_timing".into(),
+        );
+    }
+
+    checks += 1;
+    if !gw_cleaned.contains("\"response.metadata\"")
+        || !gw_cleaned.contains("\"codex.response.metadata\"")
+        || !gw_cleaned.contains("\"codex.rate_limits\"")
+        || !gw_cleaned.contains("\"responsesapi.websocket_timing\"")
+    {
+        violations.push(
+            "gateway_routes.rs must handle response.metadata, codex.response.metadata, codex.rate_limits, and responsesapi.websocket_timing".into(),
+        );
+    }
+
+    (checks, violations)
+}
+
+#[test]
+fn g34_ws_affinity_reuse_cap_codex_metadata_and_routing_cookie_isolation() {
+    // Negative self-checks
+    let bad_ws = r#"
+        const MAX_WS_CONN_REUSE_AGE: Duration = Duration::from_secs(60 * 60);
+        pub fn checkout_or_dial() {}
+    "#;
+    let (_, bad_ws_hits) = check_g34_ws_source(bad_ws);
+    assert_eq!(
+        bad_ws_hits.len(),
+        3,
+        "G34 ws negative self-check must flag all 3 violations; got {bad_ws_hits:?}"
+    );
+
+    let bad_pool = r#"
+        pub fn evict_account(&self, _id: i64) { self.infra_cookies.clear(); }
+        pub fn evict_account_for_proxy(&self, _id: i64, _p: Option<i64>) {}
+        pub fn evict_proxy(&self, _p: i64) {}
+    "#;
+    let (_, bad_pool_hits) = check_g34_pool_source(bad_pool);
+    assert_eq!(
+        bad_pool_hits.len(),
+        4,
+        "G34 pool negative self-check must flag all 4 violations; got {bad_pool_hits:?}"
+    );
+
+    let (_, bad_meta_hits) = check_g34_metadata_parity_source(
+        "fn f() { let _ = \"response.metadata\"; }",
+        "fn g() { let _ = \"response.metadata\"; }",
+    );
+    assert_eq!(
+        bad_meta_hits.len(),
+        2,
+        "G34 metadata parity negative self-check must flag both sse.rs and gateway_routes.rs; got {bad_meta_hits:?}"
+    );
+
+    let ws_src = std::fs::read_to_string(repo_root().join("backend/crates/apicloud-openai/src/ws.rs"))
+        .expect("read ws.rs");
+    let (ws_checks, ws_violations) = check_g34_ws_source(&ws_src);
+    assert_eq!(ws_checks, 3, "G34 ws non-vacuous check count");
+    assert!(ws_violations.is_empty(), "G34 ws violations:\n{}", ws_violations.join("\n"));
+
+    let pool_src = std::fs::read_to_string(repo_root().join("backend/crates/apicloud-openai/src/pool.rs"))
+        .expect("read pool.rs");
+    let (pool_checks, pool_violations) = check_g34_pool_source(&pool_src);
+    assert_eq!(pool_checks, 4, "G34 pool non-vacuous check count");
+    assert!(pool_violations.is_empty(), "G34 pool violations:\n{}", pool_violations.join("\n"));
+
+    let sse_src = std::fs::read_to_string(repo_root().join("backend/crates/apicloud-openai/src/sse.rs"))
+        .expect("read sse.rs");
+    let gw_src = std::fs::read_to_string(
+        repo_root().join("backend/crates/apicloud-server/src/routes/gateway_routes.rs"),
+    )
+    .expect("read gateway_routes.rs");
+    let (meta_checks, meta_violations) = check_g34_metadata_parity_source(&sse_src, &gw_src);
+    assert_eq!(meta_checks, 2, "G34 metadata non-vacuous check count");
+    assert!(
+        meta_violations.is_empty(),
+        "G34 metadata violations:\n{}",
+        meta_violations.join("\n")
     );
 }

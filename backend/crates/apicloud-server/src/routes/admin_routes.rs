@@ -171,6 +171,7 @@ async fn audit_or_warn(
 async fn invalidate_models_everywhere(state: &AppState) {
     state.models_l1.invalidate_all();
     state.models_encoded_l1.invalidate_all();
+    state.last_served_models_etag.invalidate_all();
     if let Err(e) = invalidate_models_manifest_l2(&state.redis).await {
         warn!(error = %e, "Failed to clear Redis L2 models manifest cache");
     }
@@ -7806,6 +7807,8 @@ pub fn validate_runtime_settings(s: &mut RuntimeSettings) -> Result<(), AppError
         .codex_client
         .high_reasoning_first_output_timeout_seconds
         .clamp(10, 1800);
+    s.codex_client.ws_ingress_max_conns_multiplier =
+        s.codex_client.ws_ingress_max_conns_multiplier.clamp(1, 16);
 
     s.cooldowns.reachability_cooldown_seconds =
         s.cooldowns.reachability_cooldown_seconds.clamp(1, 3600);

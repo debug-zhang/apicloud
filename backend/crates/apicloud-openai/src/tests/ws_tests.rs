@@ -413,7 +413,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
 
     // 2. Expired CheckedOutWs passed to checkin closes immediately without entering pool
     let mut expired = c1_redial;
-    expired.created_at = Instant::now() - MAX_WS_CONN_AGE - Duration::from_secs(1);
+    expired.created_at = Instant::now() - MAX_WS_CONN_REUSE_AGE - Duration::from_secs(1);
     assert!(expired.is_expired());
     ws_pool.checkin(expired).await;
     assert!(!ws_pool.idle.contains_key(&k1));
@@ -446,6 +446,8 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
             created_at: Instant::now(),
             checkout_tx: tx,
             max_message_bytes: None,
+            last_response_id: None,
+            owner_conn_id: None,
         });
         ws_pool.idle.insert(stale_key, Arc::new(Mutex::new(q)));
     }
@@ -480,6 +482,8 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
             created_at: Instant::now(),
             checkout_tx: tx_p,
             max_message_bytes: None,
+            last_response_id: None,
+            owner_conn_id: None,
         }]))),
     );
     ws_pool.evict_account(3);
@@ -494,7 +498,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
     // Hold stall_rx without replying to simulate a wedged keepalive task
     let _hold_rx = tokio::spawn(async move {
         let _reply_tx = stall_rx.await;
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await; // MOCK-LATENCY: simulate wedged keepalive task
     });
     ws_pool.idle.insert(
         k_stall.clone(),
@@ -502,6 +506,8 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
             created_at: Instant::now(),
             checkout_tx: stall_tx,
             max_message_bytes: None,
+            last_response_id: None,
+            owner_conn_id: None,
         }]))),
     );
     let recovered = ws_pool
@@ -516,6 +522,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
             false,
             None,
             true,
+            WsCheckoutAffinity::default(),
             Duration::from_millis(40),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -543,7 +550,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
     let frame_res = c_big.ws.next().await;
     assert!(matches!(frame_res, Some(Err(_)) | None));
 
-    // 8. Idle loop MAX_WS_CONN_AGE retirement inside background task + ping_interval tick while awaiting_pong_since is set
+    // 8. Idle loop MAX_WS_CONN_REUSE_AGE retirement inside background task + ping_interval tick while awaiting_pong_since is set
     let k_age = UpstreamWsPool::make_key(7, None, "age-retire".into());
     let mut c_age = ws_pool
         .checkout_or_dial(
@@ -558,8 +565,8 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
         )
         .await
         .unwrap();
-    // Nearly expired (25ms left) so checkin spawns task, then ping tick wakes loop after MAX_WS_CONN_AGE
-    c_age.created_at = Instant::now() - MAX_WS_CONN_AGE + Duration::from_millis(25);
+    // Nearly expired (25ms left) so checkin spawns task, then ping tick wakes loop after MAX_WS_CONN_REUSE_AGE
+    c_age.created_at = Instant::now() - MAX_WS_CONN_REUSE_AGE + Duration::from_millis(25);
     ws_pool
         .checkin_with_timings(
             c_age,
@@ -645,7 +652,7 @@ async fn test_ws_idle_keepalive_ping_pong_timeout_and_eviction_paths() {
         .await;
 
     // Deterministically verify every single background keepalive retirement task actually terminated!
-    wait_until_idle_entry_closed(&ws_pool, &k_age, "k_age MAX_WS_CONN_AGE").await;
+    wait_until_idle_entry_closed(&ws_pool, &k_age, "k_age MAX_WS_CONN_REUSE_AGE").await;
     wait_until_idle_entry_closed(&ws_pool, &k_ping2, "k_ping2 second-tick pong timeout").await;
     wait_until_idle_entry_closed(&ws_pool, &k_zero_ctrl, "k_zero_ctrl send timeout").await;
     wait_until_idle_entry_closed(&ws_pool, &k_zero_pong, "k_zero_pong loop-top expiry").await;
@@ -872,6 +879,7 @@ async fn test_ws_handshake_error_branches_and_upstream_error_classification() {
             false,
             None,
             true,
+            WsCheckoutAffinity::default(),
             Duration::from_millis(50),
             Duration::from_millis(80),
             Duration::from_millis(80),
@@ -1293,4 +1301,142 @@ async fn test_ws_pool_predial_slot_dedup_cap_idle_gate_and_eviction_epoch() {
     assert!(ep3 > ep2);
 
     let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+}
+
+#[tokio::test]
+async fn test_ws_pool_response_id_affinity_and_stateful_bucket_protection() {
+    assert!(
+        MAX_WS_CONN_REUSE_AGE <= Duration::from_secs(50 * 60),
+        "MAX_WS_CONN_REUSE_AGE must leave safe headroom before upstream 60m hard limit"
+    );
+    assert_eq!(MAX_WS_CONN_REUSE_AGE, Duration::from_secs(45 * 60));
+
+    let server = spawn_mock_ws_server(|_req| {
+        MockWsHandshakeAction::Accept(Box::new(|mut stream, _| {
+            Box::pin(async move {
+                while let Some(frame) = read_ws_frame(&mut stream).await {
+                    if frame.opcode == 0x8 {
+                        break;
+                    }
+                }
+            })
+        }))
+    })
+    .await;
+    let http_pool = UpstreamClientPool::new();
+    let ws_pool = UpstreamWsPool::new();
+    let key = UpstreamWsPool::make_key(99, None, "affinity-bucket".into());
+    let ws_url = server.ws_url("/plain");
+
+    // 1. Check in a stateful connection bound to resp_main_1 (owner conn_main) and a stateless connection.
+    let mut c_main = ws_pool
+        .checkout_or_dial(&http_pool, key.clone(), false, None, &ws_url, "tok", &[], true)
+        .await
+        .unwrap();
+    c_main.set_affinity(Some("resp_main_1".into()), Some("conn_main".into()));
+    ws_pool.checkin(c_main).await;
+
+    let mut c_sub = ws_pool
+        .checkout_or_dial(&http_pool, key.clone(), false, None, &ws_url, "tok", &[], true)
+        .await
+        .unwrap();
+    c_sub.set_affinity(Some("resp_sub_1".into()), Some("conn_sub".into()));
+    ws_pool.checkin(c_sub).await;
+
+    // 2. Concurrent SubAgent/Prewarm turn (owner conn_other, no previous_response_id) must NOT steal
+    //    either stateful connection; it dials a fresh socket instead.
+    let c_other = ws_pool
+        .checkout_or_dial_with_affinity(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &ws_url,
+            "tok",
+            &[],
+            false,
+            None,
+            true,
+            WsCheckoutAffinity {
+                expected_prev_resp_id: None,
+                downstream_conn_id: Some("conn_other"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!c_other.reused, "must not steal another session's stateful WS socket");
+    assert_eq!(c_other.last_response_id, None);
+    ws_pool.checkin(c_other).await;
+
+    // 3. Main session requesting `resp_main_1` via `checkout_idle_exact_response_id` gets its exact socket
+    //    without disturbing `resp_sub_1`.
+    let got_main = ws_pool
+        .checkout_idle_exact_response_id(&key, "resp_main_1")
+        .await
+        .expect("exact affinity hit for resp_main_1");
+    assert!(got_main.reused);
+    assert_eq!(got_main.last_response_id.as_deref(), Some("resp_main_1"));
+    assert_eq!(got_main.owner_conn_id.as_deref(), Some("conn_main"));
+    ws_pool.checkin(got_main).await;
+
+    // 4. Requesting an unknown `previous_response_id` picks the stateless socket (never steals resp_main_1/resp_sub_1).
+    let got_miss = ws_pool
+        .checkout_or_dial_with_affinity(
+            &http_pool,
+            key.clone(),
+            false,
+            None,
+            &ws_url,
+            "tok",
+            &[],
+            false,
+            None,
+            true,
+            WsCheckoutAffinity {
+                expected_prev_resp_id: Some("resp_unknown_999"),
+                downstream_conn_id: Some("conn_other"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(got_miss.reused, "should reuse stateless idle socket");
+    assert_eq!(got_miss.last_response_id, None);
+    ws_close_with_timeout(got_miss.ws);
+
+    // 5. Sub session still finds its exact `resp_sub_1` socket intact!
+    let got_sub = ws_pool
+        .checkout_idle_exact_response_id(&key, "resp_sub_1")
+        .await
+        .expect("resp_sub_1 must remain untouched in bucket");
+    assert_eq!(got_sub.last_response_id.as_deref(), Some("resp_sub_1"));
+    ws_pool.checkin(got_sub).await;
+
+    // 6. Bucket overflow (`MAX_IDLE_WS_PER_BUCKET = 8`) evicts stateless entries first, protecting stateful ones.
+    let mut stateless_extras = Vec::new();
+    for _ in 0..(MAX_IDLE_WS_PER_BUCKET - 2) {
+        let c = ws_pool
+            .checkout_or_dial(&http_pool, key.clone(), false, None, &ws_url, "tok", &[], true)
+            .await
+            .unwrap();
+        stateless_extras.push(c);
+    }
+    for c in stateless_extras {
+        ws_pool.checkin(c).await;
+    }
+    // Check in one more stateful socket when bucket is full (8/8) -> stateless socket must be evicted, not resp_main_1!
+    let mut c_extra_stateful = ws_pool
+        .checkout_or_dial(&http_pool, key.clone(), false, None, &ws_url, "tok", &[], true)
+        .await
+        .unwrap();
+    c_extra_stateful.set_affinity(Some("resp_third".into()), Some("conn_third".into()));
+    ws_pool.checkin(c_extra_stateful).await;
+
+    assert!(
+        ws_pool
+            .checkout_idle_exact_response_id(&key, "resp_main_1")
+            .await
+            .is_some(),
+        "stateful resp_main_1 must survive bucket overflow when stateless entries can be evicted"
+    );
+    ws_pool.evict_all();
 }
